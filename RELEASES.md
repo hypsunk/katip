@@ -4,7 +4,7 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
-*(Henüz yeni kayıt yok.)*
+- **Kararlı sürüm CI parite testi düzeltmesi (`v0.6.6-dev001`):** `tests/session-fix-w3-prompts-setup.test.ts` içindeki sürüm paritesi denetimi artık hem kararlı SemVer (`X.Y.Z`) hem de ön sürüm (`X.Y.Z-devNNN`) biçimlerini kabul eder; kararlı sürüm etiketlerinde (`v0.6.5` ve sonrası) Ubuntu, macOS ve Windows CI koşularının bu denetimde takılması engellendi.
 
 ## v0.6.5 — 2026-11-28
 
