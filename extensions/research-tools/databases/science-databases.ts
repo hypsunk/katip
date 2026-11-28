@@ -619,7 +619,16 @@ async function dispatchScienceDatabaseSource(params: ScienceDatabaseSearchParams
 	if (params.source === "pubmed") return searchPubMed(params);
 	if (params.source === "crossref") return searchCrossref(params);
 	if (params.source === "doaj") return searchDoaj({ limit: params.limit, query: params.query });
-	if (params.source === "core") return searchCore({ limit: params.limit, query: params.query });
+	if (params.source === "core") {
+		return searchCore({
+			abstractChars: params.abstractChars,
+			limit: params.limit,
+			offset: params.offset,
+			query: params.query,
+			signal: params.signal,
+			sort: params.sort,
+		});
+	}
 	if (params.source === "unpaywall") return searchUnpaywall({ limit: params.limit, query: params.query });
 	if (isSciDbScienceDatabaseSource(params.source)) return searchSciDb({ limit: params.limit, query: params.query });
 	if (isTrDizinScienceDatabaseSource(params.source)) return searchTrDizin({ limit: params.limit, query: params.query, sort: params.sort });
@@ -662,7 +671,7 @@ export async function scienceDatabaseSearch(params: ScienceDatabaseSearchParams)
 	const offset = offsetOf(params.offset);
 	const window = offset + pageSize;
 	if (window > MAX_WINDOW) throw new Error(PAGE_LIMIT_MESSAGE);
-	const nativeOffset = isNativeOffsetExtendedSource(params.source);
+	const nativeOffset = params.source === "core" || isNativeOffsetExtendedSource(params.source);
 	const result = await dispatchScienceDatabaseSource({ ...params, limit: nativeOffset ? pageSize : window, offset });
 	const rows = result.results;
 	if (!Array.isArray(rows) || !rows.length || typeof rows[0] !== "object" || rows[0] === null) return result;

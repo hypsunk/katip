@@ -4,6 +4,8 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+- **Internet Archive Scholar (`iascholar` / Fatcat v2) 29. akademik kaynak ve CORE v3 tam arama yükseltmesi (`v0.6.7-dev001`):** `scholar.archive.org/api/fatcat/v2` anahtarsız REST API'si üzerinden DOI, PMID, PMCID, arXiv, ISBN-13, Wikidata QID, CORE ID, JSTOR, DBLP, DOAJ, HDL, ARK, Fatcat UUID, `orcid:` yazar ve `issn:` dergi yayınları ile Wayback Machine'de korunmuş açık PDF adreslerini çözen `iascholar` kaynağı (`extensions/research-tools/databases/science-database-iascholar.ts`, `/arama iascholar`) eklendi (`scholar.archive.org/search` HTML bot doğrulaması nedeniyle serbest metin kazımaz). Mevcut CORE v3 (`science-database-core.ts`) bağdaştırıcısı ise yerel `offset`/`hasMore` sayfalama, `sort=pub_date` (`yearPublished:desc`), `year_from=`/`year_to=` (`YEAR_FLAG_CHANNELS`), `language=`/`type=` süzgeçleri, doğrudan `core:<id>` (`/v3/works/{id}`) çözümü, 429/503 `Retry-After` geri çekilmesi ve zengin üstveri alanlarıyla (`citationCount`, `documentType`, `language`, `publisher`, `dataProviders`) yükseltildi.
+
 ## v0.6.6 — 2026-11-28
 
 - **Kararlı sürüm CI parite testi düzeltmesi (`v0.6.6`):** `tests/session-fix-w3-prompts-setup.test.ts` içindeki sürüm paritesi denetimi artık hem kararlı SemVer (`X.Y.Z`) hem de ön sürüm (`X.Y.Z-devNNN`) biçimlerini kabul eder; kararlı sürüm etiketlerinde (`v0.6.5` ve sonrası) Ubuntu, macOS ve Windows CI koşularının tamamı yeşil doğrulandı.

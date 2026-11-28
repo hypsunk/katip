@@ -59,7 +59,7 @@ test("researcher, reviewer ve verifier ajan sözleşmeleri günceldir", () => {
 	const researcher = readFileSync(join(agentsDir, "researcher.md"), "utf8");
 	assert.doesNotMatch(researcher, /scripts\/lib\/research\/identity\.mjs/);
 	assert.match(researcher, /harman/);
-	assert.match(researcher, /28 kaynak/);
+	assert.match(researcher, /29 kaynak/);
 	assert.match(researcher, /extraEnglishQueries/);
 	assert.match(researcher, /2–4 çekirdek kavram/);
 	assert.match(researcher, /ğ→g, ü→u, ş→s, ı\/İ→i, ö→o, ç→c/);
@@ -81,7 +81,7 @@ test(".katip/SYSTEM.md 3 çekirdek ajanı listeler ve writer alt-ajanını yöne
 	assert.match(systemMd, /`verifier`/);
 	assert.match(systemMd, /`reviewer`/);
 	assert.doesNotMatch(systemMd, /`writer`/);
-	assert.match(systemMd, /28 kaynaklı/);
+	assert.match(systemMd, /29 kaynaklı/);
 });
 
 function listSkillFiles(): string[] {

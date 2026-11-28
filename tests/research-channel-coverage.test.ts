@@ -145,7 +145,7 @@ test("blocked kanal gerekçe ile geçer ve denenen kanal sayılır; gerekçesiz 
 	assert.match(badResult.problems.join("\n"), /blocked kanalın gerekçesi yok: scidb/);
 });
 
-test("YEAR_FLAG_CHANNELS tek kaynaktan 15 yıl bayrağı kanalını ve yeni eklenen 4 kanalı içerir", () => {
+test("YEAR_FLAG_CHANNELS tek kaynaktan 16 yıl bayrağı kanalını ve core v3 kanalını içerir", () => {
 	const expected = [
 		"semanticscholar",
 		"openalex",
@@ -155,6 +155,7 @@ test("YEAR_FLAG_CHANNELS tek kaynaktan 15 yıl bayrağı kanalını ve yeni ekle
 		"yoktez",
 		"dergipark",
 		"doaj",
+		"core",
 		"harman",
 		"openaire",
 		"datacite",
@@ -165,8 +166,8 @@ test("YEAR_FLAG_CHANNELS tek kaynaktan 15 yıl bayrağı kanalını ve yeni ekle
 	];
 	assert.deepEqual(YEAR_FLAG_CHANNELS, expected);
 	assert.equal(YEAR_FLAG_CHANNELS, COVERAGE_YEAR_FLAG_CHANNELS);
-	assert.equal(new Set(YEAR_FLAG_CHANNELS).size, 15);
-	for (const added of ["crossref", "europepmc", "doaj", "yoktez"] as const) {
+	assert.equal(new Set(YEAR_FLAG_CHANNELS).size, 16);
+	for (const added of ["crossref", "europepmc", "doaj", "core", "yoktez"] as const) {
 		assert.equal(YEAR_FLAG_CHANNELS.includes(added), true, `${added} eksik`);
 	}
 	for (const existing of [
@@ -178,7 +179,7 @@ test("YEAR_FLAG_CHANNELS tek kaynaktan 15 yıl bayrağı kanalını ve yeni ekle
 	for (const channel of YEAR_FLAG_CHANNELS) {
 		assert.equal(TOPIC_CHANNELS.includes(channel), true, `Bilinmeyen konu kanalı: ${channel}`);
 	}
-	for (const nonYearFlag of ["pubmed", "biorxiv", "medrxiv", "core", "clinicaltrials"] as const) {
+	for (const nonYearFlag of ["pubmed", "biorxiv", "medrxiv", "clinicaltrials"] as const) {
 		assert.equal(YEAR_FLAG_CHANNELS.includes(nonYearFlag), false, `${nonYearFlag} year_from listesinde olmamalı`);
 	}
 });

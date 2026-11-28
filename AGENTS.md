@@ -3,13 +3,13 @@
 **Generated:** 2026-11-28 · **Branch:** main
 
 ## GENEL BAKIŞ
-KATIP (`@hypsunk/katip` 0.6.6), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
+KATIP (`@hypsunk/katip` 0.6.7-dev001), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
 
 ## YAPI
 ```text
 bin/katip.js          # Node/Pi kontrolleri → dist/index.js
 src/                  # CLI, model, Pi köprüsü, kurulum, DOCX
-extensions/           # research-tools (28 kaynak) + docx-export
+extensions/           # research-tools (29 kaynak) + docx-export
 scripts/              # build/install/check + araştırma lib'i
 prompts/ skills/ .katip/ metadata/ tests/
 outputs/ papers/ notes/ experiments/   # üretilen, git dışı
@@ -22,7 +22,7 @@ outputs/ papers/ notes/ experiments/   # üretilen, git dışı
 | Pi başlatma | `src/pi/launch.ts`, `src/pi/runtime.ts` | `.katip/SYSTEM.md` ile spawn |
 | Model/sağlayıcı | `src/model/`, `src/setup/model-providers.ts` | `createModelRuntime`; Magpie/Evren |
 | Araştırma motoru | `scripts/lib/research/index.mjs`, `src/commands/research.ts` | model çağırmaz |
-| Pi araştırma araçları | `extensions/research-tools.ts` + alt dizinler | 28 akademik kaynak |
+| Pi araştırma araçları | `extensions/research-tools.ts` + alt dizinler | 29 akademik kaynak |
 | DOCX | `src/docx/`, `extensions/docx-export/` | KAEÜ Tez + YÖK Tez + DergiPark |
 | Komut kataloğu | `metadata/commands.mjs` | CLI değişiminde güncelle |
 | Ajan istemleri | `.katip/SYSTEM.md`, `.katip/agents/*.md` | alt-ajanların tek kaynağı |

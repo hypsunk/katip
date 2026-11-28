@@ -638,11 +638,14 @@ test("the site list is one aligned line per source", () => {
 test("the open access sources are listed with their own modes", () => {
 	const doaj = resolveSite("doaj");
 	const core = resolveSite("core");
+	const iascholar = resolveSite("iascholar");
 	const unpaywall = resolveSite("unpaywall");
 	assert.deepEqual(doaj?.modes, ["topic", "doi"]);
 	assert.equal(doaj?.pageable, true);
-	assert.deepEqual(core?.modes, ["topic", "doi"]);
+	assert.deepEqual(core?.modes, ["topic", "doi", "id"]);
 	assert.equal(core?.pageable, true);
+	assert.deepEqual(iascholar?.modes, ["doi", "id"]);
+	assert.equal(iascholar?.pageable, true);
 	// Unpaywall has no topic index and no paging: one DOI, one record.
 	assert.deepEqual(unpaywall?.modes, ["doi"]);
 	assert.equal(unpaywall?.pageable, false);

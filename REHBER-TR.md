@@ -45,7 +45,7 @@ npm install && npm run build && npm link
 
 ## 2. Araştırma İş Akışları ve Literatür Kipleri
 
-KATIP **15 araştırma iş akışı** (`/arastir`, `/derinarastir`, `/literatur`, `/scrape`, `/oneri`, `/tez`, `/ozetle`, `/karsilastir`, `/denetle`, `/incele`, `/tarif`, `/taslak`, `/tekrarla`, `/deney`, `/gunluk`) ve **15 beceri** (`skills/`) ile 28 akademik kaynağa erişir.
+KATIP **15 araştırma iş akışı** (`/arastir`, `/derinarastir`, `/literatur`, `/scrape`, `/oneri`, `/tez`, `/ozetle`, `/karsilastir`, `/denetle`, `/incele`, `/tarif`, `/taslak`, `/tekrarla`, `/deney`, `/gunluk`) ve **15 beceri** (`skills/`) ile 29 akademik kaynağa erişir.
 
 | İhtiyaç | Önerilen İş Akışı |
 | --- | --- |
@@ -60,7 +60,7 @@ KATIP **15 araştırma iş akışı** (`/arastir`, `/derinarastir`, `/literatur`
 
 - **Otomatik (opt-out) ortak kütüphane beslemesi:** `/arastir` (`hizli_yayinla`), `/scrape` (`katip_kaynak_tara`), `/literatur` ve `/derinarastir` (`teslim`) yayınlanan kaynakları varsayılan olarak `outputs/.library/references.json` içine aktarır (`saveToLibrary: false` ile devre dışı bırakılabilir). Oturum içi `/arama --kaydet` de seçilen arama sonuçlarını tek adımda kütüphaneye ekler.
 - **Tohum envanteri ve öneri/literatür → tez köprüsü:** `/derinarastir` veya `/literatur` aynı `slug` için mevcut `outputs/.drafts/<slug>-inventory.json` ya da `outputs/<slug>-scrape.json` dosyasını tespit ederek devralır. `/oneri` ve `/literatur` çıktıları `katip tez baslat <slug> --oneri <slug> --literatur <slug>` (veya `katip_tez(islem: "baslat", oneriSlug, literaturSlug)`) ile doğrudan tez manifestine ve `bolum-01-giris.md` / `bolum-02-literatur.md` / `bolum-03-yontem.md` taslaklarına aktarılır.
-- **Sadeleştirilmiş beceriler (15 beceri):** `preview` ve `session-search` becerileri kaldırılmıştır; `alpha-research`, `pdf-explore` ve `eli5` becerileri `/arastir`, `/ozetle`, `/incele`, `belge_parcala` ve 28 akademik kaynakla hizalanmıştır.
+- **Sadeleştirilmiş beceriler (15 beceri):** `preview` ve `session-search` becerileri kaldırılmıştır; `alpha-research`, `pdf-explore` ve `eli5` becerileri `/arastir`, `/ozetle`, `/incele`, `belge_parcala` ve 29 akademik kaynakla hizalanmıştır.
 
 ### `/literatur` Kipleri (`kip:<ad>`)
 
@@ -95,7 +95,7 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 
 | Kategori | Araç / Kaynaklar |
 | --- | --- |
-| Bilimsel veri tabanları (`katip_science_database_search` ve `/arama`, 28 kaynak) | `semanticscholar`, `openalex`, `arxiv`, `pubmed`, `europepmc`, `biorxiv`, `medrxiv`, `crossref`, `doaj`, `core`, `unpaywall`, `scidb`, `trdizin`, `yoktez`, `dergipark`, `bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric` |
+| Bilimsel veri tabanları (`katip_science_database_search` ve `/arama`, 29 kaynak) | `semanticscholar`, `openalex`, `arxiv`, `pubmed`, `europepmc`, `biorxiv`, `medrxiv`, `crossref`, `doaj`, `core`, `unpaywall`, `scidb`, `trdizin`, `yoktez`, `dergipark`, `bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar` |
 | Kanıt ve bütünlük katmanı | `citations` (`summary` + atıf bağlamı), `integrity` (geri çekme/düzeltme), `merge` (çok kaynaklı tekilleştirme); `/arama --kaydet` ile kütüphaneye kayıt ve zengin `citations`/`integrity`/`bioc` biçimlendirmesi |
 | Birinci sınıf oturum araçları | `katip_kaynak` (`ice_aktar`, `liste`, `coz`, `dogrula`), `katip_tez` (`baslat`, `durum`, `birlestir`), `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark` |
 | Oturum inceleme ve çıktılar | `/yardim` (dinamik bölüm listesi), `/ciktilar` (`.docx`/`.png`/`.bib`/`.jsonl` ve `outputs/.tez/`), `/arastirma` paneli (`outputs/.tez/` tez alanları dâhil) |
@@ -104,7 +104,7 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 | Web ve Belgeler | `web_search`, `fetch_content`, `get_search_content`, `document_parse`, `document_search`, `document_screenshot` |
 | Görev devri | `subagent` (`researcher`, `verifier`, `reviewer`) |
 
-### Eklenen 10 Açık Akademik Kaynak
+### Eklenen 11 Açık Akademik Kaynak
 
 | Kaynak | Kapsam / Özellik | İsteğe Bağlı Ortam Değişkeni |
 | --- | --- | --- |
@@ -118,6 +118,7 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 | `opencitations` | OpenCitations Index v2 / Meta v1 DOI tabanlı açık atıf grafiği ve üstveri | `OPENCITATIONS_TOKEN` |
 | `dblp` | DBLP bilgisayar bilimleri (birincil SPARQL + REST yedek; HTTP 202 Anubis `blocked` zarfı) | Anahtar gerekmez |
 | `eric` | ERIC eğitim bilimleri (`ED`/`EJ` kimlikleri, hakem durumu, `e_fulltextauth` PDF türetimi) | Anahtar gerekmez |
+| `iascholar` | Internet Archive Scholar / Fatcat v2 kalıcı kimlik çözümü (DOI/PMID/PMCID/arXiv/ISBN-13/`orcid:`/`issn:`) ve Wayback Machine korunmuş PDF bağlantıları | Anahtar gerekmez |
 
 ### SciDB çerezi nasıl alınır?
 

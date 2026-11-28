@@ -34,6 +34,7 @@ export const EXTENDED_RESEARCH_CHANNELS = [
 	"opencitations",
 	"dblp",
 	"eric",
+	"iascholar",
 ];
 
 export const TOPIC_CHANNELS = [
@@ -72,6 +73,7 @@ export const YEAR_FLAG_CHANNELS = [
 	"yoktez",
 	"dergipark",
 	"doaj",
+	"core",
 	"harman",
 	"openaire",
 	"datacite",

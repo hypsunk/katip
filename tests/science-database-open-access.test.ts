@@ -147,23 +147,25 @@ test("DOAJ DOI modunda ilgisiz eşleşmeyi kimlik çözümü saymaz", async () =
 	assert.match(decodeURIComponent(seen[0]!), /doi:"10\.9999\/ilgisiz"/);
 });
 
-test("CORE sayfaları tekrarsız böler ve erişilemeyen fullText'i özet yerine koymaz", async () => {
+test("CORE sayfaları yerel offset ile tekrarsız böler ve erişilemeyen fullText'i özet yerine koymaz", async () => {
 	const seen: string[] = [];
+	const allRows = [
+		coreWork(1, { downloadUrl: "https://depo.example/core-1.pdf" }),
+		coreWork(2, { downloadUrl: undefined, sourceFulltextUrls: [] }),
+		coreWork(3),
+		coreWork(4),
+		coreWork(5),
+		coreWork(6),
+	];
 	globalThis.fetch = async (input) => {
 		const url = new URL(String(input));
 		assert.ok(coreSearchUrl(url), `beklenmeyen CORE URL'i: ${url.toString()}`);
 		seen.push(url.toString());
-		assert.equal(url.searchParams.get("offset"), "0");
+		const offset = Number(url.searchParams.get("offset") ?? "0");
+		const limit = Number(url.searchParams.get("limit") ?? "10");
 		return jsonResponse({
-			totalHits: 6,
-			results: [
-				coreWork(1, { downloadUrl: "https://depo.example/core-1.pdf" }),
-				coreWork(2, { downloadUrl: undefined, sourceFulltextUrls: [] }),
-				coreWork(3),
-				coreWork(4),
-				coreWork(5),
-				coreWork(6),
-			],
+			totalHits: allRows.length,
+			results: allRows.slice(offset, offset + limit),
 		});
 	};
 
@@ -184,9 +186,11 @@ test("CORE sayfaları tekrarsız böler ve erişilemeyen fullText'i özet yerine
 	assert.equal(firstRows[0]?.pdfUrl, "https://depo.example/core-1.pdf");
 	// PDF adresi yoksa alan hiç üretilmez: "PDF var" izlenimi doğmaz.
 	assert.equal(firstRows[1]?.pdfUrl, undefined);
-	// Sayfalama dağıtıcıda; 2. sayfa ilk dört kaydın penceresini ister.
+	// Yerel sayfalama: her sayfa yalnız kendi limit/offset dilimini ister.
 	assert.equal(new URL(seen[0]!).searchParams.get("limit"), "2");
-	assert.equal(new URL(seen[1]!).searchParams.get("limit"), "4");
+	assert.equal(new URL(seen[0]!).searchParams.get("offset"), "0");
+	assert.equal(new URL(seen[1]!).searchParams.get("limit"), "2");
+	assert.equal(new URL(seen[1]!).searchParams.get("offset"), "2");
 });
 
 test("CORE DOI modunda farklı DOI'yi kimlik çözümü olarak döndürmez", async () => {
