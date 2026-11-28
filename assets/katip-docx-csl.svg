@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 350" width="1200" height="350" role="img" aria-label="KATIP YÖK Tez, DergiPark DOCX ve Gerçek CSL Stüdyosu">
+  <defs>
+    <linearGradient id="docxBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d16" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+    <linearGradient id="docSheet" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b" />
+      <stop offset="100%" stop-color="#0f172a" />
+    </linearGradient>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .badge-glow { animation: okPulse 3.6s ease-in-out infinite; }
+    .badge-glow2 { animation: okPulse 3.6s ease-in-out 1.8s infinite; }
+    .prisma-flow { stroke-dasharray: 5 5; animation: prismaMove 1.6s linear infinite; }
+    @keyframes okPulse {
+      0%, 100% { fill-opacity: 0.2; stroke-opacity: 0.45; }
+      50% { fill-opacity: 0.45; stroke-opacity: 0.95; }
+    }
+    @keyframes prismaMove {
+      from { stroke-dashoffset: 20; }
+      to { stroke-dashoffset: 0; }
+    }
+  </style>
+
+  <rect x="2" y="2" width="1196" height="346" rx="16" fill="url(#docxBg)" stroke="#1e293b" stroke-width="1.5" />
+  <text x="600" y="34" text-anchor="middle" class="sans" font-size="13" font-weight="700" letter-spacing="1.8" fill="#94a3b8">YÖK TEZ &amp; DERGİPARK DOCX DIŞA AKTARMA + GERÇEK CSL MOTORU</text>
+
+  <!-- LEFT PANEL: YÖK Tez (Saf Node.js) -->
+  <g transform="translate(28, 52)">
+    <rect x="0" y="0" width="560" height="222" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.4" stroke-width="1.3" />
+    <text x="20" y="30" class="sans" font-size="16" font-weight="700" fill="#f8fafc">YÖK Tez DOCX Motoru</text>
+    <rect x="372" y="12" width="170" height="24" rx="12" fill="#064e3b" stroke="#34d399" stroke-opacity="0.55" />
+    <text x="457" y="28" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#6ee7b7">Saf Node.js · 0 Python</text>
+
+    <!-- Mini Thesis Page Preview -->
+    <g transform="translate(20, 48)">
+      <rect x="0" y="0" width="190" height="156" rx="8" fill="url(#docSheet)" stroke="#334155" stroke-width="1" />
+      <text x="95" y="22" text-anchor="middle" class="sans" font-size="8.5" font-weight="700" fill="#7dd3fc">T.C. ÜNİVERSİTE ENSTİTÜSÜ</text>
+      <line x1="20" y1="30" x2="170" y2="30" stroke="#334155" stroke-width="1" />
+      <text x="16" y="48" class="sans" font-size="9.5" font-weight="700" fill="#f1f5f9">BÖLÜM 1 · GİRİŞ</text>
+      <rect x="16" y="56" width="154" height="5" rx="2" fill="#475569" />
+      <rect x="16" y="66" width="140" height="5" rx="2" fill="#475569" />
+      <rect x="16" y="76" width="158" height="5" rx="2" fill="#475569" />
+      <rect x="16" y="92" width="158" height="24" rx="5" fill="#0c4a6e" fill-opacity="0.5" stroke="#38bdf8" stroke-opacity="0.4" />
+      <text x="24" y="107" class="mono" font-size="8.5" fill="#7dd3fc">Word SEQ/REF · Şekil 1.1</text>
+      <text x="16" y="132" class="sans" font-size="8.5" font-weight="700" fill="#a5b4fc">KAYNAKÇA (CSL)</text>
+      <rect x="16" y="138" width="144" height="4" rx="2" fill="#64748b" />
+      <rect x="16" y="146" width="122" height="4" rx="2" fill="#64748b" />
+    </g>
+
+    <!-- Right Info Column -->
+    <g transform="translate(226, 48)">
+      <text x="0" y="14" class="mono" font-size="11" font-weight="700" fill="#94a3b8">5 YERLEŞİK YAML PROFİLİ</text>
+      <rect x="0" y="24" width="72" height="24" rx="6" fill="#0c4a6e" stroke="#38bdf8" stroke-opacity="0.7" />
+      <text x="36" y="40" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#e0f2fe">kaeu ★</text>
+
+      <rect x="80" y="24" width="116" height="24" rx="6" fill="#1e293b" stroke="#475569" />
+      <text x="138" y="40" text-anchor="middle" class="mono" font-size="10.5" fill="#cbd5e1">yok-varsayilan</text>
+
+      <rect x="204" y="24" width="52" height="24" rx="6" fill="#1e293b" stroke="#475569" />
+      <text x="230" y="40" text-anchor="middle" class="mono" font-size="10.5" fill="#cbd5e1">itu</text>
+
+      <rect x="264" y="24" width="52" height="24" rx="6" fill="#1e293b" stroke="#475569" />
+      <text x="290" y="40" text-anchor="middle" class="mono" font-size="10.5" fill="#cbd5e1">odtu</text>
+
+      <rect x="0" y="56" width="96" height="24" rx="6" fill="#1e293b" stroke="#475569" />
+      <text x="48" y="72" text-anchor="middle" class="mono" font-size="10.5" fill="#cbd5e1">hacettepe</text>
+
+      <rect x="104" y="56" width="136" height="24" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.35" stroke-dasharray="4 3" />
+      <text x="172" y="72" text-anchor="middle" class="mono" font-size="10.5" fill="#7dd3fc">+ özel .yaml</text>
+
+      <text x="0" y="104" class="sans" font-size="12" fill="#cbd5e1">• Kenar boşlukları, Roma/Arapça sayfa no</text>
+      <text x="0" y="123" class="sans" font-size="12" fill="#cbd5e1">• Otomatik İçindekiler, Şekiller &amp; Tablolar</text>
+
+      <rect class="badge-glow" x="0" y="134" width="316" height="24" rx="6" fill="#34d399" stroke="#34d399" />
+      <text x="12" y="150" class="mono" font-size="11" font-weight="700" fill="#d1fae5">✓ --tez --profil kaeu --dogrula</text>
+    </g>
+  </g>
+
+  <!-- RIGHT PANEL: DergiPark & PRISMA 2020 -->
+  <g transform="translate(612, 52)">
+    <rect x="0" y="0" width="560" height="222" rx="14" fill="#0f172a" stroke="#c084fc" stroke-opacity="0.4" stroke-width="1.3" />
+    <text x="20" y="30" class="sans" font-size="16" font-weight="700" fill="#f8fafc">DergiPark Makale &amp; PRISMA 2020</text>
+    <rect x="380" y="12" width="162" height="24" rx="12" fill="#3b0764" stroke="#c084fc" stroke-opacity="0.55" />
+    <text x="461" y="28" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#e9d5ff">İsteğe Bağlı Python 3</text>
+
+    <!-- Mini PRISMA Flow Preview -->
+    <g transform="translate(20, 48)">
+      <rect x="0" y="0" width="190" height="156" rx="8" fill="url(#docSheet)" stroke="#334155" stroke-width="1" />
+      <text x="95" y="20" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#d8b4fe">PRISMA 2020 AKIŞI</text>
+      <rect x="26" y="30" width="138" height="24" rx="5" fill="#1e1b4b" stroke="#818cf8" stroke-opacity="0.6" />
+      <text x="95" y="45" text-anchor="middle" class="mono" font-size="9" fill="#e0e7ff">Tanımlanan: n = 412</text>
+      <line class="prisma-flow" x1="95" y1="54" x2="95" y2="72" stroke="#c084fc" stroke-width="1.5" />
+      <rect x="26" y="72" width="138" height="24" rx="5" fill="#3b0764" fill-opacity="0.6" stroke="#c084fc" stroke-opacity="0.6" />
+      <text x="95" y="87" text-anchor="middle" class="mono" font-size="9" fill="#f3e8ff">Taranan: n = 96</text>
+      <line class="prisma-flow" x1="95" y1="96" x2="95" y2="114" stroke="#34d399" stroke-width="1.5" />
+      <rect x="26" y="114" width="138" height="26" rx="5" fill="#064e3b" fill-opacity="0.7" stroke="#34d399" stroke-opacity="0.7" />
+      <text x="95" y="131" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#a7f3d0">Dâhil Edilen: n = 24</text>
+    </g>
+
+    <!-- Right Info Column -->
+    <g transform="translate(226, 48)">
+      <text x="0" y="14" class="mono" font-size="11" font-weight="700" fill="#94a3b8">HAKEM &amp; YAYIN KAPILARI</text>
+      <rect x="0" y="26" width="150" height="26" rx="6" fill="#3b0764" fill-opacity="0.5" stroke="#c084fc" stroke-opacity="0.5" />
+      <text x="75" y="43" text-anchor="middle" class="mono" font-size="11" fill="#f3e8ff">--on-kontrol</text>
+
+      <rect x="160" y="26" width="156" height="26" rx="6" fill="#3b0764" fill-opacity="0.5" stroke="#c084fc" stroke-opacity="0.5" />
+      <text x="238" y="43" text-anchor="middle" class="mono" font-size="11" fill="#f3e8ff">--kor-hakem</text>
+
+      <text x="0" y="76" class="sans" font-size="12" fill="#cbd5e1">• Yazar, kurum, ORCID &amp; XML meta temizliği</text>
+      <text x="0" y="96" class="sans" font-size="12" fill="#cbd5e1">• Etik kurul, çıkar çatışması &amp; katkı beyanı</text>
+      <text x="0" y="116" class="sans" font-size="12" fill="#cbd5e1">• both kipinde PRISMA PNG'yi teze gömer</text>
+
+      <rect class="badge-glow2" x="0" y="134" width="316" height="24" rx="6" fill="#c084fc" stroke="#c084fc" />
+      <text x="12" y="150" class="mono" font-size="11" font-weight="700" fill="#f3e8ff">✓ --bicim dergipark --kor-hakem</text>
+    </g>
+  </g>
+
+  <!-- Bottom CSL Strip -->
+  <g transform="translate(28, 286)">
+    <rect x="0" y="0" width="1144" height="44" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.2" />
+    <text x="18" y="27" class="mono" font-size="11.5" font-weight="700" fill="#f8fafc">GERÇEK CSL STİLLERİ:</text>
+    <rect x="188" y="10" width="74" height="24" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.45" />
+    <text x="225" y="26" text-anchor="middle" class="mono" font-size="11" fill="#7dd3fc">APA 7</text>
+
+    <rect x="272" y="10" width="84" height="24" rx="6" fill="#1e293b" stroke="#818cf8" stroke-opacity="0.45" />
+    <text x="314" y="26" text-anchor="middle" class="mono" font-size="11" fill="#a5b4fc">İSNAD 2</text>
+
+    <rect x="366" y="10" width="68" height="24" rx="6" fill="#1e293b" stroke="#c084fc" stroke-opacity="0.45" />
+    <text x="400" y="26" text-anchor="middle" class="mono" font-size="11" fill="#d8b4fe">IEEE</text>
+
+    <rect x="444" y="10" width="96" height="24" rx="6" fill="#1e293b" stroke="#34d399" stroke-opacity="0.45" />
+    <text x="492" y="26" text-anchor="middle" class="mono" font-size="11" fill="#6ee7b7">Vancouver</text>
+
+    <rect x="550" y="10" width="84" height="24" rx="6" fill="#1e293b" stroke="#94a3b8" stroke-opacity="0.4" />
+    <text x="592" y="26" text-anchor="middle" class="mono" font-size="11" fill="#e2e8f0">Numeric</text>
+
+    <text x="656" y="26" class="mono" font-size="11.5" fill="#94a3b8">· tr-TR / en-US yerelleri · BibTeX &amp; CSL-JSON · [@citekey]</text>
+  </g>
+</svg>

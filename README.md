@@ -125,6 +125,14 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
 
 ---
 
+## 28 Akademik Kaynak ve Kanıt Katmanı
+
+<div align="center">
+  <img src="assets/katip-sources.svg" alt="KATIP 28 Akademik Kaynak Ekosistemi ve Kanıt Katmanı" width="100%" />
+</div>
+
+---
+
 ## Öne Çıkan Özellikler
 
 <table>
@@ -162,6 +170,14 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
 
 ---
 
+## YÖK Tez, DergiPark DOCX ve Gerçek CSL
+
+<div align="center">
+  <img src="assets/katip-docx-csl.svg" alt="KATIP YÖK Tez, DergiPark DOCX ve Gerçek CSL Stüdyosu" width="100%" />
+</div>
+
+---
+
 ## Hızlı Başlangıç Örnekleri
 
 ```bash
@@ -184,6 +200,14 @@ katip tez birlestir ornek-tez --dogrula
 katip docx uret ornek-tez --tez --profil kaeu --on-kontrol --dogrula
 katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 ```
+
+---
+
+## Etkileşimli TUI ve Alt-Ajan Mimarisi
+
+<div align="center">
+  <img src="assets/katip-tui-showcase.svg" alt="KATIP Etkileşimli TUI Komut Rehberi ve 3 Uzman Alt-Ajan Mimarisi" width="100%" />
+</div>
 
 ---
 
