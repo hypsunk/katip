@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 416" width="900" height="416" role="img" aria-label="KATIP 28 Akademik Kaynak Ekosistemi ve 3 Kanıt Katmanı">
+  <style>
+    .s { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .m { font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .dot { animation: kDot 2.8s ease-in-out infinite; }
+    @keyframes kDot { 0%,100%{opacity:1} 50%{opacity:.25} }
+  </style>
+
+  <rect x="1" y="1" width="898" height="414" rx="6" fill="#09090B" stroke="#27272A" stroke-width="1.2"/>
+  <line x1="1" y1="38" x2="899" y2="38" stroke="#27272A" stroke-width="1"/>
+  <circle class="dot" cx="24" cy="19" r="4" fill="#22C55E"/>
+  <text x="38" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#A1A1AA">28 AKADEMİK KAYNAK // BİRLEŞİK ARAMA VE KANIT KATMANI</text>
+  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#A1A1AA">/arama [kaynak]</text>
+
+  <!-- 2x2 Spacious Cards (418px wide each!) -->
+  <!-- Card 1: Küresel -->
+  <g transform="translate(24, 54)">
+    <rect x="0" y="0" width="416" height="130" rx="4" fill="#111114" stroke="#27272A" stroke-width="1.2"/>
+    <text x="16" y="26" class="m" font-size="12" font-weight="700" fill="#A1A1AA">01 / KÜRESEL İNDEKSLER (7)</text>
+    <rect x="16" y="40" width="88" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="60" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">OpenAlex</text>
+    <rect x="112" y="40" width="153" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="189" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">Semantic Scholar</text>
+    <rect x="273" y="40" width="88" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="317" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">Crossref</text>
+    <rect x="16" y="74" width="66" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="49" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">CORE</text>
+    <rect x="90" y="74" width="66" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="123" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">DOAJ</text>
+    <rect x="164" y="74" width="88" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="208" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">OpenAIRE</text>
+    <rect x="260" y="74" width="88" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="304" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">DataCite</text>
+  </g>
+
+  <!-- Card 2: Türkiye -->
+  <g transform="translate(460, 54)">
+    <rect x="0" y="0" width="416" height="130" rx="4" fill="#111114" stroke="#22C55E" stroke-width="1.3"/>
+    <text x="16" y="26" class="m" font-size="12" font-weight="700" fill="#22C55E">02 / TÜRKİYE AKADEMİK AĞI (4)</text>
+    <rect x="16" y="40" width="88" height="26" rx="4" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="60" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#86EFAC">TR Dizin</text>
+    <rect x="112" y="40" width="79" height="26" rx="4" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="152" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#86EFAC">YÖK Tez</text>
+    <rect x="199" y="40" width="96" height="26" rx="4" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="247" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#86EFAC">DergiPark</text>
+    <rect x="303" y="40" width="71" height="26" rx="4" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="339" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#86EFAC">Harman</text>
+    <text x="16" y="114" class="s" font-size="13" fill="#A1A1AA">Yerel tezler, ulusal hakemli dergiler ve kurumsal açık arşivler</text>
+  </g>
+
+  <!-- Card 3: Biyomedikal -->
+  <g transform="translate(24, 200)">
+    <rect x="0" y="0" width="416" height="122" rx="4" fill="#111114" stroke="#27272A" stroke-width="1.2"/>
+    <text x="16" y="26" class="m" font-size="12" font-weight="700" fill="#A1A1AA">03 / BİYOMEDİKAL &amp; ÖN BASKI (6)</text>
+    <rect x="16" y="40" width="71" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="52" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">PubMed</text>
+    <rect x="95" y="40" width="104" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="147" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">Europe PMC</text>
+    <rect x="207" y="40" width="66" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="240" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">BioC</text>
+    <rect x="281" y="40" width="66" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="314" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">arXiv</text>
+    <rect x="16" y="74" width="79" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="56" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">bioRxiv</text>
+    <rect x="103" y="74" width="79" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="143" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">medRxiv</text>
+  </g>
+
+  <!-- Card 4: Açık Erişim -->
+  <g transform="translate(460, 200)">
+    <rect x="0" y="0" width="416" height="122" rx="4" fill="#111114" stroke="#27272A" stroke-width="1.2"/>
+    <text x="16" y="26" class="m" font-size="12" font-weight="700" fill="#A1A1AA">04 / AÇIK ERİŞİM, VERİ &amp; ALAN (8)</text>
+    <rect x="16" y="40" width="96" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="64" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">Unpaywall</text>
+    <rect x="120" y="40" width="66" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="153" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">SciDB</text>
+    <rect x="194" y="40" width="66" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="227" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">DBLP</text>
+    <rect x="268" y="40" width="66" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="301" y="57.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">ERIC</text>
+    <rect x="16" y="74" width="137" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="84" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">ClinicalTrials</text>
+    <rect x="161" y="74" width="129" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="225" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">OpenCitations</text>
+    <rect x="298" y="74" width="66" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="331" y="91.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">OSF</text>
+    <rect x="16" y="108" width="71" height="26" rx="4" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+    <text x="52" y="125.5" text-anchor="middle" class="m" font-size="12.5" font-weight="500" fill="#FAFAFA">Zenodo</text>
+  </g>
+
+  <!-- Bottom Full-Width Evidence Layer Bar (3) -->
+  <g transform="translate(24, 338)">
+    <rect x="0" y="0" width="852" height="58" rx="4" fill="#111114" stroke="#3F3F46" stroke-width="1.2"/>
+    <text x="18" y="34" class="m" font-size="12.5" font-weight="700" fill="#FAFAFA">KANIT KATMANI (3):</text>
+
+    <rect x="186" y="14" width="194" height="30" rx="4" fill="#09090B" stroke="#27272A"/>
+    <text x="283" y="34" text-anchor="middle" class="m" font-size="12.5" fill="#FAFAFA">citations (Atıf Ağı)</text>
+
+    <rect x="392" y="14" width="260" height="30" rx="4" fill="#052E16" stroke="#166534"/>
+    <text x="522" y="34" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#86EFAC">integrity (Retraction + DOI)</text>
+
+    <rect x="664" y="14" width="172" height="30" rx="4" fill="#09090B" stroke="#27272A"/>
+    <text x="750" y="34" text-anchor="middle" class="m" font-size="12.5" fill="#FAFAFA">merge (Tekilleştir)</text>
+  </g>
+</svg>

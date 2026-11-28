@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 356" width="900" height="356" role="img" aria-label="KATIP Etkileşimli TUI Komut Rehberi ve 3 Uzman Alt-Ajan">
+  <style>
+    .s { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .m { font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .sel { animation: kSel 6s ease-in-out infinite; }
+    .dash { stroke-dasharray: 4 4; animation: kDash 1.7s linear infinite; }
+    .cur { animation: kBlink 1.05s steps(1) infinite; }
+    @keyframes kSel {
+      0%,28%{transform:translateY(0)}
+      34%,62%{transform:translateY(34px)}
+      68%,94%{transform:translateY(68px)}
+      100%{transform:translateY(0)}
+    }
+    @keyframes kDash { from{stroke-dashoffset:16} to{stroke-dashoffset:0} }
+    @keyframes kBlink { 0%,49%{opacity:1} 50%,100%{opacity:0} }
+  </style>
+
+  <rect x="1" y="1" width="898" height="354" rx="6" fill="#09090B" stroke="#27272A" stroke-width="1.2"/>
+  <line x1="1" y1="38" x2="899" y2="38" stroke="#27272A" stroke-width="1"/>
+  <text x="24" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#A1A1AA">TUI &amp; AJANLAR // KOMUT REHBERİ VE 3 ALT-AJAN ORKESTRASYONU</text>
+  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#22C55E">subagent</text>
+
+  <!-- Left: Interactive TUI Popup -->
+  <g transform="translate(24, 56)">
+    <rect x="0" y="0" width="416" height="278" rx="4" fill="#111114" stroke="#3F3F46" stroke-width="1.2"/>
+    <text x="16" y="26" class="m" font-size="12" font-weight="700" fill="#A1A1AA">KOMUT REHBERİ · FİLTRE: /ar</text>
+    <line x1="0" y1="38" x2="416" y2="38" stroke="#27272A" stroke-width="1"/>
+
+    <!-- Animated Selection Bar -->
+    <rect class="sel" x="12" y="50" width="392" height="30" rx="4" fill="#052E16" stroke="#166534" stroke-width="1"/>
+
+    <text x="24" y="70" class="m" font-size="13.5" font-weight="700" fill="#FAFAFA">/arastir</text>
+    <text x="128" y="70" class="s" font-size="13" fill="#D4D4D8">20 kanal hızlı tarama &amp; sentez</text>
+
+    <text x="24" y="104" class="m" font-size="13.5" font-weight="700" fill="#FAFAFA">/arastirma</text>
+    <text x="128" y="104" class="s" font-size="13" fill="#A1A1AA">Koşu paneli, denetim &amp; teslim</text>
+
+    <text x="24" y="138" class="m" font-size="13.5" font-weight="700" fill="#FAFAFA">/arama</text>
+    <text x="128" y="138" class="s" font-size="13" fill="#A1A1AA">28 kaynakta doğrudan sorgu</text>
+
+    <text x="24" y="172" class="m" font-size="13.5" font-weight="700" fill="#A1A1AA">/araclar</text>
+    <text x="128" y="172" class="s" font-size="13" fill="#71717A">Etkin Pi araçlarını listele</text>
+
+    <!-- Prompt Input -->
+    <rect x="14" y="196" width="388" height="38" rx="4" fill="#09090B" stroke="#3F3F46" stroke-width="1.2"/>
+    <text x="28" y="220" class="m" font-size="14" font-weight="700" fill="#22C55E">›</text>
+    <text x="46" y="220" class="m" font-size="14" fill="#FAFAFA">/ar</text>
+    <rect class="cur" x="76" y="207" width="8" height="16" fill="#22C55E"/>
+    <text x="388" y="220" text-anchor="end" class="m" font-size="11.5" fill="#A1A1AA">Tab · Enter</text>
+
+    <text x="16" y="260" class="m" font-size="11.5" fill="#A1A1AA">↑↓ gezin · /yardim · /kurulum · /docx-ayar</text>
+  </g>
+
+  <!-- Right: 3 Subagents -->
+  <g transform="translate(460, 56)">
+    <rect x="0" y="0" width="416" height="278" rx="4" fill="#111114" stroke="#27272A" stroke-width="1.2"/>
+
+    <!-- Ana Ajan -->
+    <rect x="24" y="16" width="368" height="48" rx="4" fill="#09090B" stroke="#3F3F46" stroke-width="1.2"/>
+    <text x="208" y="37" text-anchor="middle" class="s" font-size="15" font-weight="700" fill="#FAFAFA">KATIP Ana Ajan (Plan &amp; Sentez)</text>
+    <text x="208" y="54" text-anchor="middle" class="m" font-size="11.5" fill="#A1A1AA">.katip/SYSTEM.md · dosya tabanlı devir</text>
+
+    <!-- Connectors -->
+    <line class="dash" x1="112" y1="64" x2="78" y2="96" stroke="#22C55E" stroke-width="1.5"/>
+    <line class="dash" x1="208" y1="64" x2="208" y2="96" stroke="#22C55E" stroke-width="1.5"/>
+    <line class="dash" x1="304" y1="64" x2="338" y2="96" stroke="#22C55E" stroke-width="1.5"/>
+
+    <!-- 3 Agent Boxes -->
+    <rect x="16" y="96" width="122" height="96" rx="4" fill="#09090B" stroke="#27272A"/>
+    <text x="77" y="120" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#22C55E">researcher</text>
+    <text x="77" y="144" text-anchor="middle" class="s" font-size="12.5" fill="#D4D4D8">28 kaynak</text>
+    <text x="77" y="164" text-anchor="middle" class="s" font-size="12.5" fill="#A1A1AA">PDF &amp; tarama</text>
+
+    <rect x="147" y="96" width="122" height="96" rx="4" fill="#09090B" stroke="#3F3F46"/>
+    <text x="208" y="120" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#FAFAFA">verifier</text>
+    <text x="208" y="144" text-anchor="middle" class="s" font-size="12.5" fill="#D4D4D8">Karşıt iddia</text>
+    <text x="208" y="164" text-anchor="middle" class="s" font-size="12.5" fill="#A1A1AA">DOI &amp; atıf</text>
+
+    <rect x="278" y="96" width="122" height="96" rx="4" fill="#09090B" stroke="#27272A"/>
+    <text x="339" y="120" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#FAFAFA">reviewer</text>
+    <text x="339" y="144" text-anchor="middle" class="s" font-size="12.5" fill="#D4D4D8">Hakem gözü</text>
+    <text x="339" y="164" text-anchor="middle" class="s" font-size="12.5" fill="#A1A1AA">Yöntem &amp; risk</text>
+
+    <!-- Converge to Provenance -->
+    <line class="dash" x1="77" y1="192" x2="155" y2="218" stroke="#3F3F46" stroke-width="1.4"/>
+    <line class="dash" x1="208" y1="192" x2="208" y2="218" stroke="#22C55E" stroke-width="1.5"/>
+    <line class="dash" x1="339" y1="192" x2="261" y2="218" stroke="#3F3F46" stroke-width="1.4"/>
+
+    <rect x="16" y="218" width="384" height="42" rx="4" fill="#052E16" stroke="#166534"/>
+    <text x="208" y="244" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#86EFAC">[OK] outputs/&lt;slug&gt;.md + .provenance.md + .docx</text>
+  </g>
+</svg>

@@ -159,7 +159,7 @@ test("3 & 4 docs, metadata/commands.mjs, AGENTS.md, and commands.json are consis
 	const docxGuide = readFileSync(resolve(appRoot, "docs", "docx-disa-aktarma.md"), "utf8");
 	assert.match(docxGuide, /--rapor\b/);
 	assert.match(docxGuide, /Yalnızca `dergipark` Eklentisi/i);
-	assert.match(docxGuide, /`yok-tez` eklentisi[\s\S]*Python[^\n]*gerektirmez/i);
+	assert.match(docxGuide, /`yok-tez` eklent(?:isi|ileri)[\s\S]*Python[^\n]*gerektirmez/i);
 
 	const rootAgents = readFileSync(resolve(appRoot, "AGENTS.md"), "utf8");
 	assert.match(rootAgents, /15 istem iş akışı/);

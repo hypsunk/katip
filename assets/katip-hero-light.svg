@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 436" width="900" height="436" role="img" aria-label="KATIP — Türkçe Yapay Zekâ Akademik Araştırma CLI">
+  <defs>
+    <pattern id="heroGrid_light" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#F4F4F5" stroke-width="1"/>
+    </pattern>
+    <clipPath id="barClip_light">
+      <rect x="44" y="256" width="812" height="5"/>
+    </clipPath>
+  </defs>
+  <style>
+    .s { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .m { font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .dot { animation: kPulse 2.4s ease-in-out infinite; }
+    .cur { animation: kBlink 1.05s steps(1) infinite; }
+    .bar { animation: kBar 10s cubic-bezier(0.22,1,0.36,1) infinite; }
+    .r1 { animation: kR1 10s ease-out infinite; }
+    .r2 { animation: kR2 10s ease-out infinite; }
+    .r3 { animation: kR3 10s ease-out infinite; }
+    @keyframes kPulse { 0%,100%{opacity:1} 50%{opacity:.28} }
+    @keyframes kBlink { 0%,49%{opacity:1} 50%,100%{opacity:0} }
+    @keyframes kBar { 0%,8%{width:0} 30%{width:290px} 52%{width:570px} 72%,92%{width:812px} 98%,100%{width:0} }
+    @keyframes kR1 { 0%,10%{opacity:0} 18%,92%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes kR2 { 0%,30%{opacity:0} 38%,92%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes kR3 { 0%,52%{opacity:0} 60%,92%{opacity:1} 98%,100%{opacity:0} }
+  </style>
+
+  <rect x="1" y="1" width="898" height="434" rx="6" fill="#FFFFFF"/>
+  <rect x="1" y="1" width="898" height="434" rx="6" fill="url(#heroGrid_light)" stroke="#D4D4D8" stroke-width="1.2"/>
+
+  <!-- Top Swiss Header Bar -->
+  <line x1="1" y1="42" x2="899" y2="42" stroke="#D4D4D8" stroke-width="1"/>
+  <circle class="dot" cx="26" cy="21" r="4.5" fill="#16A34A"/>
+  <text x="42" y="26" class="m" font-size="13" font-weight="700" fill="#09090B">@hypsunk/katip</text>
+  <text x="172" y="26" class="m" font-size="13" fill="#52525B">v0.6.5-dev006</text>
+  <text x="874" y="26" text-anchor="end" class="m" font-size="12" fill="#52525B">NODE &gt;=22.22 · MIT · PI_TELEMETRY=0</text>
+
+  <!-- Upper Band: Vector KATIP Block Logo + Tagline + Install -->
+  <g>
+    <rect x="28.0" y="66.0" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="64.8" y="66.0" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="101.6" y="66.0" width="46.0" height="12.6" fill="#09090B"/>
+    <rect x="166.0" y="66.0" width="73.6" height="12.6" fill="#09090B"/>
+    <rect x="248.8" y="66.0" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="276.4" y="66.0" width="55.2" height="12.6" fill="#09090B"/>
+    <rect x="28.0" y="78.6" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="55.6" y="78.6" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="92.4" y="78.6" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="138.4" y="78.6" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="193.6" y="78.6" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="248.8" y="78.6" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="276.4" y="78.6" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="322.4" y="78.6" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="28.0" y="91.2" width="36.8" height="12.6" fill="#09090B"/>
+    <rect x="92.4" y="91.2" width="64.4" height="12.6" fill="#09090B"/>
+    <rect x="193.6" y="91.2" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="248.8" y="91.2" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="276.4" y="91.2" width="55.2" height="12.6" fill="#09090B"/>
+    <rect x="28.0" y="103.8" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="55.6" y="103.8" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="92.4" y="103.8" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="138.4" y="103.8" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="193.6" y="103.8" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="248.8" y="103.8" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="276.4" y="103.8" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="28.0" y="116.4" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="64.8" y="116.4" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="92.4" y="116.4" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="138.4" y="116.4" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="193.6" y="116.4" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="248.8" y="116.4" width="18.4" height="12.6" fill="#09090B"/>
+    <rect x="276.4" y="116.4" width="18.4" height="12.6" fill="#09090B"/>
+  </g>
+  <text x="372" y="88" class="s" font-size="21" font-weight="700" fill="#09090B">Türkçe Yapay Zekâ Araştırma CLI'ı</text>
+  <text x="372" y="116" class="s" font-size="14.5" fill="#52525B">28 akademik kaynak · 15 iş akışı · 3 alt-ajan · gerçek CSL · YÖK/DergiPark DOCX</text>
+
+  <!-- Crisp Install Command Bar -->
+  <rect x="28" y="150" width="844" height="42" rx="4" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="46" y="176" class="m" font-size="14.5" font-weight="700" fill="#16A34A">$</text>
+  <text x="66" y="176" class="m" font-size="14.5" font-weight="600" fill="#09090B">npm install -g @hypsunk/katip</text>
+  <text x="854" y="175" text-anchor="end" class="m" font-size="12" fill="#52525B">Windows · macOS · Linux</text>
+
+  <!-- Full-Width High-Readability Live Terminal -->
+  <rect x="28" y="208" width="844" height="202" rx="4" fill="#F4F4F5" stroke="#A1A1AA" stroke-width="1"/>
+  <text x="44" y="238" class="m" font-size="14.5" font-weight="700" fill="#16A34A">$</text>
+  <text x="64" y="238" class="m" font-size="14.5" font-weight="700" fill="#09090B">katip literatur</text>
+  <text x="206" y="238" class="m" font-size="14.5" fill="#27272A">"klinik LLM karar destek kip:sistemli"</text>
+
+  <!-- Progress Bar -->
+  <rect x="44" y="256" width="812" height="5" fill="#D4D4D8"/>
+  <g clip-path="url(#barClip_light)">
+    <rect class="bar" x="44" y="256" width="0" height="5" fill="#09090B"/>
+  </g>
+
+  <!-- Staggered Output Lines (14px Crisp!) -->
+  <g class="r1">
+    <text x="44" y="294" class="m" font-size="13.5" font-weight="700" fill="#16A34A">[OK]</text>
+    <text x="92" y="294" class="m" font-size="13.5" fill="#27272A">28 kaynak tarandı · OpenAlex, PubMed, TR Dizin, DergiPark, YÖK Tez</text>
+  </g>
+  <g class="r2">
+    <text x="44" y="322" class="m" font-size="13.5" font-weight="700" fill="#16A34A">[OK]</text>
+    <text x="92" y="322" class="m" font-size="13.5" fill="#27272A">PRISMA 2020 + Crossref/Retraction Watch DOI doğrulandı (0 geri çekilen)</text>
+  </g>
+  <g class="r3">
+    <text x="44" y="350" class="m" font-size="13.5" font-weight="700" fill="#16A34A">[OK]</text>
+    <text x="92" y="350" class="m" font-size="13.5" font-weight="600" fill="#09090B">outputs/klinik-llm-yok-tez.docx · dergipark.docx · .provenance.md hazır</text>
+  </g>
+
+  <line x1="28" y1="368" x2="872" y2="368" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="44" y="394" class="m" font-size="14" font-weight="700" fill="#16A34A">katip&gt;</text>
+  <text x="106" y="394" class="m" font-size="14" fill="#52525B">/tez baslat klinik-llm --profil kaeu --literatur klinik-llm</text>
+  <rect class="cur" x="614" y="381" width="9" height="16" fill="#16A34A"/>
+</svg>

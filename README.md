@@ -1,7 +1,11 @@
 <div align="center">
 
 <a href="https://github.com/hypsunk/katip">
-  <img src="assets/katip-hero.svg" alt="KATIP — Türkçe Yapay Zekâ Akademik Araştırma CLI'ı" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP — Türkçe Yapay Zekâ Akademik Araştırma CLI'ı" width="100%" />
+  </picture>
 </a>
 
 <br />
@@ -9,12 +13,12 @@
 <h3>Türkçe Arayüzlü Açık Kaynak Yapay Zekâ Akademik Araştırma CLI'ı</h3>
 
 <p>
-  <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-cb3837?style=flat-square&logo=npm" alt="npm paketi" /></a>
-  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev005-0ea5e9?style=flat-square" alt="Sürüm" /></a>
+  <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi" /></a>
+  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev006-18181b?style=flat-square" alt="Sürüm" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
-  <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-22c55e?style=flat-square&logo=node.js" alt="Node.js" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-10b981?style=flat-square" alt="MIT Lisansı" /></a>
-  <a href="https://github.com/earendil-works/pi"><img src="https://img.shields.io/badge/runtime-Pi-6366f1?style=flat-square" alt="Pi Çalışma Zamanı" /></a>
+  <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js" alt="Node.js" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-18181b?style=flat-square" alt="MIT Lisansı" /></a>
+  <a href="https://github.com/earendil-works/pi"><img src="https://img.shields.io/badge/runtime-Pi-18181b?style=flat-square" alt="Pi Çalışma Zamanı" /></a>
 </p>
 
 <p>
@@ -40,7 +44,11 @@
 ## 60 Saniyede Kurulum
 
 <div align="center">
-  <img src="assets/katip-onboarding.svg" alt="KATIP 3 Adımda Hızlı Başlangıç: Kur, Yapılandır, Araştır" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-onboarding-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-onboarding-light.svg" />
+    <img src="assets/katip-onboarding-dark.svg" alt="KATIP 3 Adımda Hızlı Başlangıç: Kur, Yapılandır, Araştır" width="100%" />
+  </picture>
 </div>
 
 <br />
@@ -62,12 +70,12 @@ katip
 | --- | :---: | --- |
 | **Node.js `>=22.22.0`** | **Zorunlu** | Önerilen sürüm `.nvmrc` ile `24.21.0` (`24.x`). |
 | **Git Bash** *(Git for Windows)* | **Yalnızca Windows** | Pi kabuk araçları için [Git for Windows](https://git-scm.com/downloads/win) gerekir. |
-| **Python 3** (`python-docx`, `lxml`, `matplotlib`) | *İsteğe bağlı* | Yalnızca **DergiPark** DOCX ve PRISMA 2020 şeması (`dergipark` / `both`) için gerekir. |
+| **Python 3** (`python-docx`, `lxml`, `matplotlib`) | *İsteğe bağlı* | Yalnızca **DergiPark** DOCX ve PRISMA 2020 şeması (`dergipark` / `both` / `all`) için gerekir. |
 
 </div>
 
 > [!TIP]
-> **YÖK Tez DOCX dışa aktarma (`yok-tez`) tamamen saf Node.js ile çalışır** — Python, Pandoc, LibreOffice veya LaTeX gerektirmez. İsteğe bağlı DergiPark eklentisi için `pip install python-docx lxml matplotlib` kurmanız yeterlidir.
+> **KAEÜ Tez (`kaeu`, varsayılan) ve YÖK Tez (`yok-tez`) DOCX dışa aktarma tamamen saf Node.js ile çalışır** — Python, Pandoc, LibreOffice veya LaTeX gerektirmez. İsteğe bağlı DergiPark eklentisi için `pip install python-docx lxml matplotlib` kurmanız yeterlidir.
 
 ### İlk Kurulum ve Ortam Doğrulama
 
@@ -120,7 +128,11 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
 ## Nasıl Çalışır?
 
 <div align="center">
-  <img src="assets/katip-pipeline.svg" alt="KATIP Uçtan Uca Araştırma ve Yayın Hattı" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-pipeline-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-pipeline-light.svg" />
+    <img src="assets/katip-pipeline-dark.svg" alt="KATIP Uçtan Uca Araştırma ve Yayın Hattı" width="100%" />
+  </picture>
 </div>
 
 ---
@@ -128,7 +140,11 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
 ## 28 Akademik Kaynak ve Kanıt Katmanı
 
 <div align="center">
-  <img src="assets/katip-sources.svg" alt="KATIP 28 Akademik Kaynak Ekosistemi ve Kanıt Katmanı" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-sources-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-sources-light.svg" />
+    <img src="assets/katip-sources-dark.svg" alt="KATIP 28 Akademik Kaynak Ekosistemi ve Kanıt Katmanı" width="100%" />
+  </picture>
 </div>
 
 ---
@@ -158,8 +174,8 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h4>YÖK Tez &amp; DergiPark DOCX Motoru</h4>
-      <code>katip docx</code> ile yerleşik 5 üniversite YAML profili (<code>kaeu</code> varsayılan, <code>yok-varsayilan</code>, <code>itu</code>, <code>odtu</code>, <code>hacettepe</code> + özel <code>.yaml</code>), gerçek Word <code>SEQ</code>/<code>REF</code> çapraz referansları, <code>both</code> kipinde PRISMA 2020 PNG gömme, <code>--on-kontrol</code>, <code>--kor-hakem</code>, <code>--dogrula</code>, <code>--rapor</code> ve <code>--tez</code>.
+      <h4>KAEÜ Tez, YÖK Tez &amp; DergiPark DOCX Motoru</h4>
+      <code>katip docx</code> ile birinci sınıf <code>kaeu</code> (varsayılan, <code>outputs/&lt;slug&gt;-kaeu.docx</code>), <code>yok-tez</code>, <code>dergipark</code>, <code>both</code> ve <code>all</code> biçimleri; yerleşik 5 üniversite YAML profili (<code>kaeu</code>, <code>yok-varsayilan</code>, <code>itu</code>, <code>odtu</code>, <code>hacettepe</code> + özel <code>.yaml</code>), gerçek Word <code>SEQ</code>/<code>REF</code> çapraz referansları, PRISMA 2020 PNG gömme, <code>--on-kontrol</code>, <code>--kor-hakem</code>, <code>--dogrula</code>, <code>--rapor</code> ve <code>--tez</code>.
     </td>
     <td width="50%" valign="top">
       <h4>Esnek Sağlayıcılar, TUI Rehberi &amp; Gizlilik</h4>
@@ -173,7 +189,11 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
 ## YÖK Tez, DergiPark DOCX ve Gerçek CSL
 
 <div align="center">
-  <img src="assets/katip-docx-csl.svg" alt="KATIP YÖK Tez, DergiPark DOCX ve Gerçek CSL Stüdyosu" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-docx-csl-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-docx-csl-light.svg" />
+    <img src="assets/katip-docx-csl-dark.svg" alt="KATIP YÖK Tez, DergiPark DOCX ve Gerçek CSL Stüdyosu" width="100%" />
+  </picture>
 </div>
 
 ---
@@ -196,8 +216,8 @@ katip kaynak dogrula --kati
 katip tez baslat ornek-tez --baslik "Tez Başlığı" --profil kaeu --stil vancouver --oneri ornek-oneri --literatur ornek-lit
 katip tez birlestir ornek-tez --dogrula
 
-# YÖK Tez ve DergiPark DOCX dışa aktarma (ön kontrol + kör hakemlik kopyası)
-katip docx uret ornek-tez --tez --profil kaeu --on-kontrol --dogrula
+# KAEÜ Tez, YÖK Tez ve DergiPark DOCX dışa aktarma (ön kontrol + kör hakemlik kopyası)
+katip docx uret ornek-tez --tez --bicim kaeu --on-kontrol --dogrula
 katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 ```
 
@@ -206,7 +226,11 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 ## Etkileşimli TUI ve Alt-Ajan Mimarisi
 
 <div align="center">
-  <img src="assets/katip-tui-showcase.svg" alt="KATIP Etkileşimli TUI Komut Rehberi ve 3 Uzman Alt-Ajan Mimarisi" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-tui-showcase-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-tui-showcase-light.svg" />
+    <img src="assets/katip-tui-showcase-dark.svg" alt="KATIP Etkileşimli TUI Komut Rehberi ve 3 Uzman Alt-Ajan Mimarisi" width="100%" />
+  </picture>
 </div>
 
 ---
@@ -225,7 +249,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 | `katip arastirma <liste\|durum\|kontrol\|kanal_durum\|kanit\|asama\|revize\|teslim>` | Kalıcı araştırma koşularını listeler, makbuz ve commit tutarlılığını denetler; `asama ... kaydet` isteğe bağlı `--proposal`, `teslim` ise `--docx`, `--profil`, `--stil`, `--dil`, `--kor-hakem`, `--on-kontrol`, `--dogrula`, `--cevrimdisi`, `--kati`, `--no-library` destekler |
 | `katip kaynak <ice-aktar\|liste\|coz\|dogrula>` | BibTeX/CSL-JSON kütüphanesini yönetir, `[@citekey]` atıflarını gerçek CSL (`apa`, `isnad`, `ieee`, `numeric`, `vancouver`) ile çözer ve Crossref/Retraction Watch DOI doğrulaması yapar |
 | `katip tez <baslat\|birlestir\|durum>` | `outputs/.tez/<slug>/` altında çok bölümlü tez oluşturur (`--oneri`/`--literatur` tohum aktarımı), tutarlılık denetimi ve `--dogrula` kapısıyla birleştirir |
-| `katip docx <durum\|profiller\|ayarla\|uret>` | Yerleşik YAML profilleri (`kaeu`, `yok-varsayilan`, `itu`, `odtu`, `hacettepe`) veya özel `.yaml` ile YÖK Tez & DergiPark `.docx` üretir (`--rapor`, `--tez`, `--on-kontrol`, `--kor-hakem`, `--dogrula`) |
+| `katip docx <durum\|profiller\|ayarla\|uret>` | Birinci sınıf `kaeu` (varsayılan), `yok-tez`, `dergipark`, `both` ve `all` biçimleri ile yerleşik YAML profilleri (`kaeu`, `yok-varsayilan`, `itu`, `odtu`, `hacettepe`) veya özel `.yaml` kullanarak `.docx` üretir (`--rapor`, `--tez`, `--on-kontrol`, `--kor-hakem`, `--dogrula`) |
 | `katip ara <durum\|ayarla\|temizle>` | Web arama sağlayıcısını ve yapılandırma durumunu yönetir |
 | `katip paketler <liste\|kur\|kaldir>` | Temel ve isteğe bağlı Pi paketlerini yönetir |
 | `katip guncelle [paket]` | Kurulu isteğe bağlı Pi paketlerini günceller |
@@ -262,7 +286,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 <br />
 
 - **Oturum içi yardımcı komutlar:** `/yardim`, `/arama [kaynak] [--sayfa <no>] [--kaydet] [sorgu]`, `/arastirma [panel]`, `/docx`, `/docx-ayar`, `/kurulum`, `/baslat`, `/ciktilar`, `/araclar`, `/hizmet-katmani`.
-- **Birinci sınıf Pi araçları:** `katip_science_database_search` (28 kaynak), `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `subagent` (`researcher`, `reviewer`, `verifier`).
+- **Birinci sınıf Pi araçları:** `katip_science_database_search` (28 kaynak), `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `subagent` (`researcher`, `reviewer`, `verifier`).
 - **Sık kullanılan oturum bayrakları:** `--model <saglayici/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `-p` / `--prompt "<metin>"`, `-c` / `--continue`, `-r` / `--resume`.
 
 </details>
@@ -324,6 +348,6 @@ Katkıda bulunmadan önce depo kuralları, çıktı sözleşmeleri ve sürümlem
 
 <br />
 
-<sub><strong>KATIP</strong> · <code>https://github.com/hypsunk/katip</code> · <code>@hypsunk/katip</code> · <code>v0.6.5-dev004</code> · MIT Lisansı</sub>
+<sub><strong>KATIP</strong> · <code>https://github.com/hypsunk/katip</code> · <code>@hypsunk/katip</code> · <code>v0.6.5-dev006</code> · MIT Lisansı</sub>
 
 </div>
