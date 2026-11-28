@@ -1,4 +1,5 @@
 import { readDatabaseEnv } from "./database-env.js";
+import { requestSignal } from "./science-database-http.js";
 
 const MAX_EXACT_RECORDS = 50;
 const REQUEST_TIMEOUT_MS = 25_000;
@@ -97,27 +98,21 @@ function scrubOpenAlexText(text: string, url: URL): string {
 	return scrubbed;
 }
 
-async function fetchJson(url: URL): Promise<{ credentialStatus: string; endpoint: string; payload: unknown; usingApiKey: boolean }> {
+async function fetchJson(url: URL, signal?: AbortSignal): Promise<{ credentialStatus: string; endpoint: string; payload: unknown; usingApiKey: boolean }> {
 	const auth = addAuth(url);
 	const endpoint = scrubOpenAlexEndpoint(url);
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-	try {
-		const response = await fetch(url, {
-			headers: {
-				accept: "application/json",
-				"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
-			},
-			signal: controller.signal,
-		});
-		if (!response.ok) {
-			const snippet = scrubOpenAlexText((await response.text()).slice(0, 4096), url).slice(0, 240);
-			throw openAlexRequestFailure(response.status, response.statusText, snippet, auth.usingApiKey, url);
-		}
-		return { ...auth, endpoint, payload: await response.json() };
-	} finally {
-		clearTimeout(timeout);
+	const response = await fetch(url, {
+		headers: {
+			accept: "application/json",
+			"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
+		},
+		signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
+	});
+	if (!response.ok) {
+		const snippet = scrubOpenAlexText((await response.text()).slice(0, 4096), url).slice(0, 240);
+		throw openAlexRequestFailure(response.status, response.statusText, snippet, auth.usingApiKey, url);
 	}
+	return { ...auth, endpoint, payload: await response.json() };
 }
 
 function shortOpenAlexId(value: unknown): string | undefined {
@@ -402,6 +397,16 @@ function exactOpenAlexOutput(payload: Record<string, unknown>, mode: string, que
 	};
 }
 
+function withNonEnumerableRecords(output: Record<string, unknown>, rows: unknown[]): Record<string, unknown> {
+	Object.defineProperty(output, "records", {
+		value: rows,
+		enumerable: false,
+		configurable: true,
+		writable: true,
+	});
+	return output;
+}
+
 function doiClaimants(results: unknown[]): Array<Record<string, unknown>> {
 	return results.map((item) => {
 		const work = recordValue(item);
@@ -414,7 +419,7 @@ function doiClaimants(results: unknown[]): Array<Record<string, unknown>> {
 	});
 }
 
-async function resolveDoiWork(doiWorkId: string): Promise<{
+async function resolveDoiWork(doiWorkId: string, signal?: AbortSignal): Promise<{
 	claimants: Array<Record<string, unknown>>;
 	credentialStatus: string;
 	endpoints: string[];
@@ -427,7 +432,7 @@ async function resolveDoiWork(doiWorkId: string): Promise<{
 	url.searchParams.set("filter", `doi:${doi}`);
 	url.searchParams.set("sort", "cited_by_count:desc");
 	url.searchParams.set("per-page", "20");
-	const result = await fetchJson(url);
+	const result = await fetchJson(url, signal);
 	const rows = arrayValue(recordValue(result.payload).results)
 		.map(recordValue)
 		.sort((a, b) => (numberValue(b.cited_by_count) ?? 0) - (numberValue(a.cited_by_count) ?? 0));
@@ -446,7 +451,7 @@ async function resolveDoiWork(doiWorkId: string): Promise<{
 	};
 }
 
-async function fetchWorkById(workId: string): Promise<{
+async function fetchWorkById(workId: string, signal?: AbortSignal): Promise<{
 	credentialStatus: string;
 	endpoints: string[];
 	payload: Record<string, unknown>;
@@ -456,7 +461,7 @@ async function fetchWorkById(workId: string): Promise<{
 }> {
 	const id = normalizeWorkId(workId);
 	if (/^doi:10\./i.test(id)) {
-		const resolved = await resolveDoiWork(id);
+		const resolved = await resolveDoiWork(id, signal);
 		return {
 			credentialStatus: resolved.credentialStatus,
 			endpoints: resolved.endpoints,
@@ -466,7 +471,7 @@ async function fetchWorkById(workId: string): Promise<{
 			workId: resolved.workId,
 		};
 	}
-	const result = await fetchJson(endpointPath(`/works/${encodeURIComponent(id)}`));
+	const result = await fetchJson(endpointPath(`/works/${encodeURIComponent(id)}`), signal);
 	const payload = recordValue(result.payload);
 	return {
 		credentialStatus: result.credentialStatus,
@@ -476,7 +481,13 @@ async function fetchWorkById(workId: string): Promise<{
 	};
 }
 
-async function exactWorkSearch(query: string, commandQuery: string, defaultLimit?: number): Promise<Record<string, unknown>> {
+async function exactWorkSearch(
+	query: string,
+	commandQuery: string,
+	defaultLimit?: number,
+	defaultSort?: "relevance" | "pub_date",
+	signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
 	const parsed = parseKeyValueQuery(commandQuery);
 	const maxRecords = safeExactLimit(numberValue(parsed.flags.max_records), defaultLimit ?? 50);
 	const url = endpointPath("/works");
@@ -490,16 +501,17 @@ async function exactWorkSearch(query: string, commandQuery: string, defaultLimit
 	if (parsed.flags.venue) filters.push(`primary_location.source.id:${normalizeEntityId(parsed.flags.venue, "S")}`);
 	if (!parsed.text && !filters.length) throw new Error("openalex_search_works için sorgu, yayın yeri, yıl, tür veya açık erişim süzgeci gerekir.");
 	if (filters.length) url.searchParams.set("filter", filters.join(","));
-	const sort = exactSearchSort(parsed.flags.sort ?? "relevance", Boolean(parsed.text));
+	const requestedSort = parsed.flags.sort ?? defaultSort ?? "relevance";
+	const sort = exactSearchSort(requestedSort, Boolean(parsed.text));
 	if (sort) url.searchParams.set("sort", sort);
 	url.searchParams.set("per-page", String(Math.min(maxRecords, 200)));
-	const result = await fetchJson(url);
+	const result = await fetchJson(url, signal);
 	const payload = recordValue(result.payload);
 	const rows = arrayValue(payload.results)
 		.slice(0, maxRecords)
 		.map((item) => exactOpenAlexWork(recordValue(item), booleanValue(parsed.flags.include_abstracts) === true));
 	const total = numberValue(recordValue(payload.meta).count) ?? rows.length;
-	return exactOpenAlexOutput({
+	return withNonEnumerableRecords(exactOpenAlexOutput({
 		search: parsed.text,
 		filters: {
 			year_from: parsed.flags.year_from,
@@ -508,18 +520,17 @@ async function exactWorkSearch(query: string, commandQuery: string, defaultLimit
 			open_access_only: booleanValue(parsed.flags.open_access_only) === true,
 			venue: parsed.flags.venue,
 		},
-		sort: parsed.flags.sort ?? "relevance",
+		sort: requestedSort,
 		api_total: total,
 		totalCount: total,
 		n_records_returned: rows.length,
 		records_truncated: total > rows.length,
-		records: rows,
 		results: rows,
-	}, "openalex_search_works", query, [result.endpoint], result.credentialStatus);
+	}, "openalex_search_works", query, [result.endpoint], result.credentialStatus), rows);
 }
 
-async function exactGetWork(query: string, workId: string): Promise<Record<string, unknown>> {
-	const resolved = await fetchWorkById(workId);
+async function exactGetWork(query: string, workId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+	const resolved = await fetchWorkById(workId, signal);
 	const record = {
 		...exactOpenAlexWork(resolved.payload, true),
 		abstract: reconstructAbstract(resolved.payload.abstract_inverted_index),
@@ -535,23 +546,23 @@ async function exactGetWork(query: string, workId: string): Promise<Record<strin
 	}, "openalex_get_work", query, resolved.endpoints, resolved.credentialStatus);
 }
 
-async function exactCitations(query: string, commandQuery: string, defaultLimit?: number): Promise<Record<string, unknown>> {
+async function exactCitations(query: string, commandQuery: string, defaultLimit?: number, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const parsed = parseKeyValueQuery(commandQuery);
 	const workInput = parsed.text;
 	if (!workInput) throw new Error("openalex_citations için OpenAlex çalışma kimliği veya DOI gerekir.");
-	const resolved = await fetchWorkById(workInput);
+	const resolved = await fetchWorkById(workInput, signal);
 	const maxRecords = safeExactLimit(numberValue(parsed.flags.max_records), defaultLimit ?? 50);
 	const url = endpointPath("/works");
 	url.searchParams.set("filter", `cites:${resolved.workId}`);
 	const sort = exactSearchSort(parsed.flags.sort ?? "cited_by_count", false);
 	if (sort) url.searchParams.set("sort", sort);
 	url.searchParams.set("per-page", String(Math.min(maxRecords, 200)));
-	const result = await fetchJson(url);
+	const result = await fetchJson(url, signal);
 	const payload = recordValue(result.payload);
 	const rows = arrayValue(payload.results).slice(0, maxRecords)
 		.map((item) => exactOpenAlexWork(recordValue(item), booleanValue(parsed.flags.include_abstracts) === true));
 	const total = numberValue(recordValue(payload.meta).count) ?? rows.length;
-	return exactOpenAlexOutput({
+	return withNonEnumerableRecords(exactOpenAlexOutput({
 		work_id: resolved.workId,
 		doi_claimants: resolved.claimants && resolved.claimants.length > 1 ? resolved.claimants : undefined,
 		doi_resolution_note: resolved.resolutionNote,
@@ -559,15 +570,14 @@ async function exactCitations(query: string, commandQuery: string, defaultLimit?
 		totalCount: total,
 		n_records_returned: rows.length,
 		records_truncated: total > rows.length,
-		records: rows,
 		results: rows,
-	}, "openalex_citations", query, [...resolved.endpoints, result.endpoint], result.credentialStatus);
+	}, "openalex_citations", query, [...resolved.endpoints, result.endpoint], result.credentialStatus), rows);
 }
 
-async function exactReferences(query: string, commandQuery: string, defaultLimit?: number): Promise<Record<string, unknown>> {
+async function exactReferences(query: string, commandQuery: string, defaultLimit?: number, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const parsed = parseKeyValueQuery(commandQuery);
 	if (!parsed.text) throw new Error("openalex_references için OpenAlex çalışma kimliği veya DOI gerekir.");
-	const resolved = await fetchWorkById(parsed.text);
+	const resolved = await fetchWorkById(parsed.text, signal);
 	const maxRecords = safeExactLimit(numberValue(parsed.flags.max_records), defaultLimit ?? 100);
 	const referenceIds = arrayValue(resolved.payload.referenced_works).map(shortOpenAlexId).filter((id): id is string => Boolean(id));
 	const selected = referenceIds.slice(0, maxRecords);
@@ -578,7 +588,7 @@ async function exactReferences(query: string, commandQuery: string, defaultLimit
 		const hydrateUrl = endpointPath("/works");
 		hydrateUrl.searchParams.set("filter", `openalex:${selected.join("|")}`);
 		hydrateUrl.searchParams.set("per-page", String(Math.min(selected.length, 200)));
-		const hydrated = await fetchJson(hydrateUrl);
+		const hydrated = await fetchJson(hydrateUrl, signal);
 		endpoints.push(hydrated.endpoint);
 		credentialStatus = hydrated.credentialStatus;
 		const order = new Map(selected.map((id, index) => [id, index]));
@@ -587,7 +597,7 @@ async function exactReferences(query: string, commandQuery: string, defaultLimit
 			.sort((a, b) => (order.get(String(a.openalex_id)) ?? 999) - (order.get(String(b.openalex_id)) ?? 999));
 	}
 	const got = new Set(rows.map((row) => String(row.openalex_id)));
-	return exactOpenAlexOutput({
+	return withNonEnumerableRecords(exactOpenAlexOutput({
 		work_id: resolved.workId,
 		doi_claimants: resolved.claimants && resolved.claimants.length > 1 ? resolved.claimants : undefined,
 		doi_resolution_note: resolved.resolutionNote,
@@ -597,47 +607,45 @@ async function exactReferences(query: string, commandQuery: string, defaultLimit
 		records_truncated: referenceIds.length > selected.length,
 		references_not_hydrated: selected.filter((id) => !got.has(id)),
 		reference_ids: referenceIds,
-		records: rows,
 		results: rows,
-	}, "openalex_references", query, endpoints, credentialStatus);
+	}, "openalex_references", query, endpoints, credentialStatus), rows);
 }
 
-async function exactSearchAuthors(query: string, commandQuery: string, defaultLimit?: number): Promise<Record<string, unknown>> {
+async function exactSearchAuthors(query: string, commandQuery: string, defaultLimit?: number, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const parsed = parseKeyValueQuery(commandQuery);
 	if (!parsed.text) throw new Error("openalex_search_authors için ad sorgusu gerekir.");
 	const maxRecords = safeExactLimit(numberValue(parsed.flags.max_records), defaultLimit ?? 25);
 	const url = endpointPath("/authors");
 	url.searchParams.set("search", parsed.text);
 	url.searchParams.set("per-page", String(Math.min(maxRecords, 200)));
-	const result = await fetchJson(url);
+	const result = await fetchJson(url, signal);
 	const payload = recordValue(result.payload);
 	const rows = arrayValue(payload.results).slice(0, maxRecords).map((item) => exactAuthor(recordValue(item)));
 	const total = numberValue(recordValue(payload.meta).count) ?? rows.length;
-	return exactOpenAlexOutput({
+	return withNonEnumerableRecords(exactOpenAlexOutput({
 		search: parsed.text,
 		api_total: total,
 		totalCount: total,
 		n_records_returned: rows.length,
 		records_truncated: total > rows.length,
-		records: rows,
 		results: rows,
-	}, "openalex_search_authors", query, [result.endpoint], result.credentialStatus);
+	}, "openalex_search_authors", query, [result.endpoint], result.credentialStatus), rows);
 }
 
-async function exactGetAuthor(query: string, commandQuery: string): Promise<Record<string, unknown>> {
+async function exactGetAuthor(query: string, commandQuery: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const parsed = parseKeyValueQuery(commandQuery);
 	const id = normalizeEntityId(parsed.text, "A");
 	if (!id) throw new Error("openalex_get_author için yazar kimliği veya ORCID gerekir.");
 	const worksSample = safeExactLimit(numberValue(parsed.flags.works_sample), 10);
 	const authorUrl = endpointPath(`/authors/${encodeURIComponent(id)}`);
-	const result = await fetchJson(authorUrl);
+	const result = await fetchJson(authorUrl, signal);
 	const rawAuthor = recordValue(result.payload);
 	const authorId = shortOpenAlexId(rawAuthor.id) ?? id;
 	const worksUrl = endpointPath("/works");
 	worksUrl.searchParams.set("filter", `author.id:${authorId}`);
 	worksUrl.searchParams.set("sort", "cited_by_count:desc");
 	worksUrl.searchParams.set("per-page", String(Math.min(worksSample, 200)));
-	const works = await fetchJson(worksUrl);
+	const works = await fetchJson(worksUrl, signal);
 	const workRows = arrayValue(recordValue(works.payload).results).map((item) => exactOpenAlexWork(recordValue(item), false));
 	return exactOpenAlexOutput({
 		...exactAuthor(rawAuthor),
@@ -648,51 +656,55 @@ async function exactGetAuthor(query: string, commandQuery: string): Promise<Reco
 	}, "openalex_get_author", query, [result.endpoint, works.endpoint], works.credentialStatus);
 }
 
-async function exactVenueInfo(query: string, commandQuery: string, defaultLimit?: number): Promise<Record<string, unknown>> {
+async function exactVenueInfo(query: string, commandQuery: string, defaultLimit?: number, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const parsed = parseKeyValueQuery(commandQuery);
 	const venue = parsed.text;
 	if (!venue) throw new Error("openalex_venue_info için kaynak kimliği, ISSN veya yayın yeri adı gerekir.");
 	if (/^S\d+$/i.test(venue) || /^https?:\/\/openalex\.org\/S\d+$/i.test(venue) || /^(?:issn:)?\d{4}-\d{3}[\dXx]$/.test(venue)) {
 		const id = normalizeEntityId(venue, "S");
 		const url = endpointPath(`/sources/${encodeURIComponent(id)}`);
-		const result = await fetchJson(url);
+		const result = await fetchJson(url, signal);
 		const row = exactSource(recordValue(result.payload));
-		return exactOpenAlexOutput({
+		const rows = [row];
+		return withNonEnumerableRecords(exactOpenAlexOutput({
 			...row,
 			totalCount: 1,
 			n_records_returned: 1,
-			records: [row],
-			results: [row],
-		}, "openalex_venue_info", query, [result.endpoint], result.credentialStatus);
+			results: rows,
+		}, "openalex_venue_info", query, [result.endpoint], result.credentialStatus), rows);
 	}
 	const maxRecords = safeExactLimit(numberValue(parsed.flags.max_records), defaultLimit ?? 10);
 	const url = endpointPath("/sources");
 	url.searchParams.set("search", venue);
 	url.searchParams.set("per-page", String(Math.min(maxRecords, 200)));
-	const result = await fetchJson(url);
+	const result = await fetchJson(url, signal);
 	const payload = recordValue(result.payload);
 	const rows = arrayValue(payload.results).slice(0, maxRecords).map((item) => exactSource(recordValue(item)));
 	const total = numberValue(recordValue(payload.meta).count) ?? rows.length;
-	return exactOpenAlexOutput({
+	return withNonEnumerableRecords(exactOpenAlexOutput({
 		search: venue,
 		api_total: total,
 		totalCount: total,
 		n_records_returned: rows.length,
 		records_truncated: total > rows.length,
-		records: rows,
 		results: rows,
-	}, "openalex_venue_info", query, [result.endpoint], result.credentialStatus);
+	}, "openalex_venue_info", query, [result.endpoint], result.credentialStatus), rows);
 }
 
-export async function searchExactOpenAlex(query: string, defaultLimit?: number): Promise<Record<string, unknown> | undefined> {
+export async function searchExactOpenAlex(
+	query: string,
+	defaultLimit?: number,
+	defaultSort?: "relevance" | "pub_date",
+	signal?: AbortSignal,
+): Promise<Record<string, unknown> | undefined> {
 	const command = exactCommand(query);
 	if (!command) return undefined;
-	if (command.name === "openalex_search_works") return exactWorkSearch(query, command.rest, defaultLimit);
-	if (command.name === "openalex_get_work") return exactGetWork(query, command.rest);
-	if (command.name === "openalex_citations") return exactCitations(query, command.rest, defaultLimit);
-	if (command.name === "openalex_references") return exactReferences(query, command.rest, defaultLimit);
-	if (command.name === "openalex_search_authors") return exactSearchAuthors(query, command.rest, defaultLimit);
-	if (command.name === "openalex_get_author") return exactGetAuthor(query, command.rest);
-	if (command.name === "openalex_venue_info") return exactVenueInfo(query, command.rest, defaultLimit);
+	if (command.name === "openalex_search_works") return exactWorkSearch(query, command.rest, defaultLimit, defaultSort, signal);
+	if (command.name === "openalex_get_work") return exactGetWork(query, command.rest, signal);
+	if (command.name === "openalex_citations") return exactCitations(query, command.rest, defaultLimit, signal);
+	if (command.name === "openalex_references") return exactReferences(query, command.rest, defaultLimit, signal);
+	if (command.name === "openalex_search_authors") return exactSearchAuthors(query, command.rest, defaultLimit, signal);
+	if (command.name === "openalex_get_author") return exactGetAuthor(query, command.rest, signal);
+	if (command.name === "openalex_venue_info") return exactVenueInfo(query, command.rest, defaultLimit, signal);
 	return undefined;
 }

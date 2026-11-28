@@ -42,6 +42,13 @@ export function validateSynthesis(synthesis, options = {}) {
 	if (typeof synthesis !== "object" || synthesis === null) return { ok: false, problems: ["Sentez bir nesne olmalı."] };
 	if (synthesis.schemaVersion !== SYNTHESIS_SCHEMA_VERSION) problems.push(`Desteklenmeyen sentez sürümü: ${String(synthesis.schemaVersion)}`);
 	if (typeof synthesis.title !== "string" || synthesis.title.trim().length === 0) problems.push("Başlık boş.");
+	for (const key of ["includedRecordIds", "citedRecordIds"]) {
+		if (synthesis[key] !== undefined) {
+			if (!Array.isArray(synthesis[key]) || synthesis[key].some((item) => typeof item !== "string" || item.trim().length === 0)) {
+				problems.push(`${key} boş olmayan metin dizisi olmalıdır.`);
+			}
+		}
+	}
 	if (!Array.isArray(synthesis.sections) || synthesis.sections.length === 0) {
 		problems.push("Sentez bölümleri boş.");
 		return { ok: problems.length === 0, problems };
@@ -72,6 +79,216 @@ export function validateSynthesis(synthesis, options = {}) {
 		}
 	}
 	return { ok: problems.length === 0, problems };
+}
+
+const CITE_TOKEN_BRACKET_RE = /^\s*@([\p{L}\p{N}_](?:[\p{L}\p{N}_:./-]*[\p{L}\p{N}_])?)(?:\s*[;,]\s*@([\p{L}\p{N}_](?:[\p{L}\p{N}_:./-]*[\p{L}\p{N}_])?))*\s*$/u;
+const QUICK_SCAN_UNUSED_RE = /h[ıi]zl[ıi]\s+taramada\s+kullan[ıi]lmaz/giu;
+
+function isQuickWorkflow(workflow, mode, profileId) {
+	return workflow === "hizli" || mode === "hizli" || profileId === "hizli";
+}
+
+function normalizeChannelStatsForWorkflow(channelStats, workflow, mode, profileId) {
+	if (!Array.isArray(channelStats) || isQuickWorkflow(workflow, mode, profileId)) return channelStats;
+	return channelStats.map((entry) => {
+		if (!entry || typeof entry !== "object" || typeof entry.detail !== "string") return entry;
+		QUICK_SCAN_UNUSED_RE.lastIndex = 0;
+		if (!QUICK_SCAN_UNUSED_RE.test(entry.detail)) return entry;
+		QUICK_SCAN_UNUSED_RE.lastIndex = 0;
+		return { ...entry, detail: entry.detail.replace(QUICK_SCAN_UNUSED_RE, "bu koşuda çalıştırılmadı") };
+	});
+}
+
+function transformBracketCiteTokens(text, onBracket) {
+	if (typeof text !== "string" || !text.includes("[@")) return text;
+	const lines = text.split(/\r?\n/u);
+	let fence = null;
+	const outLines = lines.map((line) => {
+		const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/u);
+		if (fenceMatch) {
+			const mark = fenceMatch[1];
+			if (!fence) {
+				fence = { char: mark[0], len: mark.length };
+				return line;
+			}
+			if (mark[0] === fence.char && mark.length >= fence.len && line.trim() === mark) {
+				fence = null;
+				return line;
+			}
+		}
+		if (fence) return line;
+		let out = "";
+		for (let i = 0; i < line.length; ) {
+			if (line[i] === "`") {
+				let runEnd = i;
+				while (runEnd < line.length && line[runEnd] === "`") runEnd += 1;
+				const run = runEnd - i;
+				let pos = runEnd;
+				let foundEnd = -1;
+				while (pos < line.length) {
+					if (line[pos] !== "`") { pos += 1; continue; }
+					let nextEnd = pos;
+					while (nextEnd < line.length && line[nextEnd] === "`") nextEnd += 1;
+					if (nextEnd - pos === run) { foundEnd = nextEnd; break; }
+					pos = nextEnd;
+				}
+				const end = foundEnd !== -1 ? foundEnd : runEnd;
+				out += line.slice(i, end);
+				i = end;
+				continue;
+			}
+			if (line[i] === "[") {
+				const closeIdx = line.indexOf("]", i + 1);
+				if (closeIdx !== -1) {
+					const nextChar = line[closeIdx + 1] ?? "";
+					const inner = line.slice(i + 1, closeIdx);
+					if (nextChar !== "(" && nextChar !== ":" && !inner.includes("[") && CITE_TOKEN_BRACKET_RE.test(inner)) {
+						const ids = inner.split(/[;,]/u).map((seg) => seg.trim().slice(1)).filter(Boolean);
+						out += onBracket(ids, line.slice(i, closeIdx + 1));
+						i = closeIdx + 1;
+						continue;
+					}
+				}
+			}
+			out += line[i];
+			i += 1;
+		}
+		return out;
+	});
+	return outLines.join("\n");
+}
+
+function collectSynthesisStrings(synthesis) {
+	const texts = [];
+	for (const p of synthesis.executiveSummary ?? []) if (typeof p === "string") texts.push(p);
+	for (const section of synthesis.sections ?? []) {
+		for (const block of section.blocks ?? []) {
+			if (typeof block?.text === "string") texts.push(block.text);
+			for (const row of block?.table?.rows ?? []) {
+				for (const cell of row ?? []) if (typeof cell === "string") texts.push(cell);
+			}
+		}
+	}
+	for (const item of synthesis.consensusAndConflicts?.consensus ?? []) if (typeof item === "string") texts.push(item);
+	for (const item of synthesis.consensusAndConflicts?.conflicts ?? []) if (typeof item === "string") texts.push(item);
+	for (const item of synthesis.evidenceGaps ?? []) if (typeof item === "string") texts.push(item);
+	for (const item of synthesis.whatWouldChangeAnswer ?? []) if (typeof item === "string") texts.push(item);
+	for (const item of synthesis.openQuestions ?? []) if (typeof item === "string") texts.push(item);
+	for (const row of synthesis.profileExtras?.shortcuts ?? []) {
+		for (const v of [row?.step, row?.shortcut, row?.compensation, row?.notClaimed]) if (typeof v === "string") texts.push(v);
+	}
+	for (const row of synthesis.profileExtras?.delta ?? []) {
+		for (const v of [row?.item, row?.status, row?.impact]) if (typeof v === "string") texts.push(v);
+	}
+	return texts;
+}
+
+function resolveSourcesAndCitationTokens(synthesis, allSources, bundle) {
+	const exactMap = new Map();
+	const lowerMap = new Map();
+	for (const source of allSources) {
+		if (!source || typeof source !== "object") continue;
+		for (const key of [source.id, source.recordId]) {
+			if (typeof key !== "string" || !key.trim()) continue;
+			const trimmed = key.trim();
+			if (!exactMap.has(trimmed)) exactMap.set(trimmed, source);
+			const lower = trimmed.toLowerCase();
+			if (!lowerMap.has(lower)) lowerMap.set(lower, source);
+		}
+	}
+	const lookupSource = (rawId) => {
+		const trimmed = String(rawId ?? "").trim();
+		if (!trimmed) return undefined;
+		return exactMap.get(trimmed) ?? lowerMap.get(trimmed.toLowerCase());
+	};
+
+	const tokenOrderedSources = [];
+	const tokenSeen = new Set();
+	for (const text of collectSynthesisStrings(synthesis)) {
+		transformBracketCiteTokens(text, (ids, raw) => {
+			for (const id of ids) {
+				const found = lookupSource(id);
+				if (found && !tokenSeen.has(found)) {
+					tokenSeen.add(found);
+					tokenOrderedSources.push(found);
+				}
+			}
+			return raw;
+		});
+	}
+
+	const explicitCited = Array.isArray(synthesis.citedRecordIds)
+		? synthesis.citedRecordIds.filter((id) => typeof id === "string" && id.trim().length > 0)
+		: [];
+	const explicitIncluded = Array.isArray(synthesis.includedRecordIds)
+		? synthesis.includedRecordIds.filter((id) => typeof id === "string" && id.trim().length > 0)
+		: [];
+	const hasExplicitScope = tokenOrderedSources.length > 0 || explicitCited.length > 0 || explicitIncluded.length > 0;
+
+	let scopedSources = allSources;
+	if (hasExplicitScope && allSources.length > 0) {
+		const selected = [];
+		const seen = new Set();
+		const pushSource = (src) => {
+			if (src && !seen.has(src)) {
+				seen.add(src);
+				selected.push(src);
+			}
+		};
+		for (const src of tokenOrderedSources) pushSource(src);
+		for (const id of explicitCited) pushSource(lookupSource(id));
+		for (const id of explicitIncluded) pushSource(lookupSource(id));
+
+		const usedClaimIds = new Set();
+		for (const section of synthesis.sections ?? []) {
+			for (const block of section.blocks ?? []) {
+				if (block?.kind === "claim") {
+					for (const cid of block.claimIds ?? []) usedClaimIds.add(cid);
+				}
+			}
+		}
+		if (usedClaimIds.size > 0 && Array.isArray(bundle?.assessments)) {
+			for (const assessment of bundle.assessments) {
+				if (assessment?.assessment !== "assessed") continue;
+				if (assessment.verdict !== "supports" && assessment.verdict !== "contradicts") continue;
+				if (!usedClaimIds.has(assessment.claimId)) continue;
+				pushSource(lookupSource(assessment.sourceId));
+			}
+		}
+		if (selected.length > 0) scopedSources = selected;
+	}
+
+	const numByExact = new Map();
+	const numByLower = new Map();
+	scopedSources.forEach((source, index) => {
+		const num = index + 1;
+		for (const key of [source?.id, source?.recordId]) {
+			if (typeof key !== "string" || !key.trim()) continue;
+			const trimmed = key.trim();
+			if (!numByExact.has(trimmed)) numByExact.set(trimmed, num);
+			const lower = trimmed.toLowerCase();
+			if (!numByLower.has(lower)) numByLower.set(lower, num);
+		}
+	});
+	const resolveText = (text) =>
+		transformBracketCiteTokens(text, (ids, raw) => {
+			const resolvedNums = [];
+			const unresolved = [];
+			for (const id of ids) {
+				const n = numByExact.get(id) ?? numByLower.get(id.toLowerCase());
+				if (n !== undefined) {
+					if (!resolvedNums.includes(n)) resolvedNums.push(n);
+				} else {
+					unresolved.push(`@${id}`);
+				}
+			}
+			if (resolvedNums.length === 0) return raw;
+			resolvedNums.sort((a, b) => a - b);
+			if (unresolved.length === 0) return `[${resolvedNums.join(", ")}]`;
+			return `[${[...resolvedNums.map(String), ...unresolved].join("; ")}]`;
+		});
+
+	return { sources: scopedSources, resolveText };
 }
 
 /** İddia → kaynak numarası eşlemesi yalnız kayıtlı hükümlerden üretilir. */
@@ -169,7 +386,9 @@ export function renderResearchReport(input) {
 	if (!problems.ok) {
 		throw new ResearchError("E_SYNTHESIS_INVALID", `Sentez yapısal olarak geçersiz:\n- ${problems.problems.join("\n- ")}`);
 	}
-	const sources = input.sources ?? [];
+	const allSources = input.sources ?? [];
+	const { sources, resolveText } = resolveSourcesAndCitationTokens(synthesis, allSources, input.bundle);
+	const channelStats = normalizeChannelStatsForWorkflow(input.channelStats, input.workflow, input.mode, input.profile?.id);
 	const citationMap = buildCitationMap(input.bundle, sources);
 	const lines = [];
 	lines.push(`# ${synthesis.title}`, "");
@@ -182,7 +401,7 @@ export function renderResearchReport(input) {
 	if (Array.isArray(synthesis.executiveSummary) && synthesis.executiveSummary.length > 0) {
 		lines.push("## Yönetici Özeti", "");
 		for (const paragraph of synthesis.executiveSummary) {
-			lines.push(paragraph.trim(), "");
+			lines.push(resolveText(paragraph.trim()), "");
 		}
 	}
 
@@ -193,11 +412,11 @@ export function renderResearchReport(input) {
 				block.kind === "claim"
 					? block.claimIds.map((claimId) => citationMarker(citationMap.get(claimId))).filter(Boolean).join("")
 					: "";
-			lines.push(`${block.text.trim()}${marker}`, "");
+			lines.push(`${resolveText(block.text.trim())}${marker}`, "");
 			if (block.table) {
 				lines.push(`| ${block.table.headers.map(escapeCell).join(" | ")} |`);
 				lines.push(`| ${block.table.headers.map(() => "---").join(" | ")} |`);
-				for (const row of block.table.rows) lines.push(`| ${row.map(escapeCell).join(" | ")} |`);
+				for (const row of block.table.rows) lines.push(`| ${row.map((cell) => escapeCell(resolveText(cell))).join(" | ")} |`);
 				lines.push("", `_Tablo artefaktları: ${block.table.artifactRefs.map((ref) => `\`${ref}\``).join(", ")}_`, "");
 			}
 		}
@@ -206,24 +425,24 @@ export function renderResearchReport(input) {
 	if (synthesis.consensusAndConflicts) {
 		lines.push("## Görüş Birliği ve Çelişkiler", "");
 		lines.push("### Görüş Birliği", "");
-		bulletList(lines, synthesis.consensusAndConflicts.consensus ?? [], "_Kayıtlı görüş birliği maddesi yok._");
+		bulletList(lines, (synthesis.consensusAndConflicts.consensus ?? []).map(resolveText), "_Kayıtlı görüş birliği maddesi yok._");
 		lines.push("### Çelişkiler ve Ayrışmalar", "");
-		bulletList(lines, synthesis.consensusAndConflicts.conflicts ?? [], "_Kayıtlı çelişki yok._");
+		bulletList(lines, (synthesis.consensusAndConflicts.conflicts ?? []).map(resolveText), "_Kayıtlı çelişki yok._");
 	}
 
 	if (Array.isArray(synthesis.evidenceGaps) && synthesis.evidenceGaps.length > 0) {
 		lines.push("## Kanıt Boşlukları", "");
-		bulletList(lines, synthesis.evidenceGaps, "_Kanıt boşluğu belirtilmedi._");
+		bulletList(lines, synthesis.evidenceGaps.map(resolveText), "_Kanıt boşluğu belirtilmedi._");
 	}
 
 	if (Array.isArray(synthesis.whatWouldChangeAnswer) && synthesis.whatWouldChangeAnswer.length > 0) {
 		lines.push("## Hangi Yeni Kanıt Yanıtı Değiştirir?", "");
-		bulletList(lines, synthesis.whatWouldChangeAnswer, "_Belirtilmedi._");
+		bulletList(lines, synthesis.whatWouldChangeAnswer.map(resolveText), "_Belirtilmedi._");
 	}
 
 	if (Array.isArray(synthesis.openQuestions) && synthesis.openQuestions.length > 0) {
 		lines.push("## Açık Sorular", "");
-		bulletList(lines, synthesis.openQuestions, "_Açık soru belirtilmedi._");
+		bulletList(lines, synthesis.openQuestions.map(resolveText), "_Açık soru belirtilmedi._");
 	}
 
 	if (synthesis.profileExtras?.shortcuts && synthesis.profileExtras.shortcuts.length > 0) {
@@ -231,7 +450,9 @@ export function renderResearchReport(input) {
 		lines.push("| Adım | Kısayol | Telafi | İddia Edilmeyen |");
 		lines.push("| --- | --- | --- | --- |");
 		for (const row of synthesis.profileExtras.shortcuts) {
-			lines.push(`| ${escapeCell(row.step)} | ${escapeCell(row.shortcut)} | ${escapeCell(row.compensation)} | ${escapeCell(row.notClaimed)} |`);
+			lines.push(
+				`| ${escapeCell(resolveText(row.step))} | ${escapeCell(resolveText(row.shortcut))} | ${escapeCell(resolveText(row.compensation))} | ${escapeCell(resolveText(row.notClaimed))} |`,
+			);
 		}
 		lines.push("");
 	}
@@ -241,7 +462,7 @@ export function renderResearchReport(input) {
 		lines.push("| Öğe | Durum | Etki |");
 		lines.push("| --- | --- | --- |");
 		for (const row of synthesis.profileExtras.delta) {
-			lines.push(`| ${escapeCell(row.item)} | ${escapeCell(row.status)} | ${escapeCell(row.impact)} |`);
+			lines.push(`| ${escapeCell(resolveText(row.item))} | ${escapeCell(resolveText(row.status))} | ${escapeCell(resolveText(row.impact))} |`);
 		}
 		lines.push("");
 	}
@@ -330,8 +551,8 @@ export function renderResearchReport(input) {
 		lines.push("", "_Kontrol listesi kayıtları resmi uygunluk onayı değildir; yalnız kayıt tamlığı denetlenir._", "");
 	}
 
-	if (Array.isArray(input.channelStats) && input.channelStats.length > 0) {
-		lines.push("## Kapsam Tablosu", "", renderCoverageTableMarkdown(input.channelStats), "");
+	if (Array.isArray(channelStats) && channelStats.length > 0) {
+		lines.push("## Kapsam Tablosu", "", renderCoverageTableMarkdown(channelStats), "");
 	}
 
 	if (Array.isArray(input.queryLog) && input.queryLog.length > 0) {
@@ -420,7 +641,7 @@ export function renderResearchReport(input) {
 		artifacts: input.artifacts ?? {},
 		sources,
 		prisma: input.prisma ?? null,
-		channelStats: input.channelStats,
+		channelStats,
 		queryLog: input.queryLog,
 		lintWarnings: lint.warnings,
 	});
@@ -465,8 +686,9 @@ export function renderProvenance(input) {
 		}
 		lines.push("");
 	}
-	if (Array.isArray(input.channelStats) && input.channelStats.length > 0) {
-		lines.push("## Kapsam Özeti", "", renderCoverageTableMarkdown(input.channelStats), "");
+	const normalizedChannelStats = normalizeChannelStatsForWorkflow(input.channelStats, input.workflow, input.mode);
+	if (Array.isArray(normalizedChannelStats) && normalizedChannelStats.length > 0) {
+		lines.push("## Kapsam Özeti", "", renderCoverageTableMarkdown(normalizedChannelStats), "");
 	}
 	if (input.prisma) {
 		lines.push("## PRISMA sayıları", "", `\`${JSON.stringify(input.prisma.counts ?? input.prisma)}\``, "");

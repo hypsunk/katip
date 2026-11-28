@@ -29,8 +29,12 @@ const ORCID_CANONICAL_RE = /^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/u;
 const ORCID_INLINE_RE = /(?:https?:\/\/(?:www\.)?orcid\.org\/)?\b\d{4}-\d{4}-\d{4}-\d{3}[\dXx]\b/gu;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu;
 const HARD_TODO_RE = /\b(?:TODO|TBD|FIXME)\b/iu;
+const COVER_ETHICS_PLACEHOLDER_RE =
+	/(?:\[\s*(?:enstitü\s+adı|anabilim\s+dalı|institute\s+name|department\s+name)\s*\]|\[\s*yazar\s+taraf[ıi]ndan\s+doldurulmal[ıi]d[ıi]r[^\]]*\]?|(?:unvan[ıi],?\s+)?ad[ıi]\s+soyad[ıi]\b)/iu;
 const PLACEHOLDER_RE =
-	/(?:\[[^\]]*(?:etik|doldurulmal[ıi]d[ıi]r|belirtilmelidir|yazar|kurul|beyan|telif|katk[ıi]|eklenecek)[^\]]*\]|\.{3}\s*(?:belirtilmelidir|doldurulmal[ıi]d[ıi]r)|yazar taraf[ıi]ndan doldurulmal[ıi]d[ıi]r|belirtilmelidir)/iu;
+	/(?:\[[^\]]*(?:etik|doldurulmal[ıi]d[ıi]r|belirtilmelidir|yazar|kurul|beyan|telif|katk[ıi]|eklenecek|enstitü\s+adı|anabilim\s+dalı|institute\s+name|department\s+name)[^\]]*\]|\[\s*yazar\s+taraf[ıi]ndan\s+doldurulmal[ıi]d[ıi]r|(?:unvan[ıi],?\s+)?ad[ıi]\s+soyad[ıi]\b|\.{3}\s*(?:belirtilmelidir|doldurulmal[ıi]d[ıi]r)|yazar taraf[ıi]ndan doldurulmal[ıi]d[ıi]r|belirtilmelidir)/iu;
+const PARENTHETICAL_RE = /\(([^()]{4,200})\)/gu;
+const AUTHOR_YEAR_ENTRY_RE = /^\s*([^,;()]{2,80}?)\s*,\s*(?:(?:19|20)\d{2}[a-z]?|n\.d\.|t\.y\.)\b/iu;
 const ACADEMIC_TITLE_RE =
 	/^(?:(?:prof|doç|doc|yrd|dr|uzm|arş|ars|gör|gor|öğr|ogr|op|dt|ecz)\.?\s+|üyesi\s+|uyesi\s+)+/giu;
 
@@ -211,6 +215,113 @@ function evaluateOrcidCheck(rawOrcid: string | undefined): DergiparkPreflightChe
 	return { id: "orcid", label: "ORCID Doğrulama", status: "pass", message: `Geçerli ORCID doğrulandı (${validList.join(", ")}).` };
 }
 
+function normalizeCitationAuthorSpan(value: string): string {
+	return trLower(value)
+		.replace(/\s+(?:ve|and)\s+/gu, " & ")
+		.replace(/\s*&\s*/gu, " & ")
+		.replace(/\.+/gu, ".")
+		.replace(/\s+/gu, " ")
+		.trim();
+}
+
+export function findDoubledCitationsInText(text: string): string[] {
+	if (!text) return [];
+	const hits: string[] = [];
+	const seen = new Set<string>();
+	PARENTHETICAL_RE.lastIndex = 0;
+	for (const match of text.matchAll(PARENTHETICAL_RE)) {
+		const inner = match[1] ?? "";
+		const startIdx = match.index ?? 0;
+		const beforeRaw = text.slice(Math.max(0, startIdx - 120), startIdx).trimEnd();
+		if (!beforeRaw) continue;
+		const normBefore = normalizeCitationAuthorSpan(beforeRaw);
+		const firstEntry = inner.split(";")[0] ?? "";
+		const authorMatch = AUTHOR_YEAR_ENTRY_RE.exec(firstEntry);
+		if (!authorMatch) continue;
+		const citedAuthor = authorMatch[1].trim();
+		if (!/\p{L}/u.test(citedAuthor)) continue;
+		const normAuthor = normalizeCitationAuthorSpan(citedAuthor);
+		if (!normAuthor || !normBefore.endsWith(normAuthor)) continue;
+		const boundaryIdx = normBefore.length - normAuthor.length - 1;
+		if (boundaryIdx >= 0 && /[\p{L}\p{N}_]/u.test(normBefore[boundaryIdx])) continue;
+		const snippet = `${citedAuthor} (${inner.trim()})`;
+		const key = trLower(snippet);
+		if (!seen.has(key)) {
+			seen.add(key);
+			hits.push(snippet);
+		}
+	}
+	return hits;
+}
+
+export function detectDoubledCitations(ir: DocxIr): string[] {
+	const findings: string[] = [];
+	const seen = new Set<string>();
+	const scan = (loc: string, text: string | null | undefined): void => {
+		if (!text?.trim()) return;
+		for (const hit of findDoubledCitationsInText(text)) {
+			const entry = `[${loc}] ${hit}`;
+			const key = trLower(entry);
+			if (!seen.has(key)) {
+				seen.add(key);
+				findings.push(entry);
+			}
+		}
+	};
+	scan("Başlık", ir.title);
+	scan("Öz", ir.abstractTr);
+	scan("Abstract", ir.abstractEn);
+	for (const sec of ir.sections ?? []) {
+		const loc = `Bölüm: ${sec.title}`;
+		scan(loc, sec.title);
+		for (const block of sec.blocks) {
+			for (const chunk of collectBlockTexts(block)) scan(loc, chunk);
+		}
+	}
+	return findings;
+}
+
+export function detectUnfilledCoverOrEthicsPlaceholders(
+	ir: DocxIr,
+	options: { includeStatementMetadata?: boolean } = {},
+): string[] {
+	const findings: string[] = [];
+	const seen = new Set<string>();
+	const scan = (loc: string, text: string | null | undefined): void => {
+		if (!text?.trim()) return;
+		const match = COVER_ETHICS_PLACEHOLDER_RE.exec(text);
+		if (!match) return;
+		const entry = `[${loc}] ${match[0]}`;
+		const key = trLower(entry);
+		if (!seen.has(key)) {
+			seen.add(key);
+			findings.push(entry);
+		}
+	};
+	const md = ir.metadata ?? {};
+	for (const key of [
+		"yazar", "kurum", "danisman", "enstitu", "enstitü",
+		"anabilimDali", "anabilim dalı", "bolum", "bölüm",
+		"instituteEn", "departmentEn",
+		...(options.includeStatementMetadata ? ["etikBeyani", "cikarCatismasi", "telifFormu", "telifHakki", "yazarKatkisi"] : []),
+	]) {
+		scan(`Meta veri: ${key}`, md[key]);
+	}
+	scan("Başlık", ir.title);
+	scan("Öz", ir.abstractTr);
+	scan("Abstract", ir.abstractEn);
+	for (const kw of ir.keywordsTr ?? []) scan("Anahtar Kelimeler", kw);
+	for (const kw of ir.keywordsEn ?? []) scan("Keywords", kw);
+	for (const sec of ir.sections ?? []) {
+		const loc = `Bölüm: ${sec.title}`;
+		scan(loc, sec.title);
+		for (const block of sec.blocks) {
+			for (const chunk of collectBlockTexts(block)) scan(loc, chunk);
+		}
+	}
+	return findings;
+}
+
 /** DergiPark gönderim öncesi zorunlu meta veri, ORCID ve kör hakemlik denetimini çalıştırır. */
 export function runDergiparkPreflight(
 	ir: DocxIr,
@@ -221,6 +332,8 @@ export function runDergiparkPreflight(
 	const copyrightRaw = md.telifFormu ?? md.telifHakki ?? md["telif formu"] ?? md["telif hakkı"];
 	const leakages = detectBlindReviewLeakages(ir);
 	const leakLocations = [...new Set(leakages.map((f) => f.location))].join(", ");
+	const unfilledPlaceholders = detectUnfilledCoverOrEthicsPlaceholders(ir, { includeStatementMetadata: false });
+	const doubledCitations = detectDoubledCitations(ir);
 
 	const checks: DergiparkPreflightCheck[] = [
 		evaluateOrcidCheck(md.orcid),
@@ -238,6 +351,24 @@ export function runDergiparkPreflight(
 					details: leakages.map((f) => `[${f.location}] ${f.kind}: ${f.match}`),
 				},
 	];
+	if (unfilledPlaceholders.length > 0) {
+		checks.push({
+			id: "unfilled_placeholders",
+			label: "Kapak / Etik Yer Tutucuları",
+			status: "warn",
+			message: `${unfilledPlaceholders.length} adet doldurulmamış kapak veya etik yer tutucusu bulundu.`,
+			details: unfilledPlaceholders,
+		});
+	}
+	if (doubledCitations.length > 0) {
+		checks.push({
+			id: "doubled_citations",
+			label: "Çift Yazar-Yıl Atıf Denetimi",
+			status: "warn",
+			message: `${doubledCitations.length} adet yinelenen yazar-yıl atfı tespit edildi (ör. Yazar (Yazar, 2020)).`,
+			details: doubledCitations,
+		});
+	}
 
 	const errors = checks.filter((c) => c.status === "fail").map((c) => `${c.label}: ${c.message}`);
 	const warnings = checks.filter((c) => c.status === "warn").map((c) => `${c.label}: ${c.message}`);
@@ -378,6 +509,19 @@ export function runYokTezPreflight(ir: DocxIr, profile?: DocxProfile): DocxPrefl
 		else if (HARD_TODO_RE.test(val)) todoCover.push(`${key}: ${val}`);
 		else if (PLACEHOLDER_RE.test(val)) placeholderCover.push(`${key}: ${val}`);
 	}
+	const optionalMetaPlaceholders: Array<[string, string | undefined]> = [
+		["enstitu", md.enstitu ?? md["enstitü"]],
+		["anabilimDali", md.anabilimDali ?? md["anabilim dalı"] ?? md.bolum ?? md["bölüm"]],
+		["etikBeyani", md.etikBeyani],
+		["cikarCatismasi", md.cikarCatismasi],
+		["yazarKatkisi", md.yazarKatkisi],
+	];
+	for (const [key, raw] of optionalMetaPlaceholders) {
+		const val = (raw ?? "").trim();
+		if (!val) continue;
+		if (HARD_TODO_RE.test(val)) todoCover.push(`${key}: ${val}`);
+		else if (PLACEHOLDER_RE.test(val)) placeholderCover.push(`${key}: ${val}`);
+	}
 	const coverCheck: DergiparkPreflightCheck = todoCover.length > 0
 		? { id: "cover_metadata", label: "Kapak Meta Verileri", status: "fail", message: `Kapak meta verilerinde tamamlanmamış TODO/TBD var (${todoCover.length}).`, details: todoCover }
 		: missingCover.length > 0 || placeholderCover.length > 0
@@ -441,7 +585,17 @@ export function runYokTezPreflight(ir: DocxIr, profile?: DocxProfile): DocxPrefl
 			? { id: "bibliography", label: "Kaynakça Kontrolü", status: "warn", message: `${sources.length} kaynaktan ${incompleteSources.length} tanesinde başlık veya DOI/URL eksik.` }
 			: { id: "bibliography", label: "Kaynakça Kontrolü", status: "pass", message: `${sources.length} kaynak doğrulandı.` };
 
-	const checks = [coverCheck, abstractCheck, keywordsCheck, placeholderCheck, bibCheck];
+	const doubledCitations = detectDoubledCitations(ir);
+	const checks: DergiparkPreflightCheck[] = [coverCheck, abstractCheck, keywordsCheck, placeholderCheck, bibCheck];
+	if (doubledCitations.length > 0) {
+		checks.push({
+			id: "doubled_citations",
+			label: "Çift Yazar-Yıl Atıf Denetimi",
+			status: "warn",
+			message: `${doubledCitations.length} adet yinelenen yazar-yıl atfı tespit edildi (ör. Yazar (Yazar, 2020)).`,
+			details: doubledCitations,
+		});
+	}
 	const errors = checks.filter((c) => c.status === "fail").map((c) => `${c.label}: ${c.message}`);
 	const warnings = checks.filter((c) => c.status === "warn").map((c) => `${c.label}: ${c.message}`);
 	const passCount = checks.filter((c) => c.status === "pass").length;

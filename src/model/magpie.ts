@@ -9,12 +9,18 @@ export const MAGPIE_DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
 export const MAGPIE_DEFAULT_API_KEY = "magpie";
 export const MAGPIE_DEFAULT_MODEL_ID = "mistral/deepseek-v4-1-flash-1017";
 
+export type MagpiePromptCache = {
+	short?: number;
+	long?: number;
+};
+
 export type MagpieModelConfig = {
 	id: string;
 	name: string;
 	reasoning: boolean;
 	input: ("text" | "image")[];
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	promptCache?: MagpiePromptCache;
 	contextWindow: number;
 	maxTokens: number;
 	compat: { thinkingFormat: "openai" };
@@ -29,6 +35,10 @@ type GatewayModel = {
 	reasoning?: unknown;
 	modalities?: { input?: unknown };
 	pricing?: { prompt?: unknown; completion?: unknown; input_cache_read?: unknown };
+	prompt_cache?: unknown;
+	promptCache?: unknown;
+	cache_ttl?: unknown;
+	cacheTtl?: unknown;
 };
 
 export function magpieBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
@@ -91,12 +101,44 @@ function rate(value: unknown): number {
 	return Number.isFinite(perToken) ? perToken * 1_000_000 : 0;
 }
 
+function positiveSeconds(value: unknown): number | undefined {
+	const parsed = typeof value === "string" ? Number.parseFloat(value.trim()) : typeof value === "number" ? value : Number.NaN;
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function parsePromptCacheField(raw: unknown): MagpiePromptCache | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const scalar = positiveSeconds(raw);
+	if (scalar !== undefined) return { short: scalar };
+	if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = raw as Record<string, unknown>;
+	const short = positiveSeconds(rec.short ?? rec.short_ttl ?? rec.ttl ?? rec.ttl_seconds);
+	const long = positiveSeconds(rec.long ?? rec.long_ttl);
+	if (short === undefined && long === undefined) return undefined;
+	return {
+		...(short !== undefined ? { short } : {}),
+		...(long !== undefined ? { long } : {}),
+	};
+}
+
+function parsePromptCache(entry: GatewayModel): MagpiePromptCache | undefined {
+	const fromCache = parsePromptCacheField(entry.promptCache ?? entry.prompt_cache);
+	const fromTtl = parsePromptCacheField(entry.cacheTtl ?? entry.cache_ttl);
+	if (!fromCache && !fromTtl) return undefined;
+	const merged: MagpiePromptCache = {
+		...(fromTtl ?? {}),
+		...(fromCache ?? {}),
+	};
+	return merged.short !== undefined || merged.long !== undefined ? merged : undefined;
+}
+
 function configFrom(entry: GatewayModel): MagpieModelConfig | undefined {
 	const id = typeof entry.id === "string" ? entry.id.trim() : "";
 	if (!id) return undefined;
 	const inputs = Array.isArray(entry.modalities?.input) ? entry.modalities.input : [];
 	const kept = inputs.filter((value): value is "text" | "image" => value === "text" || value === "image");
 	const contextWindow = dimension(entry.context_window) ?? dimension(entry.context_length) ?? 128000;
+	const promptCache = parsePromptCache(entry);
 	return {
 		id,
 		name: typeof entry.display_name === "string" && entry.display_name.trim() ? entry.display_name.trim() : id,
@@ -108,6 +150,7 @@ function configFrom(entry: GatewayModel): MagpieModelConfig | undefined {
 			cacheRead: rate(entry.pricing?.input_cache_read),
 			cacheWrite: 0,
 		},
+		...(promptCache ? { promptCache } : {}),
 		contextWindow,
 		maxTokens: dimension(entry.max_output_tokens) ?? Math.min(128000, contextWindow),
 		compat: { thinkingFormat: "openai" },

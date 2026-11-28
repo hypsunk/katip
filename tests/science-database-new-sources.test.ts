@@ -182,6 +182,24 @@ function makeMockRouter(requests: URL[]) {
 			]);
 		}
 
+		if (url.hostname === "dblp.org" && url.pathname === "/search/publ/api") {
+			const off = Number(url.searchParams.get("f") ?? "0");
+			const lim = Number(url.searchParams.get("h") ?? "5");
+			const hit = Array.from({ length: Math.min(lim, 4) }, (_, i) => ({
+				"@id": String(off + i + 1),
+				info: {
+					title: `DBLP Paper ${off + i + 1}`,
+					authors: { author: [{ text: `Author ${off + i + 1}` }] },
+					venue: "ICML",
+					year: String(2025 - i),
+					doi: `10.1000/dblp.${off + i + 1}`,
+					key: `conf/icml/Paper${off + i + 1}`,
+					url: `https://dblp.org/rec/conf/icml/Paper${off + i + 1}`,
+				},
+			}));
+			return jsonResponse({ result: { hits: { "@total": "40", hit } } });
+		}
+
 		if (url.hostname === "sparql.dblp.org") {
 			const sparql = url.searchParams.get("query") ?? "";
 			const offsetMatch = /\bOFFSET\s+(\d+)/i.exec(sparql);
@@ -284,7 +302,11 @@ test("all 10 new sources dispatch through scienceDatabaseSearch with schema, sou
 		{
 			source: "dblp",
 			query: "transformer attention",
-			checkUrl: (u) => assert.match(u.searchParams.get("query") ?? "", /ORDER BY DESC\(\?year\)/i),
+			checkUrl: (u) => {
+				assert.equal(u.hostname, "dblp.org");
+				assert.equal(u.pathname, "/search/publ/api");
+				assert.equal(u.searchParams.get("q"), "transformer attention");
+			},
 		},
 		{
 			source: "eric",
@@ -344,12 +366,13 @@ test("pagination slicing works for both window-sliced and native-offset new sour
 	assert.equal(ericPage.hasMore, true);
 	assert.deepEqual(ericRows.map((r) => r.title), ["ERIC Study 5", "ERIC Study 6"]);
 
-	// Native-offset: DBLP passes OFFSET 4 & LIMIT 2 and does NOT double-slice
+	// Native-offset: DBLP REST passes f=4 & h=2 and does NOT double-slice
 	const dblpStartIdx = requests.length;
 	const dblpPage = await scienceDatabaseSearch({ source: "dblp", query: "transformer", limit: 2, offset: 4 });
 	const dblpRows = dblpPage.results as Array<{ title?: string }>;
-	assert.match(requests[dblpStartIdx]?.searchParams.get("query") ?? "", /\bOFFSET 4\b/i);
-	assert.match(requests[dblpStartIdx]?.searchParams.get("query") ?? "", /\bLIMIT 2\b/i);
+	assert.equal(requests[dblpStartIdx]?.hostname, "dblp.org");
+	assert.equal(requests[dblpStartIdx]?.searchParams.get("f"), "4");
+	assert.equal(requests[dblpStartIdx]?.searchParams.get("h"), "2");
 	assert.equal(dblpPage.offset, 4);
 	assert.equal(dblpPage.returned, 2);
 	assert.deepEqual(dblpRows.map((r) => r.title), ["DBLP Paper 5", "DBLP Paper 6"]);

@@ -24,8 +24,18 @@ const TURKISH_STATUS_LABELS = {
 	corrected: "Düzeltme / Erratum", not_found: "BULUNAMADI (olası uydurma DOI)", unverified: "Doğrulanamadı",
 };
 
+const CROSSREF_RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+const CROSSREF_BATCH_MAX_ATTEMPTS = 3;
+const CROSSREF_RETRY_BASE_DELAY_MS = 1000;
+const CROSSREF_RETRY_MAX_DELAY_MS = 10_000;
+
 export class IntegrityRequestError extends Error {
-	constructor(message, status) { super(message); this.name = "IntegrityRequestError"; this.status = status; }
+	constructor(message, status, retryAfterMs) {
+		super(message);
+		this.name = "IntegrityRequestError";
+		this.status = status;
+		if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs)) this.retryAfterMs = retryAfterMs;
+	}
 }
 
 const recordValue = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
@@ -36,6 +46,18 @@ const isHttpStatus = (err, status) => Boolean(err && typeof err === "object" && 
 const errMsg = (err) => (err instanceof Error ? err.message : String(err));
 const crossrefHeaders = (mailto) => ({ "user-agent": mailto ? `${CROSSREF_USER_AGENT} (mailto:${mailto})` : CROSSREF_USER_AGENT });
 const runPaced = (pacer, minGapMs, fn) => (pacer ? pacer(minGapMs, fn) : fn());
+const defaultSleep = (ms) => (ms > 0 ? new Promise((resolveSleep) => setTimeout(resolveSleep, ms)) : Promise.resolve());
+
+function parseRetryAfterMs(headerValue) {
+	const raw = stringValue(headerValue);
+	if (!raw) return undefined;
+	if (/^\d+(?:\.\d+)?$/u.test(raw)) {
+		const ms = Math.round(Number(raw) * 1000);
+		return Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+	}
+	const dateMs = Date.parse(raw);
+	return Number.isFinite(dateMs) ? Math.max(0, dateMs - Date.now()) : undefined;
+}
 
 /** Tek bir DOI adayını normalize eder; geçersizse undefined döner. */
 export function normalizeIntegrityDoi(value) {
@@ -72,7 +94,10 @@ async function fetchJson(url, options = {}) {
 			...(options.body !== undefined ? { body: options.body } : {}),
 			signal: controller.signal,
 		});
-		if (!response.ok) throw new IntegrityRequestError(`${url.hostname} isteği başarısız: ${response.status} ${response.statusText}`, response.status);
+		if (!response.ok) {
+			const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
+			throw new IntegrityRequestError(`${url.hostname} isteği başarısız: ${response.status} ${response.statusText}`, response.status, retryAfterMs);
+		}
 		return await response.json();
 	} finally { clearTimeout(timeout); }
 }
@@ -94,7 +119,7 @@ export async function fetchCrossrefMessage(doi, options = {}) {
 	}
 }
 
-/** Crossref `/works?filter=doi:...` toplu DOI sorgusu; 400 veya virgüllü DOI'lerde tekile düşer. */
+/** Crossref `/works?filter=doi:...` toplu DOI sorgusu; 429/502/503/504 için üssel geri çekilme ile yeniden dener, 400'de tekile düşer. */
 export async function fetchCrossrefBatch(dois, options = {}) {
 	const map = new Map();
 	const batchDois = [];
@@ -107,23 +132,46 @@ export async function fetchCrossrefBatch(dois, options = {}) {
 	const url = new URL(`${CROSSREF_BASE}/works`);
 	url.search = new URLSearchParams({ filter: batchDois.map((d) => `doi:${d}`).join(","), rows: String(batchDois.length), select: "DOI,updated-by,update-to" }).toString();
 	options.endpoints?.push(url.toString());
-	try {
-		const payload = await runPaced(options.pacer, mailto ? 400 : 1200, () =>
-			fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, headers: crossrefHeaders(mailto) }),
-		);
-		for (const item of arrayValue(recordValue(recordValue(payload).message).items)) {
-			const record = recordValue(item);
-			const key = stringValue(record.DOI)?.toLowerCase();
-			if (key) map.set(key, record);
+
+	const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? CROSSREF_BATCH_MAX_ATTEMPTS));
+	const baseDelayMs = Math.max(0, options.baseDelayMs ?? CROSSREF_RETRY_BASE_DELAY_MS);
+	const maxDelayMs = Math.max(0, options.maxDelayMs ?? CROSSREF_RETRY_MAX_DELAY_MS);
+	const sleepFn = options.sleepFn ?? defaultSleep;
+
+	let payload;
+	let lastError;
+	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+		try {
+			payload = await runPaced(options.pacer, mailto ? 400 : 1200, () =>
+				fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, headers: crossrefHeaders(mailto) }),
+			);
+			lastError = undefined;
+			break;
+		} catch (error) {
+			lastError = error;
+			const retryable = error instanceof IntegrityRequestError && CROSSREF_RETRYABLE_STATUSES.has(error.status);
+			if (!retryable || attempt >= maxAttempts) break;
+			const expDelay = Math.min(maxDelayMs, baseDelayMs * (2 ** (attempt - 1)));
+			const waitMs = typeof error.retryAfterMs === "number"
+				? Math.min(maxDelayMs, Math.max(0, error.retryAfterMs))
+				: expDelay;
+			await sleepFn(waitMs);
 		}
-		return map;
-	} catch (error) {
-		if (isHttpStatus(error, 400)) {
+	}
+
+	if (lastError) {
+		if (isHttpStatus(lastError, 400)) {
 			for (const d of batchDois) { const msg = await fetchCrossrefMessage(d, options); if (msg) map.set(d.toLowerCase(), msg); }
 			return map;
 		}
-		throw new Error(`Crossref toplu kaydı alınamadı (${batchDois.length} DOI). ${errMsg(error)}`);
+		throw new Error(`Crossref toplu kaydı alınamadı (${batchDois.length} DOI). ${errMsg(lastError)}`);
 	}
+	for (const item of arrayValue(recordValue(recordValue(payload).message).items)) {
+		const record = recordValue(item);
+		const key = stringValue(record.DOI)?.toLowerCase();
+		if (key) map.set(key, record);
+	}
+	return map;
 }
 
 function assertNoEuropePmcErrorEnvelope(payload) {

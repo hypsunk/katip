@@ -39,6 +39,9 @@ import { getSessionResearchBinding, setSessionResearchBinding } from "./research
 import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
 
 const DEFAULT_MAX_SEQUENTIAL_CANDIDATES = 60;
+export const INLINE_NDJSON_MAX_RECORDS = 25;
+export const INLINE_ABSTRACT_MAX_CHARS = 220;
+export const INLINE_SUMMARY_MAX_BYTES = 14 * 1024;
 
 export type ReconcileSearchFn = (params: ScienceDatabaseSearchParams) => Promise<Record<string, unknown>>;
 
@@ -69,6 +72,7 @@ export type FullTextSource = "open_access_pdf" | "pmc" | "arxiv_html" | "scidb";
 
 export interface BatchReconcileResult {
 	inventoryPath: string;
+	ndjsonPath: string;
 	inventory: ResearchInventory;
 	summaryText: string;
 	compactRecords: Array<{
@@ -107,9 +111,9 @@ function normalizeSlug(raw: string): string {
 	return folded;
 }
 
-function shortAbstract(text: string | null): string | null {
+function shortAbstract(text: string | null, maxChars = 900): string | null {
 	if (!text) return null;
-	return text.length <= 900 ? text : `${text.slice(0, 900).trimEnd()}…`;
+	return text.length <= maxChars ? text : `${text.slice(0, maxChars).trimEnd()}…`;
 }
 
 function recordIdentityKeys(record: CanonicalRecord): string[] {
@@ -200,10 +204,21 @@ export async function runBatchReconcile(
 		matchingActiveRun?.runId ??
 		(sessionBinding && (sessionBinding.workflow === "arastir" || sessionBinding.slug === slug) ? sessionBinding.runId : undefined) ??
 		randomUUID();
+	const activeRunWorkflow =
+		matchingActiveRun && "workflow" in matchingActiveRun && typeof matchingActiveRun.workflow === "string"
+			? matchingActiveRun.workflow
+			: undefined;
+	const activeRunMode =
+		matchingActiveRun && "mode" in matchingActiveRun && typeof matchingActiveRun.mode === "string"
+			? matchingActiveRun.mode
+			: undefined;
+	const resolvedWorkflow =
+		activeRunWorkflow ??
+		(matchingActiveRun ? (sessionBinding?.workflow === "literatur" ? "literatur" : "derinarastir") : sessionBinding?.workflow ?? "arastir");
 	setSessionResearchBinding(workspaceRoot, {
 		slug,
 		runId,
-		workflow: matchingActiveRun ? (sessionBinding?.workflow === "literatur" ? "literatur" : "derinarastir") : "arastir",
+		workflow: matchingActiveRun ? (resolvedWorkflow === "literatur" ? "literatur" : "derinarastir") : "arastir",
 	});
 
 	const requestedIdSet = new Set((input.recordIds ?? []).map((id) => id.trim()).filter(Boolean));
@@ -464,6 +479,8 @@ export async function runBatchReconcile(
 		unpaywallEmail,
 		skipSciDb: Boolean(input.skipSciDb),
 		integrityErrors,
+		workflow: resolvedWorkflow,
+		mode: activeRunMode,
 	});
 
 	const updatedInventory: ResearchInventory = {
@@ -520,7 +537,7 @@ export async function runBatchReconcile(
 		};
 	});
 
-	const toNdjsonLine = (record: (typeof compactRecords)[number]) => {
+	const toFullNdjsonLine = (record: (typeof compactRecords)[number]) => {
 		const pruned: Record<string, unknown> = { recordId: record.recordId, title: record.title };
 		if (record.authors.length > 0) pruned.authors = record.authors;
 		if (record.year !== null) pruned.year = record.year;
@@ -547,24 +564,96 @@ export async function runBatchReconcile(
 		return JSON.stringify(pruned);
 	};
 
+	const ndjsonPath = resolveWorkspacePath({
+		workspaceRoot,
+		target: join("outputs", ".drafts", `${slug}-reconciled.ndjson`),
+		label: "uzlaştırılmış NDJSON dosyası",
+	});
+	const fullNdjsonContent = compactRecords.length > 0 ? `${compactRecords.map(toFullNdjsonLine).join("\n")}\n` : "";
+	writeFileAtomicSync(ndjsonPath.absolute, fullNdjsonContent);
+
+	const toInlineNdjsonLine = (record: (typeof compactRecords)[number], includeAbstract = true) => {
+		const pruned: Record<string, unknown> = { recordId: record.recordId, title: record.title };
+		if (record.authors.length > 0) pruned.authors = record.authors.slice(0, 3);
+		if (record.year !== null) pruned.year = record.year;
+		if (record.venue) pruned.venue = record.venue;
+		if (record.doi) pruned.doi = record.doi;
+		if (record.arxivId) pruned.arxivId = record.arxivId;
+		if (record.pmid) pruned.pmid = record.pmid;
+		if (record.pmcid) pruned.pmcid = record.pmcid;
+		if (record.url && !record.doi && !record.fullTextUrl) pruned.url = record.url;
+		if (record.openAccessPdf) pruned.openAccessPdf = record.openAccessPdf;
+		if (record.oaLandingUrl) pruned.oaLandingUrl = record.oaLandingUrl;
+		if (record.scidbPdf) pruned.scidbPdf = record.scidbPdf;
+		if (record.citationCount !== null) pruned.citationCount = record.citationCount;
+		if (record.studyDesign) pruned.studyDesign = record.studyDesign;
+		if (record.isPreprint) pruned.isPreprint = true;
+		if (record.oaStatus) pruned.oaStatus = record.oaStatus;
+		if (record.fullTextUrl) pruned.fullTextUrl = record.fullTextUrl;
+		if (record.fullTextSource) pruned.fullTextSource = record.fullTextSource;
+		if (record.sources.length > 0) pruned.sources = record.sources;
+		pruned.integrity = record.integrity;
+		if (includeAbstract && record.abstractSnippet) {
+			pruned.abstractSnippet = shortAbstract(record.abstractSnippet, INLINE_ABSTRACT_MAX_CHARS);
+		}
+		return JSON.stringify(pruned);
+	};
+
 	const fullTextReadyCount = compactRecords.filter((r) => r.fullTextUrl !== null).length;
 	const scidbLine = aggStats.scidb.blocked > 0
 		? `SciDB: ${aggStats.scidb.found} çözüm (${aggStats.scidb.detail})`
 		: `SciDB: ${aggStats.scidb.found} çözüm`;
-	const lines = [
-		`Kimlik ve erişim uzlaştırması tamamlandı: ${invPath.relative}`,
-		`Tekil çalışma: ${records.length} (gösterilen: ${compactRecords.length}) · DOI mevcut: ${aggStats.totalUniqueDois} · Integrity denetlenen: ${aggStats.integrity.checked} (retracted: ${aggStats.integrity.retracted})`,
-		`arXiv: ${aggStats.arxiv.found} eşleşme / ${aggStats.arxiv.notFound} not_found · ${scidbLine} · Unpaywall: ${aggStats.unpaywall.status === "blocked" ? "blocked (UNPAYWALL_EMAIL yok)" : `${aggStats.unpaywall.oa} OA / ${aggStats.unpaywall.closed} kapalı`}`,
-		`Tam metin erişilebilir aday: ${fullTextReadyCount}/${compactRecords.length}`,
-		"",
-		"Puanlanacak tekil kayıtlar (NDJSON):",
-		...compactRecords.map(toNdjsonLine),
-	];
+
+	const buildSummary = (inlineLines: string[], omittedNote?: string): string => {
+		const header = [
+			`Kimlik ve erişim uzlaştırması tamamlandı: ${invPath.relative} (NDJSON: ${ndjsonPath.relative})`,
+			`Tekil çalışma: ${records.length} (satır içi: ${inlineLines.length}, öncelikli havuz: ${compactRecords.length}) · DOI mevcut: ${aggStats.totalUniqueDois} · Integrity denetlenen: ${aggStats.integrity.checked} (retracted: ${aggStats.integrity.retracted})`,
+			`arXiv: ${aggStats.arxiv.found} eşleşme / ${aggStats.arxiv.notFound} not_found · ${scidbLine} · Unpaywall: ${aggStats.unpaywall.status === "blocked" ? "blocked (UNPAYWALL_EMAIL yok)" : `${aggStats.unpaywall.oa} OA / ${aggStats.unpaywall.closed} kapalı`}`,
+			`Tam metin erişilebilir aday: ${fullTextReadyCount}/${compactRecords.length}`,
+			"",
+			`Puanlanacak tekil kayıtlar (ilk ${inlineLines.length}/${compactRecords.length}, satır içi özet NDJSON):`,
+		];
+		return [...header, ...inlineLines, ...(omittedNote ? ["", omittedNote] : [])].join("\n");
+	};
+
+	const makeOmittedNote = (shownCount: number): string | undefined => {
+		const remainingCompact = compactRecords.length - shownCount;
+		const remainingTotal = records.length - shownCount;
+		if (remainingCompact <= 0 && remainingTotal <= 0) return undefined;
+		return `Not: Bağlam tasarrufu için ilk ${shownCount}/${compactRecords.length} öncelikli kayıt (toplam ${records.length} tekil çalışma) satır içi özetlendi. Kalan kayıtlar ve tam özetler için diskten okuyun: ${ndjsonPath.relative} veya ${invPath.relative}`;
+	};
+
+	const inlineLines: string[] = [];
+	const inlineCandidates = compactRecords.slice(0, INLINE_NDJSON_MAX_RECORDS);
+	for (const record of inlineCandidates) {
+		const candidateLine = toInlineNdjsonLine(record, true);
+		const nextLines = [...inlineLines, candidateLine];
+		const nextSummary = buildSummary(nextLines, makeOmittedNote(nextLines.length));
+		if (Buffer.byteLength(nextSummary, "utf8") <= INLINE_SUMMARY_MAX_BYTES) {
+			inlineLines.push(candidateLine);
+			continue;
+		}
+		if (inlineLines.length === 0) {
+			const minimalLine = toInlineNdjsonLine(record, false);
+			const minSummary = buildSummary([minimalLine], makeOmittedNote(1));
+			if (Buffer.byteLength(minSummary, "utf8") <= INLINE_SUMMARY_MAX_BYTES) {
+				inlineLines.push(minimalLine);
+			}
+		}
+		break;
+	}
+
+	let summaryText = buildSummary(inlineLines, makeOmittedNote(inlineLines.length));
+	while (inlineLines.length > 0 && Buffer.byteLength(summaryText, "utf8") > INLINE_SUMMARY_MAX_BYTES) {
+		inlineLines.pop();
+		summaryText = buildSummary(inlineLines, makeOmittedNote(inlineLines.length));
+	}
 
 	return {
 		inventoryPath: invPath.relative,
+		ndjsonPath: ndjsonPath.relative,
 		inventory: updatedInventory,
-		summaryText: lines.join("\n"),
+		summaryText,
 		compactRecords,
 	};
 }
@@ -668,6 +757,7 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 					content: [{ type: "text", text: result.summaryText }],
 					details: {
 						inventoryPath: result.inventoryPath,
+						ndjsonPath: result.ndjsonPath,
 						uniqueCount: result.inventory.records.length,
 						channelStats: result.inventory.channelStats,
 						records: result.compactRecords,

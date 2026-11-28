@@ -294,7 +294,7 @@ describe("Faz 3: model-bağımsızlık, kalıcı makbuz, tek adım verify ve kom
 					searchFn: async () => ({ results: [] }),
 				},
 			);
-			assert.match(reconciled.summaryText, /Puanlanacak tekil kayıtlar \(NDJSON\):/);
+			assert.match(reconciled.summaryText, /Puanlanacak tekil kayıtlar \(ilk 2\/2, satır içi özet NDJSON\):/);
 			assert.equal(reconciled.summaryText.includes('"abstractSnippet": null'), false);
 
 			const rendered = renderQuickScanReport({

@@ -30,18 +30,129 @@ function isPlainObject(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isFiniteCount(value) {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
 function hasValidPrismaCounts(counts) {
 	if (!isPlainObject(counts)) return false;
 	const { identified, included_studies: includedStudies } = counts;
 	return (
-		typeof identified === "number"
-		&& Number.isFinite(identified)
+		isFiniteCount(identified)
 		&& identified >= 1
-		&& typeof includedStudies === "number"
-		&& Number.isFinite(includedStudies)
+		&& isFiniteCount(includedStudies)
 		&& includedStudies >= 0
 		&& includedStudies <= identified
 	);
+}
+
+/**
+ * PRISMA akış sayılarının aritmetik tutarlılığını denetler.
+ * Yalnız mevcut sayısal alanlar arasındaki eşitlikleri kontrol eder;
+ * eksik opsiyonel alanlar tek başına hata üretmez.
+ */
+export function validatePrismaArithmetic(counts) {
+	const problems = [];
+	if (!isPlainObject(counts)) return ["PRISMA sayıları bir nesne olmalıdır."];
+	const numericFields = [
+		"identified",
+		"duplicates",
+		"screened",
+		"excluded_title_abstract",
+		"reports_sought",
+		"not_retrieved",
+		"assessed_fulltext",
+		"excluded_fulltext",
+		"included_reports",
+		"included_studies",
+		"awaiting",
+		"pending_retrieval",
+	];
+	for (const field of numericFields) {
+		const value = counts[field];
+		if (value === undefined || value === null) continue;
+		if (!isFiniteCount(value) || value < 0) {
+			problems.push(`PRISMA alanı "${field}" negatif olmayan sonlu bir sayı olmalıdır (verilen: ${String(value)}).`);
+		}
+	}
+	const {
+		identified,
+		duplicates,
+		screened,
+		excluded_title_abstract: excludedTA,
+		reports_sought: reportsSought,
+		not_retrieved: notRetrieved,
+		assessed_fulltext: assessedFT,
+		excluded_fulltext: excludedFT,
+		included_reports: includedReports,
+		included_studies: includedStudies,
+		awaiting,
+		pending_retrieval: pendingRetrieval,
+	} = counts;
+
+	if (isFiniteCount(identified) && isFiniteCount(screened)) {
+		if (screened > identified) {
+			problems.push(`PRISMA aritmetik hatası: screened (${screened}) > identified (${identified}).`);
+		} else if (isFiniteCount(duplicates)) {
+			// computePrisma: identified zaten tekil (identified === screened);
+			// PRISMA 2020 ham toplam: screened === identified - duplicates.
+			if (screened !== identified && screened !== identified - duplicates) {
+				problems.push(
+					`PRISMA aritmetik hatası: screened (${screened}) ne identified (${identified}) ne de identified - duplicates (${identified - duplicates}) değerine eşit.`,
+				);
+			}
+		}
+	}
+	if (isFiniteCount(screened) && isFiniteCount(excludedTA) && isFiniteCount(reportsSought)) {
+		if (screened !== excludedTA + reportsSought) {
+			problems.push(
+				`PRISMA aritmetik hatası: screened (${screened}) ≠ excluded_title_abstract (${excludedTA}) + reports_sought (${reportsSought}) = ${excludedTA + reportsSought}.`,
+			);
+		}
+	}
+	if (isFiniteCount(reportsSought) && isFiniteCount(notRetrieved) && isFiniteCount(assessedFT)) {
+		const extraPending = isFiniteCount(pendingRetrieval) ? pendingRetrieval : 0;
+		const extraAwaiting = isFiniteCount(awaiting) ? awaiting : 0;
+		const total = notRetrieved + assessedFT + extraPending + extraAwaiting;
+		if (reportsSought !== total) {
+			problems.push(
+				`PRISMA aritmetik hatası: reports_sought (${reportsSought}) ≠ not_retrieved (${notRetrieved}) + assessed_fulltext (${assessedFT})${extraPending ? ` + pending_retrieval (${extraPending})` : ""}${extraAwaiting ? ` + awaiting (${extraAwaiting})` : ""} = ${total}.`,
+			);
+		}
+	}
+	if (isFiniteCount(assessedFT) && isFiniteCount(excludedFT)) {
+		if (isFiniteCount(includedReports)) {
+			if (assessedFT !== excludedFT + includedReports) {
+				problems.push(
+					`PRISMA aritmetik hatası: assessed_fulltext (${assessedFT}) ≠ excluded_fulltext (${excludedFT}) + included_reports (${includedReports}) = ${excludedFT + includedReports}.`,
+				);
+			}
+		} else if (isFiniteCount(includedStudies)) {
+			if (assessedFT !== excludedFT + includedStudies) {
+				problems.push(
+					`PRISMA aritmetik hatası: assessed_fulltext (${assessedFT}) ≠ excluded_fulltext (${excludedFT}) + included_studies (${includedStudies}) = ${excludedFT + includedStudies}.`,
+				);
+			}
+		}
+	}
+	if (isPlainObject(counts.excluded_fulltext_by_reason) && isFiniteCount(excludedFT)) {
+		let sumReasons = 0;
+		let invalidReason = false;
+		for (const [reasonKey, reasonVal] of Object.entries(counts.excluded_fulltext_by_reason)) {
+			if (!isFiniteCount(reasonVal) || reasonVal < 0) {
+				problems.push(`PRISMA alanı excluded_fulltext_by_reason["${reasonKey}"] geçersiz sayı: ${String(reasonVal)}.`);
+				invalidReason = true;
+			} else {
+				sumReasons += reasonVal;
+			}
+		}
+		if (!invalidReason && Object.keys(counts.excluded_fulltext_by_reason).length > 0 && sumReasons !== excludedFT) {
+			problems.push(
+				`PRISMA aritmetik hatası: excluded_fulltext (${excludedFT}) ≠ excluded_fulltext_by_reason toplamı (${sumReasons}).`,
+			);
+		}
+	}
+	return problems;
 }
 
 /**
@@ -58,6 +169,8 @@ export function resolveSystematicPrisma(evidence) {
 		if (!hasValidPrismaCounts(counts)) {
 			return { ok: false, prisma: null, problems: ["prisma geçerli sayısal identified (>= 1) ve included_studies (>= 0) alanları içermelidir."] };
 		}
+		const arithmeticProblems = validatePrismaArithmetic(counts);
+		if (arithmeticProblems.length > 0) return { ok: false, prisma: null, problems: arithmeticProblems };
 		return { ok: true, prisma: evidence.prisma, problems: [] };
 	}
 	if (isPlainObject(evidence.screeningRecords)) {
@@ -66,6 +179,8 @@ export function resolveSystematicPrisma(evidence) {
 		if (!hasValidPrismaCounts(computed.counts)) {
 			return { ok: false, prisma: null, problems: ["screeningRecords geçerli PRISMA sayıları (identified >= 1, included_studies >= 0) üretmedi."] };
 		}
+		const arithmeticProblems = validatePrismaArithmetic(computed.counts);
+		if (arithmeticProblems.length > 0) return { ok: false, prisma: null, problems: arithmeticProblems };
 		return { ok: true, prisma: computed, problems: [] };
 	}
 	return { ok: false, prisma: null, problems: ["PRISMA verisi eksik: geçerli `prisma` veya `screeningRecords` alanı zorunludur."] };
@@ -190,10 +305,15 @@ export function validateSystematicEvidenceProposal(parsed, state, options = {}) 
 		return { ok: true, prisma: null, profileWarnings: [] };
 	}
 	let resolvedPrisma = null;
-	if (systematic) {
+	const hasPrismaInput = (parsed.prisma !== undefined && parsed.prisma !== null)
+		|| (parsed.screeningRecords !== undefined && parsed.screeningRecords !== null);
+	if (systematic || hasPrismaInput) {
 		const prismaCheck = resolveSystematicPrisma(parsed);
 		if (!prismaCheck.ok) {
-			throw new ResearchError("E_SYSTEMATIC_PRISMA_MISSING", `Sistemli inceleme için geçerli PRISMA verisi zorunludur:\n- ${prismaCheck.problems.join("\n- ")}`);
+			throw new ResearchError(
+				systematic ? "E_SYSTEMATIC_PRISMA_MISSING" : "E_PRISMA_ARITHMETIC_INVALID",
+				`${systematic ? "Sistemli inceleme için geçerli PRISMA verisi zorunludur" : "PRISMA akış sayıları geçersiz"}:\n- ${prismaCheck.problems.join("\n- ")}`,
+			);
 		}
 		resolvedPrisma = prismaCheck.prisma;
 	}

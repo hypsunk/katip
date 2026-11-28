@@ -476,7 +476,7 @@ test("a 429 followed by a 404 is a real no-mapping, and no topic endpoint is sea
 	assert.equal(requests.every((url) => url.includes("/graph/v1/paper/DOI:")), true);
 });
 
-test("two 429s on DOI resolution stay an error, not a no-mapping", async () => {
+test("three 429s on DOI resolution stay an error, not a no-mapping", async () => {
 	const requests: string[] = [];
 	globalThis.fetch = async (input) => {
 		const url = new URL(String(input));
@@ -486,10 +486,10 @@ test("two 429s on DOI resolution stay an error, not a no-mapping", async () => {
 	};
 	const tool = registerTools().get("katip_science_database_search")!;
 	await assert.rejects(
-		() => tool.execute("arxiv-doi-429-twice", { source: "arxiv", query: "10.1000/iki-429" }),
+		() => tool.execute("arxiv-doi-429-thrice", { source: "arxiv", query: "10.1000/uc-429" }),
 		/429/,
 	);
-	assert.equal(requests.length, 2);
+	assert.equal(requests.length, 3);
 	assert.equal(requests.every((url) => url.includes("/graph/v1/paper/DOI:")), true);
 });
 

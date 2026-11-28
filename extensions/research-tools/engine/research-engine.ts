@@ -29,16 +29,17 @@ import {
 import { handleRenderAuxiliaryDoc } from "./research-auxiliary-tool.js";
 import {
 	captureReceipts,
+	formatPreparedSourcesSummary,
 	handleQuickScanPublish,
 	locateQuote,
 	materializeSnapshots,
-	type CapturedReceipt,
 	type WebCoverageInput,
 } from "./research-bundle-tool.js";
 import {
 	handleBuildEvidenceBundle,
 	handleRenderReport,
 	handleSaveReview,
+	sanitizeEvidenceJudgment,
 } from "./research-report-tool.js";
 import {
 	AUX_PAYLOAD_PARAM_SCHEMA,
@@ -47,7 +48,7 @@ import {
 	REVIEW_PARAM_SCHEMA,
 	SYNTHESIS_PARAM_SCHEMA,
 } from "./research-engine-schemas.js";
-import { WorkspaceReceiptStore } from "./research-receipt-store.js";
+import { WorkspaceReceiptStore, resolveReceiptFilter, resolveRecordingScope } from "./research-receipt-store.js";
 import { getSessionResearchBinding } from "./research-session-state.js";
 import { handlePublishRun, handleReviseRun, handleStageBefore, handleStageCommit } from "./research-stage-tool.js";
 import { handleChunkDocument, handleRecordExperiment } from "./research-utility-tools.js";
@@ -166,7 +167,8 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 		try {
 			const receipts = captureReceipts(event);
 			if (receipts.length === 0) return undefined;
-			receiptStore.addReceipts(resolveWorkspaceRoot(ctx.cwd), receipts);
+			const workspaceRoot = resolveWorkspaceRoot(ctx.cwd);
+			receiptStore.addReceipts(workspaceRoot, receipts, resolveRecordingScope(workspaceRoot, ctx));
 		} catch {
 			// Yakalama hatası aracı bozmaz; gate eksik makbuz nedeniyle başarısız olur.
 		}
@@ -245,6 +247,21 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 						input[jsonKey] = parsed.value;
 					}
 				}
+			}
+			if (input.evidenceJudgment && typeof input.evidenceJudgment === "object" && !Array.isArray(input.evidenceJudgment)) {
+				const sanitized = sanitizeEvidenceJudgment(input.evidenceJudgment) as Record<string, unknown>;
+				if (Array.isArray(sanitized.evidence)) {
+					sanitized.evidence = sanitized.evidence.map((entry) => {
+						if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+						const row = { ...(entry as Record<string, unknown>) };
+						const assess = typeof row.assessment === "string" ? row.assessment.trim().toLowerCase() : "";
+						if (row.verdict === undefined && ["unassessable", "erişilemedi", "erisilemedi", "değerlendirilemedi", "degerlendirilemedi"].includes(assess)) {
+							row.verdict = null;
+						}
+						return row;
+					});
+				}
+				input.evidenceJudgment = sanitized;
 			}
 			return input as never;
 		},
@@ -508,7 +525,10 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					overwrite: params.overwrite,
 					saveToLibrary: params.saveToLibrary,
 					exportFormats: params.exportFormats,
-					receipts: receiptStore.getReceipts(workspaceRoot),
+					receipts: receiptStore.getReceipts(
+						workspaceRoot,
+						resolveReceiptFilter({ workspaceRoot, slug: resolvedSlug, ctx }),
+					),
 				});
 				return {
 					...(outcome.ok ? {} : { isError: true }),
@@ -524,12 +544,14 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					return { isError: true, content: [{ type: "text", text: "kanit_paketi_kur için evidenceJudgment JSON nesnesi zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
 				}
 				progress.update({ phase: "Kanıt paketi kuruluyor ve alıntılar konumlandırılıyor", detail: params.documentPath }, { force: true });
+				const receiptFilter = resolveReceiptFilter({ workspaceRoot, slug: params.slug, documentPath: params.documentPath, ctx });
 				const outcome = handleBuildEvidenceBundle({
 					workspaceRoot,
 					workspace: ctx.cwd,
 					documentPath: params.documentPath,
+					slug: params.slug,
 					evidenceJudgment: params.evidenceJudgment,
-					receipts: receiptStore.getReceipts(workspaceRoot),
+					receipts: receiptStore.getReceipts(workspaceRoot, receiptFilter),
 				});
 				return {
 					...(outcome.ok ? {} : { isError: true }),
@@ -726,7 +748,13 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				};
 			}
 			progress.update({ phase: "Kaynak snapshot'ları hazırlanıyor", detail: params.documentPath }, { force: true });
-			const materialized = materializeSnapshots({ workspaceRoot, workspace: ctx.cwd, documentPath: params.documentPath, receipts: receiptStore.getReceipts(workspaceRoot) });
+			const receiptFilter = resolveReceiptFilter({ workspaceRoot, slug: params.slug, documentPath: params.documentPath, ctx });
+			const materialized = materializeSnapshots({
+				workspaceRoot,
+				workspace: ctx.cwd,
+				documentPath: params.documentPath,
+				receipts: receiptStore.getReceipts(workspaceRoot, receiptFilter),
+			});
 			// Öneri iskeletini hazır yaz: zorunlu üstveri alanlarını ajanın elle
 			// kopyalaması E_SCHEMA hatalarının ana kaynağıydı.
 			const proposalTarget = `${params.documentPath}${EVIDENCE_BUNDLE_FILE_SUFFIX}`;
@@ -749,32 +777,13 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 			};
 			mkdirSync(dirname(proposal.absolute), { recursive: true });
 			writeFileSync(proposal.absolute, `${JSON.stringify(skeleton, null, 2)}\n`, "utf8");
-			const lines = [
-				`Belge özeti: ${materialized.documentDigest}`,
-				`Kaynak: ${materialized.sources.length} · Snapshot: ${materialized.snapshots.length}`,
-				`Öneri iskeleti yazıldı: ${proposal.relative}`,
-				"İskeleti düzenleyerek `claims` ve `assessments` ekleyin; dosyayı sıfırdan yazmayın. `sources`, `snapshots` ve `documentDigest` alanları motordan gelir. `inspection` yalnız pasaj seçimi içindir, pakete kopyalanmaz.",
-			];
-			if (materialized.sources.length === 0) {
-				lines.push("UYARI: Bu oturumda hiç kaynak makbuzu yok. Önce `source_check`, `fetch_content`, `document_parse` veya `katip_science_database_search` çağırın; araçlar görünmüyorsa `web_enable({})` çağırıp yeniden deneyin.");
-			}
+			const text = formatPreparedSourcesSummary({
+				documentPath: params.documentPath,
+				proposalPath: proposal.relative,
+				materialized,
+			});
 			return {
-				content: [
-					{
-						type: "text",
-						text: `${lines.join("\n")}\n\n${JSON.stringify(
-						{
-							documentDigest: materialized.documentDigest,
-							sources: materialized.sources,
-							snapshots: materialized.snapshots,
-							inspection: materialized.inspection,
-							note: materialized.note,
-						},
-						null,
-						2,
-					)}`,
-					},
-				],
+				content: [{ type: "text", text }],
 				details: materialized,
 			};
 			} finally {

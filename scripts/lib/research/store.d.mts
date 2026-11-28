@@ -54,7 +54,8 @@ export declare function resumeRun(input: { workspace: string; slug: string }): R
 export declare function reviseCandidate(input: {
 	workspace: string;
 	slug: string;
-	reviewDigest: string;
+	reviewDigest?: string;
+	verifyDigest?: string;
 	reason: string;
 }): Promise<RunState>;
 export declare function checkRun(input: { workspace: string; slug: string }): ValidationReport;

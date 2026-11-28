@@ -1,9 +1,9 @@
 import { foldTurkish } from "../../../scripts/lib/research/index.mjs";
 import type { ScienceDatabaseSource } from "../databases/science-databases.js";
 
-export type DiscoveryDomainHint = "auto" | "general" | "biomed" | "cs" | "education" | "social";
+export type DiscoveryDomainHint = "auto" | "general" | "biomed" | "cs" | "education" | "social" | "engineering";
 
-export const DEFAULT_CHANNEL_TIMEOUT_MS = 15_000;
+export const DEFAULT_CHANNEL_TIMEOUT_MS = 22_000;
 
 export interface DiscoveryChannelPlanInput<T extends string = ScienceDatabaseSource> {
 	requestedChannels: readonly T[];
@@ -64,6 +64,14 @@ const PURE_CLINICAL_ACRONYM_RE = /\b(?:CGRP|5-HT1F|NCT\d+)\b/u;
 
 const PURE_HARDWARE_CS_RE =
 	/\b(?:fpga|vlsi|asic|verilog|vhdl|rtl|microarchitecture|cache coherence|instruction set|transistor\w*|semiconductor\w*|logic synthesis|dram|sram|cmos|pcb|firmware|kernel driver\w*|donanim\w*|mikromimari\w*)\b/u;
+
+const ENGINEERING_ACRONYM_RE =
+	/\b(?:EV|EVs|BEV|HEV|PHEV|BMS|BTMS|SOC|SoC|SOH|SoH|CFD|FEM|FEA|HVAC|PCM|LFP|NMC|NCA|Li-ion|PV|PEMFC|SOFC|CNC|CAD|CAM|MEMS|PLC|SCADA|ASME|SAE)\b/u;
+
+const ENGINEERING_PHRASE_RE =
+	/\b(?:engineering|mechanical|electrical|aerospace|automotive|civil engineering|industrial engineering|chemical engineering|materials science|metallurg\w*|polymer\w*|composite\w*|ceramic\w*|alloy\w*|nanomaterial\w*|electrochem\w*|battery|batteries|lithium[-\s]?ion|solid[-\s]?state battery|fuel cell\w*|supercapacitor\w*|energy storage|renewable energy|photovoltaic\w*|solar cell\w*|wind turbine\w*|power grid|microgrid|smart grid|power electronics|inverter\w*|converter\w*|electric vehicle\w*|hybrid vehicle\w*|powertrain|drivetrain|thermal management|heat transfer|heat exchanger\w*|heat sink\w*|heat pipe\w*|forced[-\s]?air|air[-\s]?cool\w*|liquid[-\s]?cool\w*|immersion cool\w*|phase change material\w*|cooling channel\w*|thermal runaway|convection|conduction|thermodynamic\w*|fluid dynamics|fluid mechanics|aerodynamic\w*|turbomachinery|combustion|internal combustion|structural analysis|finite element|fracture mechanics|fatigue life|vibration\w*|tribolog\w*|corrosion|additive manufacturing|3d printing|machining|welding|casting|mechatronic\w*|robotic\w*|control system\w*|pid control|actuator\w*|sensor array|signal processing|antenna\w*|photonic\w*|muhendislik|makine muhendisligi|elektrik muhendisligi|malzeme bilim\w*|batarya\w*|pil paket\w*|lityum[-\s]?iyon|elektrikli arac\w*|termal yonetim|isi transfer\w*|isi degistirici\w*|zorlanmis hava|hava sogutma\w*|sivi sogutma\w*|faz degistiren malzeme|termal kacak|enerji depolama|yenilenebilir enerji|yakit hucresi|gunes hucresi|ruzgar turbini|guc elektronigi|akiskanlar mekanigi|termodinamik|sonlu eleman\w*|eklemeli imalat|mekatronik|robotik|kontrol sistem\w*|korozyon|alasim\w*|kompozit\w*)\b/u;
+
+const BIOMED_SILO_CHANNELS = new Set<string>(["pubmed", "europepmc", "biorxiv", "medrxiv"]);
 
 /**
  * Üst iptal sinyali ile kanal düzeyi zaman aşımını birleştirir.
@@ -135,15 +143,19 @@ export function resolveDiscoveryChannelPlan<T extends string = ScienceDatabaseSo
 	const hasCs = hint === "cs" || CS_ACRONYM_RE.test(rawText) || CS_PHRASE_RE.test(foldedText);
 	const hasEducation = hint === "education" || EDUCATION_ACRONYM_RE.test(rawText) || EDUCATION_PHRASE_RE.test(foldedText);
 	const hasClinical = hint === "biomed" || CLINICAL_ACRONYM_RE.test(rawText) || CLINICAL_PHRASE_RE.test(foldedText);
+	const hasEngineering =
+		hint === "engineering" || ENGINEERING_ACRONYM_RE.test(rawText) || ENGINEERING_PHRASE_RE.test(foldedText);
 	const hasSocialOrBehavioral =
 		hint === "social" || hint === "education" || SOCIAL_BEHAVIORAL_OSF_RE.test(foldedText);
 	const hasNonClinical =
 		hint === "cs" ||
 		hint === "education" ||
 		hint === "social" ||
+		hint === "engineering" ||
 		hasCs ||
 		hasEducation ||
 		hasSocialOrBehavioral ||
+		hasEngineering ||
 		NON_CLINICAL_DISCIPLINE_RE.test(foldedText);
 	const hasPureClinicalPharma =
 		PURE_CLINICAL_ACRONYM_RE.test(rawText) || PURE_CLINICAL_PHARMA_RE.test(foldedText);
@@ -166,11 +178,15 @@ export function resolveDiscoveryChannelPlan<T extends string = ScienceDatabaseSo
 			skippedChannels.push({ channel, reason: "konu alanı dışı (eğitim bilimleri)" });
 			continue;
 		}
+		if (BIOMED_SILO_CHANNELS.has(id) && hasEngineering && !hasClinical) {
+			skippedChannels.push({ channel, reason: "konu alanı dışı (biyomedikal/yaşam bilimleri)" });
+			continue;
+		}
 		if (id === "clinicaltrials" && !hasClinical && hasNonClinical) {
 			skippedChannels.push({ channel, reason: "konu alanı dışı (klinik çalışmalar)" });
 			continue;
 		}
-		if (id === "osf" && !hasSocialOrBehavioral && (hasPureClinicalPharma || hasPureHardwareCs)) {
+		if (id === "osf" && !hasSocialOrBehavioral && (hasPureClinicalPharma || hasPureHardwareCs || hasEngineering)) {
 			skippedChannels.push({ channel, reason: "konu alanı dışı (sosyal/davranışsal ve açık bilim ön baskıları)" });
 			continue;
 		}

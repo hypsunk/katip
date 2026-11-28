@@ -20,6 +20,7 @@ import { enrichSourcesFromInventory } from "./inventory.mjs";
 import { lintRenderedReport } from "./output-linter.mjs";
 import { getProfile } from "./profiles.mjs";
 import { renderResearchReport } from "./render.mjs";
+import { renderReviewMarkdown, validateReviewReport } from "./synthesis-schema.mjs";
 import { readChannelReceipts, validateChannelReceipts } from "./channel-ledger.mjs";
 import {
 	assertSystematicPublicationReady,
@@ -270,6 +271,21 @@ function applyOfflineRetractionWatchSync(sources, cachePath = defaultRetractionW
 	});
 }
 
+function collectKnownPublishedHashes(state, key) {
+	const hashes = new Set();
+	const addFiles = (entries) => {
+		if (!Array.isArray(entries)) return;
+		for (const entry of entries) {
+			if (entry && entry.key === key && typeof entry.hash === "string") hashes.add(entry.hash);
+		}
+	};
+	addFiles(state.published?.files);
+	if (Array.isArray(state.publishHistory)) {
+		for (const record of state.publishHistory) addFiles(record?.files);
+	}
+	return hashes;
+}
+
 export async function publishRun(input) {
 	const workspaceRoot = resolveWorkspaceRoot(input.workspace);
 	const files = input.files;
@@ -309,7 +325,11 @@ export async function publishRun(input) {
 	const pendingState = await withRunClaim(workspaceRoot, state.slug, (fresh) => {
 		assertPublishable(workspaceRoot, fresh);
 		if (fresh.published && fresh.published.digest === snapshot.digest) return fresh;
-		if (fresh.pendingPublication && fresh.pendingPublication.digest !== snapshot.digest) {
+		if (
+			fresh.pendingPublication
+			&& fresh.pendingPublication.digest !== snapshot.digest
+			&& (fresh.pendingPublication.attempt ?? fresh.activeAttempt) >= fresh.activeAttempt
+		) {
 			throw new ResearchError("E_PUBLICATION_CONFLICT", "Tamamlanmamış bir yayın niyeti farklı içerikle duruyor; önce onu inceleyin.");
 		}
 		fresh.pendingPublication = {
@@ -330,32 +350,51 @@ export async function publishRun(input) {
 		return { ok: true, digest: snapshot.digest, written: [], reused: pendingState.published.files.map((item) => item.path), published: pendingState.published, alreadyPublished: true };
 	}
 
-	// 3) Yalnız eksik dosyaları exact snapshot'tan atomik yaz; farklı içerik çakışmadır.
-	const written = [];
-	const reused = [];
+	// 3) Tüm hedefleri önce denetle; yalnızca eksik veya önceki motor çıktısı (revize sonrası)
+	// olan dosyaları atomik yaz. Kullanıcı düzenlemeleri asla ezilmez.
+	const isPostReviseRepublish = Boolean(state.published && state.activeAttempt > state.published.attempt);
+	const writePlan = [];
 	for (const target of publicationTargets(workspaceRoot, state.slug)) {
 		const resolved = resolveWorkspacePath({ workspaceRoot, target: target.path, label: `yayın hedefi ${target.key}` });
 		const content = files[target.key];
 		const expected = sha256(content);
 		if (existsSync(resolved.absolute)) {
-			const existing = readFileSync(resolved.absolute, "utf8");
-			if (sha256(existing) !== expected) {
-				throw new ResearchError(
-					"E_PUBLICATION_CONFLICT",
-					`${toWorkspaceRelative(workspaceRoot, target.path)} beklenen içerikle aynı değil (kullanıcı değişikliği olabilir); üzerine yazılmadı.`,
-				);
+			const existingHash = sha256(readFileSync(resolved.absolute, "utf8"));
+			if (existingHash === expected) {
+				writePlan.push({ target, resolved, content, action: "reuse" });
+				continue;
 			}
-			reused.push(toWorkspaceRelative(workspaceRoot, target.path));
-			continue;
+			if (isPostReviseRepublish && collectKnownPublishedHashes(state, target.key).has(existingHash)) {
+				writePlan.push({ target, resolved, content, action: "write" });
+				continue;
+			}
+			throw new ResearchError(
+				"E_PUBLICATION_CONFLICT",
+				`${toWorkspaceRelative(workspaceRoot, target.path)} beklenen içerikle aynı değil (kullanıcı değişikliği olabilir); üzerine yazılmadı.`,
+			);
 		}
-		writeFileAtomicSync(resolved.absolute, content);
-		written.push(toWorkspaceRelative(workspaceRoot, target.path));
+		writePlan.push({ target, resolved, content, action: "write" });
+	}
+	const written = [];
+	const reused = [];
+	for (const item of writePlan) {
+		const rel = toWorkspaceRelative(workspaceRoot, item.target.path);
+		if (item.action === "reuse") {
+			reused.push(rel);
+		} else {
+			writeFileAtomicSync(item.resolved.absolute, item.content);
+			written.push(rel);
+		}
 	}
 
 	// 4) Son manifest başarı otoritesidir.
 	const published = await withRunClaim(workspaceRoot, state.slug, (fresh) => {
 		if (!fresh.pendingPublication || fresh.pendingPublication.digest !== snapshot.digest) {
 			throw new ResearchError("E_PUBLICATION_CONFLICT", "Yayın niyeti beklenirken değişti; manifest yazılmadı.");
+		}
+		if (fresh.published && fresh.published.digest !== snapshot.digest) {
+			const history = Array.isArray(fresh.publishHistory) ? fresh.publishHistory : [];
+			fresh.publishHistory = [...history, fresh.published];
 		}
 		fresh.published = {
 			digest: snapshot.digest,
@@ -476,6 +515,133 @@ function readDraftMarkdown(workspace, step) {
 	return markdownPath && markdownPath.trim().length > 0 ? readMarkdownTarget(workspace, markdownPath) : undefined;
 }
 
+function inventoryRecordToSource(rec) {
+	return {
+		id: rec.recordId,
+		title: rec.title,
+		url: rec.doiUrl ?? rec.url,
+		authors: rec.authors,
+		year: rec.year,
+		venue: rec.venue,
+		doi: rec.doi,
+		arxivId: rec.arxivId,
+		pmid: rec.pmid,
+		integrity: rec.integrity,
+	};
+}
+
+function extractCitationTokensFromText(text, into) {
+	if (typeof text !== "string" || !text.includes("@")) return;
+	const stripped = text.replace(/```[\s\S]*?```/gu, " ").replace(/`[^`]*`/gu, " ");
+	for (const bracket of stripped.matchAll(/\[([^\]]*@[^\]]*)\](?!\()/gu)) {
+		for (const token of bracket[1].matchAll(/@([A-Za-z0-9_.:-]+)/gu)) {
+			const id = token[1];
+			if (id && !into.includes(id)) into.push(id);
+		}
+	}
+}
+
+function extractSynthesisRecordIds(synthesis) {
+	const ordered = [];
+	const pushId = (id) => {
+		if (typeof id === "string" && id.trim().length > 0 && !ordered.includes(id.trim())) ordered.push(id.trim());
+	};
+	for (const line of synthesis.executiveSummary ?? []) extractCitationTokensFromText(line, ordered);
+	for (const section of synthesis.sections ?? []) {
+		for (const block of section?.blocks ?? []) {
+			extractCitationTokensFromText(block?.text, ordered);
+			for (const row of block?.table?.rows ?? []) {
+				for (const cell of row ?? []) extractCitationTokensFromText(cell, ordered);
+			}
+		}
+	}
+	for (const line of synthesis.consensusAndConflicts?.consensus ?? []) extractCitationTokensFromText(line, ordered);
+	for (const line of synthesis.consensusAndConflicts?.conflicts ?? []) extractCitationTokensFromText(line, ordered);
+	for (const line of synthesis.evidenceGaps ?? []) extractCitationTokensFromText(line, ordered);
+	for (const line of synthesis.whatWouldChangeAnswer ?? []) extractCitationTokensFromText(line, ordered);
+	for (const line of synthesis.openQuestions ?? []) extractCitationTokensFromText(line, ordered);
+	for (const id of synthesis.citedRecordIds ?? []) pushId(id);
+	for (const id of synthesis.includedRecordIds ?? []) pushId(id);
+	return ordered;
+}
+
+function resolveScopedPublicationSources({ synthesis, evidence, resolvedBundle, inventory }) {
+	const records = Array.isArray(inventory?.records) ? inventory.records : [];
+	const byRecordId = new Map(records.filter((r) => typeof r?.recordId === "string").map((r) => [r.recordId, r]));
+	const orderedIds = extractSynthesisRecordIds(synthesis);
+	const selectedFromInventory = orderedIds
+		.map((id) => byRecordId.get(id))
+		.filter(Boolean)
+		.map(inventoryRecordToSource);
+	const baseSources = Array.isArray(evidence?.sources) && evidence.sources.length > 0
+		? evidence.sources
+		: Array.isArray(resolvedBundle?.sources) && resolvedBundle.sources.length > 0
+			? resolvedBundle.sources
+			: null;
+	if (selectedFromInventory.length > 0 && baseSources) {
+		const seenIds = new Set(selectedFromInventory.map((s) => s.id));
+		const extras = baseSources.filter((s) => s && typeof s.id === "string" && !seenIds.has(s.id));
+		return [...selectedFromInventory, ...extras];
+	}
+	if (selectedFromInventory.length > 0) return selectedFromInventory;
+	if (baseSources) return baseSources;
+	return records.map(inventoryRecordToSource);
+}
+
+function mergeLiveChannelStats(baseStats, receipts, mode) {
+	if (!Array.isArray(baseStats) || baseStats.length === 0) return baseStats;
+	const merged = baseStats.map((entry) => {
+		if (!entry || typeof entry !== "object") return entry;
+		if (mode !== "hizli" && entry.detail === "hızlı taramada kullanılmaz") {
+			return { ...entry, detail: "bu koşuda çalıştırılmadı" };
+		}
+		return { ...entry };
+	});
+	if (!Array.isArray(receipts) || receipts.length === 0) return merged;
+	const byChannel = new Map();
+	for (const entry of receipts) {
+		if (!entry || typeof entry !== "object") continue;
+		const channels = Array.isArray(entry.channels) && entry.channels.length > 0
+			? entry.channels.filter((ch) => typeof ch === "string" && ch.length > 0)
+			: typeof entry.source === "string" && entry.source.length > 0 ? [entry.source] : [];
+		if (entry.tool === "web_search" && !channels.includes("web_search")) channels.push("web_search");
+		for (const channel of channels) {
+			const agg = byChannel.get(channel) ?? { calls: 0, ok: 0, empty: 0, blocked: 0, error: 0, totalResults: 0, hasNum: false };
+			agg.calls += 1;
+			if (entry.status === "ok") agg.ok += 1;
+			else if (entry.status === "empty") agg.empty += 1;
+			else if (entry.status === "blocked") agg.blocked += 1;
+			else agg.error += 1;
+			if (typeof entry.results === "number" && Number.isFinite(entry.results)) {
+				agg.totalResults += entry.results;
+				agg.hasNum = true;
+			}
+			byChannel.set(channel, agg);
+		}
+	}
+	for (const [channel, agg] of byChannel.entries()) {
+		const liveStatus = agg.ok > 0 ? "ok" : agg.empty > 0 ? "empty" : agg.blocked > 0 ? "blocked" : "error";
+		const liveReturned = agg.hasNum ? agg.totalResults : null;
+		const liveDetail = channel === "web_search"
+			? `${agg.calls} web araması`
+			: channel === "alpha_search"
+				? `${agg.calls} alphaXiv araması`
+				: `${agg.calls} sorgu`;
+		const idx = merged.findIndex((item) => item && item.channel === channel);
+		if (idx < 0) {
+			merged.push({ channel, status: liveStatus, returned: liveReturned, detail: liveDetail });
+			continue;
+		}
+		const cur = merged[idx];
+		if (cur.status === "n/a" || (liveStatus === "ok" && cur.status !== "ok")) {
+			merged[idx] = { ...cur, status: liveStatus, returned: liveReturned, detail: liveDetail };
+		} else if (cur.status === "ok" && liveStatus === "ok" && liveReturned !== null && (cur.returned == null || liveReturned > cur.returned)) {
+			merged[idx] = { ...cur, returned: liveReturned };
+		}
+	}
+	return merged;
+}
+
 /**
  * Yayın içeriği: sentez varsa motor render'ı (envanterle zenginleştirilmiş),
  * yoksa verifier'ın ürettiği atıflı Markdown + kaynak kökeni + doğrulama raporu.
@@ -488,13 +654,27 @@ export function buildPublicationFiles(workspace, slug) {
 	if (!review || !verify) {
 		throw new ResearchError("E_PUBLISH_INCOMPLETE", "Yayın için verify ve review aşamaları commit edilmiş olmalı.");
 	}
-	const verificationCandidates = [
-		join(workspace, "outputs", ".drafts", `${slug}-verification.md`),
-		join(workspace, "outputs", ".drafts", `${slug}-evidence-verification.md`),
-		join(workspace, "outputs", `${slug}-verification.md`),
-	];
-	const verificationPath = verificationCandidates.find((candidate) => existsSync(candidate));
-	const verification = verificationPath ? readFileSync(verificationPath, "utf8") : undefined;
+	const reviewCommit = readCommitJson(workspace, review.commitPath);
+	let verification;
+	if (
+		reviewCommit?.review
+		&& typeof reviewCommit.review === "object"
+		&& !Array.isArray(reviewCommit.review)
+		&& typeof reviewCommit.review.summary === "string"
+		&& typeof reviewCommit.review.decision === "string"
+	) {
+		const validatedReview = validateReviewReport(reviewCommit.review);
+		if (validatedReview.ok) verification = renderReviewMarkdown(validatedReview.value);
+	}
+	if (!verification) {
+		const verificationCandidates = [
+			join(workspace, "outputs", ".drafts", `${slug}-verification.md`),
+			join(workspace, "outputs", ".drafts", `${slug}-evidence-verification.md`),
+			join(workspace, "outputs", `${slug}-verification.md`),
+		];
+		const verificationPath = verificationCandidates.find((candidate) => existsSync(candidate));
+		verification = verificationPath ? readFileSync(verificationPath, "utf8") : undefined;
+	}
 
 	const evidence = readCommitJson(workspace, stepOf("evidence")?.commitPath);
 	const verifyJson = readCommitJson(workspace, verify.commitPath);
@@ -503,32 +683,22 @@ export function buildPublicationFiles(workspace, slug) {
 		: undefined;
 	const inventory = readCommitJson(workspace, join("outputs", ".drafts", `${slug}-inventory.json`));
 	const synthesis =
-		readSynthesis(readCommitJson(workspace, review.commitPath))
+		readSynthesis(reviewCommit)
 		?? readSynthesis(verifyJson)
 		?? readSynthesis(readCommitJson(workspace, stepOf("draft")?.commitPath));
 	if (synthesis) {
 		const resolvedBundle = evidence?.bundle ?? validatedEvidence?.bundle;
-		const rawSources =
-			evidence?.sources
-			?? resolvedBundle?.sources
-			?? (inventory?.records ?? []).map((rec) => ({
-				id: rec.recordId,
-				title: rec.title,
-				url: rec.doiUrl ?? rec.url,
-				authors: rec.authors,
-				year: rec.year,
-				venue: rec.venue,
-				doi: rec.doi,
-				arxivId: rec.arxivId,
-				pmid: rec.pmid,
-				integrity: rec.integrity,
-			}));
+		const rawSources = resolveScopedPublicationSources({ synthesis, evidence, resolvedBundle, inventory });
 		const enrichedSources = applyOfflineRetractionWatchSync(enrichSourcesFromInventory(rawSources, inventory));
 		const systematicGate = assertSystematicPublicationReady({
 			state,
 			evidence,
 			sources: enrichedSources,
 		});
+		const liveReceipts = Array.isArray(inventory?.channelStats) && inventory.channelStats.length > 0
+			? readChannelReceipts({ workspace, slug, runId: state.runId, since: state.createdAt })
+			: [];
+		const mergedChannelStats = mergeLiveChannelStats(inventory?.channelStats, liveReceipts, state.mode);
 		const rendered = renderResearchReport({
 			slug,
 			workflow: state.workflow,
@@ -544,7 +714,7 @@ export function buildPublicationFiles(workspace, slug) {
 			grade: evidence?.grade,
 			checklists: evidence?.checklists,
 			scopeNotes: evidence?.scopeNotes,
-			channelStats: inventory?.channelStats,
+			channelStats: mergedChannelStats,
 			queryLog: inventory?.queryLog,
 			verification,
 			steps: state.steps,

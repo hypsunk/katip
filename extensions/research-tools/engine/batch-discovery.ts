@@ -50,6 +50,7 @@ const DATE_BOUND_FORMATS: Record<string, { defaultFrom: number; sep: string }> =
 };
 const DEFAULT_LIMIT_PER_CHANNEL = 8;
 const MAX_LIMIT_PER_CHANNEL = 20;
+export const DEFAULT_DISCOVERY_CONCURRENCY = 10;
 const YEAR_PARAM_DESC_SUFFIX =
 	"Yalnızca kullanıcı tarih aralığı istediyse veya güncellik merkeziyse geçin; öncü eski çalışmaları kesmemek için boş bırakın.";
 
@@ -257,6 +258,27 @@ function buildDiscoveryCalls(input: {
 	return calls;
 }
 
+async function runWithConcurrencyPool<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	if (items.length === 0) return [];
+	const maxWorkers = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+	const results = new Array<R>(items.length);
+	let nextIndex = 0;
+	const runners = Array.from({ length: maxWorkers }, async () => {
+		while (true) {
+			const idx = nextIndex;
+			if (idx >= items.length) break;
+			nextIndex += 1;
+			results[idx] = await worker(items[idx]!, idx);
+		}
+	});
+	await Promise.all(runners);
+	return results;
+}
+
 function summarizeChannelStats(
 	channels: ScienceDatabaseSource[],
 	callOutcomes: CallOutcome[],
@@ -276,15 +298,22 @@ function summarizeChannelStats(
 			};
 		}
 		const returnedSum = okRows.reduce((sum, item) => sum + item.returned, 0);
-		const maxTotal = okRows.reduce((max, item) => (typeof item.totalCount === "number" && item.totalCount > (max ?? -1) ? item.totalCount : max), undefined as number | undefined);
+		const maxQueryTotal = okRows.reduce((max, item) => (typeof item.totalCount === "number" && item.totalCount > (max ?? -1) ? item.totalCount : max), undefined as number | undefined);
+		const safeTotalCount = maxQueryTotal !== undefined ? Math.max(maxQueryTotal, returnedSum) : undefined;
 		const hadError = rows.some((item) => item.status === "error");
 		const hadBlocked = rows.some((item) => item.status === "blocked");
+		const detailParts: string[] = [];
+		if (hadError) detailParts.push("kısmi hata ile tamamlandı");
+		else if (hadBlocked) detailParts.push("kısmi engel ile tamamlandı");
+		if (maxQueryTotal !== undefined && returnedSum > maxQueryTotal) {
+			detailParts.push(`${okRows.length} sorgu toplamı; tekil sorgu üst sınırı: ${maxQueryTotal}`);
+		}
 		return {
 			channel,
 			status: returnedSum > 0 ? "ok" : "empty",
 			returned: returnedSum,
-			...(maxTotal !== undefined ? { totalCount: maxTotal } : {}),
-			detail: hadError ? "kısmi hata ile tamamlandı" : hadBlocked ? "kısmi engel ile tamamlandı" : "",
+			...(safeTotalCount !== undefined ? { totalCount: safeTotalCount } : {}),
+			detail: detailParts.join("; "),
 		};
 	});
 }
@@ -420,11 +449,15 @@ function buildDiscoveryQueryLog(settled: SettledCall[]): QueryLogEntry[] {
  */
 export async function runBatchDiscovery(
 	input: BatchDiscoveryInput,
-	deps: { searchFn?: DiscoverySearchFn; progress?: ToolProgressReporter; signal?: AbortSignal; channelTimeoutMs?: number } = {},
+	deps: { searchFn?: DiscoverySearchFn; progress?: ToolProgressReporter; signal?: AbortSignal; channelTimeoutMs?: number; maxConcurrency?: number } = {},
 ): Promise<BatchDiscoveryResult> {
 	if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	const searchFn = deps.searchFn ?? scienceDatabaseSearch;
 	const timeoutMs = deps.channelTimeoutMs ?? DEFAULT_CHANNEL_TIMEOUT_MS;
+	const maxConcurrency =
+		typeof deps.maxConcurrency === "number" && Number.isFinite(deps.maxConcurrency) && deps.maxConcurrency >= 1
+			? Math.floor(deps.maxConcurrency)
+			: DEFAULT_DISCOVERY_CONCURRENCY;
 	const workspaceRoot = resolveWorkspaceRoot(input.workspace);
 	const slug = normalizeSlug(input.slug);
 	const englishQuery = cleanText(input.englishQuery);
@@ -492,9 +525,12 @@ export async function runBatchDiscovery(
 	);
 
 	const sharedCtx: DiscoveryRuntimeContext = { searchFn, signal: deps.signal, timeoutMs, limitPerChannel, workspaceRoot, runSlug: slug, runId, yearFrom, yearTo };
-	const settled: SettledCall[] = await Promise.all(
-		plannedCalls.map(async (call): Promise<SettledCall> => {
+	const settled: SettledCall[] = await runWithConcurrencyPool(
+		plannedCalls,
+		maxConcurrency,
+		async (call): Promise<SettledCall> => {
 			if (call.skippedVariant) return { call, channel: call.channel, status: "n/a", returned: 0, rows: [] };
+			if (deps.signal?.aborted) return { call, channel: call.channel, status: "error", returned: 0, error: "İşlem kullanıcı tarafından iptal edildi.", rows: [] };
 			const finishChannelCall = (returnedCount: number, isErr: boolean, isBlocked = false) => {
 				completedCalls += 1;
 				rawFound += returnedCount;
@@ -545,7 +581,7 @@ export async function runBatchDiscovery(
 				finishChannelCall(0, true);
 				return { call, channel: call.channel, status: "error", returned: 0, error: message, rows: [] };
 			}
-		}),
+		},
 	);
 
 	if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
@@ -632,7 +668,7 @@ export function registerBatchDiscoveryTool(pi: ExtensionAPI): void {
 				turkishSynonym: Type.Optional(Type.String({ description: "Literatürde kullanılan yerleşik Türkçe eş anlamlı varyant." })),
 				extraEnglishQueries: Type.Optional(Type.Unsafe<string[]>({ type: "array", maxItems: 2, items: Type.String(), description: "İsteğe bağlı ek İngilizce sorgu varyantları (en fazla 2)." })),
 				channels: Type.Optional(Type.Unsafe<string[]>({ type: "array", items: Type.String(), description: "İsteğe bağlı konu kanalı alt kümesi; boş bırakılırsa 20 konu kanalı alan yönlendirmesiyle taranır." })),
-				domainHint: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("general"), Type.Literal("biomed"), Type.Literal("cs"), Type.Literal("education"), Type.Literal("social")], { description: "İsteğe bağlı konu alanı ipucu (`auto` uzmanlık silolarını konuya göre seçer; `general` tüm 20 kanalı çalıştırır)." })),
+				domainHint: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("general"), Type.Literal("biomed"), Type.Literal("cs"), Type.Literal("education"), Type.Literal("social"), Type.Literal("engineering")], { description: "İsteğe bağlı konu alanı ipucu (`auto` uzmanlık silolarını konuya göre seçer; `engineering` mühendislik/enerji/batarya/malzeme odağında biyomedikal ve eğitim silolarını atlar; `general` tüm 20 kanalı çalıştırır)." })),
 				limitPerChannel: Type.Optional(Type.Number({ description: "Kanal başına maksimum kayıt (varsayılan 8, en fazla 20)." })),
 				yearFrom: Type.Optional(Type.Number({ description: `İsteğe bağlı başlangıç yılı (ör. 2020). ${YEAR_PARAM_DESC_SUFFIX}` })),
 				yearTo: Type.Optional(Type.Number({ description: `İsteğe bağlı bitiş yılı (ör. 2026). ${YEAR_PARAM_DESC_SUFFIX}` })),

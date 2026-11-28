@@ -219,7 +219,7 @@ test("403 anahtar reddi boş satır değil hatadır", async () => {
 	assert.equal(calls, 1);
 });
 
-test("429 tek yeniden denemeden sonra hata olarak kalır", async () => {
+test("429 yeniden denemelerden sonra hata olarak kalır", async () => {
 	delete process.env.SEMANTIC_SCHOLAR_API_KEY;
 	let calls = 0;
 	globalThis.fetch = async () => {
@@ -232,7 +232,7 @@ test("429 tek yeniden denemeden sonra hata olarak kalır", async () => {
 		assert.equal(error.status, 429);
 		return true;
 	});
-	assert.equal(calls, 2);
+	assert.equal(calls, 3);
 });
 
 test("summarizeContexts counts influence, contexts and distinct citing papers", () => {

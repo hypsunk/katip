@@ -25,10 +25,12 @@ import {
 	EXTENDED_MERGEABLE_SOURCE_IDS,
 	EXTENDED_SCIENCE_DATABASE_SOURCE_IDS,
 	extendedSourcePhaseLabel,
+	formatScienceDatabaseToolText,
 	isExtendedScienceDatabaseSource,
 	isNativeOffsetExtendedSource,
 	SCIENCE_DATABASE_TOOL_DOCS,
 } from "./science-database-dispatch.js";
+export { formatScienceDatabaseToolText };
 import { recordChannelReceipt } from "../../../scripts/lib/research/channel-ledger.mjs";
 import { getSessionResearchBinding } from "../engine/research-session-state.js";
 import { createToolProgressReporter } from "../ui/tool-progress.js";
@@ -97,38 +99,14 @@ const SCIENCE_DATABASE_SOURCE_SCHEMA = Type.Unsafe({
 	enum: [...SCIENCE_DATABASE_SOURCE_IDS],
 	type: "string",
 });
-function formatText(value: unknown): string {
-	return typeof value === "string" ? value : JSON.stringify(value, null, 2);
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function arrayValue(value: unknown): unknown[] {
-	return Array.isArray(value) ? value : [];
-}
-
-function stringValue(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function numberValue(value: unknown): number | undefined {
-	if (typeof value === "number" && Number.isFinite(value)) return value;
-	if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
-	return undefined;
-}
-
-function safeLimit(value: number | undefined): number {
-	if (!Number.isFinite(value) || value === undefined) return DEFAULT_LIMIT;
-	return Math.max(1, Math.min(Math.floor(value), MAX_WINDOW));
-}
-
-// Kaynağa sorulan pencere `offset + limit`tir; sayfa sınırı MAX_WINDOW'dur.
-function offsetOf(value: number | undefined): number {
-	if (!Number.isFinite(value) || value === undefined) return 0;
-	return Math.max(0, Math.floor(value));
-}
+const recordValue = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {});
+const arrayValue = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+const stringValue = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const numberValue = (v: unknown): number | undefined =>
+	typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : undefined;
+const safeLimit = (v: number | undefined): number => (!Number.isFinite(v) || v === undefined ? DEFAULT_LIMIT : Math.max(1, Math.min(Math.floor(v), MAX_WINDOW)));
+const offsetOf = (v: number | undefined): number => (!Number.isFinite(v) || v === undefined ? 0 : Math.max(0, Math.floor(v)));
+const doiUrl = (doi: string | undefined): string | undefined => (doi ? `https://doi.org/${doi}` : undefined);
 
 function cleanQuery(query: string): string {
 	const clean = query.trim();
@@ -136,88 +114,63 @@ function cleanQuery(query: string): string {
 	return clean;
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+	if (ms <= 0) return Promise.resolve();
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal!.reason instanceof Error ? signal!.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
 function firstString(value: unknown): string | undefined {
 	if (typeof value === "string") return stringValue(value);
-	if (Array.isArray(value)) {
-		for (const item of value) {
-			const text = firstString(item);
-			if (text) return text;
-		}
-	}
+	if (Array.isArray(value)) for (const item of value) { const t = firstString(item); if (t) return t; }
 	return undefined;
 }
 
 function dateParts(value: unknown): string | undefined {
 	const parts = arrayValue(recordValue(value)["date-parts"])[0];
-	if (!Array.isArray(parts)) return undefined;
-	return parts.map((part) => String(part).padStart(2, "0")).join("-");
-}
-
-function doiUrl(doi: string | undefined): string | undefined {
-	return doi ? `https://doi.org/${doi}` : undefined;
+	return Array.isArray(parts) ? parts.map((part) => String(part).padStart(2, "0")).join("-") : undefined;
 }
 
 function crossrefAuthors(value: unknown): string[] {
 	return arrayValue(value)
-		.map((author) => {
-			const record = recordValue(author);
-			return [stringValue(record.given), stringValue(record.family)].filter(Boolean).join(" ") || stringValue(record.name);
-		})
+		.map((a) => { const r = recordValue(a); return [stringValue(r.given), stringValue(r.family)].filter(Boolean).join(" ") || stringValue(r.name); })
 		.filter((name): name is string => Boolean(name))
 		.slice(0, 8);
 }
 
-// Crossref's public pool allows one request at a time, one per second
-// (x-concurrency-limit: 1); the polite pool, used when a mailto is sent, allows
-// three per second. Parallel DOI checks got 429 on most calls, so run Crossref
-// requests one after another at the pool's pace.
 const crossrefPacer = createRequestPacer();
-
 export function withCrossrefPacing<T>(polite: boolean, run: () => Promise<T>): Promise<T> {
-	// A little over the pool's limit: network jitter can land two requests paced
-	// exactly one second apart inside the same window.
 	return crossrefPacer(polite ? 400 : 1200, run);
 }
 
 function parseDateYearFlags(raw: string): { query: string; fromDate?: string; toDate?: string; fromYear?: string; toYear?: string; hasFullDate: boolean } {
-	let fromDate = "";
-	let toDate = "";
-	let fromYear = "";
-	let toYear = "";
-	let hasFullDate = false;
+	let fromDate = "", toDate = "", fromYear = "", toYear = "", hasFullDate = false;
 	const stripped = raw
-		.replace(/\byear_(from|to)=(\d{4})\b/gi, (_match, kind: string, year: string) => {
-			if (kind.toLowerCase() === "from") {
-				fromYear = year;
-				if (!fromDate) fromDate = year;
-			} else {
-				toYear = year;
-				if (!toDate) toDate = year;
-			}
+		.replace(/\byear_(from|to)=(\d{4})\b/gi, (_m, kind: string, year: string) => {
+			if (kind.toLowerCase() === "from") { fromYear = year; if (!fromDate) fromDate = year; }
+			else { toYear = year; if (!toDate) toDate = year; }
 			return " ";
 		})
-		.replace(/\bdate_(from|to)=(\d{4})(?:[-/](\d{2})[-/](\d{2}))?\b/gi, (_match, kind: string, year: string, month?: string, day?: string) => {
+		.replace(/\bdate_(from|to)=(\d{4})(?:[-/](\d{2})[-/](\d{2}))?\b/gi, (_m, kind: string, year: string, month?: string, day?: string) => {
 			const normalized = month && day ? `${year}-${month}-${day}` : year;
 			if (month && day) hasFullDate = true;
-			if (kind.toLowerCase() === "from") {
-				fromDate = normalized;
-				if (!fromYear) fromYear = year;
-			} else {
-				toDate = normalized;
-				if (!toYear) toYear = year;
-			}
+			if (kind.toLowerCase() === "from") { fromDate = normalized; if (!fromYear) fromYear = year; }
+			else { toDate = normalized; if (!toYear) toYear = year; }
 			return " ";
 		})
 		.replace(/\s+/g, " ")
 		.trim();
-	return {
-		query: stripped,
-		...(fromDate ? { fromDate } : {}),
-		...(toDate ? { toDate } : {}),
-		...(fromYear ? { fromYear } : {}),
-		...(toYear ? { toYear } : {}),
-		hasFullDate,
-	};
+	return { query: stripped, ...(fromDate ? { fromDate } : {}), ...(toDate ? { toDate } : {}), ...(fromYear ? { fromYear } : {}), ...(toYear ? { toYear } : {}), hasFullDate };
 }
 
 async function searchCrossref(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
@@ -239,14 +192,14 @@ async function searchCrossref(params: ScienceDatabaseSearchParams): Promise<Reco
 		...(params.sort === "pub_date" ? { sort: "published", order: "desc" } : {}),
 		...(mailto ? { mailto } : {}),
 	}).toString();
-	const request = () => withCrossrefPacing(Boolean(mailto), () => fetchJson(url));
+	const request = () => withCrossrefPacing(Boolean(mailto), () => fetchJson(url, {}, params.signal));
 	let payload: Record<string, unknown>;
 	try {
 		try {
 			payload = recordValue(await request());
 		} catch (error) {
-			if (!(error instanceof ScienceDatabaseRequestError) || error.status !== 429) throw error;
-			await new Promise((resolve) => setTimeout(resolve, Math.min(error.retryAfterMs ?? 1500, 5000)));
+			if (params.signal?.aborted || !(error instanceof ScienceDatabaseRequestError) || error.status !== 429) throw error;
+			await sleepAbortable(Math.min(error.retryAfterMs ?? 1500, 5000), params.signal);
 			payload = recordValue(await request());
 		}
 	} catch (error) {
@@ -315,7 +268,7 @@ async function searchEuropePmc(params: ScienceDatabaseSearchParams): Promise<Rec
 		pageSize: String(limit),
 		format: "json",
 	}).toString();
-	const payload = await fetchEuropePmcJson(url);
+	const payload = await fetchEuropePmcJson(url, params.signal);
 	const results = arrayValue(recordValue(payload.resultList).result).flatMap((item) => {
 		const record = recordValue(item);
 		const id = stringValue(record.id);
@@ -451,7 +404,7 @@ async function searchSemanticScholar(params: ScienceDatabaseSearchParams): Promi
 	const endpoints = [semanticScholarSearchUrl(query, limit, sort, year)];
 	// 429 burada yutulmaz: kullanıcının ilgililik tercihi sessizce atıf
 	// sıralamasına çevrilmez, hata withIndexFallback'e ulaşır.
-	const payload = recordValue(await fetchSemanticScholar(endpoints[0]!));
+	const payload = recordValue(await fetchSemanticScholar(endpoints[0]!, params.signal));
 	const results = arrayValue(payload.data).slice(0, limit).flatMap(semanticScholarRecord);
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
@@ -475,10 +428,8 @@ async function searchSemanticScholar(params: ScienceDatabaseSearchParams): Promi
 const OPENALEX_LOOKUP_QUERY =
 	/^(?:openalex_\w+|rate-limit|authors?|author-search|sources?|venues?|citations?|references?|work|detail)(?::|\s|$)|^(?:W\d+|doi:\s*10\.|10\.\S+\/)/i;
 
-// Each request aborts after REQUEST_TIMEOUT_MS, which fetch reports as a bare
-// "This operation was aborted".
 function isTimeout(error: unknown): boolean {
-	return error instanceof Error && error.name === "AbortError";
+	return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
 function isIndexUnavailable(error: unknown): boolean {
@@ -487,39 +438,55 @@ function isIndexUnavailable(error: unknown): boolean {
 	return error instanceof Error && /^OpenAlex isteği başarısız: (?:429|5\d\d)\b/.test(error.message);
 }
 
-// A rate-limited or overloaded index should not end a research step: answer a
-// topic search from the other general index, and say so first in the result.
 async function withIndexFallback(
+	requestedSource: ScienceDatabaseSource,
 	run: () => Promise<Record<string, unknown>>,
 	fallback: (() => Promise<Record<string, unknown>>) | undefined,
 	describe: (reason: string) => string,
+	signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
 	try {
 		return await run();
 	} catch (error) {
-		if (!fallback || !isIndexUnavailable(error)) throw error;
+		if (signal?.aborted || !fallback || !isIndexUnavailable(error)) throw error;
 		let result: Record<string, unknown>;
 		try {
 			result = await fallback();
 		} catch {
 			throw error;
 		}
-		return { fallbackNote: describe(error instanceof Error ? error.message : String(error)), ...result };
+		const effectiveSource = stringValue(result.source) ?? "unknown";
+		const out: Record<string, unknown> = {
+			fallbackNote: describe(error instanceof Error ? error.message : String(error)),
+			fallbackFrom: requestedSource,
+			effectiveSource,
+			...result,
+		};
+		if (requestedSource === "semanticscholar" && effectiveSource === "openalex") {
+			const fallbackTotal = numberValue(result.totalCount);
+			delete out.totalCount;
+			if (fallbackTotal !== undefined) {
+				out.fallbackTotalCount = fallbackTotal;
+				const rowCount = Array.isArray(result.results) ? result.results.length : 0;
+				if (fallbackTotal > rowCount) out.hasMore = true;
+			}
+		}
+		return out;
 	}
 }
 
-// arXiv IDs looked up on Semantic Scholar, one request per ID (at most 10).
-async function semanticScholarByArxivIds(ids: string[]): Promise<Record<string, unknown>> {
+async function semanticScholarByArxivIds(ids: string[], signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const endpoints: string[] = [];
 	const results: Record<string, unknown>[] = [];
 	const notFound: string[] = [];
 	for (const id of ids.slice(0, 10)) {
+		if (signal?.aborted) break;
 		const bare = id.replace(/v\d+$/, "");
 		const url = new URL(`${SEMANTIC_SCHOLAR_BASE}/paper/ARXIV:${bare}`);
 		url.searchParams.set("fields", SEMANTIC_SCHOLAR_FIELDS);
 		endpoints.push(url.toString());
 		try {
-			results.push(...semanticScholarRecord(await fetchSemanticScholar(url)));
+			results.push(...semanticScholarRecord(await fetchSemanticScholar(url, signal)));
 		} catch (error) {
 			if (!(error instanceof ScienceDatabaseRequestError) || error.status !== 404) throw error;
 			notFound.push(id);
@@ -529,25 +496,24 @@ async function semanticScholarByArxivIds(ids: string[]): Promise<Record<string, 
 }
 
 async function searchArxivWithFallback(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
-	// DOI dalı konu yedeğinden ÖNCE ayrılır: yayıncı DOI'si arXiv'de konu metni
-	// gibi aranırsa sonuç ya çöp ya da sessiz sıfırdır.
 	const doi = doiIntent(params.query);
 	if (doi) return resolveArxivDoi(params, doi, (query) => searchArxivWithFallback({ ...params, query }));
 	try {
 		return await searchArxiv(params);
 	} catch (error) {
+		if (params.signal?.aborted) throw error;
 		if (error instanceof ArxivTopicQueryError) {
-			const result = await searchOpenAlex({ limit: params.limit, query: `semantic: ${error.topic}`, source: "openalex" });
-			return { fallbackNote: "arxiv kaynağı yalnızca kimliğe göre makale getirir; bu nedenle konu OpenAlex anlamsal aramasıyla arandı.", ...result };
+			const result = await searchOpenAlex({ limit: params.limit, query: `semantic: ${error.topic}`, signal: params.signal, source: "openalex" });
+			return { fallbackNote: "arxiv kaynağı yalnızca kimliğe göre makale getirir; bu nedenle konu OpenAlex anlamsal aramasıyla arandı.", fallbackFrom: "arxiv", effectiveSource: "openalex", ...result };
 		}
 		if (error instanceof ArxivUnavailableError) {
 			let result: Record<string, unknown>;
 			try {
-				result = await semanticScholarByArxivIds(error.ids);
+				result = await semanticScholarByArxivIds(error.ids, params.signal);
 			} catch {
 				throw error;
 			}
-			return { fallbackNote: `arXiv kullanılamadı (${error.message}); bu kayıtlar Semantic Scholar kaynağından alındı.`, ...result };
+			return { fallbackNote: `arXiv kullanılamadı (${error.message}); bu kayıtlar Semantic Scholar kaynağından alındı.`, fallbackFrom: "arxiv", effectiveSource: "semanticscholar", ...result };
 		}
 		throw error;
 	}
@@ -663,24 +629,34 @@ async function dispatchScienceDatabaseSource(params: ScienceDatabaseSearchParams
 	if (params.source === "integrity") return checkIntegrity({ limit: params.limit, query: params.query });
 	if (params.source === "merge") return mergeSearch(params);
 	if (isExtendedScienceDatabaseSource(params.source)) return (await dispatchExtendedScienceDatabaseSource(params))!;
-	const openAlex = () => searchOpenAlex({ limit: params.limit, query: params.query, source: "openalex", sort: params.sort });
+	const openAlex = () => searchOpenAlex({ limit: params.limit, query: params.query, signal: params.signal, source: "openalex", sort: params.sort });
 	const semanticScholar = () => searchSemanticScholar({ ...params, source: "semanticscholar" });
 	if (params.source === "semanticscholar") {
-		return withIndexFallback(semanticScholar, openAlex, (reason) => `Semantic Scholar kullanılamadı (${reason}); bu sonuçlar OpenAlex kaynağından alındı.`);
+		return withIndexFallback("semanticscholar", semanticScholar, openAlex, (reason) => `Semantic Scholar kullanılamadı (${reason}); bu sonuçlar OpenAlex kaynağından alındı.`, params.signal);
 	}
 	if (params.source === "openalex") {
 		return withArxivDoiFallback(params, () => withIndexFallback(
+			"openalex",
 			openAlex,
 			OPENALEX_LOOKUP_QUERY.test(params.query.trim()) ? undefined : semanticScholar,
 			(reason) => `OpenAlex kullanılamadı (${reason}); bu sonuçlar Semantic Scholar kaynağından alındı.`,
+			params.signal,
 		));
 	}
 	return searchEuropePmc(params);
 }
 
-// Sayfalama tek yerde: kaynaktan `offset + pageSize` satır istenir, istenen
-// sayfa burada kesilir. API düzeyinde offset destekleyen kaynaklarda (DBLP/ERIC)
-// çift atlamayı önlemek için doğrudan `pageSize` + `offset` iletilir.
+function preserveNonEnumerableRecords(
+	source: Record<string, unknown>,
+	target: Record<string, unknown>,
+	rows: unknown[],
+): Record<string, unknown> {
+	if (Object.prototype.hasOwnProperty.call(source, "records") && !Object.prototype.propertyIsEnumerable.call(source, "records")) {
+		Object.defineProperty(target, "records", { value: rows, enumerable: false, configurable: true, writable: true });
+	}
+	return target;
+}
+
 export async function scienceDatabaseSearch(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
 	const pageSize = safeLimit(params.limit);
 	const offset = offsetOf(params.offset);
@@ -689,24 +665,19 @@ export async function scienceDatabaseSearch(params: ScienceDatabaseSearchParams)
 	const nativeOffset = isNativeOffsetExtendedSource(params.source);
 	const result = await dispatchScienceDatabaseSource({ ...params, limit: nativeOffset ? pageSize : window, offset });
 	const rows = result.results;
-	// Kayıt olmayan listeler (ör. bioRxiv kategori adları) sayfalanmaz.
 	if (!Array.isArray(rows) || !rows.length || typeof rows[0] !== "object" || rows[0] === null) return result;
 	const totalCount = numberValue(result.totalCount);
 	const page = nativeOffset ? rows.slice(0, pageSize) : offset > 0 ? rows.slice(offset, offset + pageSize) : rows.slice(0, pageSize);
-	// Europe PMC konu yolunda kaynağın imleci eşleşme ofsetidir; son konum onu
-	// da içerir, aksi hâlde son sayfa yanlışlıkla "devam var" der.
 	const topicCursor = result.searchMode === "europepmc-topic" ? (numberValue(result.cursor) ?? 0) : 0;
 	const hasMore = result.searchMode === "europepmc-topic"
 		? totalCount !== undefined && totalCount > topicCursor + offset + page.length
-		// Kaynağın kendi imleci (Europe PMC nextCursorMark gibi) daha fazla sayfa olduğunu söyler.
 		: (totalCount !== undefined && totalCount > offset + page.length) || result.hasMore === true;
 	if (!page.length && rows.length) {
-		// Kaynakta kayıt var ama bu sayfa boş: `not_found` yanıltıcı olur.
 		const rest: Record<string, unknown> = { ...result, results: [], returned: 0, offset, hasMore: false, note: `Bu sayfada kayıt yok; toplam ${totalCount ?? rows.length} kayıt.` };
 		delete rest.not_found;
-		return rest;
+		return preserveNonEnumerableRecords(result, rest, []);
 	}
-	return { ...result, results: page, returned: page.length, offset, hasMore };
+	return preserveNonEnumerableRecords(result, { ...result, results: page, returned: page.length, offset, hasMore }, page);
 }
 
 export function registerScienceDatabaseTools(pi: ExtensionAPI): void {
@@ -744,8 +715,9 @@ export function registerScienceDatabaseTools(pi: ExtensionAPI): void {
 				Type.Literal("pub_date"),
 			], { description: "Sıralama düzeni (`relevance` veya en yeni önce için `pub_date`). PubMed, Semantic Scholar, OpenAlex, Crossref, TR Dizin, DergiPark ve genişletilmiş dizinlerde uygulanır; Semantic Scholar'da varsayılan atıf sıralaması korunur." })),
 		}),
-		async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const input = params as ScienceDatabaseSearchParams;
+			const effectiveSignal = input.signal ?? signal;
 			const progress = createToolProgressReporter(onUpdate, {
 				initialPhase: sourcePhaseLabel(input.source),
 				detail: sourceProgressDetail(input),
@@ -758,10 +730,10 @@ export function registerScienceDatabaseTools(pi: ExtensionAPI): void {
 			};
 			let result: Record<string, unknown>;
 			try {
-				result = await scienceDatabaseSearch(input);
+				result = await scienceDatabaseSearch({ ...input, ...(effectiveSignal ? { signal: effectiveSignal } : {}) });
 			} catch (error) {
 				logReceipt({ source: input.source, results: 0, status: "error", channels: [input.source], error: error instanceof Error ? error.message : String(error) });
-				if (!isTimeout(error)) throw error;
+				if (effectiveSignal?.aborted || !isTimeout(error)) throw error;
 				throw new Error(`${input.source}, ${REQUEST_TIMEOUT_MS / 1000} saniye içinde yanıt vermedi. Yeniden deneyin veya başka bir kaynakta arayın.`);
 			} finally {
 				progress.stop();
@@ -795,7 +767,7 @@ export function registerScienceDatabaseTools(pi: ExtensionAPI): void {
 				}
 			}
 			return {
-				content: [{ type: "text", text: formatText(result) }],
+				content: [{ type: "text", text: formatScienceDatabaseToolText(result, ctx?.cwd, _toolCallId) }],
 				details: result,
 			};
 		},

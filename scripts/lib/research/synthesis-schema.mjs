@@ -51,6 +51,8 @@ export const RESEARCH_SYNTHESIS_SCHEMA = Type.Object(
 		evidenceGaps: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 40 })),
 		whatWouldChangeAnswer: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 40 })),
 		openQuestions: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 40 })),
+		includedRecordIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 500 })),
+		citedRecordIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 500 })),
 		profileExtras: Type.Optional(
 			Type.Object(
 				{
@@ -246,6 +248,15 @@ export function validateReviewReport(raw, options = {}) {
 	);
 	if (normalized.schemaVersion === undefined || normalized.schemaVersion === "1") {
 		normalized.schemaVersion = 1;
+	}
+	if (normalized.strengths === undefined || normalized.strengths === null) {
+		normalized.strengths = [];
+	}
+	if (normalized.questions === undefined || normalized.questions === null) {
+		normalized.questions = [];
+	}
+	if (normalized.revisionPlan === undefined || normalized.revisionPlan === null) {
+		normalized.revisionPlan = [];
 	}
 	if (normalized.candidateDigest === undefined && typeof options.expectedCandidateDigest === "string") {
 		normalized.candidateDigest = options.expectedCandidateDigest;

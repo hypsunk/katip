@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, resolve, win32 } from "node:path";
 
@@ -89,6 +89,128 @@ function shellSingleQuote(value: string): string {
 	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+function writeTextIfChanged(filePath: string, content: string, mode?: number): boolean {
+	if (existsSync(filePath)) {
+		try {
+			if (readFileSync(filePath, "utf8") === content) return false;
+		} catch {
+			// Rewrite if unreadable
+		}
+	}
+	mkdirSync(dirname(filePath), { recursive: true });
+	writeFileSync(filePath, content, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
+	if (mode !== undefined) {
+		chmodSync(filePath, mode);
+	}
+	return true;
+}
+
+export function isWindowsStorePythonStub(candidatePath: string): boolean {
+	return /[\\/]microsoft[\\/]windowsapps(?:[\\/]|$)/iu.test(candidatePath);
+}
+
+function python3DirRank(name: string): number {
+	const match = /^python3(\d*)$/iu.exec(name);
+	if (!match) return -1;
+	return match[1] ? Number.parseInt(match[1], 10) : 0;
+}
+
+export function findWindowsPython(
+	env: NodeJS.ProcessEnv = process.env,
+	exists: (path: string) => boolean = existsSync,
+	readDir: (path: string) => string[] = (dir) => {
+		try {
+			return readdirSync(dir);
+		} catch {
+			return [];
+		}
+	},
+): string | undefined {
+	const pathDirs = (env.PATH ?? env.Path ?? "")
+		.split(";")
+		.map((dir) => dir.trim())
+		.filter((dir) => Boolean(dir) && !isWindowsStorePythonStub(dir));
+
+	for (const exeName of ["python.exe", "python3.exe"] as const) {
+		for (const dir of pathDirs) {
+			const candidate = win32.join(dir, exeName);
+			if (!isWindowsStorePythonStub(candidate) && exists(candidate)) {
+				return candidate;
+			}
+		}
+	}
+
+	const systemDrive = (env.SystemDrive ?? "C:").replace(/[\\/]+$/u, "");
+	const roots = [
+		env.LOCALAPPDATA ? win32.join(env.LOCALAPPDATA, "Programs", "Python") : undefined,
+		env.ProgramFiles,
+		env["ProgramFiles(x86)"],
+		`${systemDrive}\\`,
+	].filter((dir): dir is string => Boolean(dir));
+
+	for (const root of roots) {
+		const subdirs = readDir(root)
+			.filter((name) => /^python3\d*$/iu.test(name))
+			.sort((a, b) => python3DirRank(b) - python3DirRank(a));
+		for (const sub of subdirs) {
+			const candidate = win32.join(root, sub, "python.exe");
+			if (!isWindowsStorePythonStub(candidate) && exists(candidate)) {
+				return candidate;
+			}
+		}
+	}
+
+	return undefined;
+}
+
+export type WindowsPythonShimOptions = {
+	platform?: NodeJS.Platform;
+	env?: NodeJS.ProcessEnv;
+	exists?: (path: string) => boolean;
+	readDir?: (path: string) => string[];
+};
+
+export type WindowsPythonShimResult = {
+	pythonPath: string;
+	posixShimPath: string;
+	cmdShimPath: string;
+	written: boolean;
+};
+
+// On Windows, `python3` commonly resolves to Microsoft's WindowsApps Store stub
+// (which exits 9009 / 49 in Git Bash). When a real `python.exe` exists, place
+// idempotent `python3` (Git Bash/MSYS2) and `python3.cmd` shims in `~/.katip/bin`.
+export function ensureWindowsPython3Shim(
+	shimDir: string,
+	options: WindowsPythonShimOptions = {},
+): WindowsPythonShimResult | undefined {
+	if ((options.platform ?? process.platform) !== "win32") return undefined;
+	const pythonPath = findWindowsPython(options.env, options.exists, options.readDir);
+	if (!pythonPath) return undefined;
+
+	const posixShimPath = resolve(shimDir, "python3");
+	const cmdShimPath = resolve(shimDir, "python3.cmd");
+	const posixTarget = pythonPath.replaceAll("\\", "/");
+	const posixScript = [
+		"#!/bin/sh",
+		"export PYTHONUTF8=1",
+		`exec ${shellSingleQuote(posixTarget)} "$@"`,
+		"",
+	].join("\n");
+	const cmdTarget = pythonPath.replaceAll('"', "");
+	const cmdScript = [
+		"@echo off",
+		"setlocal",
+		'set "PYTHONUTF8=1"',
+		`"${cmdTarget}" %*`,
+		"",
+	].join("\r\n");
+
+	const posixWritten = writeTextIfChanged(posixShimPath, posixScript, 0o755);
+	const cmdWritten = writeTextIfChanged(cmdShimPath, cmdScript);
+	return { pythonPath, posixShimPath, cmdShimPath, written: posixWritten || cmdWritten };
+}
+
 export function ensureKatipCommandShim(appRoot: string, katipAgentDir: string): string {
 	const shimDir = getKatipCommandShimDir(katipAgentDir);
 	const shimPath = resolve(shimDir, "katip");
@@ -104,9 +226,10 @@ export function ensureKatipCommandShim(appRoot: string, katipAgentDir: string): 
 		"",
 	].join("\n");
 
-	mkdirSync(shimDir, { recursive: true });
-	writeFileSync(shimPath, script, { encoding: "utf8", mode: 0o755 });
-	chmodSync(shimPath, 0o755);
+	writeTextIfChanged(shimPath, script, 0o755);
+	if (process.platform === "win32") {
+		ensureWindowsPython3Shim(shimDir);
+	}
 	return shimPath;
 }
 

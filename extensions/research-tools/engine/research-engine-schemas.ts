@@ -91,6 +91,28 @@ export const QUICK_SCAN_PARAM_SCHEMA = Type.Object(
 	},
 );
 
+const EVIDENCE_QUOTE_PARAM_SCHEMA = Type.Union([
+	Type.String({ description: "Kaynak metinde birebir geçen alıntı." }),
+	Type.Object(
+		{
+			quote: Type.String({ description: "Kaynak metinde birebir geçen alıntı." }),
+			occurrence: Type.Optional(
+				Type.Integer({ minimum: 0, maximum: 1000, description: "Birden fazla eşleşme varsa 0-tabanlı eşleşme dizini." }),
+			),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			text: Type.String({ description: "Kaynak metinde birebir geçen alıntı (quote eşanlamlısı)." }),
+			occurrence: Type.Optional(
+				Type.Integer({ minimum: 0, maximum: 1000, description: "Birden fazla eşleşme varsa 0-tabanlı eşleşme dizini." }),
+			),
+		},
+		{ additionalProperties: false },
+	),
+]);
+
 export const EVIDENCE_JUDGMENT_PARAM_SCHEMA = Type.Object(
 	{
 		schemaVersion: Type.Optional(NUM_OR_STR),
@@ -102,28 +124,31 @@ export const EVIDENCE_JUDGMENT_PARAM_SCHEMA = Type.Object(
 					text: Type.String(),
 					critical: Type.Optional(Type.Boolean()),
 				},
-				{ additionalProperties: true },
+				{ additionalProperties: false },
 			),
 		),
 		evidence: Type.Array(
 			Type.Object(
 				{
 					claimId: Type.String(),
-					snapshotId: Type.String({ description: "n-... snapshot kimliği." }),
-					quotes: Type.Optional(STR_ARRAY),
+					snapshotId: Type.Optional(Type.String({ description: "n-... snapshot kimliği." })),
+					sourceId: Type.Optional(Type.String({ description: "s-... kaynak kimliği (snapshotId yoksa)." })),
+					quotes: Type.Optional(Type.Array(EVIDENCE_QUOTE_PARAM_SCHEMA)),
 					assessment: Type.String({ description: "assessed | unassessable" }),
-					verdict: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+					verdict: Type.Union([
+						Type.String({ description: "supports | contradicts | does_not_address (unassessable için null)." }),
+						Type.Null(),
+					]),
 					rationale: Type.String(),
-					integrity: Type.Optional(Type.String()),
-					integrityEvidenceRef: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+					assessedCoverage: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
 				},
-				{ additionalProperties: true },
+				{ additionalProperties: false },
 			),
 		),
 	},
 	{
-		additionalProperties: true,
-		description: "kanit_paketi_kur için kompakt EvidenceJudgment JSON nesnesi.",
+		additionalProperties: false,
+		description: "kanit_paketi_kur için kompakt EvidenceJudgment JSON nesnesi (integrity alanları motorca otomatik bağlanır).",
 	},
 );
 
@@ -173,6 +198,8 @@ export const SYNTHESIS_PARAM_SCHEMA = Type.Object(
 		evidenceGaps: Type.Optional(OPT_STR_ARRAY),
 		whatWouldChangeAnswer: Type.Optional(OPT_STR_ARRAY),
 		openQuestions: Type.Optional(OPT_STR_ARRAY),
+		includedRecordIds: Type.Optional(STR_ARRAY),
+		citedRecordIds: Type.Optional(STR_ARRAY),
 	},
 	{
 		additionalProperties: true,
@@ -185,7 +212,12 @@ export const REVIEW_PARAM_SCHEMA = Type.Object(
 		schemaVersion: Type.Optional(NUM_OR_STR),
 		candidateDigest: Type.Optional(Type.String()),
 		summary: Type.String(),
-		strengths: Type.Optional(Type.Array(Type.Object({ id: Type.String(), text: Type.String() }, { additionalProperties: true }))),
+		strengths: Type.Optional(
+			Type.Union([
+				Type.Array(Type.Object({ id: Type.String(), text: Type.String() }, { additionalProperties: true })),
+				Type.Null(),
+			], { description: "Güçlü yönler (isteğe bağlı, varsayılan [])." }),
+		),
 		findings: Type.Array(
 			Type.Object(
 				{
@@ -199,13 +231,25 @@ export const REVIEW_PARAM_SCHEMA = Type.Object(
 				{ additionalProperties: true },
 			),
 		),
-		questions: Type.Optional(Type.Array(Type.Object({ id: Type.String(), text: Type.String() }, { additionalProperties: true }))),
+		questions: Type.Optional(
+			Type.Union([
+				Type.Array(Type.Object({ id: Type.String(), text: Type.String() }, { additionalProperties: true })),
+				Type.Null(),
+			], { description: "Yazarlara sorular (isteğe bağlı, varsayılan [])." }),
+		),
 		decision: Type.String(),
-		revisionPlan: Type.Optional(OPT_STR_ARRAY),
+		revisionPlan: Type.Optional(
+			Type.Union([STR_ARRAY, Type.String(), Type.Null()], {
+				description: "Düzeltme planı maddeleri (isteğe bağlı, varsayılan []).",
+			}),
+		),
+		sourcesChecked: Type.Optional(
+			Type.Array(Type.Object({ title: Type.String(), url: Type.String() }, { additionalProperties: true })),
+		),
 	},
 	{
 		additionalProperties: true,
-		description: "inceleme_kaydet için ReviewReport JSON nesnesi.",
+		description: "inceleme_kaydet için ReviewReport JSON nesnesi (strengths, questions ve revisionPlan isteğe bağlıdır, varsayılan []).",
 	},
 );
 
@@ -236,11 +280,11 @@ export const SKELETON_HINTS: Record<string, string> = {
 	hizli_yayinla:
 		'{"schemaVersion":1,"title":"...","question":"...","directAnswer":"...","themes":[{"heading":"...","explanation":"...","recordIds":["R1"],"evidenceStrength":"güçlü"}],"scores":[{"recordId":"R1","relevance":90,"reason":"..."}],"summaries":[{"recordId":"R1","summary":"...","readingDepth":"full_text","methodology":"...","sampleOrSetting":"...","keyFindings":["..."],"caveat":"..."}],"takeaways":[{"text":"...","recordIds":["R1"],"singleSource":true,"evidenceLevel":"güçlü"}],"practicalGuidance":["..."],"openQuestions":["..."],"limitations":["..."],"webNotes":[{"url":"...","title":"...","keyFinding":"..."}],"readFullTextIds":["R1"],"unscoredPolicy":"exclude_below_threshold"}',
 	kanit_paketi_kur:
-		'{"schemaVersion":1,"claims":[{"id":"c1","text":"...","critical":true}],"evidence":[{"claimId":"c1","snapshotId":"n-...","quotes":["birebir alıntı"],"assessment":"assessed","verdict":"supports","rationale":"..."}]}',
+		'{"schemaVersion":1,"claims":[{"id":"c1","text":"...","critical":true}],"evidence":[{"claimId":"c1","snapshotId":"n-...","quotes":["birebir alıntı",{"quote":"tekrar eden alıntı","occurrence":0}],"assessment":"assessed","verdict":"supports","rationale":"..."}]}',
 	rapor_uret:
-		'{"schemaVersion":1,"title":"...","executiveSummary":["..."],"sections":[{"title":"...","blocks":[{"kind":"claim","text":"...","claimIds":["c1"]}]}],"evidenceGaps":["..."]}',
+		'{"schemaVersion":1,"title":"...","executiveSummary":["..."],"includedRecordIds":["R1"],"sections":[{"title":"...","blocks":[{"kind":"claim","text":"... [@R1]","claimIds":["c1"]},{"kind":"context","text":"Bağlam özeti [@R1]."}]}],"evidenceGaps":["..."]}',
 	inceleme_kaydet:
-		'{"schemaVersion":1,"summary":"...","strengths":[{"id":"S1","text":"..."}],"findings":[{"id":"F1","severity":"MAJOR","reason":"...","fix":"..."}],"questions":[],"decision":"...","revisionPlan":[]}',
+		'{"schemaVersion":1,"summary":"...","findings":[{"id":"F1","severity":"MAJOR","reason":"...","fix":"..."}],"decision":"...","strengths":[],"questions":[],"revisionPlan":[]}',
 	ozet:
 		'{"schemaVersion":1,"title":"...","source":"...","tierLabel":"tam metin","claims":["..."],"context":"...","keyPoints":["..."],"limitations":["..."],"nextQuestions":["..."],"assessment":"...","sources":[{"title":"...","url":"..."}]}',
 	karsilastir:

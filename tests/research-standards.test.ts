@@ -391,7 +391,7 @@ test("altı literatur profili motor raporu ve yayın manifesti üretir", async (
 		);
 		const draft = await commitStage(workspace, run.slug, "draft", 1);
 		const draftDigest = lastStepFor(draft, "draft")!.commitHash;
-		const verifyExtra: Record<string, unknown> = { candidateDigest: draftDigest };
+		const verifyExtra: Record<string, unknown> = { candidateDigest: draftDigest, synthesis: baseRenderInput.synthesis };
 		if (isSystematic) {
 			const preview = renderResearchReport(baseRenderInput);
 			verifyExtra.claimsValidated = writeSystematicValidatedEvidence(workspace, run.slug, preview.final);

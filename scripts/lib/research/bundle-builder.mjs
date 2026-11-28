@@ -18,6 +18,24 @@ import {
 	writeFileAtomicSync,
 } from "./workspace.mjs";
 
+const QUOTE_ITEM_SCHEMA = Type.Union([
+	Type.String({ minLength: 1, maxLength: 4000 }),
+	Type.Object(
+		{
+			quote: Type.String({ minLength: 1, maxLength: 4000 }),
+			occurrence: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000 })),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			text: Type.String({ minLength: 1, maxLength: 4000 }),
+			occurrence: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000 })),
+		},
+		{ additionalProperties: false },
+	),
+]);
+
 export const EVIDENCE_JUDGMENT_SCHEMA = Type.Object(
 	{
 		schemaVersion: Type.Literal(1),
@@ -39,7 +57,7 @@ export const EVIDENCE_JUDGMENT_SCHEMA = Type.Object(
 					claimId: Type.String({ minLength: 1, maxLength: 64 }),
 					snapshotId: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
 					sourceId: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
-					quotes: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 10 })),
+					quotes: Type.Optional(Type.Array(QUOTE_ITEM_SCHEMA, { maxItems: 10 })),
 					assessment: Type.Union([Type.Literal("assessed"), Type.Literal("unassessable")]),
 					verdict: Type.Union([
 						Type.Literal("supports"),
@@ -144,14 +162,69 @@ function normalizeWithIndexMap(text) {
 	return { normalized: chars.join(""), origStart, origEnd };
 }
 
+function formatMatchSnippet(unitText, start, end, radius = 40) {
+	const beforeStart = Math.max(0, start - radius);
+	const afterEnd = Math.min(unitText.length, end + radius);
+	const prefix = beforeStart > 0 ? "…" : "";
+	const suffix = afterEnd < unitText.length ? "…" : "";
+	const before = unitText.slice(beforeStart, start).replace(/\s+/gu, " ");
+	const matched = unitText.slice(start, end).replace(/\s+/gu, " ");
+	const after = unitText.slice(end, afterEnd).replace(/\s+/gu, " ");
+	return `${prefix}${before}«${matched}»${after}${suffix}`;
+}
+
+function formatAmbiguousReason(matches, normalized = false) {
+	const maxPreview = 3;
+	const previews = matches.slice(0, maxPreview).map((m, idx) => {
+		const locTag =
+			m.locator.kind === "page_text"
+				? `sayfa ${m.locator.page}`
+				: m.locator.kind === "section_text"
+					? `bölüm "${m.locator.section}"`
+					: `konum ${m.locator.start}`;
+		return `[#${idx} (${locTag})]: "${formatMatchSnippet(m.unitText, m.locator.start, m.locator.end, 40)}"`;
+	});
+	const moreNote = matches.length > maxPreview ? ` (+${matches.length - maxPreview} eşleşme daha)` : "";
+	const normTag = normalized ? " (normalize)" : "";
+	return `Alıntı${normTag} birden fazla yerde geçiyor (${matches.length} eşleşme); daha uzun/benzersiz bir parça seçin veya \`occurrence\` (0..${matches.length - 1}) belirtin. Eşleşmeler: ${previews.join(" | ")}${moreNote}`;
+}
+
+function buildAmbiguousResult(matches, normalized = false) {
+	return {
+		ok: false,
+		reason: formatAmbiguousReason(matches, normalized),
+		matchCount: matches.length,
+		matches: matches.slice(0, 3).map((m, idx) => ({
+			occurrence: idx,
+			locator: m.locator,
+			snippet: formatMatchSnippet(m.unitText, m.locator.start, m.locator.end, 40),
+		})),
+	};
+}
+
 /**
  * Verilen alıntıyı snapshot artefaktı içinde birebir arar; tek eşleşmede UTF-16
- * konumu ve sha256 özetini döndürür. `allowNormalizedSnap: true` iken boşluk/NFC/
- * yumuşak-tire/akıllı-tırnak farkı olan tekil eşleşmelerde kanonik dilime oturtur.
+ * konumu ve sha256 özetini döndürür. Birden fazla eşleşmede isteğe bağlı
+ * `occurrence` (0 tabanlı tam sayı) ile açık ayrıştırma yapar; verilmezse
+ * eşleşme sayısı ve çevre bağlam parçacıklarıyla eyleme dönüştürülebilir hata döner.
+ * `allowNormalizedSnap: true` iken boşluk/NFC/yumuşak-tire/akıllı-tırnak farkı olan
+ * eşleşmelerde kanonik dilime oturtur.
  */
 export function locateQuoteInArtifact(artifact, quote, options = {}) {
-	if (typeof quote !== "string" || quote.length === 0) {
+	let quoteText = "";
+	let occurrence = options.occurrence;
+	if (typeof quote === "string") {
+		quoteText = quote;
+	} else if (quote && typeof quote === "object" && !Array.isArray(quote)) {
+		quoteText = typeof quote.quote === "string" ? quote.quote : (typeof quote.text === "string" ? quote.text : "");
+		if (quote.occurrence !== undefined) occurrence = quote.occurrence;
+	}
+	if (typeof quoteText !== "string" || quoteText.length === 0) {
 		return { ok: false, reason: "Alıntı metni boş olamaz." };
+	}
+	const hasOccurrence = occurrence !== undefined && occurrence !== null;
+	if (hasOccurrence && (!Number.isInteger(occurrence) || occurrence < 0)) {
+		return { ok: false, reason: `Geçersiz occurrence (${String(occurrence)}): 0 tabanlı negatif olmayan bir tam sayı olmalıdır.` };
 	}
 	const units = artifactUnits(artifact);
 	if (units.length === 0) {
@@ -160,22 +233,47 @@ export function locateQuoteInArtifact(artifact, quote, options = {}) {
 	const matches = [];
 	for (const unit of units) {
 		let fromIndex = 0;
-		while (fromIndex <= unit.text.length - quote.length) {
-			const idx = unit.text.indexOf(quote, fromIndex);
+		while (fromIndex <= unit.text.length - quoteText.length) {
+			const idx = unit.text.indexOf(quoteText, fromIndex);
 			if (idx < 0) break;
 			matches.push({
-				locator: { ...unit.locatorBase, start: idx, end: idx + quote.length },
+				locator: { ...unit.locatorBase, start: idx, end: idx + quoteText.length },
+				unitText: unit.text,
 			});
-			if (matches.length > 1) {
-				return { ok: false, reason: "Alıntı birden fazla yerde geçiyor; daha uzun bir birebir parça seçin." };
-			}
 			fromIndex = idx + 1;
 		}
 	}
 	if (matches.length === 1) {
-		return { ok: true, locator: matches[0].locator, quoteHash: sha256(quote) };
+		if (hasOccurrence && occurrence >= matches.length) {
+			return {
+				ok: false,
+				reason: `Belirtilen occurrence (${occurrence}) geçersiz; yalnızca 1 eşleşme bulundu (geçerli aralık: 0..0).`,
+				matchCount: 1,
+			};
+		}
+		return { ok: true, locator: matches[0].locator, quoteHash: sha256(quoteText) };
 	}
-	const normQuote = normalizeWithIndexMap(quote.trim()).normalized;
+	if (matches.length > 1) {
+		if (hasOccurrence) {
+			if (occurrence >= matches.length) {
+				return {
+					ok: false,
+					reason: `Belirtilen occurrence (${occurrence}) sınır dışında; ${matches.length} eşleşme bulundu (geçerli aralık: 0..${matches.length - 1}). ${formatAmbiguousReason(matches, false)}`,
+					matchCount: matches.length,
+				};
+			}
+			const hit = matches[occurrence];
+			return {
+				ok: true,
+				locator: hit.locator,
+				quoteHash: sha256(quoteText),
+				occurrence,
+				matchCount: matches.length,
+			};
+		}
+		return buildAmbiguousResult(matches, false);
+	}
+	const normQuote = normalizeWithIndexMap(quoteText.trim()).normalized;
 	if (options.allowNormalizedSnap === true && normQuote.length > 0) {
 		const snapMatches = [];
 		for (const unit of units) {
@@ -190,14 +288,19 @@ export function locateQuoteInArtifact(artifact, quote, options = {}) {
 				snapMatches.push({
 					locator: { ...unit.locatorBase, start, end },
 					canonicalQuote,
+					unitText: unit.text,
 				});
-				if (snapMatches.length > 1) {
-					return { ok: false, reason: "Alıntı (normalize) birden fazla yerde geçiyor; daha uzun bir parça seçin." };
-				}
 				from = idx + 1;
 			}
 		}
 		if (snapMatches.length === 1) {
+			if (hasOccurrence && occurrence >= snapMatches.length) {
+				return {
+					ok: false,
+					reason: `Belirtilen occurrence (${occurrence}) geçersiz; yalnızca 1 normalize eşleşme bulundu (geçerli aralık: 0..0).`,
+					matchCount: 1,
+				};
+			}
 			const hit = snapMatches[0];
 			return {
 				ok: true,
@@ -207,8 +310,30 @@ export function locateQuoteInArtifact(artifact, quote, options = {}) {
 				normalizedMatch: true,
 			};
 		}
+		if (snapMatches.length > 1) {
+			if (hasOccurrence) {
+				if (occurrence >= snapMatches.length) {
+					return {
+						ok: false,
+						reason: `Belirtilen occurrence (${occurrence}) sınır dışında; ${snapMatches.length} normalize eşleşme bulundu (geçerli aralık: 0..${snapMatches.length - 1}). ${formatAmbiguousReason(snapMatches, true)}`,
+						matchCount: snapMatches.length,
+					};
+				}
+				const hit = snapMatches[occurrence];
+				return {
+					ok: true,
+					locator: hit.locator,
+					quoteHash: sha256(hit.canonicalQuote),
+					canonicalQuote: hit.canonicalQuote,
+					normalizedMatch: true,
+					occurrence,
+					matchCount: snapMatches.length,
+				};
+			}
+			return buildAmbiguousResult(snapMatches, true);
+		}
 	}
-	const normalizedQuote = normalizeForComparison(quote);
+	const normalizedQuote = normalizeForComparison(quoteText);
 	if (normalizedQuote.length > 0) {
 		for (const unit of units) {
 			if (normalizeForComparison(unit.text).includes(normalizedQuote)) {
@@ -423,14 +548,17 @@ export function buildEvidenceBundleProposal({ workspace, documentPath, judgment,
 		}
 
 		let quoteFailed = false;
-		for (const [qIndex, quote] of quotes.entries()) {
-			const located = locateQuoteInArtifact(artifact, quote, { allowNormalizedSnap: true });
+		for (const [qIndex, quoteItem] of quotes.entries()) {
+			const rawQuote = typeof quoteItem === "string"
+				? quoteItem
+				: (typeof quoteItem?.quote === "string" ? quoteItem.quote : (typeof quoteItem?.text === "string" ? quoteItem.text : ""));
+			const located = locateQuoteInArtifact(artifact, quoteItem, { allowNormalizedSnap: true });
 			if (!located.ok) {
 				domainErrors.push({ path: `${where}/quotes/${qIndex}`, message: located.reason });
 				quoteFailed = true;
 				continue;
 			}
-			const canonicalQuote = located.canonicalQuote ?? quote;
+			const canonicalQuote = located.canonicalQuote ?? rawQuote;
 			const dedupKey = `${snapshot.id}::${located.quoteHash}::${JSON.stringify(located.locator)}`;
 			let passageId = passageDedup.get(dedupKey);
 			if (!passageId) {

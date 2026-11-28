@@ -174,9 +174,9 @@ export const cliCommandSections = [
 			{ usage: "katip arastirma durum <slug>", description: "Kalıcı araştırma koşusunun aşama, attempt ve revizyon durumunu JSON olarak gösterir." },
 			{ usage: "katip arastirma kontrol <slug>", description: "Commit manifesti, artefakt hash'leri ve aşama sırasını denetler; sorun varsa çıkış kodu 2'dir." },
 			{ usage: "katip arastirma kanal_durum <slug>", description: "Koşunun gerçek veri tabanı ve web_search makbuzlarını özetler." },
-			{ usage: "katip arastirma asama <slug> <asama> <attempt> <once|kaydet>", description: "Workflow host kapısı; aşamanın atlanacağını/çalışacağını söyler veya aşama önerisini commit eder." },
+			{ usage: "katip arastirma asama <slug> <asama> <attempt> <once|kaydet> [oneri-yolu | --proposal <yol>]", description: "Workflow host kapısı; aşamanın atlanacağını/çalışacağını söyler veya aşama önerisini commit eder." },
 			{ usage: "katip arastirma revize <slug> <review-digest> <gerekce>", description: "FATAL inceleme bulgusu sonrası yeni taslak denemesi (attempt) açar." },
-			{ usage: "katip arastirma teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati]", description: "Doğrulanmış belgeyi render snapshot'ı ve yayın manifestiyle outputs/ altına yazar; isteğe bağlı DOI doğrulaması ve DOCX dışa aktarma yapar." },
+			{ usage: "katip arastirma teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]", description: "Doğrulanmış belgeyi render snapshot'ı ve yayın manifestiyle outputs/ altına yazar; kaynakları varsayılan olarak kütüphaneye kaydeder (--no-library ile kapatılabilir) ve isteğe bağlı DOI doğrulaması ile DOCX dışa aktarma yapar." },
 		],
 	},
 	{

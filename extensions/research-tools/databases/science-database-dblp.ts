@@ -1,18 +1,20 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
-import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 
-// DBLP bilgisayar bilimleri bibliyografyası: birincil yol SPARQL uç noktasıdır
-// (https://sparql.dblp.org/sparql); eski REST JSON API (dblp.org/search/publ/api)
-// yardımcı ve yedek yol olarak sunulur. HTTP 202 Anubis anti-bot doğrulaması
-// asla aşılmaya çalışılmaz, temiz bir "blocked" zarfıyla bildirilir.
+// DBLP bilgisayar bilimleri bibliyografyası: anahtar sözcük aramalarında hızlı
+// REST JSON API (dblp.org/search/publ/api) birincil yoldur; DOI ve yapısal
+// (`sparql:`) sorgularda SPARQL uç noktası (https://sparql.dblp.org/sparql)
+// kullanılır. HTTP 202 Anubis anti-bot doğrulaması asla aşılmaya çalışılmaz,
+// temiz bir "blocked" zarfıyla bildirilir.
 export type DblpScienceDatabaseSource = "dblp";
 export type DblpSearchParams = {
 	abstractChars?: number;
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 };
 
@@ -43,7 +45,7 @@ export function setDblpTransportForTests(options: { retryDelayMs?: number; timeo
 
 type ParsedDblpQuery =
 	| { doi: string; mode: "doi" }
-	| { mode: "search"; searchText: string; yearFrom?: number; yearTo?: number };
+	| { mode: "search"; preferSparql?: boolean; searchText: string; yearFrom?: number; yearTo?: number };
 
 type DblpFetchResult =
 	| { kind: "ok"; payload: Record<string, unknown> }
@@ -82,9 +84,24 @@ const addUnique = (target: string[], candidate: string | undefined): void => {
 	if (candidate && !target.includes(candidate)) target.push(candidate);
 };
 
-function sleep(ms: number): Promise<void> {
+function abortError(signal: AbortSignal): Error {
+	if (signal.reason instanceof Error) return signal.reason;
+	return Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortError(signal));
+	if (ms <= 0) return Promise.resolve();
 	const pending = Promise.withResolvers<void>();
-	setTimeout(pending.resolve, ms);
+	const onAbort = () => {
+		clearTimeout(timer);
+		pending.reject(abortError(signal!));
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		pending.resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return pending.promise;
 }
 
@@ -164,9 +181,11 @@ function parseDblpQuery(rawQuery: string): ParsedDblpQuery {
 	const doi = normalizeDoi(trimmed.replace(/^dblp_doi\s*:\s*/i, "").trim());
 	if (doi) return { doi, mode: "doi" };
 
+	const preferSparql = /^sparql\s*:/i.test(trimmed);
+	const body = preferSparql ? trimmed.replace(/^sparql\s*:\s*/i, "").trim() : trimmed;
 	let yearFrom: number | undefined;
 	let yearTo: number | undefined;
-	const searchText = trimmed
+	const searchText = body
 		.replace(/(?:^|\s)year_(from|to)=(\d{4})\b/gi, (_m, kind: string, year: string) => {
 			if (kind.toLowerCase() === "from") yearFrom = Number.parseInt(year, 10);
 			else yearTo = Number.parseInt(year, 10);
@@ -179,6 +198,7 @@ function parseDblpQuery(rawQuery: string): ParsedDblpQuery {
 	}
 	return {
 		mode: "search",
+		...(preferSparql ? { preferSparql: true } : {}),
 		searchText,
 		...(yearFrom !== undefined ? { yearFrom } : {}),
 		...(yearTo !== undefined ? { yearTo } : {}),
@@ -370,56 +390,55 @@ function sortByYearDesc(rows: Record<string, unknown>[]): Record<string, unknown
 	return [...rows].sort((a, b) => (typeof b.year === "number" ? b.year : -1) - (typeof a.year === "number" ? a.year : -1));
 }
 
-async function fetchDblpJson(url: URL, accept: string, maxAttempts = MAX_ATTEMPTS): Promise<DblpFetchResult> {
+async function fetchDblpJson(url: URL, accept: string, maxAttempts = MAX_ATTEMPTS, signal?: AbortSignal): Promise<DblpFetchResult> {
+	if (signal?.aborted) throw abortError(signal);
 	return dblpPacer(DBLP_MIN_GAP_MS, async () => {
 		let lastError: unknown;
 		for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-			const controller = new AbortController();
-			const timer = setTimeout(() => controller.abort(), timeoutMs);
+			if (signal?.aborted) throw abortError(signal);
 			let retryable = false;
 			let waitMs = retryDelayMs;
-			try {
-				const response = await fetch(url, { headers: { accept, "user-agent": USER_AGENT }, signal: controller.signal });
-				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-				if (!response.ok) {
-					await response.body?.cancel();
-					lastError = new ScienceDatabaseRequestError(
-						`DBLP isteği başarısız: ${response.status} ${response.statusText}`.trim(),
-						response.status,
-						retryAfterMs,
-					);
-					waitMs = retryAfterMs ?? retryDelayMs;
-					retryable = RETRY_STATUSES.has(response.status) && attempt < maxAttempts && waitMs <= MAX_SERVER_RETRY_MS;
-				} else {
-					const text = await response.text();
-					if (isAnubisInterstitial(response.status, contentType, text)) {
-						return { kind: "blocked", reason: `HTTP ${response.status} Anubis proof-of-work anti-bot engeli` };
-					}
-					if (response.status === 202) {
-						throw new ScienceDatabaseRequestError("DBLP beklenmeyen HTTP 202 yanıtı döndürdü.", 202);
-					}
-					const trimmed = text.trimStart();
-					if (contentType.includes("html") || trimmed.startsWith("<")) {
-						throw new ScienceDatabaseRequestError("DBLP JSON yerine HTML yanıtı döndürdü.", response.status);
-					}
-					if (!trimmed) throw new ScienceDatabaseRequestError("DBLP boş yanıt döndürdü.", response.status);
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(trimmed);
-					} catch {
-						throw new ScienceDatabaseRequestError("DBLP yanıtı geçerli JSON değil.", response.status);
-					}
-					if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-						throw new ScienceDatabaseRequestError("DBLP beklenmeyen JSON kök yapısı döndürdü.", response.status);
-					}
-					return { kind: "ok", payload: parsed as Record<string, unknown> };
+			const response = await fetch(url, {
+				headers: { accept, "user-agent": USER_AGENT },
+				signal: requestSignal(signal, timeoutMs),
+			});
+			const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+			if (!response.ok) {
+				await response.body?.cancel();
+				lastError = new ScienceDatabaseRequestError(
+					`DBLP isteği başarısız: ${response.status} ${response.statusText}`.trim(),
+					response.status,
+					retryAfterMs,
+				);
+				waitMs = retryAfterMs ?? retryDelayMs;
+				retryable = !signal?.aborted && RETRY_STATUSES.has(response.status) && attempt < maxAttempts && waitMs <= MAX_SERVER_RETRY_MS;
+			} else {
+				const text = await response.text();
+				if (isAnubisInterstitial(response.status, contentType, text)) {
+					return { kind: "blocked", reason: `HTTP ${response.status} Anubis proof-of-work anti-bot engeli` };
 				}
-			} finally {
-				clearTimeout(timer);
+				if (response.status === 202) {
+					throw new ScienceDatabaseRequestError("DBLP beklenmeyen HTTP 202 yanıtı döndürdü.", 202);
+				}
+				const trimmed = text.trimStart();
+				if (contentType.includes("html") || trimmed.startsWith("<")) {
+					throw new ScienceDatabaseRequestError("DBLP JSON yerine HTML yanıtı döndürdü.", response.status);
+				}
+				if (!trimmed) throw new ScienceDatabaseRequestError("DBLP boş yanıt döndürdü.", response.status);
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(trimmed);
+				} catch {
+					throw new ScienceDatabaseRequestError("DBLP yanıtı geçerli JSON değil.", response.status);
+				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError("DBLP beklenmeyen JSON kök yapısı döndürdü.", response.status);
+				}
+				return { kind: "ok", payload: parsed as Record<string, unknown> };
 			}
 			if (!retryable) break;
-			await sleep(waitMs);
+			await sleep(waitMs, signal);
 		}
 		throw lastError;
 	});
@@ -445,7 +464,7 @@ export async function searchDblpRest(
 	if (offset > 0) url.searchParams.set("f", String(offset));
 
 	const endpoints = [...extraEndpoints, url.toString()];
-	const fetched = await fetchDblpJson(url, "application/json", maxAttempts);
+	const fetched = await fetchDblpJson(url, "application/json", maxAttempts, params.signal);
 	if (fetched.kind === "blocked") return blockedEnvelope(queryLabel, parsed.mode, sort, endpoints, fetched.reason);
 
 	const resultObj = recordValue(fetched.payload.result);
@@ -464,33 +483,30 @@ export async function searchDblpRest(
 	if (sort === "pub_date") results = sortByYearDesc(results);
 	results = results.slice(0, limit);
 	const totalCount = parsed.mode === "doi" ? results.length : (numberValue(hitsObj["@total"]) ?? results.length);
-	return searchEnvelope(parsed, sort, results, totalCount, endpoints);
+	const hasMore = parsed.mode === "search" ? totalCount > offset + results.length : undefined;
+	return searchEnvelope(parsed, sort, results, totalCount, endpoints, hasMore);
 }
 
 function isAbortError(error: unknown): boolean {
 	return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
-export async function searchDblp(params: DblpSearchParams): Promise<Record<string, unknown>> {
-	const parsed = parseDblpQuery(params.query);
+async function searchDblpSparql(
+	parsed: ParsedDblpQuery,
+	params: DblpSearchParams,
+	extraEndpoints: string[] = [],
+	maxAttempts = MAX_ATTEMPTS,
+): Promise<Record<string, unknown>> {
 	const limit = safeLimit(params.limit);
 	const offset = safeOffset(params.offset);
 	const sort = params.sort ?? "relevance";
 	const queryLabel = parsed.mode === "doi" ? parsed.doi : parsed.searchText;
-
 	const url = new URL(DBLP_SPARQL_URL);
 	url.searchParams.set("query", buildDblpSparqlQuery(parsed, { limit, offset, sort }));
+	const endpoints = [...extraEndpoints, url.toString()];
 
-	let fetched: DblpFetchResult;
-	try {
-		fetched = await fetchDblpJson(url, "application/sparql-results+json, application/json");
-	} catch (error) {
-		if ((error instanceof ScienceDatabaseRequestError && SPARQL_FALLBACK_STATUSES.has(error.status)) || isAbortError(error)) {
-			return searchDblpRest(params, [url.toString()], 1);
-		}
-		throw error;
-	}
-	if (fetched.kind === "blocked") return blockedEnvelope(queryLabel, parsed.mode, sort, [url.toString()], fetched.reason);
+	const fetched = await fetchDblpJson(url, "application/sparql-results+json, application/json", maxAttempts, params.signal);
+	if (fetched.kind === "blocked") return blockedEnvelope(queryLabel, parsed.mode, sort, endpoints, fetched.reason);
 
 	const resultsObj = recordValue(fetched.payload.results);
 	if (!Array.isArray(resultsObj.bindings)) {
@@ -500,5 +516,41 @@ export async function searchDblp(params: DblpSearchParams): Promise<Record<strin
 	if (sort === "pub_date") results = sortByYearDesc(results);
 	const hasMore = parsed.mode === "search" && results.length >= limit;
 	results = results.slice(0, limit);
-	return searchEnvelope(parsed, sort, results, results.length, [url.toString()], hasMore);
+	return searchEnvelope(parsed, sort, results, results.length, endpoints, hasMore);
+}
+
+export async function searchDblp(params: DblpSearchParams): Promise<Record<string, unknown>> {
+	const parsed = parseDblpQuery(params.query);
+	const useSparqlPrimary = parsed.mode === "doi" || parsed.preferSparql === true;
+	if (!useSparqlPrimary) {
+		try {
+			return await searchDblpRest(params);
+		} catch (error) {
+			if (params.signal?.aborted) throw error;
+			if ((error instanceof ScienceDatabaseRequestError && SPARQL_FALLBACK_STATUSES.has(error.status)) || isAbortError(error)) {
+				const restUrl = new URL(DBLP_REST_URL);
+				restUrl.searchParams.set("q", parsed.searchText);
+				restUrl.searchParams.set("format", "json");
+				restUrl.searchParams.set("h", String(safeLimit(params.limit)));
+				if (safeOffset(params.offset) > 0) restUrl.searchParams.set("f", String(safeOffset(params.offset)));
+				return searchDblpSparql(parsed, params, [restUrl.toString()], 1);
+			}
+			throw error;
+		}
+	}
+	try {
+		return await searchDblpSparql(parsed, params);
+	} catch (error) {
+		if (params.signal?.aborted) throw error;
+		if ((error instanceof ScienceDatabaseRequestError && SPARQL_FALLBACK_STATUSES.has(error.status)) || isAbortError(error)) {
+			const sparqlUrl = new URL(DBLP_SPARQL_URL);
+			sparqlUrl.searchParams.set("query", buildDblpSparqlQuery(parsed, {
+				limit: safeLimit(params.limit),
+				offset: safeOffset(params.offset),
+				sort: params.sort ?? "relevance",
+			}));
+			return searchDblpRest(params, [sparqlUrl.toString()], 1);
+		}
+		throw error;
+	}
 }

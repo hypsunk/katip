@@ -1,4 +1,5 @@
 import { readDatabaseEnv } from "./database-env.js";
+import { requestSignal } from "./science-database-http.js";
 import { OPENALEX_API_KEY_HINT, openAlexRequestFailure, searchExactOpenAlex } from "./science-database-openalex-exact.js";
 import { createRequestPacer } from "./request-pacer.js";
 
@@ -7,6 +8,7 @@ export type OpenAlexScienceDatabaseSource = "openalex";
 type SearchParams = {
 	limit?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "relevance" | "pub_date";
 	source: OpenAlexScienceDatabaseSource;
 };
@@ -111,41 +113,60 @@ const semanticPacer = createRequestPacer();
 const SEMANTIC_MIN_GAP_MS = 1100;
 const MAX_RETRY_WAIT_MS = 5000;
 
-async function requestOnce(url: URL): Promise<OpenAlexResponse> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-	try {
-		const response = await fetch(url, {
-			headers: {
-				accept: "application/json",
-				"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
-			},
-			signal: controller.signal,
-		});
-		if (response.ok) return { ok: true, payload: await response.json() };
-		const retryAfter = response.headers.get("retry-after");
-		const retryAfterSeconds = retryAfter === null ? Number.NaN : Number(retryAfter);
-		return {
-			ok: false,
-			status: response.status,
-			statusText: response.statusText,
-			retryAfterMs: Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0 ? retryAfterSeconds * 1000 : undefined,
-			body: (await response.text()).slice(0, 4096),
-		};
-	} finally {
-		clearTimeout(timeout);
-	}
+function abortError(signal: AbortSignal): Error {
+	if (signal.reason instanceof Error) return signal.reason;
+	return Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
 }
 
-async function fetchJson(url: URL): Promise<{ credentialStatus: string; endpoint: string; payload: unknown; usingApiKey: boolean }> {
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortError(signal));
+	if (ms <= 0) return Promise.resolve();
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(abortError(signal!));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+async function requestOnce(url: URL, signal?: AbortSignal): Promise<OpenAlexResponse> {
+	if (signal?.aborted) throw abortError(signal);
+	const response = await fetch(url, {
+		headers: {
+			accept: "application/json",
+			"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
+		},
+		signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
+	});
+	if (response.ok) return { ok: true, payload: await response.json() };
+	const retryAfter = response.headers.get("retry-after");
+	const retryAfterSeconds = retryAfter === null ? Number.NaN : Number(retryAfter);
+	return {
+		ok: false,
+		status: response.status,
+		statusText: response.statusText,
+		retryAfterMs: Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0 ? retryAfterSeconds * 1000 : undefined,
+		body: (await response.text()).slice(0, 4096),
+	};
+}
+
+async function fetchJson(url: URL, signal?: AbortSignal): Promise<{ credentialStatus: string; endpoint: string; payload: unknown; usingApiKey: boolean }> {
+	if (signal?.aborted) throw abortError(signal);
 	const auth = addAuth(url);
 	const endpoint = scrubOpenAlexEndpoint(url);
 	const request = () =>
-		url.searchParams.has("search.semantic") ? semanticPacer(SEMANTIC_MIN_GAP_MS, () => requestOnce(url)) : requestOnce(url);
+		url.searchParams.has("search.semantic")
+			? semanticPacer(SEMANTIC_MIN_GAP_MS, () => requestOnce(url, signal))
+			: requestOnce(url, signal);
 	let response = await request();
-	if (!response.ok && response.status === 429 && response.retryAfterMs !== undefined && response.retryAfterMs <= MAX_RETRY_WAIT_MS) {
+	if (!response.ok && !signal?.aborted && response.status === 429 && response.retryAfterMs !== undefined && response.retryAfterMs <= MAX_RETRY_WAIT_MS) {
 		const waitMs = response.retryAfterMs + Math.random() * 500;
-		await new Promise((resolve) => setTimeout(resolve, waitMs));
+		await sleepAbortable(waitMs, signal);
 		response = await request();
 	}
 	if (!response.ok) {
@@ -355,7 +376,7 @@ function doiClaimants(results: unknown[]): Array<Record<string, unknown>> {
 	});
 }
 
-async function resolveDoiWork(doiWorkId: string): Promise<{
+async function resolveDoiWork(doiWorkId: string, signal?: AbortSignal): Promise<{
 	claimants: Array<Record<string, unknown>>;
 	credentialStatus: string;
 	endpoints: string[];
@@ -368,7 +389,7 @@ async function resolveDoiWork(doiWorkId: string): Promise<{
 	url.searchParams.set("filter", `doi:${doi}`);
 	url.searchParams.set("sort", "cited_by_count:desc");
 	url.searchParams.set("per-page", "20");
-	const result = await fetchJson(url);
+	const result = await fetchJson(url, signal);
 	const rows = arrayValue(recordValue(result.payload).results)
 		.map(recordValue)
 		.sort((a, b) => (numberValue(b.cited_by_count) ?? 0) - (numberValue(a.cited_by_count) ?? 0));
@@ -390,7 +411,8 @@ async function resolveDoiWork(doiWorkId: string): Promise<{
 export async function searchOpenAlex(params: SearchParams): Promise<Record<string, unknown>> {
 	const query = cleanQuery(params.query);
 	const limit = safeLimit(params.limit);
-	const exact = await searchExactOpenAlex(query, limit);
+	const signal = params.signal;
+	const exact = await searchExactOpenAlex(query, limit, params.sort, signal);
 	if (exact) return exact;
 	if (/^rate-limit$/i.test(query)) {
 		if (!openAlexApiKey()) {
@@ -404,7 +426,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 			}, "rate-limit", query, [], `OPENALEX_API_KEY eksik. ${OPENALEX_API_KEY_HINT}`);
 		}
 		const url = endpointPath("/rate-limit");
-		const result = await fetchJson(url);
+		const result = await fetchJson(url, signal);
 		return withMeta({
 			totalCount: 1,
 			returned: 1,
@@ -416,7 +438,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 		const url = endpointPath("/authors");
 		url.searchParams.set("search", term);
 		url.searchParams.set("per-page", String(limit));
-		const result = await fetchJson(url);
+		const result = await fetchJson(url, signal);
 		const payload = recordValue(result.payload);
 		const rows = arrayValue(payload.results).map((item) => normalizeAuthor(recordValue(item)));
 		return withMeta({
@@ -429,7 +451,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 		const rawId = stripModePrefix(query, /^author(?::|\s+)/i);
 		const id = normalizeEntityId(rawId, "A");
 		const url = endpointPath(`/authors/${encodeURIComponent(id)}`);
-		const result = await fetchJson(url);
+		const result = await fetchJson(url, signal);
 		return withMeta({
 			authorId: id,
 			totalCount: 1,
@@ -442,7 +464,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 		const url = endpointPath("/sources");
 		url.searchParams.set("search", term);
 		url.searchParams.set("per-page", String(limit));
-		const result = await fetchJson(url);
+		const result = await fetchJson(url, signal);
 		const payload = recordValue(result.payload);
 		const rows = arrayValue(payload.results).map((item) => normalizeSource(recordValue(item)));
 		return withMeta({
@@ -455,7 +477,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 		const rawId = stripModePrefix(query, /^source(?::|\s+)/i);
 		const id = normalizeEntityId(rawId, "S");
 		const url = endpointPath(`/sources/${encodeURIComponent(id)}`);
-		const result = await fetchJson(url);
+		const result = await fetchJson(url, signal);
 		return withMeta({
 			sourceId: id,
 			totalCount: 1,
@@ -465,13 +487,13 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 	}
 	if (/^citations?(?::|\s+)/i.test(query)) {
 		const inputWorkId = normalizeWorkId(stripModePrefix(query, /^citations?(?::|\s+)/i));
-		const resolved = /^doi:10\./i.test(inputWorkId) ? await resolveDoiWork(inputWorkId) : undefined;
+		const resolved = /^doi:10\./i.test(inputWorkId) ? await resolveDoiWork(inputWorkId, signal) : undefined;
 		const workId = resolved?.workId ?? inputWorkId;
 		const url = endpointPath("/works");
 		url.searchParams.set("filter", `cites:${workId}`);
 		url.searchParams.set("sort", "cited_by_count:desc");
 		url.searchParams.set("per-page", String(limit));
-		const result = await fetchJson(url);
+		const result = await fetchJson(url, signal);
 		const payload = recordValue(result.payload);
 		const rows = arrayValue(payload.results).map((item) => normalizeOpenAlexWork(recordValue(item), false));
 		return withMeta({
@@ -486,13 +508,13 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 	}
 	if (/^references?(?::|\s+)/i.test(query)) {
 		const inputWorkId = normalizeWorkId(stripModePrefix(query, /^references?(?::|\s+)/i));
-		const resolved = /^doi:10\./i.test(inputWorkId) ? await resolveDoiWork(inputWorkId) : undefined;
+		const resolved = /^doi:10\./i.test(inputWorkId) ? await resolveDoiWork(inputWorkId, signal) : undefined;
 		const workId = resolved?.workId ?? inputWorkId;
 		let detail: { credentialStatus: string; endpoint: string; payload: unknown } | undefined;
 		if (!resolved) {
 			const detailUrl = endpointPath(`/works/${encodeURIComponent(workId)}`);
 			detailUrl.searchParams.set("select", "id,referenced_works");
-			detail = await fetchJson(detailUrl);
+			detail = await fetchJson(detailUrl, signal);
 		}
 		const referenceIds = arrayValue(recordValue(resolved?.payload ?? detail?.payload).referenced_works)
 			.map(shortOpenAlexId)
@@ -505,7 +527,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 			const hydrateUrl = endpointPath("/works");
 			hydrateUrl.searchParams.set("filter", `openalex:${selected.join("|")}`);
 			hydrateUrl.searchParams.set("per-page", String(selected.length));
-			const hydrated = await fetchJson(hydrateUrl);
+			const hydrated = await fetchJson(hydrateUrl, signal);
 			endpoints.push(hydrated.endpoint);
 			credentialStatus = hydrated.credentialStatus;
 			const order = new Map(selected.map((id, index) => [id, index]));
@@ -529,8 +551,8 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 	const detailMatch = /^(?:work|detail)(?::|\s+)(.+)$/i.exec(query);
 	const detailCandidate = normalizeWorkId(detailMatch?.[1] ?? query);
 	if (/^(?:W\d+|doi:10\..+|10\..+\/.+)$/i.test(detailCandidate)) {
-		const resolved = /^doi:10\./i.test(detailCandidate) ? await resolveDoiWork(detailCandidate) : undefined;
-		const result = resolved ? undefined : await fetchJson(endpointPath(`/works/${encodeURIComponent(detailCandidate)}`));
+		const resolved = /^doi:10\./i.test(detailCandidate) ? await resolveDoiWork(detailCandidate, signal) : undefined;
+		const result = resolved ? undefined : await fetchJson(endpointPath(`/works/${encodeURIComponent(detailCandidate)}`), signal);
 		const payload = recordValue(resolved?.payload ?? result?.payload);
 		return withMeta({
 			workId: shortOpenAlexId(payload.id) ?? resolved?.workId ?? detailCandidate,
@@ -565,7 +587,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 	if (sort) url.searchParams.set("sort", sort);
 	if (!parsed.text && !filters.length) throw new Error("OpenAlex çalışma araması için metin veya süzgeç gerekir.");
 	url.searchParams.set("per-page", String(limit));
-	const result = await fetchJson(url);
+	const result = await fetchJson(url, signal);
 	const payload = recordValue(result.payload);
 	const rows = arrayValue(payload.results).map((item) => normalizeOpenAlexWork(recordValue(item), booleanValue(parsed.flags.abstracts) === true));
 	return withMeta({

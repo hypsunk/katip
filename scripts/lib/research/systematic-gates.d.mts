@@ -10,6 +10,8 @@ export declare function isSystematicLiteratur(state: Pick<RunState, "workflow" |
 
 export declare function profileIdForState(state: Pick<RunState, "workflow" | "mode"> | null | undefined): string | null;
 
+export declare function validatePrismaArithmetic(counts: unknown): string[];
+
 export declare function resolveSystematicPrisma(evidence: unknown): {
 	ok: boolean;
 	prisma: SystematicPrismaInput | null;

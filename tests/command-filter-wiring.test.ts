@@ -70,10 +70,12 @@ test("KATIP installs the command filter in a TUI session exactly once", async ()
 
 	assert.ok(handlers.get("session_start"), "session_start kaydedilmedi");
 	await runSessionStart(handlers, ctx);
-	// A switched or resumed session must not stack a second wrapper.
+	const countAfterFirst = wrappers.length;
+	assert.equal(countAfterFirst, 2, "komut filtresi ve KATIP otomatik tamamlama bir kez kurulmalı");
+	// A switched or resumed session must not stack duplicate wrappers.
 	await runSessionStart(handlers, ctx);
 
-	assert.equal(wrappers.length, 1, "komut filtresi bir kez kurulmalı");
+	assert.equal(wrappers.length, countAfterFirst, "yeniden başlatılan oturum ikinci kez sarmalayıcı eklememeli");
 
 	const wrapped = wrappers[0]!(baseProvider([{ value: "arastir", label: "arastir" }, { value: "websearch", label: "websearch" }], "/") as never) as never as {
 		getSuggestions: (lines: string[], line: number, col: number, options: { signal: AbortSignal }) => Promise<{ items: Item[] } | null>;

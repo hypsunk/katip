@@ -318,6 +318,7 @@ test("exportLiteraturDocx with both formats and handleDocxCommand produce side-b
 		format: "both",
 		autoOnDeliver: true,
 		profile: "kaeu",
+		preflight: true,
 	});
 
 	assert.equal(

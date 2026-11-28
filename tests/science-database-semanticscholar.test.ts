@@ -144,7 +144,7 @@ test("semanticscholar retries one 429 and then succeeds", async () => {
 	assert.equal((result.details as SemanticScholarDetails).returned, 1);
 });
 
-test("semanticscholar stops after one retry", async () => {
+test("semanticscholar stops after two retries", async () => {
 	delete process.env.SEMANTIC_SCHOLAR_API_KEY;
 	let calls = 0;
 	globalThis.fetch = async (input) => {
@@ -155,7 +155,7 @@ test("semanticscholar stops after one retry", async () => {
 	await assert.rejects(
 		searchTool().execute("s2-429", { source: "semanticscholar", query: "sparse autoencoders" }),
 	);
-	assert.equal(calls, 2);
+	assert.equal(calls, 3);
 });
 
 
@@ -170,7 +170,7 @@ test("keyed semanticscholar relevance search still fails after a 429", async () 
 	await assert.rejects(
 		searchTool().execute("s2-keyed-429", { source: "semanticscholar", query: "speculative decoding", sort: "relevance" }),
 	);
-	assert.equal(calls, 2);
+	assert.equal(calls, 3);
 });
 
 test("a rejected Semantic Scholar key fails the request", async () => {
@@ -220,8 +220,8 @@ test("terminal bir Semantic Scholar 429 aynı sorguyu toplu aramaya çevirmez", 
 		provenance: { endpoints: string[] };
 	};
 
-	// İki deneme de ilgililik ucuna gider; sessizce toplu aramaya dönülmez.
-	assert.deepEqual(paths, ["/graph/v1/paper/search", "/graph/v1/paper/search"]);
+	// Üç deneme de ilgililik ucuna gider; sessizce toplu aramaya dönülmez.
+	assert.deepEqual(paths, ["/graph/v1/paper/search", "/graph/v1/paper/search", "/graph/v1/paper/search"]);
 	// Yedek sonuç kendi kaynağını ve uç noktasını taşır.
 	assert.equal(details.source, "openalex");
 	assert.equal(details.results[0]?.openalexId, "W4406492615");

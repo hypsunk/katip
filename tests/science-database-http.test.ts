@@ -126,7 +126,7 @@ test("pacing kapalıyken 429 tek yeniden denemeyle başarıya döner", async () 
 	assert.equal(calls, 2);
 });
 
-test("pacing kapalıyken ikinci 429 terminal hatadır", async () => {
+test("pacing kapalıyken üçüncü 429 terminal hatadır", async () => {
 	process.env.KATIP_NO_REQUEST_PACING = "1";
 	delete process.env.SEMANTIC_SCHOLAR_API_KEY;
 	let calls = 0;
@@ -138,10 +138,10 @@ test("pacing kapalıyken ikinci 429 terminal hatadır", async () => {
 	await assert.rejects(fetchSemanticScholar(s2Url("bypass-terminal")), (error: unknown) => {
 		assert.ok(error instanceof ScienceDatabaseRequestError);
 		assert.equal(error.status, 429);
-		assert.match(error.message, /bir yeniden denemeden sonra/);
+		assert.match(error.message, /2 yeniden denemeden sonra/);
 		return true;
 	});
-	assert.equal(calls, 2);
+	assert.equal(calls, 3);
 });
 
 test("uzun Retry-After kırpılmaz: tek istek yapılır, kalan süre hatada bildirilir", async () => {

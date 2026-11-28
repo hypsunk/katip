@@ -75,19 +75,19 @@ test("setConfiguredDocxExport preserves unrelated keys in settings.json and supp
 	);
 
 	const saved1 = setConfiguredDocxExport(settingsPath, { format: "yok-tez" });
-	assert.deepEqual(saved1, { format: "yok-tez", autoOnDeliver: true, profile: "kaeu" });
+	assert.deepEqual(saved1, { format: "yok-tez", autoOnDeliver: true, profile: "kaeu", preflight: true });
 
 	const saved2 = setConfiguredDocxExport(settingsPath, { autoOnDeliver: false });
-	assert.deepEqual(saved2, { format: "yok-tez", autoOnDeliver: false, profile: "kaeu" });
+	assert.deepEqual(saved2, { format: "yok-tez", autoOnDeliver: false, profile: "kaeu", preflight: true });
 
 	const saved3 = setConfiguredDocxExport(settingsPath, { profile: "itu" });
-	assert.deepEqual(saved3, { format: "yok-tez", autoOnDeliver: false, profile: "itu" });
+	assert.deepEqual(saved3, { format: "yok-tez", autoOnDeliver: false, profile: "itu", preflight: true });
 
 	const raw = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
 	assert.equal(raw.theme, "katip-latte/katip");
 	assert.equal(raw.quietStartup, true);
 	assert.deepEqual(raw.customNested, { keep: 42 });
-	assert.deepEqual(raw.docxExport, { format: "yok-tez", autoOnDeliver: false, profile: "itu" });
+	assert.deepEqual(raw.docxExport, { format: "yok-tez", autoOnDeliver: false, profile: "itu", preflight: true });
 	assert.equal(normalizeDocxProfile("  kaeu  "), "kaeu");
 	assert.equal(normalizeDocxProfile("   "), undefined);
 });
@@ -108,6 +108,7 @@ test("resolveActiveDocxExport applies KATIP_DOCX_FORMAT and KATIP_DOCX_PROFILE e
 			format: "dergipark",
 			autoOnDeliver: true,
 			profile: "kaeu",
+			preflight: true,
 		});
 
 		process.env.KATIP_DOCX_FORMAT = "invalid-format";
@@ -116,6 +117,7 @@ test("resolveActiveDocxExport applies KATIP_DOCX_FORMAT and KATIP_DOCX_PROFILE e
 			format: "yok-tez",
 			autoOnDeliver: true,
 			profile: "odtu",
+			preflight: true,
 		});
 	} finally {
 		if (prevFormat === undefined) delete process.env.KATIP_DOCX_FORMAT;

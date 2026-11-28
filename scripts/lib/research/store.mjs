@@ -11,6 +11,7 @@ import { acquireClaim, claimDirectoryFor } from "./lock.mjs";
 import { EVIDENCE_SCHEMA_VERSION } from "./schemas.mjs";
 import { EXTENDED_RESEARCH_CHANNELS, RESEARCH_CHANNELS, validateChannelCoverage } from "./coverage.mjs";
 import { readChannelReceipts, summarizeChannelReceipts } from "./channel-ledger.mjs";
+import { validateResearchSynthesis } from "./synthesis-schema.mjs";
 import { validateSystematicEvidenceProposal } from "./systematic-gates.mjs";
 import {
 	ResearchError,
@@ -389,6 +390,33 @@ export async function submitStage(input) {
 	return withRunClaim(workspaceRoot, slug, (state, paths) => {
 		const stage = input.stage;
 		const attempt = input.attempt;
+		if (!RUN_STAGES.includes(stage)) {
+			throw new ResearchError("E_STAGE_INVALID", `Bilinmeyen aşama: ${String(stage)}`);
+		}
+		if (!Number.isInteger(attempt) || attempt < 1) {
+			throw new ResearchError("E_ATTEMPT_INVALID", `Geçersiz attempt: ${String(attempt)}`);
+		}
+		const existing = stepFor(state, stage, attempt);
+		if (!existing) {
+			if (state.status === "completed") {
+				throw new ResearchError(
+					"E_STAGE_ORDER",
+					`Koşu tamamlanmış (beklenen aşama: "${state.next}", etkin attempt: ${state.activeAttempt}); "${stage}" (attempt ${attempt}) commit edilemez.`,
+				);
+			}
+			if (stage !== state.next) {
+				throw new ResearchError(
+					"E_STAGE_ORDER",
+					`Sıradaki aşama "${state.next}" (etkin attempt: ${state.activeAttempt}); "${stage}" aşaması commit edilemez.`,
+				);
+			}
+			if (attempt !== state.activeAttempt) {
+				throw new ResearchError(
+					"E_ATTEMPT_MISMATCH",
+					`Etkin attempt ${state.activeAttempt} (beklenen aşama: "${state.next}"); attempt ${attempt} commit edilemez.`,
+				);
+			}
+		}
 		const expected = computeInputDigest(state, stage, attempt);
 		if (expected !== input.inputDigest) {
 			throw new ResearchError("E_INPUT_DIGEST_MISMATCH", `Aşama girdisi değişmiş: beklenen ${expected}, verilen ${String(input.inputDigest)}.`);
@@ -495,7 +523,52 @@ export async function submitStage(input) {
 				);
 			}
 		}
-		const existing = stepFor(state, stage, attempt);
+		if (state.workflow === "literatur" && (stage === "draft" || stage === "verify" || stage === "review")) {
+			const draftStep = stepFor(state, "draft", attempt) ?? lastStepFor(state, "draft");
+			const draftPayload = stage === "verify" ? readCommitPayload(workspaceRoot, draftStep?.commitPath) : undefined;
+			const synthesisToCheck = parsed.synthesis !== undefined
+				? parsed.synthesis
+				: stage === "verify" ? draftPayload?.synthesis : undefined;
+			if (stage === "verify" && (synthesisToCheck === undefined || synthesisToCheck === null)) {
+				throw new ResearchError(
+					"E_SYNTHESIS_REQUIRED",
+					"Literatür iş akışında doğrulama (verify) aşamasına kadar yapılandırılmış `synthesis` nesnesi zorunludur. `katip_arastirma(islem: \"rapor_uret\")` ile sentez üretin veya draft/verify önerisine geçerli `synthesis` ekleyin.",
+				);
+			}
+			if (synthesisToCheck !== undefined && synthesisToCheck !== null) {
+				const evidencePayload = readCommitPayload(workspaceRoot, lastStepFor(state, "evidence")?.commitPath);
+				const validatedPayload = stage === "verify" && typeof parsed.claimsValidated === "string"
+					? readCommitPayload(workspaceRoot, parsed.claimsValidated)
+					: undefined;
+				const bundleClaims = validatedPayload?.bundle?.claims ?? evidencePayload?.bundle?.claims;
+				const claimIds = Array.isArray(bundleClaims)
+					? bundleClaims.map((claim) => claim?.id).filter((id) => typeof id === "string" && id.length > 0)
+					: undefined;
+				const checked = validateResearchSynthesis(synthesisToCheck, claimIds && claimIds.length > 0 ? { claimIds } : {});
+				if (!checked.ok) {
+					throw new ResearchError(
+						"E_SYNTHESIS_INVALID",
+						`Literatür sentezi (${stage}) şema denetiminden geçemedi:\n${checked.feedback}`,
+					);
+				}
+			}
+		}
+		if (
+			stage === "review"
+			&& parsed.review
+			&& typeof parsed.review === "object"
+			&& !Array.isArray(parsed.review)
+			&& typeof parsed.review.candidateDigest === "string"
+			&& parsed.review.candidateDigest.trim().length > 0
+		) {
+			const commitDigest = typeof parsed.candidateDigest === "string" ? parsed.candidateDigest.trim() : "";
+			if (!commitDigest || parsed.review.candidateDigest.trim() !== commitDigest) {
+				throw new ResearchError(
+					"E_REVIEW_STALE",
+					`İnceleme nesnesindeki candidateDigest (${parsed.review.candidateDigest}) review commit'inin candidateDigest değeriyle (${commitDigest || "yok"}) uyuşmuyor; güncel taslak için inceleme_kaydet çalıştırın.`,
+				);
+			}
+		}
 		const proposalHash = sha256(raw);
 		if (existing && existing.commitHash !== proposalHash) {
 			throw new ResearchError("E_STEP_CONFLICT", `"${existing.id}" farklı bir öneriyle commit edilmiş; committed veri düzenlenemez.`);
@@ -556,12 +629,28 @@ export function resumeRun(input) {
 export async function reviseCandidate(input) {
 	const workspaceRoot = resolveWorkspaceRoot(input.workspace);
 	return withRunClaim(workspaceRoot, input.slug, (state) => {
-		const review = stepFor(state, "review", state.activeAttempt) ?? lastStepFor(state, "review");
-		if (!review) {
-			throw new ResearchError("E_REVIEW_MISSING", "Düzeltme için commit edilmiş bir review adımı yok.");
-		}
-		if (typeof input.reviewDigest !== "string" || input.reviewDigest !== review.commitHash) {
-			throw new ResearchError("E_REVIEW_DIGEST_MISMATCH", "Verilen reviewDigest commit edilmiş review kaydıyla eşleşmiyor.");
+		const currentReview = stepFor(state, "review", state.activeAttempt);
+		const currentVerify = stepFor(state, "verify", state.activeAttempt);
+		const canReviseFromVerify = !currentReview && Boolean(currentVerify) && state.next === "review";
+		let anchorStep = currentReview;
+		let fromStage = "review";
+		if (canReviseFromVerify) {
+			const supplied =
+				(typeof input.verifyDigest === "string" && input.verifyDigest.trim().length > 0 ? input.verifyDigest.trim() : "")
+				|| (typeof input.reviewDigest === "string" && input.reviewDigest.trim().length > 0 ? input.reviewDigest.trim() : "");
+			if (supplied.length > 0 && supplied !== currentVerify.commitHash) {
+				throw new ResearchError("E_REVIEW_DIGEST_MISMATCH", "Verilen özet (verifyDigest/reviewDigest) commit edilmiş verify kaydıyla eşleşmiyor.");
+			}
+			anchorStep = currentVerify;
+			fromStage = "verify";
+		} else {
+			anchorStep = currentReview ?? lastStepFor(state, "review");
+			if (!anchorStep) {
+				throw new ResearchError("E_REVIEW_MISSING", "Düzeltme için commit edilmiş bir review veya verify adımı yok.");
+			}
+			if (typeof input.reviewDigest !== "string" || input.reviewDigest !== anchorStep.commitHash) {
+				throw new ResearchError("E_REVIEW_DIGEST_MISMATCH", "Verilen reviewDigest commit edilmiş review kaydıyla eşleşmiyor.");
+			}
 		}
 		const reason = typeof input.reason === "string" ? input.reason.trim() : "";
 		if (reason.length === 0) {
@@ -573,15 +662,37 @@ export async function reviseCandidate(input) {
 		state.stage = "draft";
 		state.next = "draft";
 		state.status = "active";
-		state.revisions = [...state.revisions, { fromAttempt: review.attempt, toAttempt: nextAttempt, reviewDigest: review.commitHash, reason, at: new Date().toISOString() }];
+		state.pendingPublication = null;
+		state.revisions = [
+			...state.revisions,
+			{
+				fromAttempt: anchorStep.attempt,
+				toAttempt: nextAttempt,
+				...(fromStage === "verify" ? { fromStage: "verify", verifyDigest: anchorStep.commitHash } : {}),
+				reviewDigest: anchorStep.commitHash,
+				reason,
+				at: new Date().toISOString(),
+			},
+		];
 		return state;
 	});
 }
 
+function readCommitPayload(workspaceRoot, commitPath) {
+	if (!commitPath) return undefined;
+	try {
+		const parsed = JSON.parse(readFileSync(join(workspaceRoot, commitPath), "utf8"));
+		return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 // Etkin attempt için hangi aşamanın sırada olduğunu commit manifestinden türetir.
 function readDraftDocument(workspaceRoot, commitPath) {
+	const payload = readCommitPayload(workspaceRoot, commitPath);
+	if (!payload) return undefined;
 	try {
-		const payload = JSON.parse(readFileSync(join(workspaceRoot, commitPath), "utf8"));
 		const direct = typeof payload?.markdown === "string" ? payload.markdown : undefined;
 		const rawPath = typeof payload?.markdownPath === "string"
 			? payload.markdownPath
@@ -598,7 +709,7 @@ function readDraftDocument(workspaceRoot, commitPath) {
 }
 
 function deriveNextStage(state) {
-	if (state.published) return "done";
+	if (state.published && state.status === "completed") return "done";
 	for (const stage of RUN_STAGES) {
 		if (stage === "done") continue;
 		const versionScoped = stage === "draft" || stage === "verify" || stage === "review" || stage === "publish";

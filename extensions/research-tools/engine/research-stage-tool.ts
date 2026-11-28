@@ -16,6 +16,7 @@ import {
 	publishRun,
 	readRun,
 	reviseCandidate,
+	stepFor,
 	submitStage,
 	type ResearchInventory,
 	type RunStage,
@@ -224,8 +225,12 @@ export async function handleReviseRun(input: {
 	}
 	try {
 		const state = readRun(input.workspace, slug);
-		const review = lastStepFor(state, "review");
-		const reviewDigest = input.reviewDigest?.trim() || review?.commitHash || "";
+		const currentReview = stepFor(state, "review", state.activeAttempt);
+		const currentVerify = stepFor(state, "verify", state.activeAttempt);
+		const anchor =
+			currentReview
+			?? (state.next === "review" && currentVerify ? currentVerify : lastStepFor(state, "review"));
+		const reviewDigest = input.reviewDigest?.trim() || anchor?.commitHash || "";
 		const reason = input.reason?.trim() || "Review bulgularını düzeltmek için yeni deneme";
 		const updated = await reviseCandidate({ workspace: input.workspace, slug, reviewDigest, reason });
 		return {

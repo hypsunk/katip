@@ -45,15 +45,8 @@ export type ReconcileRecord = CanonicalRecord & {
 };
 
 const DESIGN_PRIORITY: Record<StudyDesign, number> = {
-	article: 1,
-	thesis: 2,
-	preprint: 3,
-	review: 4,
-	observational: 5,
-	clinical_trial: 6,
-	systematic_review: 7,
-	meta_analysis: 8,
-	rct: 9,
+	article: 1, thesis: 2, preprint: 3, review: 4, observational: 5,
+	clinical_trial: 6, systematic_review: 7, meta_analysis: 8, rct: 9,
 };
 
 // Tek bir çalıştırma içinde OpenAlex DOI toplu zenginleştirmesinden hemen sonra
@@ -180,19 +173,9 @@ function applyStudyMetadata(
 	return touched;
 }
 
+const GENERIC_VENUES = new Set(["pmc", "pubmed", "europe pmc", "europepmc", "web_search", "doi", "crossref", "openalex"]);
 function isGenericVenue(value: string | null | undefined): boolean {
-	if (!value) return true;
-	const norm = value.trim().toLowerCase();
-	return (
-		norm === "pmc" ||
-		norm === "pubmed" ||
-		norm === "europe pmc" ||
-		norm === "europepmc" ||
-		norm === "web_search" ||
-		norm === "doi" ||
-		norm === "crossref" ||
-		norm === "openalex"
-	);
+	return !value || GENERIC_VENUES.has(value.trim().toLowerCase());
 }
 
 export function reconstructAbstractInvertedIndex(index: unknown): string | undefined {
@@ -534,6 +517,17 @@ function upsertChannelStat(stats: ChannelStat[], next: ChannelStat): void {
 	else stats.push(next);
 }
 
+const STALE_NA_DETAILS = new Set(["web araması yapılmadı", "alpha_search çağrılmadı"]);
+
+export function normalizeChannelStatCounts(stat: ChannelStat): ChannelStat {
+	if (typeof stat.returned === "number" && typeof stat.totalCount === "number" && stat.totalCount < stat.returned) {
+		const note = `tekil sorgu üst sınırı: ${stat.totalCount}`;
+		const detail = stat.detail ? (stat.detail.includes(note) ? stat.detail : `${stat.detail}; ${note}`) : note;
+		return { ...stat, totalCount: stat.returned, detail };
+	}
+	return stat;
+}
+
 function applyLedgerChannelStat(
 	channelStats: ChannelStat[],
 	receipts: ReturnType<typeof readChannelReceipts>,
@@ -562,8 +556,13 @@ function applyLedgerChannelStat(
 			returned: addedExtras.length,
 			detail: `${addedExtras.length} ek ${channel === "alpha_search" ? "alphaXiv" : "web"} kaydı eklendi`,
 		});
-	} else if (!channelStats.some((item) => item.channel === channel)) {
-		upsertChannelStat(channelStats, { channel, status: "n/a", returned: null, detail: emptyDetail });
+	} else {
+		const existing = channelStats.find((item) => item.channel === channel);
+		if (!existing) {
+			upsertChannelStat(channelStats, { channel, status: "n/a", returned: null, detail: emptyDetail });
+		} else if (existing.status === "n/a" && STALE_NA_DETAILS.has(existing.detail)) {
+			upsertChannelStat(channelStats, { ...existing, detail: emptyDetail });
+		}
 	}
 }
 
@@ -728,6 +727,8 @@ export function updateReconcileChannelStats(input: {
 	unpaywallEmail: string;
 	skipSciDb: boolean;
 	integrityErrors: number;
+	workflow?: string | null;
+	mode?: string | null;
 }): ReturnType<typeof summarizeAccessChannelStats> {
 	const { channelStats } = input;
 	const prevCrossref = channelStats.find((item) => item.channel === "crossref");
@@ -769,13 +770,21 @@ export function updateReconcileChannelStats(input: {
 	upsertChannelStat(channelStats, { channel: "scidb", ...aggStats.scidb });
 	upsertChannelStat(channelStats, { channel: "unpaywall", ...aggStats.unpaywall });
 	upsertChannelStat(channelStats, { channel: "integrity", ...aggStats.integrity });
-	if (!channelStats.some((item) => item.channel === "citations")) {
-		upsertChannelStat(channelStats, { channel: "citations", status: "n/a", returned: null, detail: "hızlı taramada kullanılmaz" });
+	const isQuickMode = input.workflow === "hizli" || input.mode === "hizli";
+	const citationsDetail = isQuickMode ? "hızlı taramada kullanılmaz" : "bu koşuda çalıştırılmadı";
+	const prevCitations = channelStats.find((item) => item.channel === "citations");
+	if (!prevCitations) {
+		upsertChannelStat(channelStats, { channel: "citations", status: "n/a", returned: null, detail: citationsDetail });
+	} else if (!isQuickMode && prevCitations.status === "n/a" && prevCitations.detail === "hızlı taramada kullanılmaz") {
+		upsertChannelStat(channelStats, { ...prevCitations, detail: "bu koşuda çalıştırılmadı" });
 	}
 	if (!channelStats.some((item) => item.channel === "merge")) {
 		upsertChannelStat(channelStats, { channel: "merge", status: "n/a", returned: null, detail: "envanter motoru ile tekilleştirildi" });
 	}
-	applyLedgerChannelStat(channelStats, input.receipts, input.extraRecords, "web_search", "web araması", "web araması yapılmadı");
-	applyLedgerChannelStat(channelStats, input.receipts, input.extraRecords, "alpha_search", "alphaXiv araması", "alpha_search çağrılmadı");
+	applyLedgerChannelStat(channelStats, input.receipts, input.extraRecords, "web_search", "web araması", "henüz çalıştırılmadı");
+	applyLedgerChannelStat(channelStats, input.receipts, input.extraRecords, "alpha_search", "alphaXiv araması", "henüz çalıştırılmadı");
+	for (let idx = 0; idx < channelStats.length; idx += 1) {
+		channelStats[idx] = normalizeChannelStatCounts(channelStats[idx]!);
+	}
 	return aggStats;
 }

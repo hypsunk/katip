@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { locateQuoteInArtifact } from "../../../scripts/lib/research/bundle-builder.mjs";
-import { EVIDENCE_SOURCES_DIR_SUFFIX, resolveWorkspacePath, sha256 } from "../../../scripts/lib/research/index.mjs";
+import { EVIDENCE_SOURCES_DIR_SUFFIX, normalizeDoi, resolveWorkspacePath, sha256 } from "../../../scripts/lib/research/index.mjs";
 
 export {
 	detectFullTextRecordIds,
@@ -24,6 +24,10 @@ export interface CapturedReceipt {
 	toolCallId: string;
 	toolName: string;
 	capturedAt: string;
+	recordedAt?: string;
+	slug?: string | null;
+	runId?: string | null;
+	sessionId?: string | null;
 	url: string | null;
 	title: string;
 	localLabel: string | null;
@@ -378,8 +382,210 @@ export function materializeSnapshots(input: {
 	}
 	return {
 		documentDigest: sha256(documentText), sources: [...sources.values()], snapshots, inspection,
-		note: "sources kayıtlarına integrity ve integrityEvidenceRef alanlarını kendiniz eklemelisiniz; inspection yalnız pasaj seçimi içindir, pakete kopyalanmaz.",
+		note: "Birincil yol: kanit_paketi_kur aracına yalnız { claims, evidence } verin; kaynak bütünlüğü (integrity/integrityEvidenceRef) gözlenen bütünlük makbuzları ve envanterden otomatik bağlanır, alıntılar snapshot artefaktlarında konumlandırılır.",
 	};
+}
+
+export type ResolvedIntegrityStatus = "clean" | "corrected" | "retracted" | "expression_of_concern";
+
+const INTEGRITY_RANK: Record<ResolvedIntegrityStatus, number> = {
+	clean: 1,
+	corrected: 2,
+	expression_of_concern: 3,
+	retracted: 4,
+};
+
+const ISO_Z_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u;
+
+export function normalizeSourceIntegrityValue(raw: unknown): ResolvedIntegrityStatus | null {
+	if (typeof raw !== "string") return null;
+	const lower = raw.trim().toLowerCase();
+	if (lower === "clean" || lower === "corrected" || lower === "retracted" || lower === "expression_of_concern") {
+		return lower;
+	}
+	if (lower === "reinstated") return "corrected";
+	return null;
+}
+
+export function pickStrongerIntegrity(
+	left: ResolvedIntegrityStatus | null,
+	right: ResolvedIntegrityStatus | null,
+): ResolvedIntegrityStatus | null {
+	if (!left) return right;
+	if (!right) return left;
+	return INTEGRITY_RANK[right] > INTEGRITY_RANK[left] ? right : left;
+}
+
+function parseIntegrityResultsFromText(text: string): Array<{ doi: string; status: ResolvedIntegrityStatus }> {
+	if (!text.includes('"integrity"')) return [];
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return [];
+	}
+	const obj = asRecord(parsed);
+	if (!obj || obj.source !== "integrity" || !Array.isArray(obj.results)) return [];
+	const rows: Array<{ doi: string; status: ResolvedIntegrityStatus }> = [];
+	for (const rawRow of obj.results) {
+		const row = asRecord(rawRow);
+		if (!row) continue;
+		const doi = normalizeDoi(row.doi) ?? normalizeDoi(row.url);
+		const status = normalizeSourceIntegrityValue(row.status);
+		if (doi && status) rows.push({ doi: doi.toLowerCase(), status });
+	}
+	return rows;
+}
+
+/**
+ * Gözlenen `source: "integrity"` snapshot'larından (bellekteki makbuzlar ve diskteki
+ * snapshot artefaktları) normalize edilmiş DOI -> `{ status, snapshotId }` haritası çıkarır.
+ */
+export function extractObservedIntegrityByDoi(input: {
+	workspaceRoot: string;
+	snapshots: Array<{ id: string; artifactPath: string; origin?: string; completenessEvidence?: string }>;
+	receipts?: CapturedReceipt[];
+}): Map<string, { status: ResolvedIntegrityStatus; snapshotId: string }> {
+	const map = new Map<string, { status: ResolvedIntegrityStatus; snapshotId: string }>();
+	const recordRow = (doi: string, status: ResolvedIntegrityStatus, snapshotId: string) => {
+		const existing = map.get(doi);
+		if (!existing || INTEGRITY_RANK[status] > INTEGRITY_RANK[existing.status]) {
+			map.set(doi, { status, snapshotId });
+		}
+	};
+	const toolSnapshotIds = new Set(
+		input.snapshots.filter((s) => s.origin === undefined || s.origin === "tool_output").map((s) => s.id),
+	);
+	const scannedSnapshots = new Set<string>();
+
+	for (const receipt of input.receipts ?? []) {
+		if (asRecord(receipt.raw)?.source !== "integrity") continue;
+		if (receipt.artifact.kind !== "text") continue;
+		const artifactText = `${JSON.stringify(receipt.artifact)}\n`;
+		const snapshotId = `n-${shortHash(artifactText)}`;
+		if (!toolSnapshotIds.has(snapshotId)) continue;
+		scannedSnapshots.add(snapshotId);
+		for (const row of parseIntegrityResultsFromText(receipt.artifact.text)) {
+			recordRow(row.doi, row.status, snapshotId);
+		}
+	}
+
+	for (const snap of input.snapshots) {
+		if (scannedSnapshots.has(snap.id)) continue;
+		if (snap.origin !== undefined && snap.origin !== "tool_output") continue;
+		try {
+			const resolved = resolveWorkspacePath({
+				workspaceRoot: input.workspaceRoot,
+				target: snap.artifactPath,
+				label: "bütünlük snapshot artefaktı",
+				mustExist: true,
+			});
+			const raw = readFileSync(resolved.absolute, "utf8");
+			if (!raw.includes('"integrity"')) continue;
+			const artifact = asRecord(JSON.parse(raw));
+			if (artifact?.kind !== "text" || typeof artifact.text !== "string") continue;
+			for (const row of parseIntegrityResultsFromText(artifact.text)) {
+				recordRow(row.doi, row.status, snap.id);
+			}
+		} catch {
+			// Okunamayan snapshot artefaktı atlanır.
+		}
+	}
+	return map;
+}
+
+/**
+ * Uzlaştırılmış envanterdeki (`katip_kimlik_uzlastir`) DOI bütünlük kaydını
+ * ilgili kaynağa bağlı deterministik bir `tool_output` snapshot'ına dönüştürür.
+ */
+export function materializeInventoryIntegritySnapshot(input: {
+	workspaceRoot: string;
+	documentPath: string;
+	sourceId: string;
+	doi: string | null;
+	recordId?: string | null;
+	status: ResolvedIntegrityStatus;
+	notices?: unknown[];
+	capturedAt?: string | null;
+}): MaterializedSnapshot {
+	const document = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: input.documentPath, label: "belge", mustExist: true });
+	const sourcesDir = `${document.absolute}${EVIDENCE_SOURCES_DIR_SUFFIX}`;
+	mkdirSync(sourcesDir, { recursive: true });
+	const payload = {
+		source: "integrity",
+		origin: "katip_kimlik_uzlastir",
+		...(input.recordId ? { recordId: input.recordId } : {}),
+		results: [
+			{
+				...(input.doi ? { doi: input.doi } : {}),
+				status: input.status,
+				notices: Array.isArray(input.notices) ? input.notices : [],
+			},
+		],
+	};
+	const artifact: Artifact = { kind: "text", text: JSON.stringify(payload, null, 2) };
+	const artifactText = `${JSON.stringify(artifact)}\n`;
+	const contentHash = sha256(artifactText);
+	const id = `n-${shortHash(`${input.sourceId}:${artifactText}`)}`;
+	const target = join(sourcesDir, `${id}.json`);
+	if (!existsSync(target)) writeFileSync(target, artifactText, "utf8");
+	const capturedAt =
+		typeof input.capturedAt === "string" && ISO_Z_RE.test(input.capturedAt)
+			? input.capturedAt
+			: new Date().toISOString();
+	return {
+		id,
+		sourceId: input.sourceId,
+		origin: "tool_output",
+		scope: "selected_passages",
+		capturedAt,
+		artifactPath: `${document.relative}${EVIDENCE_SOURCES_DIR_SUFFIX}/${id}.json`,
+		contentHash,
+		complete: false,
+		completenessEvidence: `katip_kimlik_uzlastir envanter bütünlük makbuzu (${input.doi ? `DOI: ${input.doi}, ` : ""}durum: ${input.status})`,
+		toolCallId: "inventory-integrity",
+	};
+}
+
+function compactLabel(value: string, maxLen = 72): string {
+	const normalized = value.replace(/\s+/gu, " ").trim();
+	return normalized.length <= maxLen ? normalized : `${normalized.slice(0, maxLen - 1)}…`;
+}
+
+/** `kaynak_hazirla` için bağlamı şişirmeyen kompakt özet metni üretir. */
+export function formatPreparedSourcesSummary(input: {
+	documentPath: string;
+	proposalPath: string;
+	materialized: ReturnType<typeof materializeSnapshots>;
+}): string {
+	const { materialized, proposalPath, documentPath } = input;
+	const sourceById = new Map(materialized.sources.map((src) => [src.id, src]));
+	const lines = [
+		`Belge özeti: ${materialized.documentDigest}`,
+		`Kaynak: ${materialized.sources.length} · Snapshot: ${materialized.snapshots.length}`,
+		`Öneri iskeleti diske yazıldı: ${proposalPath}`,
+	];
+	if (materialized.snapshots.length > 0) {
+		lines.push("", "| snapshotId | kapsam | tam | kaynak |", "| --- | --- | --- | --- |");
+		const maxRows = 40;
+		for (const snap of materialized.snapshots.slice(0, maxRows)) {
+			const src = sourceById.get(snap.sourceId);
+			const label = compactLabel(src?.localLabel ?? src?.title ?? src?.url ?? snap.sourceId).replace(/\|/gu, "\\|");
+			lines.push(`| \`${snap.id}\` | ${snap.scope} | ${snap.complete ? "evet" : "hayır"} | ${label} |`);
+		}
+		if (materialized.snapshots.length > maxRows) {
+			lines.push(`_... ve ${materialized.snapshots.length - maxRows} snapshot daha; tam liste \`${proposalPath}\` dosyasında._`);
+		}
+		lines.push(
+			"",
+			`Sonraki adım: \`katip_arastirma(islem: "kanit_paketi_kur", documentPath: "${documentPath}", evidenceJudgment: { schemaVersion: 1, claims: [...], evidence: [...] })\` çağırın. Kaynak bütünlüğü (integrity/integrityEvidenceRef) gözlenen makbuzlardan ve envanterden otomatik bağlanır; tam snapshot ayrıntıları \`${proposalPath}\` dosyasındadır.`,
+		);
+	} else {
+		lines.push(
+			"UYARI: Bu koşu için hiç kaynak makbuzu yok. Önce `source_check`, `fetch_content`, `document_parse` veya `katip_science_database_search` çağırın; araçlar görünmüyorsa `web_enable({})` çağırıp yeniden deneyin.",
+		);
+	}
+	return lines.join("\n");
 }
 
 export function locateQuote(input: {

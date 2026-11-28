@@ -211,7 +211,18 @@ export async function reconcileDoiAccessAndIntegrity(input: {
 
 	const runArxivPipeline = async () => {
 		if (arxivDois.length > 0 && input.batchArxivLookupFn) {
-			const batchResults = await input.batchArxivLookupFn(arxivDois);
+			let batchResults: Map<string, ArxivBatchLookupEntry>;
+			try {
+				batchResults = await input.batchArxivLookupFn(arxivDois);
+			} catch (error) {
+				if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+				const msg = error instanceof Error ? error.message : String(error);
+				batchResults = new Map(
+					arxivDois.map((doi) => [doi, { status: "error" as const, method: "semanticscholar-batch" as const, error: msg }]),
+				);
+			}
+			let firstBatchError: string | undefined;
+			let batchErrorSource = "semanticscholar-batch";
 			for (const doi of arxivDois) {
 				if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 				const targets = recordsByDoi.get(doi) ?? [];
@@ -236,15 +247,21 @@ export async function reconcileDoiAccessAndIntegrity(input: {
 				} else if (entry?.status === "error") {
 					arxivDoiErrors += 1;
 					const msg = entry.error ?? "Semantic Scholar toplu arXiv çözümleme hatası";
+					const errSource = entry.method === "arxiv-doi" ? "arxiv" : (entry.method ?? "semanticscholar-batch");
+					if (!firstBatchError) {
+						firstBatchError = msg;
+						batchErrorSource = errSource;
+					}
 					for (const item of targets) item.arxivDoiStatus = "error";
 					arxivLogs.push({
 						stage: "kimlik",
-						source: "arxiv",
+						source: errSource,
 						query: doi,
 						status: "error",
 						returned: 0,
 						used: 0,
 						reason: msg.slice(0, 140),
+						effectiveSource: errSource,
 					});
 				} else {
 					arxivDoiNotFound += 1;
@@ -261,14 +278,17 @@ export async function reconcileDoiAccessAndIntegrity(input: {
 					returned: 0,
 					used: 0,
 					reason: "DOI→arXiv toplu eşlemesinde arXiv sürümü bulunamadı",
+					effectiveSource: "semanticscholar-batch",
 				});
 			}
+			const allBatchErrors = arxivDoiErrors > 0 && arxivDoiErrors === arxivDois.length;
 			input.logReceipt({
-				source: "arxiv",
+				source: allBatchErrors ? batchErrorSource : "arxiv",
 				query: `${arxivDois.length} DOI (toplu)`,
-				status: arxivDoiFound > 0 ? "ok" : arxivDoiErrors === arxivDois.length ? "error" : "empty",
+				status: arxivDoiFound > 0 ? "ok" : allBatchErrors ? "error" : "empty",
 				results: arxivDoiFound,
-				channels: ["arxiv"],
+				channels: allBatchErrors ? [batchErrorSource] : ["arxiv"],
+				...(allBatchErrors && firstBatchError ? { error: firstBatchError } : {}),
 			});
 			emitTick(`arXiv toplu (${arxivDois.length} DOI)`);
 			return;

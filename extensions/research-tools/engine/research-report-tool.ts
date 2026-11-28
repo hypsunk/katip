@@ -12,6 +12,8 @@ import {
 	foldSlugText,
 	getProfile,
 	lastStepFor,
+	normalizeDoi,
+	parseTolerantJson,
 	readJsonFile,
 	readRun,
 	renderProvenance,
@@ -33,7 +35,14 @@ import {
 	type ResearchInventory,
 	type RunState,
 } from "../../../scripts/lib/research/index.mjs";
-import { materializeSnapshots, type CapturedReceipt } from "./research-bundle-tool.js";
+import {
+	extractObservedIntegrityByDoi,
+	materializeInventoryIntegritySnapshot,
+	materializeSnapshots,
+	normalizeSourceIntegrityValue,
+	pickStrongerIntegrity,
+	type CapturedReceipt,
+} from "./research-bundle-tool.js";
 import { appendSchemaHint } from "./research-engine-schemas.js";
 
 export interface ReportToolOutcome {
@@ -53,12 +62,43 @@ function mergeById<T extends { id: string }>(existing: T[], incoming: T[]): T[] 
 	return [...map.values()];
 }
 
-function inferSlugFromDocumentPath(documentPath: string, explicitSlug?: string): string | null {
+export function inferSlugFromDocumentPath(documentPath: string, explicitSlug?: string): string | null {
 	if (explicitSlug) return foldSlugText(explicitSlug) || null;
 	const base = (documentPath.replace(/\\/gu, "/").split("/").pop() ?? "").replace(/\.md$/iu, "");
 	if (!base) return null;
 	const stripped = base.replace(/(?:-draft|-cited|-hizli|-evidence|-verification|-review|-summary|-comparison|-audit|-recipe|-reproduction|-oneri)(?:-\d+)?$/iu, "");
 	return foldSlugText(stripped || base) || null;
+}
+
+/** `evidenceJudgment` girdisindeki izin verilmeyen `integrity`/`integrityEvidenceRef` alanlarını temizler. */
+export function sanitizeEvidenceJudgment(raw: unknown): unknown {
+	let obj: Record<string, unknown> | null = null;
+	if (typeof raw === "string") {
+		const parsed = parseTolerantJson(raw);
+		if (parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)) {
+			obj = parsed.value as Record<string, unknown>;
+		} else {
+			return raw;
+		}
+	} else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+		obj = raw as Record<string, unknown>;
+	} else {
+		return raw;
+	}
+	if (!Array.isArray(obj.evidence)) return obj;
+	const cleanedEvidence = obj.evidence.map((entry) => {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+		const copy = { ...(entry as Record<string, unknown>) };
+		delete copy.integrity;
+		delete copy.integrityEvidenceRef;
+		return copy;
+	});
+	return { ...obj, evidence: cleanedEvidence };
+}
+
+function sourceDoiKey(source: Record<string, unknown>): string | null {
+	const doi = normalizeDoi(source.doi) ?? normalizeDoi(source.url) ?? normalizeDoi(source.localLabel);
+	return doi ? doi.toLowerCase() : null;
 }
 
 function projectEvidenceSource(source: EvidenceSource & Record<string, unknown>, snapshotIds: Set<string>): EvidenceSource {
@@ -107,9 +147,69 @@ export function handleBuildEvidenceBundle(input: {
 		const inventory = (inferredSlug ? readOptionalJson(input.workspaceRoot, join("outputs", ".drafts", `${inferredSlug}-inventory.json`)) : null) as unknown as ResearchInventory | null;
 		const enrichedSources = inventory ? enrichSourcesFromInventory(mergedSources, inventory) : mergedSources;
 		const snapshotIdSet = new Set(snapshots.map((item) => item.id));
-		const sources = inventory ? enrichedSources.map((src) => projectEvidenceSource(src as EvidenceSource & Record<string, unknown>, snapshotIdSet)) : mergedSources;
+		const observedIntegrity = extractObservedIntegrityByDoi({
+			workspaceRoot: input.workspaceRoot,
+			snapshots,
+			receipts: input.receipts,
+		});
+		const inventoryByDoi = new Map<string, ResearchInventory["records"][number]>();
+		for (const rec of inventory?.records ?? []) {
+			const norm = normalizeDoi(rec.doi);
+			if (norm) inventoryByDoi.set(norm.toLowerCase(), rec);
+		}
 
-		const built = buildEvidenceBundleProposal({ workspace: input.workspace, documentPath: input.documentPath, judgment: input.evidenceJudgment, materialized: { sources, snapshots } });
+		const sources = enrichedSources.map((rawSrc) => {
+			const src = rawSrc as EvidenceSource & Record<string, unknown>;
+			const doi = sourceDoiKey(src);
+			const observed = doi ? observedIntegrity.get(doi) : undefined;
+			const currentStatus = normalizeSourceIntegrityValue(src.integrity);
+			const existingRef =
+				typeof src.integrityEvidenceRef === "string" && snapshotIdSet.has(src.integrityEvidenceRef)
+					? src.integrityEvidenceRef
+					: null;
+			let resolvedStatus = pickStrongerIntegrity(currentStatus, observed?.status ?? null);
+			let resolvedRef: string | null = existingRef;
+
+			if (observed && resolvedStatus === observed.status) {
+				resolvedRef = observed.snapshotId;
+			} else if (resolvedStatus && !resolvedRef && inventory) {
+				const invRec = doi ? inventoryByDoi.get(doi) : undefined;
+				const invSnap = materializeInventoryIntegritySnapshot({
+					workspaceRoot: input.workspaceRoot,
+					documentPath: input.documentPath,
+					sourceId: src.id,
+					doi,
+					recordId: invRec?.recordId ?? null,
+					status: resolvedStatus,
+					notices: invRec?.integrityNotices ?? [],
+					capturedAt: inventory.updatedAt ?? inventory.createdAt,
+				});
+				if (!snapshotIdSet.has(invSnap.id)) {
+					snapshots.push(invSnap as unknown as EvidenceSnapshot);
+					snapshotIdSet.add(invSnap.id);
+				}
+				resolvedRef = invSnap.id;
+			} else if (observed && !resolvedRef) {
+				resolvedRef = observed.snapshotId;
+			}
+
+			return projectEvidenceSource(
+				{
+					...src,
+					...(doi && !src.doi ? { doi } : {}),
+					integrity: resolvedStatus ?? "unknown",
+					integrityEvidenceRef: resolvedRef,
+				},
+				snapshotIdSet,
+			);
+		});
+
+		const built = buildEvidenceBundleProposal({
+			workspace: input.workspace,
+			documentPath: input.documentPath,
+			judgment: sanitizeEvidenceJudgment(input.evidenceJudgment),
+			materialized: { sources, snapshots },
+		});
 		if (!built.ok) {
 			return { ok: false, text: appendSchemaHint(built.feedback, "kanit_paketi_kur"), details: { error: "E_EVIDENCE_JUDGMENT_INVALID", errors: built.errors } };
 		}

@@ -134,6 +134,49 @@ export function savePiWebAccessConfig(
 }
 
 /**
+ * Seeds `~/.katip/agent/web-search.json` with KATIP's recommended browser
+ * User-Agent when the file does not exist yet. Existing user configs are never
+ * overwritten or modified, and remote hosted fallback providers stay opt-in
+ * (`allowRemoteHostedProviders: false`).
+ */
+export function ensureKatipWebSearchConfig(
+	configPath = getPiWebSearchConfigPath(),
+): { created: boolean; configPath: string } {
+	if (existsSync(configPath)) {
+		return { created: false, configPath };
+	}
+
+	const seeded: PiWebAccessConfig = {
+		fetchContent: {
+			userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT,
+		},
+		fetchRouting: {
+			allowRemoteHostedProviders: false,
+		},
+	};
+
+	mkdirSync(dirname(configPath), { recursive: true });
+	try {
+		writeFileSync(configPath, JSON.stringify(seeded, null, 2) + "\n", {
+			encoding: "utf8",
+			mode: 0o600,
+			flag: "wx",
+		});
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+			return { created: false, configPath };
+		}
+		throw error;
+	}
+	try {
+		chmodSync(configPath, 0o600);
+	} catch {
+		// ignore permission errors (best-effort)
+	}
+	return { created: true, configPath };
+}
+
+/**
  * Rewrites only the approved credential fields to their canonical `$ENV`
  * references. The file must still be the exact text the wizard read; a changed
  * or broken file is left untouched instead of being merged from a tolerant read.

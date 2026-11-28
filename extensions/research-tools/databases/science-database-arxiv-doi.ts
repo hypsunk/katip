@@ -4,7 +4,13 @@
 // uzayında değildir. DOI'yi konu metni gibi arXiv'e göndermek sessiz çöp üretir,
 // bu yüzden DOI dalı konu yedeğinden ÖNCE ayrılır ve çözüm açıkça raporlanır.
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
-import { fetchSemanticScholar, postSemanticScholar, ScienceDatabaseRequestError, SEMANTIC_SCHOLAR_BASE } from "./science-database-http.js";
+import {
+	fetchSemanticScholar,
+	postSemanticScholar,
+	ScienceDatabaseRequestError,
+	SEMANTIC_SCHOLAR_BASE,
+	type SemanticScholarRetryOptions,
+} from "./science-database-http.js";
 
 // arXiv kimlik biçimi (science-database-arxiv.ts ile aynı); `vN` sürümü korunur.
 const ARXIV_ID_PATTERN = /^(\d{4}\.\d{4,5}|[a-z][a-z-]*(\.[A-Za-z-]+)?\/\d{7})(v\d+)?$/i;
@@ -12,7 +18,7 @@ const DOI_INPUT_PATTERN = /^(?:doi:|https?:\/\/(?:dx\.)?doi\.org\/|10\.)/i;
 const ARXIV_DOI_PATTERN = /^10\.48550\/arxiv\.(.+)$/i;
 const SEMANTICSCHOLAR_DOCS = "https://api.semanticscholar.org/api-docs/graph";
 
-export type ArxivDoiResolutionParams = { query: string };
+export type ArxivDoiResolutionParams = { query: string; signal?: AbortSignal };
 
 /** arXiv kaydını getirir; arXiv ulaşılamazsa mevcut Semantic Scholar yedeğini kullanır. */
 export type ArxivFetcher = (query: string) => Promise<Record<string, unknown>>;
@@ -101,7 +107,7 @@ export async function resolveArxivDoi(
 	url.searchParams.set("fields", "externalIds");
 	let payload: Record<string, unknown>;
 	try {
-		payload = recordValue(await fetchSemanticScholar(url));
+		payload = recordValue(await fetchSemanticScholar(url, params.signal));
 	} catch (error) {
 		if (error instanceof ScienceDatabaseRequestError && error.status === 404) {
 			return arxivDoiNotFound(query, doi, url.toString(), "DOI→arXiv eşlemesi bulunamadı; arXiv sürümü yokluğu kanıtlanmadı.");
@@ -137,6 +143,10 @@ export interface ArxivBatchLookupEntry {
 	error?: string;
 }
 
+export interface ArxivBatchLookupOptions extends SemanticScholarRetryOptions {
+	signal?: AbortSignal;
+}
+
 const S2_BATCH_SIZE = 100;
 
 /**
@@ -146,6 +156,7 @@ const S2_BATCH_SIZE = 100;
  */
 export async function resolveArxivDoisBatch(
 	dois: string[],
+	options: ArxivBatchLookupOptions = {},
 ): Promise<Map<string, ArxivBatchLookupEntry>> {
 	const results = new Map<string, ArxivBatchLookupEntry>();
 	const remoteDois: string[] = [];
@@ -162,10 +173,27 @@ export async function resolveArxivDoisBatch(
 
 	const url = new URL(`${SEMANTIC_SCHOLAR_BASE}/paper/batch`);
 	url.searchParams.set("fields", "externalIds");
+	const retryOptions: SemanticScholarRetryOptions = {
+		...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+		...(options.baseRetryDelayMs !== undefined ? { baseRetryDelayMs: options.baseRetryDelayMs } : {}),
+		...(options.maxRetryWaitMs !== undefined ? { maxRetryWaitMs: options.maxRetryWaitMs } : {}),
+	};
 	for (let offset = 0; offset < remoteDois.length; offset += S2_BATCH_SIZE) {
 		const chunk = remoteDois.slice(offset, offset + S2_BATCH_SIZE);
+		if (options.signal?.aborted) {
+			const message = options.signal.reason instanceof Error ? options.signal.reason.message : "İşlem iptal edildi.";
+			for (const doi of chunk) {
+				results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
+			}
+			continue;
+		}
 		try {
-			const payload = await postSemanticScholar(url, { ids: chunk.map((doi) => `DOI:${doi}`) });
+			const payload = await postSemanticScholar(
+				url,
+				{ ids: chunk.map((doi) => `DOI:${doi}`) },
+				options.signal,
+				retryOptions,
+			);
 			const items = Array.isArray(payload) ? payload : [];
 			for (let idx = 0; idx < chunk.length; idx += 1) {
 				const doi = chunk[idx]!;

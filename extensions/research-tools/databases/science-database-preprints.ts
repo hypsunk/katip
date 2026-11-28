@@ -1,10 +1,12 @@
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson } from "./science-database-europepmc-http.js";
+import { requestSignal } from "./science-database-http.js";
 
 type PreprintServer = "biorxiv" | "medrxiv";
 
 type SearchParams = {
 	limit?: number;
 	query: string;
+	signal?: AbortSignal;
 	source: string;
 };
 
@@ -61,6 +63,7 @@ type QueryOptions = {
 	dateFrom?: string;
 	dateTo?: string;
 	funderRorId?: string;
+	includeAbstract?: boolean;
 	interval: "m" | "y";
 	publisher?: string;
 	recentCount?: number;
@@ -114,24 +117,18 @@ function preprintEndpoint(path: string): URL {
 	return new URL(`${PREPRINT_API_BASE}${path}`);
 }
 
-async function fetchJson(url: URL): Promise<unknown> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-	try {
-		const response = await fetch(url, {
-			headers: {
-				accept: "application/json",
-				"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
-			},
-			signal: controller.signal,
-		});
-		if (!response.ok) {
-			throw new Error(`Ön baskı veri tabanı isteği başarısız: ${response.status} ${response.statusText}`);
-		}
-		return response.json();
-	} finally {
-		clearTimeout(timeout);
+async function fetchJson(url: URL, signal?: AbortSignal): Promise<unknown> {
+	const response = await fetch(url, {
+		headers: {
+			accept: "application/json",
+			"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
+		},
+		signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
+	});
+	if (!response.ok) {
+		throw new Error(`Ön baskı veri tabanı isteği başarısız: ${response.status} ${response.statusText}`);
 	}
+	return response.json();
 }
 
 function normalizePreprintDoi(query: string): string | undefined {
@@ -208,6 +205,7 @@ function parseQueryOptions(query: string): QueryOptions {
 		.replace(/\d{4}-\d{2}-\d{2}\s*(?:\.\.|\/|:)\s*\d{4}-\d{2}-\d{2}/g, "")
 		.replace(/^(?:published|pubs|funder|ror|content-stats|content statistics|stats:content|usage-stats|usage statistics|stats:usage|categories)\s*:?\s*/i, "")
 		.trim();
+	const abstractsRaw = optionValue(query, "abstracts");
 	return {
 		category,
 		cursor: parseNumberOption(query, "cursor") ?? 0,
@@ -215,6 +213,7 @@ function parseQueryOptions(query: string): QueryOptions {
 		dateFrom,
 		dateTo,
 		funderRorId: optionValue(query, "funder") ?? optionValue(query, "ror"),
+		includeAbstract: abstractsRaw ? /^(?:true|1|yes)$/i.test(abstractsRaw) : false,
 		interval: intervalRaw === "yearly" || intervalRaw === "y" ? "y" : "m",
 		publisher: optionValue(query, "publisher"),
 		recentCount: parseNumberOption(query, "recent_count"),
@@ -302,22 +301,31 @@ function plainText(value: string | undefined): string | undefined {
 
 // İndeks satırı yalnız indekste gerçekten bulunan alanları taşır: sürüm,
 // kategori ve yayımlanmış DOI bu yolda uydurulmaz.
-function normalizeEuropePmcPreprint(item: unknown, server: PreprintServer): Record<string, unknown> {
+function normalizeEuropePmcPreprint(
+	item: unknown,
+	server: PreprintServer,
+	resultType: "lite" | "core",
+): Record<string, unknown> {
 	const record = recordValue(item);
 	const source = (stringValue(record.source) ?? "").toUpperCase();
 	const publisher = stringValue(recordValue(record.bookOrReportDetails).publisher);
-	if (source !== "PPR" || !publisher || publisher.toLowerCase() !== PREPRINT_PUBLISHERS[server].toLowerCase()) {
-		throw new Error(TOPIC_ENVELOPE_MESSAGE);
-	}
 	const id = stringValue(record.id);
 	const doi = stringValue(record.doi);
-	if (!id && !doi) throw new Error(TOPIC_ENVELOPE_MESSAGE);
+	const title = plainText(stringValue(record.title));
+	if (source !== "PPR" || (!id && !doi)) throw new Error(TOPIC_ENVELOPE_MESSAGE);
+	if (publisher) {
+		if (publisher.toLowerCase() !== PREPRINT_PUBLISHERS[server].toLowerCase()) {
+			throw new Error(TOPIC_ENVELOPE_MESSAGE);
+		}
+	} else if (resultType === "core" || (!doi && !title)) {
+		throw new Error(TOPIC_ENVELOPE_MESSAGE);
+	}
 	const license = stringValue(record.license);
 	return {
 		id,
 		doi,
 		doiUrl: doiUrl(doi),
-		title: plainText(stringValue(record.title)),
+		title,
 		authors: stringValue(record.authorString),
 		date: stringValue(record.firstPublicationDate),
 		abstract: plainText(stringValue(record.abstractText)),
@@ -334,20 +342,21 @@ async function searchEuropePmcTopic(params: SearchParams, server: PreprintServer
 	if (pageSize > EUROPE_PMC_PAGE_LIMIT) {
 		throw new Error(`Europe PMC ön baskı aramasında cursor + limit ${EUROPE_PMC_PAGE_LIMIT} değerini aşamaz.`);
 	}
+	const resultType = options.includeAbstract ? "core" : "lite";
 	const indexQuery = `SRC:PPR AND PUBLISHER:${PREPRINT_PUBLISHERS[server]} AND (${options.searchText ?? ""})${bounds ? ` AND FIRST_PDATE:[${bounds.from} TO ${bounds.to}]` : ""}`;
 	const url = new URL(`${EUROPE_PMC_REST_BASE}/search`);
 	url.search = new URLSearchParams({
 		query: indexQuery,
-		resultType: "core",
+		resultType,
 		cursorMark: "*",
 		pageSize: String(pageSize),
 		format: "json",
 	}).toString();
-	const payload = await fetchEuropePmcJson(url);
+	const payload = await fetchEuropePmcJson(url, params.signal);
 	const hitCount = numberValue(payload.hitCount);
 	const rawResults = recordValue(payload.resultList).result;
 	if (hitCount === undefined || hitCount < 0 || !Array.isArray(rawResults)) throw new Error(TOPIC_ENVELOPE_MESSAGE);
-	const rows = rawResults.map((item) => normalizeEuropePmcPreprint(item, server));
+	const rows = rawResults.map((item) => normalizeEuropePmcPreprint(item, server, resultType));
 	// `cursor` bu yolda eşleşme ofsetidir; dağıtıcı `offset` dilimlemesini
 	// kendisi yaptığı için burada ikinci kez uygulanmaz.
 	const results = rows.slice(options.cursor, options.cursor + limit);
@@ -425,18 +434,18 @@ function filterBySearchText(records: Array<Record<string, unknown>>, searchText:
 		.some((value) => String(value ?? "").toLowerCase().includes(queryLower)));
 }
 
-async function fetchPreprintCollection(server: PreprintServer, doi: string | undefined, options: QueryOptions): Promise<{ collection: unknown[]; endpoint: string; total: number }> {
+async function fetchPreprintCollection(server: PreprintServer, doi: string | undefined, options: QueryOptions, signal?: AbortSignal): Promise<{ collection: unknown[]; endpoint: string; total: number }> {
 	let url = preprintUrl(server, doi, options);
 	if (!doi && options.recentCount !== undefined) {
 		const range = resolveWindow(options);
 		const firstUrl = preprintEndpoint(`/details/${server}/${range.dateFrom}/${range.dateTo}/0/json${categorySuffix(options.category)}`);
-		const firstPayload = recordValue(await fetchJson(firstUrl));
+		const firstPayload = recordValue(await fetchJson(firstUrl, signal));
 		const firstCollection = arrayValue(firstPayload.collection);
 		const total = totalFromMessage(messageValue(firstPayload), firstCollection.length);
 		const cursor = Math.max(total - options.recentCount, 0) + options.cursor;
 		url = preprintEndpoint(`/details/${server}/${range.dateFrom}/${range.dateTo}/${cursor}/json${categorySuffix(options.category)}`);
 	}
-	const payload = recordValue(await fetchJson(url));
+	const payload = recordValue(await fetchJson(url, signal));
 	const collection = arrayValue(payload.collection);
 	return {
 		collection,
@@ -460,7 +469,7 @@ async function searchFunderPreprints(params: SearchParams, server: PreprintServe
 	const range = resolveWindow(options);
 	const rorId = normalizeRorId(query, options);
 	const url = preprintEndpoint(`/funder/${server}/${range.dateFrom}/${range.dateTo}/${rorId}/${options.cursor}/json${categorySuffix(options.category)}`);
-	const payload = recordValue(await fetchJson(url));
+	const payload = recordValue(await fetchJson(url, params.signal));
 	const collection = arrayValue(payload.collection);
 	const results = collection.flatMap((item) => {
 		const normalized = normalizePreprintRecord(item, server);
@@ -494,7 +503,7 @@ async function searchPublishedPreprints(params: SearchParams, server: PreprintSe
 	} else {
 		url = preprintEndpoint(`/pubs/${server}/${range.dateFrom}/${range.dateTo}/${options.cursor}/json`);
 	}
-	const payload = recordValue(await fetchJson(url));
+	const payload = recordValue(await fetchJson(url, params.signal));
 	const collection = arrayValue(payload.collection);
 	const results = collection.map(normalizePublishedRecord).slice(0, limit);
 	return {
@@ -522,7 +531,13 @@ function keepStatsRow(row: Record<string, unknown>, through: string | undefined)
 	return year === undefined || !Number.isFinite(throughYear) || year <= throughYear;
 }
 
-async function preprintStats(server: PreprintServer, query: string, options: QueryOptions, mode: "content-statistics" | "usage-statistics"): Promise<Record<string, unknown>> {
+async function preprintStats(
+	server: PreprintServer,
+	query: string,
+	options: QueryOptions,
+	mode: "content-statistics" | "usage-statistics",
+	signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
 	if (mode === "content-statistics" && server !== "biorxiv") {
 		throw new Error("bioRxiv içerik özeti istatistikleri source=biorxiv üzerinden alınır; sunucuya özgü bioRxiv/medRxiv kullanım istatistikleri için usage-stats kullanın.");
 	}
@@ -530,7 +545,7 @@ async function preprintStats(server: PreprintServer, query: string, options: Que
 		? `/sum/${options.interval}/json`
 		: `/usage/${options.interval}/${server}/json`;
 	const url = preprintEndpoint(endpointPath);
-	const payload = recordValue(await fetchJson(url));
+	const payload = recordValue(await fetchJson(url, signal));
 	const rowsKey = Object.keys(payload).find((key) => key !== "messages");
 	const rows = arrayValue(rowsKey ? payload[rowsKey] : []).map(recordValue).filter((row) => keepStatsRow(row, options.through));
 	return {
@@ -567,10 +582,10 @@ export async function searchPreprints(params: SearchParams, server: PreprintServ
 		};
 	}
 	if (/^(content-stats|content statistics|stats:content)\b/i.test(query)) {
-		return preprintStats(server, query, options, "content-statistics");
+		return preprintStats(server, query, options, "content-statistics", params.signal);
 	}
 	if (/^(usage-stats|usage statistics|stats:usage)\b/i.test(query)) {
-		return preprintStats(server, query, options, "usage-statistics");
+		return preprintStats(server, query, options, "usage-statistics", params.signal);
 	}
 	if (/^(published|pubs)\b/i.test(query) || options.publisher) {
 		return searchPublishedPreprints(params, server, query, options);
@@ -586,7 +601,7 @@ export async function searchPreprints(params: SearchParams, server: PreprintServ
 	if (!doi && options.searchText && options.category === undefined && options.recentCount === undefined) {
 		return searchEuropePmcTopic(params, server, query, options);
 	}
-	const fetched = await fetchPreprintCollection(server, doi, options);
+	const fetched = await fetchPreprintCollection(server, doi, options, params.signal);
 	const normalized = fetched.collection.flatMap((item) => {
 		const record = normalizePreprintRecord(item, server);
 		return record ? [record] : [];

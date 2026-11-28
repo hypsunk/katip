@@ -57,7 +57,7 @@ test("dblp: source guard and empty query validation reject without network call"
 	assert.equal(calls, 0);
 });
 
-test("dblp: SPARQL topic search normalizes records, merges multi-row bindings, and respects limit/offset", async () => {
+test("dblp: explicit sparql: topic search normalizes records, merges multi-row bindings, and respects limit/offset", async () => {
 	const seenUrls: URL[] = [];
 	const seenAccepts: Array<string | null> = [];
 	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -93,7 +93,7 @@ test("dblp: SPARQL topic search normalizes records, merges multi-row bindings, a
 		]);
 	}) as typeof fetch;
 
-	const res = await searchDblp({ query: "attention networks", limit: 15, offset: 5 });
+	const res = await searchDblp({ query: "sparql: attention networks", limit: 15, offset: 5 });
 	assert.equal(seenUrls[0]!.origin + seenUrls[0]!.pathname, "https://sparql.dblp.org/sparql");
 	assert.match(seenAccepts[0] ?? "", /application\/sparql-results\+json/);
 	const sparql = seenUrls[0]!.searchParams.get("query") ?? "";
@@ -171,14 +171,14 @@ test("dblp: DOI lookup via SPARQL, pub_date sort (DESC(?year)), year bounds, and
 	assert.equal(doiMiss.returned, 0);
 	assert.deepEqual(doiMiss.not_found, ["10.5555/missing"]);
 
-	const sorted = await searchDblp({ query: "neural architecture year_from=2020 year_to=2025", sort: "pub_date", limit: 5 });
+	const sorted = await searchDblp({ query: "sparql: neural architecture year_from=2020 year_to=2025", sort: "pub_date", limit: 5 });
 	assert.match(queries[2]!, /ORDER BY DESC\(\?year\)/);
 	assert.match(queries[2]!, />= 2020/);
 	assert.match(queries[2]!, /<= 2025/);
 	assert.deepEqual((sorted.results as Array<Record<string, unknown>>).map((r) => r.year), [2024, 2021]);
 });
 
-test("dblp: legacy REST JSON helper and SPARQL-to-REST fallback normalize hits accurately", async () => {
+test("dblp: REST-first keyword search and SPARQL-to-REST fallback normalize hits accurately", async () => {
 	const seenUrls: URL[] = [];
 	globalThis.fetch = (async (input: RequestInfo | URL) => {
 		const url = new URL(String(input));
@@ -226,17 +226,17 @@ test("dblp: legacy REST JSON helper and SPARQL-to-REST fallback normalize hits a
 		});
 	}) as typeof fetch;
 
-	// Automatic fallback from SPARQL 503 -> REST JSON
-	const fallback = await searchDblp({ query: "compiler verification", sort: "pub_date", limit: 5, offset: 2 });
-	assert.equal(seenUrls.filter((u) => u.hostname === "sparql.dblp.org").length, 2);
+	// Keyword search hits REST API directly without touching SPARQL
+	const restPrimary = await searchDblp({ query: "compiler verification", sort: "pub_date", limit: 5, offset: 2 });
+	assert.equal(seenUrls.filter((u) => u.hostname === "sparql.dblp.org").length, 0);
 	const restUrl = seenUrls.find((u) => u.hostname === "dblp.org")!;
 	assert.equal(restUrl.pathname, "/search/publ/api");
 	assert.equal(restUrl.searchParams.get("format"), "json");
 	assert.equal(restUrl.searchParams.get("h"), "5");
 	assert.equal(restUrl.searchParams.get("f"), "2");
 
-	assert.equal(fallback.returned, 2);
-	const rows = fallback.results as Array<Record<string, unknown>>;
+	assert.equal(restPrimary.returned, 2);
+	const rows = restPrimary.results as Array<Record<string, unknown>>;
 	assert.equal(rows[0]!.title, "Legacy Newer Study");
 	assert.deepEqual(rows[0]!.authors, ["Grace Hopper", "Alan Turing"]);
 	assert.equal(rows[1]!.title, "Legacy Older Study");
@@ -247,7 +247,16 @@ test("dblp: legacy REST JSON helper and SPARQL-to-REST fallback normalize hits a
 	assert.equal(rows[1]!.volume, "7");
 	assert.equal(rows[1]!.issue, "2");
 	assert.equal(rows[1]!.pages, "10-22");
-	assert.equal(((fallback.provenance as { endpoints: string[] }).endpoints).length, 2);
+	assert.equal(((restPrimary.provenance as { endpoints: string[] }).endpoints).length, 1);
+
+	// Automatic fallback from SPARQL 503 -> REST JSON for DOI lookup
+	seenUrls.length = 0;
+	const doiFallback = await searchDblp({ query: "10.5555/icml.2024.2" });
+	assert.equal(seenUrls.filter((u) => u.hostname === "sparql.dblp.org").length, 2);
+	assert.equal(doiFallback.mode, "doi");
+	assert.equal(doiFallback.returned, 1);
+	assert.equal((doiFallback.results as Array<Record<string, unknown>>)[0]!.doi, "10.5555/icml.2024.2");
+	assert.equal(((doiFallback.provenance as { endpoints: string[] }).endpoints).length, 2);
 
 	// Direct legacy REST helper
 	const directRest = await searchDblpRest({ query: "10.5555/icml.2024.2" });
@@ -256,7 +265,7 @@ test("dblp: legacy REST JSON helper and SPARQL-to-REST fallback normalize hits a
 	assert.equal((directRest.results as Array<Record<string, unknown>>)[0]!.doi, "10.5555/icml.2024.2");
 });
 
-test("dblp: SPARQL timeout (AbortError) falls back to REST and handles Anubis 202 gracefully", async () => {
+test("dblp: SPARQL timeout (AbortError) on DOI/sparql: falls back to REST and handles Anubis 202 gracefully", async () => {
 	const seenHosts: string[] = [];
 	globalThis.fetch = (async (input: RequestInfo | URL) => {
 		const url = new URL(String(input));
@@ -271,7 +280,7 @@ test("dblp: SPARQL timeout (AbortError) falls back to REST and handles Anubis 20
 		});
 	}) as typeof fetch;
 
-	const res = await searchDblp({ query: "salmon oil cat coat skin omega-3 year_from=2000 year_to=2026" });
+	const res = await searchDblp({ query: "sparql: salmon oil cat coat skin omega-3 year_from=2000 year_to=2026" });
 	assert.deepEqual(seenHosts, ["sparql.dblp.org", "dblp.org"]);
 	assert.equal(res.status, "blocked");
 	assert.equal(res.blocked, true);
@@ -327,24 +336,24 @@ test("dblp: handles HTML-200, malformed JSON, 429/503 retry-once, and body-read 
 		(err: unknown) => err instanceof ScienceDatabaseRequestError && !(err instanceof SyntaxError),
 	);
 
-	// 429 retry-once succeeds on attempt 2
+	// 429 retry-once succeeds on attempt 2 (REST primary for keyword search)
 	let calls429 = 0;
 	globalThis.fetch = (async () => {
 		calls429 += 1;
 		if (calls429 === 1) return new Response("Rate limited", { status: 429, headers: { "retry-after": "0" } });
-		return sparqlResponse([]);
+		return jsonResponse({ result: { hits: { "@total": "0", hit: [] } } });
 	}) as typeof fetch;
 	const retried429 = await searchDblp({ query: "zero results topic" });
 	assert.equal(calls429, 2);
 	assert.equal(retried429.returned, 0);
 	assert.deepEqual(retried429.not_found, ["zero results topic"]);
 
-	// 503 retry-once succeeds on SPARQL attempt 2 (no REST fallback triggered)
+	// 503 retry-once succeeds on attempt 2 (no fallback triggered)
 	let calls503 = 0;
 	globalThis.fetch = (async () => {
 		calls503 += 1;
 		if (calls503 === 1) return new Response("Busy", { status: 503 });
-		return sparqlResponse([]);
+		return jsonResponse({ result: { hits: { "@total": "0", hit: [] } } });
 	}) as typeof fetch;
 	await searchDblp({ query: "retry 503" });
 	assert.equal(calls503, 2);
@@ -355,17 +364,17 @@ test("dblp: handles HTML-200, malformed JSON, 429/503 retry-once, and body-read 
 		const signal = init?.signal;
 		const stream = new ReadableStream<Uint8Array>({
 			start(controller) {
-				controller.enqueue(new TextEncoder().encode('{"results":'));
+				controller.enqueue(new TextEncoder().encode('{"result":'));
 				signal?.addEventListener("abort", () => {
 					controller.error(new DOMException("This operation was aborted", "AbortError"));
 				});
 			},
 		});
-		return new Response(stream, { status: 200, headers: { "content-type": "application/sparql-results+json" } });
+		return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
 	}) as typeof fetch;
 	await assert.rejects(
 		() => searchDblp({ query: "slow body" }),
-		(err: unknown) => err instanceof Error && (err.name === "AbortError" || /abort/i.test(err.message)),
+		(err: unknown) => err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError" || /abort|timeout/i.test(err.message)),
 	);
 });
 
@@ -375,7 +384,7 @@ test("dblp: active request pacer spaces consecutive requests when KATIP_NO_REQUE
 	let calls = 0;
 	globalThis.fetch = (async () => {
 		calls += 1;
-		return sparqlResponse([]);
+		return jsonResponse({ result: { hits: { "@total": "0", hit: [] } } });
 	}) as typeof fetch;
 	try {
 		const pending = Promise.all([
@@ -400,11 +409,11 @@ test("dblp: SPARQL search sets hasMore=true when results fill limit and hasMore=
 		{ publ: { type: "uri", value: "https://dblp.org/rec/1" }, title: { type: "literal", value: "Paper 1" }, year: { type: "literal", value: "2024" } },
 		{ publ: { type: "uri", value: "https://dblp.org/rec/2" }, title: { type: "literal", value: "Paper 2" }, year: { type: "literal", value: "2024" } },
 	])) as typeof fetch;
-	const full = await searchDblp({ query: "retrieval", limit: 2 });
+	const full = await searchDblp({ query: "sparql: retrieval", limit: 2 });
 	assert.equal(full.returned, 2);
 	assert.equal(full.hasMore, true);
 
-	const partial = await searchDblp({ query: "retrieval", limit: 5 });
+	const partial = await searchDblp({ query: "sparql: retrieval", limit: 5 });
 	assert.equal(partial.returned, 2);
 	assert.equal(partial.hasMore, false);
 });

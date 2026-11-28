@@ -158,31 +158,43 @@ export function buildResearchDirective(
 			: []),
 		"",
 		"İlk araç çağrıların `web_enable({})` ve `subagents_enable({})` olsun (araç listende zaten varsa atla). Bu araçlar açılmadan plan/araştırma adımına geçme; açılamıyorsa engeli yaz.",
-		"Aşama sırası: plan → evidence → draft → verify → review → publish. Her aşama, commit edilmeden sonrakine geçilmez.",
+		"Aşama sırası: plan → evidence → draft → verify → review → publish. Her aşama, commit edilmeden sonrakine geçilmez; ara aşamalar atlanamaz.",
 		"",
-		`Aşamaya başlamadan önce gate'i \`katip_arastirma\` (\`islem: "asama_once"\`) ile veya **bash** üzerinden \`katip arastirma asama ${binding.slug} <asama> ${binding.attempt} once\` ile çağır. Dönen JSON \`action: "skip"\` ise model çağrısı yapmadan sonraki aşamaya geç; \`action: "blocked"\` ise dur ve gerekçeyi bildir.`,
-		`Aşama çıktısını \`outputs/.drafts/${binding.slug}-<asama>-a${binding.attempt}.proposed.json\` dosyasına yaz (schemaVersion: 1, stage, attempt zorunlu) ve \`katip_arastirma\` (\`islem: "asama_kaydet"\`) veya \`katip arastirma asama ... kaydet\` ile commit et.`,
+		"Tüm motor işlemleri için **bash CLI yerine doğrudan `katip_arastirma` aracını** kullan: `asama_once`, `asama_kaydet`, `kaynak_hazirla`, `kanit_paketi_kur`, `rapor_uret`, `inceleme_kaydet`, `revize`, `teslim`.",
+		`Aşama önerisi yolu: \`outputs/.drafts/${binding.slug}-<asama>-a${binding.attempt}.proposed.json\` (schemaVersion: 1, stage, attempt zorunlu). Aşamaya başlamadan önce \`katip_arastirma(islem: "asama_once", slug: "${binding.slug}", stage: "<asama>")\` çağır (\`action: "skip"\` ise sonraki aşamaya geç, \`"blocked"\` ise dur); çıktıyı \`katip_arastirma(islem: "asama_kaydet", slug: "${binding.slug}", stage: "<asama>")\` ile commit et.`,
 		"",
-		"Deterministik araç zinciri: keşif için `katip_kesif_yurut` (veya paralel alt-ajanlar), kimlik/erişim/bütünlük uzlaştırması için `katip_kimlik_uzlastir`, taslak üretimi için `katip_arastirma(islem: \"rapor_uret\")`, doğrulama için `kanit_paketi_kur` → `rapor_uret(autoRevalidate: true)` → `inceleme_kaydet` kullanılır. Motor hükmü yalnız kayıt/pasaj/kapsam denetimidir; bilimsel doğruluk sertifikası değildir.",
-		"Doğrulama commit'i `{ candidateDigest: <draft commit hash>, markdown: \"<atıflı tam belge>\" }` veya `markdown: \"outputs/.drafts/<slug>-cited.md\"` alanlarını taşımalıdır. Review commit'i `{ candidateDigest, findings: [{ id, severity: FATAL|MAJOR|MINOR, reason }] }` taşır; FATAL varken yayın yapılmaz. FATAL sonrası `katip_arastirma(islem: \"revize\")` veya `katip arastirma revize <slug> <review-digest> \"<gerekçe>\"` ile yeni attempt açılır.",
-		"Canonical state dosyasını ve yayın hedeflerini doğrudan düzenlemeyin; tüm canonical yazımlar motor komutlarından geçer.",
+		"Deterministik araç zinciri: keşif için `katip_kesif_yurut` (veya paralel alt-ajanlar), kimlik/erişim/bütünlük uzlaştırması için `katip_kimlik_uzlastir`, rapor/taslak üretimi için `katip_arastirma(islem: \"rapor_uret\")`, kanıt doğrulaması için `kaynak_hazirla` → `kanit_paketi_kur` → `rapor_uret(autoRevalidate: true)`, inceleme için `inceleme_kaydet`, revizyon için `revize`, yayın için `teslim` kullanılır. Motor hükmü yalnız kayıt/pasaj/kapsam denetimidir; bilimsel doğruluk sertifikası değildir.",
+		"Canonical state dosyasını ve yayın hedeflerini doğrudan düzenlemeyin; tüm canonical yazımlar `katip_arastirma` motor aracından geçer.",
 	];
-	if (binding.workflow === "derinarastir") {
+	if (binding.workflow === "literatur") {
+		lines.push(
+			"",
+			"### Literatür sentez ve rapor sözleşmesi",
+			"",
+			`- **Zorunlu yapılandırılmış sentez (\`rapor_uret\`):** \`/literatur\` koşusunda serbest Markdown yayınlanmaz; \`draft\` ve \`verify\` aşamaları yapılandırılmış \`{ synthesis }\` gerektirir. Taslağı \`katip_arastirma(islem: "rapor_uret", slug: "${binding.slug}", synthesis: {...})\` ile üret — bu çağrı \`outputs/.drafts/${binding.slug}-draft-a${binding.attempt}.proposed.json\` önerisini \`{ synthesis }\` ile otomatik yazar. \`kanit_paketi_kur\` sonrasında \`katip_arastirma(islem: "rapor_uret", slug: "${binding.slug}", synthesis: {...}, validatedBundlePath: "<.claims.validated.json>", autoRevalidate: true)\` çağrısı atıflı belgeyi üretir, kanıt paketini yeniden doğrular ve \`outputs/.drafts/${binding.slug}-verify-a${binding.attempt}.proposed.json\` önerisini \`{ synthesis }\` ile otomatik yazar.`,
+			"- **İddia ve bağlam blokları:** `block.kind: \"claim\"` yalnız `kanit_paketi_kur` ile kayıtlı `claimIds` taşırken kullanılabilir (boş veya kayıtsız `claimIds` reddedilir); bağlamsal anlatım, yöntem özeti ve kapsam/veri tabloları için `kind: \"context\"`, sınırlamalar için `kind: \"limitation\"` kullan.",
+			"- **Atıf belirteçleri ve kaynakça kapsamı:** Metin içi atıflarda envanter kayıt kimliklerini `[@R30]` veya `[@R30; @R12]` biçiminde yaz ve `synthesis` içine `includedRecordIds` (ve/veya `citedRecordIds`) dizisini ekle. Motor `[@R30]` belirteçlerini `## Kaynakça` ile birebir hizalı `[1]`, `[2]` numaralarına çevirir ve kaynakçayı yalnız dahil edilen/atıf yapılan çalışmalarla sınırlar.",
+			"- **Motorun otomatik ürettiği başlıklar (sections içinde YİNELEME):** `## Yönetici Özeti`, `## Görüş Birliği ve Çelişkiler`, `## Kanıt Boşlukları`, `## Hangi Yeni Kanıt Yanıtı Değiştirir?`, `## Açık Sorular`, `## Kanıt durumu`, `## Çelişkili kanıt`, `## Kapsam ve erişim sınırlamaları`, `## PRISMA akışı`, `## Kapsam Tablosu`, `## Kimlik ve Erişim Günlüğü`, `## Kaynakça`, `## Program kontrolü`. Bu bölümler için `sections[].title` açma; ilgili üst düzey `synthesis` alanlarını (`executiveSummary`, `consensusAndConflicts`, `evidenceGaps`, `whatWouldChangeAnswer`, `openQuestions`) doldur.",
+			`- **İnceleme, revizyon ve teslim:** İncelemeyi \`katip_arastirma(islem: "inceleme_kaydet", slug: "${binding.slug}", review: {...})\` ile kaydet (\`strengths\`/\`questions\`/\`revisionPlan\` isteğe bağlıdır, varsayılan \`[]\`) ve \`asama_kaydet(stage: "review")\` ile commit et. FATAL varken yayın yapılmaz; düzeltme için \`katip_arastirma(islem: "revize", slug: "${binding.slug}", reason: "...")\` ile yeni attempt aç, son yayını \`katip_arastirma(islem: "teslim", slug: "${binding.slug}")\` ile tamamla.`,
+		);
+	} else if (binding.workflow === "derinarastir") {
 		lines.push(
 			"",
 			"### Derin araştırma eşikleri",
 			"",
+			`- Aşama kapısı ve commit (birincil yol \`katip_arastirma(islem: "asama_once"|"asama_kaydet")\`; kabuk eşdeğeri \`katip arastirma asama ${binding.slug} <asama> ${binding.attempt} once\` / \`kaydet\`).`,
 			"- En az 3 arama turu (keşif, hedefli alt soru, çelişki/doğrulama); sorgular ve sonuç sayıları plana yazılır.",
 			"- En az 4 `researcher` alt-ajanı; konu gerçekten darsa 2 alt-ajan ve gerekçesi planda kabul edilir.",
 			"- Her alt soru için en az 4 bağımsız kaynak, toplamda en az 15 doğrulanmış kaynak ve en az 5 açık erişimli tam metin.",
 			"- Kanıt matrisi zorunlu: alt soru | kaynak | pasaj/konum | iddia | güven | çelişki.",
-			`- Verify commit'inin \`markdown\` alanı TAM atıflı belgedir; kısa kanıt doğrulama notu \`outputs/.drafts/${binding.slug}-evidence-verification.md\`, inceleme raporu \`outputs/.drafts/${binding.slug}-verification.md\` dosyasına ayrı yazılır. Motor, aday dosyası yoksa ve markdown draft'ın en az %60'ı değilse yayını \`E_PUBLISH_INPUT\` ile reddeder.`,
+			`- Doğrulama commit'i \`{ candidateDigest: <draft commit hash>, markdown: "outputs/.drafts/${binding.slug}-cited.md" }\` (veya tam atıflı belge metni) taşır; kısa kanıt doğrulama notu \`outputs/.drafts/${binding.slug}-evidence-verification.md\`, inceleme raporu \`outputs/.drafts/${binding.slug}-verification.md\` dosyasına ayrı yazılır. Motor, aday dosyası yoksa ve markdown draft'ın en az %60'ı değilse yayını \`E_PUBLISH_INPUT\` ile reddeder.`,
+			"- Review commit'i `{ candidateDigest, findings: [{ id, severity: FATAL|MAJOR|MINOR, reason }] }` taşır (`inceleme_kaydet` ile üretilir); FATAL varken yayın yapılmaz. FATAL sonrası `katip_arastirma(islem: \"revize\")` ile yeni attempt açılır.",
 			"- Kaynak kanalı taraması zorunlu: koşu genelinde en az 5 konu kanalı ve toplamda en az 8 farklı kanal (+ `web_search`) denenir; DOAJ, CORE, TR Dizin, YÖK Tez, DergiPark ve ULAKBİM Harman (`harman`) taranır (EN + 2 Türkçe sorgu varyantı). Kanal kapsamı tablosu (`kanal | sorgu | durum | dönen | kullanılan`) olmayan çıktı kabul edilmez.",
 			"- **Tek kimlik/erişim sahibi:** paralel keşiften sonra tek bir `researcher` görevini `gorev=kimlik-erisim-uzlastir` etiketiyle çalıştırıp `katip_kimlik_uzlastir({ slug, extraRecords })` ile tüm DOI/arXiv/SciDB/Unpaywall/Integrity çözümünü tek deterministik çağrıda tamamla. Evidence commit'i yalnız bu görev `status:\"ready\"` döndürdükten sonra çalışır.",
 			"- **Downstream devir:** draft, verify ve review görevleri `outputs/.plans/<slug>.state.json` içindeki `artifacts.evidence` yolundaki commit edilmiş evidence dosyasını okuyup `markdown` alanını kaynak malzeme olarak kullanır.",
 			"- Evidence commit'i `channelCoverage` dizisi taşır; commit'ten önce `katip_arastirma({\"islem\":\"kanal_durum\",\"slug\":\"<slug>\"})` ile gerçek makbuzları denetle.",
 			"- Kaynaklar listesindeki her URL `kanit_paketi_kur` çağrısından önce `fetch_content` ile yeniden getirilir; erişilemeyen kaynak `unverified` işaretlenir.",
-			`- Teslim \`katip_arastirma(islem: "teslim")\` veya \`katip arastirma teslim ${binding.slug}\` ile yapılır; final dosyalar elle kopyalanmaz.`,
+			`- Teslim \`katip_arastirma(islem: "teslim", slug: "${binding.slug}")\` ile yapılır; final dosyalar elle kopyalanmaz.`,
 		);
 	}
 	return lines.join("\n");
@@ -250,13 +262,20 @@ interface ToolActivationRuntime {
 	setActiveTools?: (names: string[]) => void;
 }
 
-/** Dinamik web araçlarını derin araştırma oturumunda ilk istekten etkinleştirir. */
-function enableWebTools(pi: ExtensionAPI): void {
+/** Dinamik web (ve araştırma koşusunda alt-ajan) araçlarını ilk istekten etkinleştirir. */
+function enableResearchTools(pi: ExtensionAPI, options: { includeSubagent?: boolean } = {}): void {
 	const runtime = pi as unknown as ToolActivationRuntime;
 	if (!runtime.getAllTools || !runtime.getActiveTools || !runtime.setActiveTools) return;
 	const available = new Set(runtime.getAllTools().map((tool) => tool.name));
 	const active = new Set(runtime.getActiveTools());
-	for (const name of ["web_search", "fetch_content", "source_check", "get_search_content"]) {
+	const toolNames = [
+		"web_search",
+		"fetch_content",
+		"source_check",
+		"get_search_content",
+		...(options.includeSubagent ? ["subagent", "subagent_status"] : []),
+	];
+	for (const name of toolNames) {
 		if (available.has(name)) active.add(name);
 	}
 	runtime.setActiveTools([...active]);
@@ -306,8 +325,9 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 			const trimmed = event.text.trim();
 			if (trimmed.startsWith("/")) {
 				const cmd = trimmed.slice(1).split(/\s+/u)[0] ?? "";
-				if (WEB_ENABLED_COMMANDS.has(cmd)) enableWebTools(pi);
+				if (WEB_ENABLED_COMMANDS.has(cmd)) enableResearchTools(pi);
 				if (cmd === "arastir") {
+					bindings.delete(sessionKey(ctx));
 					setSessionResearchBinding(ctx.cwd, {
 						slug: "__arastir__",
 						runId: randomUUID(),
@@ -380,12 +400,12 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 				const trimmed = candidate.trim();
 				if (trimmed.startsWith("/")) {
 					const cmd = trimmed.slice(1).split(/\s+/u)[0] ?? "";
-					if (WEB_ENABLED_COMMANDS.has(cmd)) enableWebTools(pi);
+					if (WEB_ENABLED_COMMANDS.has(cmd)) enableResearchTools(pi);
 					if (cmd === "arastir" && getSessionResearchBinding(ctx.cwd)?.workflow !== "arastir") {
 						setSessionResearchBinding(ctx.cwd, { slug: "__arastir__", runId: randomUUID(), workflow: "arastir" });
 					}
 				} else if (trimmed.startsWith("Şu konu için hızlı kaynak taraması yap:")) {
-					enableWebTools(pi);
+					enableResearchTools(pi);
 					if (getSessionResearchBinding(ctx.cwd)?.workflow !== "arastir") {
 						setSessionResearchBinding(ctx.cwd, { slug: "__arastir__", runId: randomUUID(), workflow: "arastir" });
 					}
@@ -409,7 +429,7 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 				workflow: binding.workflow,
 			});
 		}
-		enableWebTools(pi);
+		enableResearchTools(pi, { includeSubagent: true });
 		const sections = event.systemPromptOptions.sections;
 		if (sections && typeof sections === "object") {
 			const seedInventory = detectSeedInventory(ctx.cwd, binding.slug);

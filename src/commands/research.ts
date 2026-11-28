@@ -12,7 +12,9 @@ import {
 	beforeStage,
 	buildPublicationFiles,
 	checkRun,
+	enrichSourcesFromInventory,
 	formatIntegrityReportTurkish,
+	lastStepFor,
 	publishRun,
 	readChannelReceipts,
 	readJsonFile,
@@ -24,6 +26,7 @@ import {
 	runStatus,
 	submitStage,
 	summarizeChannelReceipts,
+	upsertRecordsToLibrary,
 	validateEvidenceBundle,
 	verifyReferencesIntegrity,
 	writeEvidenceArtifacts,
@@ -38,7 +41,9 @@ import {
 import type { DocxExportFormat } from "../docx/types.js";
 import type {
 	EvidenceValidationResult,
+	LibraryRecordInput,
 	ReferenceIntegrityInput,
+	ResearchInventory,
 	RunStage,
 	RunState,
 	VerifyReferencesIntegrityOptions,
@@ -52,9 +57,9 @@ export const RESEARCH_USAGE = [
 	"  durum <slug>                      Kalıcı araştırma koşusunun durumunu gösterir.",
 	"  kanal_durum <slug>                Koşunun gerçek kanal makbuzlarını özetler.",
 	"  kontrol <slug>                    Koşunun commit/aşama tutarlılığını denetler.",
-	"  asama <slug> <asama> <attempt> <once|kaydet>",
+	"  asama <slug> <asama> <attempt> <once|kaydet> [oneri-yolu | --proposal <yol>]",
 	"                                    Workflow host kapısı; once JSON action döndürür, kaydet aşamayı commit eder.",
-	"  teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati]",
+	"  teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]",
 	"                                    Doğrulanmış belgeyi yayınlar (render snapshot + manifest) ve isteğe bağlı DOCX üretir.",
 	"  revize <slug> <review-digest> <gerekçe>",
 	"                                    İnceleme sonrası yeni bir draft/verify/review attempt'i açar.",
@@ -292,6 +297,95 @@ interface ParsedTeslimArgs {
 	verify: boolean;
 	offlineOnly: boolean;
 	strict: boolean;
+	noLibrary: boolean;
+}
+
+interface ParsedAsamaArgs {
+	slug: string;
+	stage: RunStage;
+	attempt: number;
+	mode: "once" | "kaydet";
+	proposalPath?: string;
+}
+
+function parseAsamaArgs(args: string[]): ParsedAsamaArgs | null {
+	const positionals: string[] = [];
+	let flagProposal: string | undefined;
+	for (let i = 0; i < args.length; i += 1) {
+		const token = args[i];
+		if (token === "--proposal") {
+			const val = args[i + 1];
+			if (!val || val.startsWith("-") || flagProposal !== undefined) return null;
+			flagProposal = val.trim();
+			i += 1;
+		} else if (token.startsWith("--proposal=")) {
+			const val = token.slice("--proposal=".length).trim();
+			if (!val || flagProposal !== undefined) return null;
+			flagProposal = val;
+		} else if (token.startsWith("-")) {
+			return null;
+		} else {
+			positionals.push(token);
+		}
+	}
+	const [slug, stage, attemptRaw, mode, positionalProposal] = positionals;
+	const attempt = Number.parseInt(attemptRaw ?? "", 10);
+	if (!slug || !stage || !isRunStage(stage) || !Number.isInteger(attempt) || (mode !== "once" && mode !== "kaydet")) {
+		return null;
+	}
+	if (positionals.length > 5) return null;
+	if (mode === "once" && (positionals.length > 4 || flagProposal !== undefined)) return null;
+	if (positionalProposal !== undefined && flagProposal !== undefined) return null;
+	const proposalPath = flagProposal ?? positionalProposal?.trim();
+	if (proposalPath !== undefined && proposalPath.length === 0) return null;
+	return { slug, stage, attempt, mode, ...(proposalPath ? { proposalPath } : {}) };
+}
+
+function collectPublishedLibraryRecords(workspace: string, slug: string, state: RunState): LibraryRecordInput[] {
+	const readOpt = (rel: string): Record<string, unknown> | null => {
+		const abs = resolve(workspace, rel);
+		if (!existsSync(abs)) return null;
+		try {
+			const parsed = JSON.parse(readFileSync(abs, "utf8")) as unknown;
+			return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+		} catch {
+			return null;
+		}
+	};
+	const inventory = readOpt(join("outputs", ".drafts", `${slug}-inventory.json`)) as ResearchInventory | null;
+	const verifyStep = lastStepFor(state, "verify");
+	const verifyCommit = verifyStep ? readOpt(verifyStep.commitPath) : null;
+	const validatedJson = typeof verifyCommit?.claimsValidated === "string" ? readOpt(verifyCommit.claimsValidated) : null;
+	const bundleSources = Array.isArray((validatedJson?.bundle as { sources?: unknown[] } | undefined)?.sources)
+		? ((validatedJson!.bundle as { sources: LibraryRecordInput[] }).sources)
+		: [];
+	const evidenceStep = lastStepFor(state, "evidence");
+	const evidenceCommit = evidenceStep ? readOpt(evidenceStep.commitPath) : null;
+	const evidenceSources = Array.isArray(evidenceCommit?.sources) ? (evidenceCommit!.sources as LibraryRecordInput[]) : [];
+	const base = evidenceSources.length > 0 ? evidenceSources : bundleSources;
+	if (base.length > 0) {
+		const enriched = enrichSourcesFromInventory(base as Array<Record<string, unknown>>, inventory) as LibraryRecordInput[];
+		return enriched.filter((rec) => typeof rec?.title === "string" && rec.title.trim().length > 0 && rec.integrity !== "retracted");
+	}
+	return (Array.isArray(inventory?.records) ? inventory!.records : [])
+		.filter((rec) => typeof rec?.title === "string" && rec.title.trim().length > 0 && rec.integrity !== "retracted")
+		.map((rec) => ({
+			title: rec.title,
+			authors: rec.authors,
+			year: rec.year,
+			venue: rec.venue,
+			volume: rec.volume ?? null,
+			issue: rec.issue ?? null,
+			pages: rec.pages ?? null,
+			doi: rec.doi,
+			doiUrl: rec.doiUrl,
+			url: rec.url,
+			pmid: rec.pmid,
+			pmcid: rec.pmcid,
+			type: rec.type ?? rec.publicationTypes?.[0] ?? rec.studyDesign ?? null,
+			abstract: rec.abstract,
+			integrity: rec.integrity,
+		}));
 }
 
 function readTeslimFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
@@ -308,7 +402,14 @@ function readTeslimFlagValue(args: string[], index: number, flag: string): { val
 }
 
 function parseTeslimArgs(args: string[]): ParsedTeslimArgs {
-	const out: ParsedTeslimArgs = { blindReview: false, preflight: false, verify: false, offlineOnly: false, strict: false };
+	const out: ParsedTeslimArgs = {
+		blindReview: false,
+		preflight: false,
+		verify: false,
+		offlineOnly: false,
+		strict: false,
+		noLibrary: false,
+	};
 	for (let i = 0; i < args.length; i += 1) {
 		const token = args[i];
 		const flag = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
@@ -344,6 +445,8 @@ function parseTeslimArgs(args: string[]): ParsedTeslimArgs {
 			out.offlineOnly = true;
 		} else if (token === "--kati" || token === "--strict") {
 			out.strict = true;
+		} else if (token === "--no-library") {
+			out.noLibrary = true;
 		} else if (!out.slug && !token.startsWith("-")) {
 			out.slug = token;
 		} else {
@@ -421,12 +524,12 @@ async function runRunCommand(input: {
 		}
 
 		if (input.subcommand === "asama") {
-			const [slug, stage, attemptRaw, mode] = input.args;
-			const attempt = Number.parseInt(attemptRaw ?? "", 10);
-			if (!slug || !stage || !isRunStage(stage) || !Number.isInteger(attempt) || (mode !== "once" && mode !== "kaydet") || input.args.length > 4) {
-				process.stderr.write(`Kullanım: katip arastirma asama <slug> <asama> <attempt> <once|kaydet>\n`);
+			const parsedAsama = parseAsamaArgs(input.args);
+			if (!parsedAsama) {
+				process.stderr.write(`Kullanım: katip arastirma asama <slug> <asama> <attempt> <once|kaydet> [oneri-yolu | --proposal <yol>]\n`);
 				return 1;
 			}
+			const { slug, stage, attempt, mode, proposalPath: customProposalPath } = parsedAsama;
 			if (mode === "once") {
 				const gate = beforeStage({ workspace: input.workspace, slug, stage, attempt });
 				writeLine(JSON.stringify(gate));
@@ -434,7 +537,7 @@ async function runRunCommand(input: {
 			}
 			const state = readRun(input.workspace, slug);
 			const inputDigest = beforeStage({ workspace: input.workspace, slug, stage, attempt }).inputDigest;
-			const proposalPath = `outputs/.drafts/${slug}-${stage}-a${attempt}.proposed.json`;
+			const proposalPath = customProposalPath ?? `outputs/.drafts/${slug}-${stage}-a${attempt}.proposed.json`;
 			const committed = await submitStage({ workspace: input.workspace, slug, stage, attempt, proposalPath, inputDigest });
 			writeLine(JSON.stringify({ ok: true, revision: state.revision + 1, next: committed.next, step: `${stage}-a${attempt}` }));
 			return 0;
@@ -449,7 +552,7 @@ async function runRunCommand(input: {
 		}
 		const slug = parsedTeslim.slug;
 		if (!slug) {
-			process.stderr.write(`Kullanım: katip arastirma teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati]\n`);
+			process.stderr.write(`Kullanım: katip arastirma teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]\n`);
 			return 1;
 		}
 		const context = resumeRun({ workspace: input.workspace, slug });
@@ -469,6 +572,26 @@ async function runRunCommand(input: {
 		}
 		const files = buildPublicationFiles(input.workspace, context.state.slug);
 		const result = await publishRun({ workspace: input.workspace, slug: context.state.slug, files });
+
+		let librarySavedCount: number | undefined;
+		let libraryPath: string | undefined;
+		const libraryWarnings: string[] = [];
+		if (!parsedTeslim.noLibrary) {
+			try {
+				const records = collectPublishedLibraryRecords(input.workspace, context.state.slug, context.state);
+				if (records.length > 0) {
+					const libResult = upsertRecordsToLibrary({ workspace: input.workspace, records });
+					librarySavedCount = libResult.added + libResult.updated;
+					libraryPath = libResult.libraryPath;
+				} else {
+					librarySavedCount = 0;
+				}
+			} catch (error) {
+				libraryWarnings.push(
+					`Kaynak kütüphanesine kayıt başarısız oldu: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
 
 		const activeDocx = input.settingsPath ? resolveActiveDocxExport(input.settingsPath) : undefined;
 		let effectiveDocxFormat: DocxExportFormat = "off";
@@ -500,6 +623,8 @@ async function runRunCommand(input: {
 					written: result.written,
 					reused: result.reused,
 					alreadyPublished: result.alreadyPublished,
+					...(librarySavedCount !== undefined ? { librarySavedCount, ...(libraryPath ? { libraryPath } : {}) } : {}),
+					...(libraryWarnings.length > 0 ? { warnings: libraryWarnings } : {}),
 					...(docxWritten.length > 0 ? { docxWritten } : {}),
 					...(docxWarnings.length > 0 ? { docxWarnings } : {}),
 				},
@@ -510,7 +635,7 @@ async function runRunCommand(input: {
 		for (const line of lines) {
 			writeLine(line);
 		}
-		for (const warning of docxWarnings) {
+		for (const warning of [...libraryWarnings, ...docxWarnings]) {
 			process.stderr.write(`${warning}\n`);
 		}
 		return 0;

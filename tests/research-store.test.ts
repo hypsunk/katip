@@ -210,7 +210,10 @@ test("reviseCandidate review bağını doğrular, attempt artırır ve draft'a d
 	await commitStage(workspace, run.slug, "evidence", 1);
 	const afterDraft = await commitStage(workspace, run.slug, "draft", 1);
 	const draftDigest = lastStepFor(afterDraft, "draft")!.commitHash;
-	await commitStage(workspace, run.slug, "verify", 1, { candidateDigest: draftDigest });
+	await commitStage(workspace, run.slug, "verify", 1, {
+		candidateDigest: draftDigest,
+		synthesis: { schemaVersion: 1, title: "Revizyon Taslağı", sections: [{ title: "Bulgular", blocks: [{ kind: "context", text: "Ön sentez." }] }] },
+	});
 	const afterReview = await commitStage(workspace, run.slug, "review", 1, {
 		candidateDigest: draftDigest,
 		findings: [{ id: "F1", severity: "MAJOR", reason: "Kaynak eşleşmesi zayıf." }],

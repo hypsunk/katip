@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, it } from "node:test";
+
+import { cliCommandSections } from "../metadata/commands.mjs";
+import {
+	ensureKatipWebSearchConfig,
+	getPiWebAccessStatus,
+	KATIP_RECOMMENDED_FETCH_USER_AGENT,
+	loadPiWebAccessConfig,
+} from "../src/pi/web-access.js";
+
+const ROOT = resolve(import.meta.dirname, "..");
+
+function readRoot(relPath: string): string {
+	return readFileSync(join(ROOT, relPath), "utf8");
+}
+
+describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version parity", () => {
+	it("keeps pure LF line endings (zero CR) in .katip/SYSTEM.md and prompts/literatur.md", () => {
+		for (const relPath of [".katip/SYSTEM.md", "prompts/literatur.md"]) {
+			const raw = readRoot(relPath);
+			assert.equal(raw.includes("\r"), false, `${relPath} must use LF-only line endings (0 \\r)`);
+			assert.ok(raw.includes("\n"), `${relPath} must contain valid LF newlines`);
+		}
+	});
+
+	it(".katip/SYSTEM.md documents Windows node/python/py -3, ~/.katip/bin python3 shim, and bash heredoc guidance", () => {
+		const systemMd = readRoot(".katip/SYSTEM.md");
+		assert.match(systemMd, /Windows'ta.*`node`/);
+		assert.match(systemMd, /`python`.*`py -3`/);
+		assert.match(systemMd, /~\/\.katip\/bin/);
+		assert.match(systemMd, /Windows Store/);
+		assert.match(systemMd, /node - <<'EOF'/);
+	});
+
+	it("prompts/literatur.md mandates deterministic [@recordId] tokens, synthesis rules, domainHint auto/engineering, OA full-text priority, and katip_arastirma tools", () => {
+		const literatur = readRoot("prompts/literatur.md");
+		assert.doesNotMatch(literatur, /Metin içi `\[1\]`, `\[2\]` atıfları ve DOI\/URL'li kaynakça kullan/);
+		assert.match(literatur, /\[@R30\]/);
+		assert.match(literatur, /\[@<recordId>\]/);
+		assert.match(literatur, /includedRecordIds/);
+		assert.match(literatur, /citedRecordIds/);
+		assert.match(literatur, /katip_arastirma\(islem: "rapor_uret"/);
+		assert.match(literatur, /block\.kind: "claim"/);
+		assert.match(literatur, /claimIds/);
+		assert.match(literatur, /kind: "context"/);
+		assert.match(literatur, /## Kapsam Tablosu/);
+		assert.match(literatur, /## Kanıt Boşlukları/);
+		assert.match(literatur, /## Açık Sorular/);
+		assert.match(literatur, /## Kaynakça/);
+		assert.match(literatur, /domainHint: "auto"/);
+		assert.match(literatur, /domainHint: "engineering"/);
+		assert.match(literatur, /fullTextUrl/);
+		assert.match(literatur, /openAccessPdf/);
+		assert.match(literatur, /pmcLinks/);
+		for (const op of ["asama_once", "asama_kaydet", "kaynak_hazirla", "kanit_paketi_kur", "rapor_uret", "inceleme_kaydet", "revize", "teslim"]) {
+			assert.ok(literatur.includes(op), `prompts/literatur.md should mention katip_arastirma op: ${op}`);
+		}
+	});
+
+	it("ensureKatipWebSearchConfig seeds missing web-search.json with browser UA and opt-in remote fallback without overwriting existing config", () => {
+		const dir = mkdtempSync(join(tmpdir(), "katip-w3-web-seed-"));
+		try {
+			const configPath = join(dir, ".katip", "agent", "web-search.json");
+			assert.equal(existsSync(configPath), false);
+
+			const first = ensureKatipWebSearchConfig(configPath);
+			assert.equal(first.created, true);
+			assert.equal(first.configPath, configPath);
+			assert.equal(existsSync(configPath), true);
+
+			const seeded = loadPiWebAccessConfig(configPath);
+			assert.equal(seeded.fetchContent?.userAgent, KATIP_RECOMMENDED_FETCH_USER_AGENT);
+			assert.equal(seeded.fetchRouting?.allowRemoteHostedProviders, false);
+
+			const status = getPiWebAccessStatus(seeded, configPath);
+			assert.equal(status.configExists, true);
+			assert.equal(status.fetchUserAgent, KATIP_RECOMMENDED_FETCH_USER_AGENT);
+			assert.equal(status.remoteHostedFetchEnabled, false);
+
+			// Existing user config must never be overwritten.
+			const customRaw = `${JSON.stringify({ searchProvider: "exa", fetchContent: { userAgent: "CustomUA/1.0" }, fetchRouting: { allowRemoteHostedProviders: true } }, null, 2)}\n`;
+			mkdirSync(join(dir, ".katip", "agent"), { recursive: true });
+			writeFileSync(configPath, customRaw, "utf8");
+
+			const second = ensureKatipWebSearchConfig(configPath);
+			assert.equal(second.created, false);
+			assert.equal(readFileSync(configPath, "utf8"), customRaw);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("syncs metadata/commands.mjs CLI docs for asama [--proposal] and teslim [--no-library]", () => {
+		const usages = cliCommandSections.flatMap((section) => section.commands.map((cmd) => cmd.usage));
+		assert.ok(
+			usages.some((u) => u.includes("katip arastirma asama") && u.includes("--proposal")),
+			"metadata/commands.mjs should document katip arastirma asama --proposal",
+		);
+		assert.ok(
+			usages.some((u) => u.includes("katip arastirma teslim") && u.includes("--no-library")),
+			"metadata/commands.mjs should document katip arastirma teslim --no-library",
+		);
+	});
+
+	it("keeps package.json, package-lock.json, AGENTS.md, README.md, and RELEASES.md version in parity", () => {
+		const pkg = JSON.parse(readRoot("package.json")) as { version: string };
+		const lock = JSON.parse(readRoot("package-lock.json")) as {
+			version: string;
+			packages?: Record<string, { version?: string }>;
+		};
+		const version = pkg.version;
+		assert.match(version, /^\d+\.\d+\.\d+-dev\d{3}$/, `expected -devNNN version, got ${version}`);
+		assert.equal(lock.version, version, "package-lock.json root version must match package.json");
+		assert.equal(lock.packages?.[""]?.version, version, 'package-lock.json packages[""].version must match package.json');
+
+		const agentsMd = readRoot("AGENTS.md");
+		assert.ok(agentsMd.includes(`\`@hypsunk/katip\` ${version}`), `AGENTS.md must mention ${version}`);
+
+		const readmeMd = readRoot("README.md");
+		const badgeVersion = version.replace("-", "--");
+		assert.ok(readmeMd.includes(`s%C3%BCr%C3%BCm-${badgeVersion}-blue`), `README.md badge must mention ${badgeVersion}`);
+		assert.ok(readmeMd.includes(`\`v${version}\``), `README.md header must mention v${version}`);
+
+		const releasesMd = readRoot("RELEASES.md");
+		assert.ok(releasesMd.includes(`v${version}`), `RELEASES.md must document v${version}`);
+	});
+});

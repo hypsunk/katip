@@ -14,6 +14,7 @@ export const DEFAULT_DOCX_EXPORT_SETTINGS: DocxExportSettings = {
 	format: "both",
 	autoOnDeliver: true,
 	profile: "kaeu",
+	preflight: true,
 };
 
 const DOCX_EXPORT_FORMAT_SET = new Set<string>(DOCX_EXPORT_FORMATS);
@@ -93,7 +94,10 @@ export function getConfiguredDocxExport(settingsPath: string): DocxExportSetting
 	const citationStyle = normalizeDocxCitationStyle(typeof record.citationStyle === "string" ? record.citationStyle : undefined);
 	const locale = normalizeDocxLocale(typeof record.locale === "string" ? record.locale : undefined);
 	const blindReview = typeof record.blindReview === "boolean" ? record.blindReview : undefined;
-	const preflight = typeof record.preflight === "boolean" ? record.preflight : undefined;
+	const preflight =
+		typeof record.preflight === "boolean"
+			? record.preflight
+			: DEFAULT_DOCX_EXPORT_SETTINGS.preflight;
 
 	return {
 		format,
@@ -226,6 +230,8 @@ export async function exportDocxOnPublish(input: {
 	const docxWarnings: string[] = [];
 	const lines: string[] = [];
 
+	const resolvedPreflight = input.preflight ?? DEFAULT_DOCX_EXPORT_SETTINGS.preflight;
+
 	try {
 		const docxResult = await exportLiteraturDocx({
 			workspace: workspaceRoot,
@@ -236,7 +242,7 @@ export async function exportDocxOnPublish(input: {
 			...(input.citationStyle ? { citationStyle: input.citationStyle } : {}),
 			...(input.locale ? { locale: input.locale } : {}),
 			...(input.blindReview !== undefined ? { blindReview: input.blindReview } : {}),
-			...(input.preflight !== undefined ? { preflight: input.preflight } : {}),
+			...(resolvedPreflight !== undefined ? { preflight: resolvedPreflight } : {}),
 		});
 		for (const item of docxResult.results) {
 			const relOut = toWorkspaceRelative(workspaceRoot, item.outputPath);

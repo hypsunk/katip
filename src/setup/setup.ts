@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 import type { ProjectEnvContext } from "../config/env-file.js";
 import { readJsonFile } from "../config/json-file.js";
 import { getKatipStateDir } from "../config/paths.js";
-import { getPiWebAccessStatus } from "../pi/web-access.js";
+import { ensureKatipWebSearchConfig, getPiWebAccessStatus, loadPiWebAccessConfig } from "../pi/web-access.js";
 import { ensureKatipSettings } from "../pi/settings.js";
 import type { ThinkingLevel } from "../pi/settings.js";
 import { installPiPackage, listOptionalPackagePresets } from "../pi/packages.js";
@@ -227,13 +227,15 @@ async function runModelOnlySetup(options: SetupOptions): Promise<{ completed: bo
 			options.defaultThinkingLevel ?? "medium",
 			options.authPath,
 		);
+		const webSearchConfigPath = resolve(dirname(options.settingsPath), "web-search.json");
+		ensureKatipWebSearchConfig(webSearchConfigPath);
 
 		const modelStatus = await currentModelStatus(options);
 		printSection("Hazır");
 		printInfo(`Model: ${getCurrentModelSpec(options.settingsPath) ?? "ayarlanmadı"}`);
 		printInfo(`alphaXiv: ${isAlphaLoggedIn() ? "yapılandırıldı" : "yapılandırılmadı"}`);
 		printInfo(`Önizleme: ${resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS) ? "yapılandırıldı" : "yapılandırılmadı"}`);
-		printInfo(`Web: ${getPiWebAccessStatus().routeLabel}`);
+		printInfo(`Web: ${getPiWebAccessStatus(loadPiWebAccessConfig(webSearchConfigPath), webSearchConfigPath).routeLabel}`);
 		if (modelStatus.recommended && !modelStatus.currentValid) {
 			printInfo(`Önerilen model: ${modelStatus.recommended}`);
 		}
@@ -312,6 +314,8 @@ async function runFullSetup(options: SetupOptions): Promise<{ completed: boolean
 		options.defaultThinkingLevel ?? "medium",
 		options.authPath,
 	);
+	const webSearchConfigPath = resolve(dirname(options.settingsPath), "web-search.json");
+	ensureKatipWebSearchConfig(webSearchConfigPath);
 
 	const modelStatus = await currentModelStatus(options);
 	const summaryLines: string[] = [];
@@ -323,7 +327,7 @@ async function runFullSetup(options: SetupOptions): Promise<{ completed: boolean
 	const docxConfig = getConfiguredDocxExport(options.settingsPath);
 	summaryLines.push(`Model: ${getCurrentModelSpec(options.settingsPath) ?? "ayarlanmadı"}`);
 	summaryLines.push(`DOCX dışa aktarma: ${docxConfig.format} · Profil: ${docxConfig.profile}${docxConfig.autoOnDeliver ? " (teslimde otomatik)" : ""}`);
-	summaryLines.push(`Web: ${getPiWebAccessStatus().routeLabel}`);
+	summaryLines.push(`Web: ${getPiWebAccessStatus(loadPiWebAccessConfig(webSearchConfigPath), webSearchConfigPath).routeLabel}`);
 	cliNote(summaryLines.join("\n"), "Kurulum özeti");
 
 	if (!markSetupCompleted(options.authPath)) {

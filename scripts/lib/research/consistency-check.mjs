@@ -9,7 +9,7 @@ const FIG_REF_RE = /(?<![\p{L}\p{N}_])(?:Şekil|Figure)\s+(\d+)(?!\d)/giu;
 const TABLE_REF_RE = /(?<![\p{L}\p{N}_])(?:Tablo|Table)\s+(\d+)(?!\d)/giu;
 const HASH_REF_RE = /(?:^|[\s(,#])#(\d+)\b/gu;
 const PAREN_GROUP_RE = /\(([^()]{3,240})\)/gu;
-const NARRATIVE_CITE_RE = /(?<![\p{L}\p{N}_])(\p{Lu}[\p{L}'’\-]+(?:\s+(?:ve|&|and)\s+\p{Lu}[\p{L}'’\-]+|\s+(?:vd\.|et\s+al\.|ve\s+ark\.))?)(?:['’]\p{L}+)?\s*\(\s*((?:1[89]|20)\d{2}[a-z]?(?:\s*,\s*(?:1[89]|20)\d{2}[a-z]?)*)(?:[^()]{0,40})\)/gu;
+const NARRATIVE_CITE_RE = /(?<![\p{L}\p{N}_])((?:(?:van|von|de|del|della|di|da|du|la|le|der|den|ter|ten)\s+){0,2}\p{Lu}[\p{L}'’\-]+(?:\s+(?:ve|&|and)\s+(?:(?:van|von|de|del|della|di|da|du|la|le|der|den|ter|ten)\s+){0,2}\p{Lu}[\p{L}'’\-]+|\s+(?:vd\.|et\s+al\.|ve\s+ark\.))?)(?:['’]\p{L}+)?\s*\(\s*((?:1[89]|20)\d{2}[a-z]?(?:\s*,\s*(?:1[89]|20)\d{2}[a-z]?)*)(?:[^()]{0,40})\)/gu;
 
 function foldTr(text) {
 	return String(text ?? "").toLocaleLowerCase("tr-TR").replace(/\s+/gu, " ").trim();
@@ -66,11 +66,94 @@ function splitBodyAndBib(lines) {
 	return { bodyLines: [...lines.slice(0, bibStart), ...lines.slice(bibEnd)], bibLines: lines.slice(bibStart + 1, bibEnd), hasBibSection: true };
 }
 
+const SURNAME_PARTICLES = new Set([
+	"van", "von", "de", "del", "della", "di", "da", "du", "la", "le", "der", "den", "ter", "ten", "dos", "das", "do",
+	"el", "al", "bin", "ben", "ibn", "st", "st.", "saint",
+]);
+const NAME_PREFIXES = new Set(["dr", "dr.", "prof", "prof.", "doç", "doç.", "assoc", "assoc."]);
+const NAME_SUFFIXES = new Set(["jr", "jr.", "sr", "sr.", "ii", "iii", "iv"]);
+const NON_AUTHOR_DASH_SEGMENT_RE = /^(?:bütünlük:|https?:\/\/|doi:|arxiv:|pmid:|\(yerel kaynak:|(?:1[89]|20)\d{2}[a-z]?$)/iu;
+const STANDALONE_YEAR_RE = /^((?:1[89]|20)\d{2}[a-z]?)$/u;
+const INITIALS_ONLY_RE = /^(?:\p{Lu}\.?(?:\s*[-–]?\s*\p{Lu}\.?)*)$/u;
+
+function cleanSurnameCandidate(value) {
+	const cleaned = String(value ?? "").replace(/^[\s"'“”‘’*_(]+|[\s"'“”‘’*_.,;:)]+$/gu, "").trim();
+	if (!cleaned || /\d/u.test(cleaned) || cleaned.length < 2) return null;
+	return /^[\p{L}'’\-]+(?:\s+[\p{L}'’\-]+){0,3}$/u.test(cleaned) ? cleaned : null;
+}
+
+function extractSurnameFromAuthorSegment(authorSeg) {
+	let seg = String(authorSeg ?? "").replace(/^\*\*|\*\*$/gu, "").trim();
+	if (!seg) return null;
+	seg = seg.replace(/\s+(?:et\s+al\.?|ve\s+ark\.?|vd\.?)\s*$/iu, "").trim();
+	const firstAuthorPart = seg.split(/\s*;\s*|\s*,\s*(?:&|and|ve)\s+|\s+(?:&|and|ve)\s+|\s+[-–]\s+/u)[0]?.trim() ?? "";
+	if (!firstAuthorPart) return null;
+
+	const commaIdx = firstAuthorPart.indexOf(",");
+	if (commaIdx > 0 && commaIdx <= 48) {
+		const before = firstAuthorPart.slice(0, commaIdx).trim();
+		const after = firstAuthorPart.slice(commaIdx + 1).trim();
+		const beforeWords = before.split(/\s+/u).filter(Boolean);
+		const firstWordLower = (beforeWords[0] ?? "").toLowerCase();
+		const isParticleLead = beforeWords.length >= 2 && SURNAME_PARTICLES.has(firstWordLower);
+		const isInitialsAfter = INITIALS_ONLY_RE.test(after.replace(/,.*$/u, "").trim());
+		if (beforeWords.length === 1 || isParticleLead || isInitialsAfter) {
+			const cand = cleanSurnameCandidate(before);
+			if (cand) return cand;
+		}
+		// Comma separates "First Last, First2 Last2" → fall through using first author ("First Last").
+		return extractSurnameFromAuthorSegment(before);
+	}
+
+	const tokens = firstAuthorPart.split(/\s+/u).map((t) => t.replace(/[.,;:]+$/u, "")).filter(Boolean);
+	while (tokens.length >= 2 && NAME_PREFIXES.has(tokens[0].toLowerCase())) tokens.shift();
+	while (tokens.length >= 2 && NAME_SUFFIXES.has(tokens[tokens.length - 1].toLowerCase())) tokens.pop();
+	if (tokens.length === 0) return null;
+	if (tokens.length === 1) return cleanSurnameCandidate(tokens[0]);
+
+	// Vancouver-like "Yılmaz A" / "Smith JD"
+	if (tokens.length === 2 && /^\p{Lu}{1,3}$/u.test(tokens[1]) && /\p{Ll}/u.test(tokens[0])) {
+		const cand = cleanSurnameCandidate(tokens[0]);
+		if (cand) return cand;
+	}
+
+	// "First [Middle] [particles] Last"
+	let start = tokens.length - 1;
+	while (start > 0 && SURNAME_PARTICLES.has(tokens[start - 1].toLowerCase())) start -= 1;
+	const cand = cleanSurnameCandidate(tokens.slice(start).join(" "));
+	if (cand) return cand;
+	return cleanSurnameCandidate(tokens[tokens.length - 1]) ?? cleanSurnameCandidate(tokens[0]);
+}
+
+function isStandardAuthorLeadingSegment(segment) {
+	if (/\((?:1[89]|20)\d{2}[a-z]?\)/u.test(segment)) return true;
+	if (/^[\p{L}'’\-]+,\s*\p{Lu}\./u.test(segment)) return true;
+	if (/^\p{Lu}\.\s*[\p{L}'’\-]+/u.test(segment)) return true;
+	return false;
+}
+
+function splitKatipDashSegments(rawText) {
+	const cleaned = rawText.replace(/^\*\*|\*\*$/gu, "").trim();
+	if (!cleaned.includes(" — ")) return null;
+	const segments = cleaned.split(/\s+—\s+/u).map((s) => s.trim()).filter(Boolean);
+	if (segments.length < 2) return null;
+	if (isStandardAuthorLeadingSegment(segments[0])) return null;
+	if (NON_AUTHOR_DASH_SEGMENT_RE.test(segments[1])) return null;
+	return segments;
+}
+
 function extractPrimarySurname(rawText) {
 	const cleaned = rawText.replace(/^\*\*|\*\*$/gu, "").trim();
+	const katipSegments = splitKatipDashSegments(cleaned);
+	if (katipSegments) {
+		const fromAuthor = extractSurnameFromAuthorSegment(katipSegments[1]);
+		if (fromAuthor) return fromAuthor;
+	}
 	const commaIdx = cleaned.indexOf(",");
 	if (commaIdx > 0 && commaIdx <= 40) {
 		const head = cleaned.slice(0, commaIdx).trim();
+		const vancouverHead = /^([\p{L}'’\-]{2,})\s+\p{Lu}{1,3}$/u.exec(head);
+		if (vancouverHead && /\p{Ll}/u.test(vancouverHead[1])) return vancouverHead[1];
 		if (/^[\p{L}'’\-]+(?:\s+[\p{L}'’\-]+){0,2}$/u.test(head) && !/\d/u.test(head)) return head;
 	}
 	return /^([\p{L}'’\-]{2,})/u.exec(cleaned)?.[1] ?? null;
@@ -94,8 +177,16 @@ function parseBibEntries(bibLines) {
 		if (body) entries.push({ number, raw: body });
 	}
 	return entries.map((item) => {
-		const surname = extractPrimarySurname(item.raw);
-		const yearMatch = /\(((?:1[89]|20)\d{2}[a-z]?)\)/u.exec(item.raw) ?? /\b((?:1[89]|20)\d{2}[a-z]?)\b/u.exec(item.raw);
+		const katipSegments = splitKatipDashSegments(item.raw);
+		const surname = katipSegments
+			? (extractSurnameFromAuthorSegment(katipSegments[1]) ?? extractPrimarySurname(item.raw))
+			: extractPrimarySurname(item.raw);
+		const dashYear = item.raw.includes(" — ")
+			? item.raw.split(/\s+—\s+/u).slice(1).map((s) => s.trim()).find((s) => STANDALONE_YEAR_RE.test(s))
+			: undefined;
+		const yearMatch = dashYear
+			? [dashYear, dashYear]
+			: (/\(((?:1[89]|20)\d{2}[a-z]?)\)/u.exec(item.raw) ?? /\b((?:1[89]|20)\d{2}[a-z]?)\b/u.exec(item.raw));
 		const year = yearMatch ? yearMatch[1].toLowerCase() : null;
 		const label = item.number !== null ? item.number : surname && year ? `${surname} (${year})` : item.raw.slice(0, 48);
 		return { ...item, surname, surnameFolded: surname ? foldTr(surname) : null, year, label };

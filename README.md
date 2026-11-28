@@ -1,14 +1,14 @@
 # KATIP
 
 [![npm paketi](https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-cb3837?logo=npm)](https://www.npmjs.com/package/@hypsunk/katip)
-[![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev002-blue)](RELEASES.md)
+[![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev003-blue)](RELEASES.md)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.22.0-339933?logo=node.js)](.nvmrc)
 [![Lisans](https://img.shields.io/badge/lisans-MIT-green)](LICENSE)
 [![Çalışma Zamanı](https://img.shields.io/badge/runtime-Pi-6c5ce7)](https://github.com/earendil-works/pi)
 
 **KATIP** (`@hypsunk/katip`), [Pi](https://github.com/earendil-works/pi) çalışma zamanı üzerinde çalışan, tam Türkçe arayüzlü açık kaynak yapay zekâ araştırma CLI'ıdır. 28 akademik kaynaktan kanıta dayalı literatür taraması, gerçek CSL kaynakça ve DOI bütünlük doğrulaması, çok bölümlü tez yönetimi ile YÖK Tez ve DergiPark uyumlu Microsoft Word (`.docx`) dışa aktarma iş akışlarını tek bir terminal ortamında birleştirir.
 
-> **Depo:** `https://github.com/hypsunk/katip` · **Paket:** `@hypsunk/katip` · **Sürüm:** `v0.6.5-dev002` · **Lisans:** MIT · **Node.js:** `>=22.22.0`
+> **Depo:** `https://github.com/hypsunk/katip` · **Paket:** `@hypsunk/katip` · **Sürüm:** `v0.6.5-dev003` · **Lisans:** MIT · **Node.js:** `>=22.22.0`
 
 ---
 
@@ -140,7 +140,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 | `katip kurulum [docx\|onizleme]` | 6 bölümlü kurulum sihirbazını açar (model sağlayıcıları, araştırma erişimi, alphaXiv, paketler, önizleme, DOCX) |
 | `katip tani` / `katip durum` | Ortam tanısı, Retraction Watch yerel önbelleği, yerleşik YAML profilleri, CSL XML bütünlüğü ve kurulum özetini gösterir |
 | `katip model <liste\|giris\|cikis\|sec\|katman\|yardim>` | Model sağlayıcı kimliklerini (OAuth / API anahtarı), varsayılan modeli ve hizmet katmanını yönetir |
-| `katip arastirma <liste\|durum\|kontrol\|kanal_durum\|kanit\|asama\|revize\|teslim>` | Kalıcı araştırma koşularını listeler, makbuz ve commit tutarlılığını denetler; teslimde `--docx`, `--profil`, `--stil`, `--dil`, `--kor-hakem`, `--on-kontrol`, `--dogrula`, `--cevrimdisi`, `--kati` destekler |
+| `katip arastirma <liste\|durum\|kontrol\|kanal_durum\|kanit\|asama\|revize\|teslim>` | Kalıcı araştırma koşularını listeler, makbuz ve commit tutarlılığını denetler; `asama ... kaydet` isteğe bağlı `--proposal`, `teslim` ise `--docx`, `--profil`, `--stil`, `--dil`, `--kor-hakem`, `--on-kontrol`, `--dogrula`, `--cevrimdisi`, `--kati`, `--no-library` destekler |
 | `katip kaynak <ice-aktar\|liste\|coz\|dogrula>` | BibTeX/CSL-JSON kütüphanesini yönetir, `[@citekey]` atıflarını gerçek CSL (`apa`, `isnad`, `ieee`, `numeric`, `vancouver`) ile çözer ve Crossref/Retraction Watch DOI doğrulaması yapar |
 | `katip tez <baslat\|birlestir\|durum>` | `outputs/.tez/<slug>/` altında çok bölümlü tez oluşturur (`--oneri`/`--literatur` tohum aktarımı), tutarlılık denetimi ve `--dogrula` kapısıyla birleştirir |
 | `katip docx <durum\|profiller\|ayarla\|uret>` | Yerleşik YAML profilleri (`kaeu`, `yok-varsayilan`, `itu`, `odtu`, `hacettepe`) veya özel `.yaml` ile YÖK Tez & DergiPark `.docx` üretir (`--rapor`, `--tez`, `--on-kontrol`, `--kor-hakem`, `--dogrula`) |

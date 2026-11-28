@@ -256,7 +256,7 @@ test("preprint topic search runs on the Europe PMC index without a date bound on
 	const biorxivDetails = biorxiv?.details as TopicDetails;
 
 	assert.equal(urls[0]?.origin + urls[0]?.pathname, `${EUROPE_PMC_REST_BASE}/search`);
-	assert.equal(urls[0]?.searchParams.get("resultType"), "core");
+	assert.equal(urls[0]?.searchParams.get("resultType"), "lite");
 	assert.equal(urls[0]?.searchParams.get("cursorMark"), "*");
 	assert.equal(urls[0]?.searchParams.get("format"), "json");
 	const indexQuery = epmcQuery(urls[0]!);

@@ -225,7 +225,7 @@ describe("batch-discovery-routing", () => {
 	});
 
 	it("composeChannelSignal respects parent AbortSignal, pre-aborted signals, and timeoutMs", () => {
-		assert.equal(DEFAULT_CHANNEL_TIMEOUT_MS, 15_000);
+		assert.equal(DEFAULT_CHANNEL_TIMEOUT_MS, 22_000);
 
 		const preAborted = new AbortController();
 		preAborted.abort("kullanıcı iptali");
