@@ -140,12 +140,12 @@ describe("research batch tools", () => {
 			);
 			assert.equal(skippedSynonymLogs.length, 4);
 
-			// Year flags passed to supporting adapters (including crossref/europepmc/doaj/yoktez) and omitted from clinicaltrials/core
-			for (const yearChannel of ["crossref", "europepmc", "doaj", "yoktez", "openaire", "datacite", "harman", "osf", "zenodo", "dblp", "eric"] as const) {
+			// Year flags passed to supporting adapters (including crossref/europepmc/doaj/core/yoktez) and omitted from clinicaltrials
+			for (const yearChannel of ["crossref", "europepmc", "doaj", "core", "yoktez", "openaire", "datacite", "harman", "osf", "zenodo", "dblp", "eric"] as const) {
 				const chCalls = calls.filter((c) => c.source === yearChannel);
 				assert.ok(chCalls.length > 0 && chCalls.every((c) => c.query.includes("year_from=2020") && c.query.includes("year_to=2025")), `${yearChannel} missing year flags`);
 			}
-			for (const noYearChannel of ["clinicaltrials", "core"] as const) {
+			for (const noYearChannel of ["clinicaltrials"] as const) {
 				const chCalls = calls.filter((c) => c.source === noYearChannel);
 				assert.ok(chCalls.length > 0 && chCalls.every((c) => !c.query.includes("year_from=") && !c.query.includes("year_to=")), `${noYearChannel} should not receive year flags`);
 			}

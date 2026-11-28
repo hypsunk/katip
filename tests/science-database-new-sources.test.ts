@@ -261,15 +261,36 @@ function makeMockRouter(requests: URL[]) {
 			});
 		}
 
+		if (url.hostname === "scholar.archive.org") {
+			if (url.pathname === "/api/fatcat/v2/release/lookup") {
+				return jsonResponse({
+					id: "df9cbd15-174e-4e0d-84cf-ffa9daed96e7",
+					title: "IA Scholar Fatcat Study",
+					release_year: 2024,
+					contribs: [{ raw_name: "Ada Lovelace", role: "author" }],
+					extids: [{ id_type: "doi", id_value: "10.1038/nature12373" }],
+				});
+			}
+			if (url.pathname.endsWith("/files")) {
+				return jsonResponse({
+					items: [{
+						mimetype: "application/pdf",
+						urls: [{ rel: "webarchive", url: "https://web.archive.org/web/20240101000000/https://example.org/paper.pdf" }],
+					}],
+				});
+			}
+			return jsonResponse({ items: [] });
+		}
+
 		throw new Error(`unexpected URL ${url.toString()}`);
 	};
 }
 
-test("all 10 new sources dispatch through scienceDatabaseSearch with schema, source, and sort forwarding", async () => {
+test("all 11 new sources dispatch through scienceDatabaseSearch with schema, source, and sort forwarding", async () => {
 	const requests: URL[] = [];
 	globalThis.fetch = makeMockRouter(requests);
 
-	assert.equal(EXTENDED_SCIENCE_DATABASE_SOURCE_IDS.length, 10);
+	assert.equal(EXTENDED_SCIENCE_DATABASE_SOURCE_IDS.length, 11);
 	const cases: Array<{ source: ScienceDatabaseSource; query: string; checkUrl?: (u: URL) => void }> = [
 		{ source: "bioc", query: "PMC7029759" },
 		{
@@ -312,6 +333,14 @@ test("all 10 new sources dispatch through scienceDatabaseSearch with schema, sou
 			source: "eric",
 			query: "formative assessment",
 			checkUrl: (u) => assert.equal(u.searchParams.get("sort"), "publicationdateyear desc"),
+		},
+		{
+			source: "iascholar",
+			query: "10.1038/nature12373",
+			checkUrl: (u) => {
+				assert.equal(u.hostname, "scholar.archive.org");
+				assert.equal(u.pathname, "/api/fatcat/v2/release/lookup");
+			},
 		},
 	];
 
@@ -451,11 +480,11 @@ test("tool schema accepts all 10 new sources and /arama search-sites resolves al
 	}
 
 	// Verify search-sites.ts + re-exports from search-command.ts
-	assert.equal(SEARCH_SITES.length, 28);
+	assert.equal(SEARCH_SITES.length, 29);
 	assert.strictEqual(REEXPORTED_SEARCH_SITES, SEARCH_SITES);
 	assert.strictEqual(reexportedResolveSite, resolveSite);
-	assert.equal(siteListLines().length, 28);
-	assert.equal(sitePickerItems().length, 28);
+	assert.equal(siteListLines().length, 29);
+	assert.equal(sitePickerItems().length, 29);
 
 	const expectedAliases: Array<[string, string]> = [
 		["bioc", "bioc"],
@@ -482,6 +511,10 @@ test("tool schema accepts all 10 new sources and /arama search-sites resolves al
 		["coci", "opencitations"],
 		["dblp", "dblp"],
 		["eric", "eric"],
+		["iascholar", "iascholar"],
+		["ia scholar", "iascholar"],
+		["scholar.archive.org", "iascholar"],
+		["fatcat", "iascholar"],
 	];
 	for (const [input, expectedId] of expectedAliases) {
 		assert.equal(resolveSite(input)?.id, expectedId, `alias "${input}" should resolve to "${expectedId}"`);

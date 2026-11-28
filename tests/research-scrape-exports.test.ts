@@ -520,6 +520,7 @@ describe("coverage.mjs extended channels & 18-channel baseline", () => {
 			"opencitations",
 			"dblp",
 			"eric",
+			"iascholar",
 		]);
 
 		// 18-channel baseline still passes without declaring extended channels

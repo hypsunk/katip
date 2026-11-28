@@ -55,6 +55,7 @@ export const KEYLESS_RESEARCH_SERVICES: readonly string[] = [
 	"ClinicalTrials.gov",
 	"DBLP",
 	"ERIC",
+	"Internet Archive Scholar (Fatcat v2)",
 ];
 
 export const KEYLESS_RESEARCH_NOTE = `Anahtar gerektirmeyen kaynaklar: ${KEYLESS_RESEARCH_SERVICES.join(", ")}.`;
