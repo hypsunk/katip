@@ -15,9 +15,11 @@ import {
 	lastStepFor,
 	publishRun,
 	readRun,
+	resolveWorkspacePath,
 	reviseCandidate,
 	stepFor,
 	submitStage,
+	writeFileAtomicSync,
 	type ResearchInventory,
 	type RunStage,
 	type RunState,
@@ -64,6 +66,7 @@ export async function handleStageCommit(input: {
 	stage?: string;
 	attempt?: number;
 	proposalPath?: string;
+	proposal?: Record<string, unknown>;
 	inputDigest?: string;
 }): Promise<ReportToolOutcome> {
 	const slug = normalizeSlug(input.slug);
@@ -76,7 +79,29 @@ export async function handleStageCommit(input: {
 			? input.attempt
 			: state.activeAttempt;
 		const stage = input.stage as RunStage;
-		const proposalPath = input.proposalPath?.trim() || `outputs/.drafts/${slug}-${stage}-a${attempt}.proposed.json`;
+		let proposalPath = input.proposalPath?.trim() || `outputs/.drafts/${slug}-${stage}-a${attempt}.proposed.json`;
+		if (input.proposal !== undefined) {
+			if (!input.proposal || typeof input.proposal !== "object" || Array.isArray(input.proposal)) {
+				return { ok: false, text: "asama_kaydet için proposal bir JSON nesnesi olmalıdır.", details: { error: "E_PROPOSAL_INVALID" } };
+			}
+			const cleaned: Record<string, unknown> = { ...input.proposal };
+			if (cleaned.schemaVersion === undefined || cleaned.schemaVersion === null || cleaned.schemaVersion === "1") delete cleaned.schemaVersion;
+			if (cleaned.stage === undefined || cleaned.stage === null || cleaned.stage === "") delete cleaned.stage;
+			if (cleaned.attempt === undefined || cleaned.attempt === null) delete cleaned.attempt;
+			const payload = {
+				schemaVersion: 1,
+				stage,
+				attempt,
+				...cleaned,
+			};
+			const resolvedProposal = resolveWorkspacePath({
+				workspaceRoot: input.workspace,
+				target: proposalPath,
+				label: "aşama önerisi",
+			});
+			writeFileAtomicSync(resolvedProposal.absolute, `${JSON.stringify(payload, null, 2)}\n`);
+			proposalPath = resolvedProposal.relative;
+		}
 		const inputDigest = input.inputDigest?.trim() || computeInputDigest(state, stage, attempt);
 		const updated = await submitStage({
 			workspace: input.workspace,
@@ -86,11 +111,11 @@ export async function handleStageCommit(input: {
 			proposalPath,
 			inputDigest,
 		});
-		const step = updated.steps.at(-1);
+		const step = stepFor(updated, stage, attempt) ?? updated.steps.at(-1);
 		return {
 			ok: true,
 			text: JSON.stringify({ ok: true, slug, stage, attempt, next: updated.next, step }, null, 2),
-			details: { slug, stage, attempt, next: updated.next, step },
+			details: { slug, stage, attempt, next: updated.next, step, proposalPath },
 		};
 	} catch (error) {
 		return errorOutcome(error);

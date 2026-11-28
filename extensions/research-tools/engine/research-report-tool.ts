@@ -35,6 +35,7 @@ import {
 	type ResearchInventory,
 	type RunState,
 } from "../../../scripts/lib/research/index.mjs";
+import { resolveScopedPublicationSources } from "../../../scripts/lib/research/publication.mjs";
 import {
 	extractObservedIntegrityByDoi,
 	materializeInventoryIntegritySnapshot,
@@ -306,21 +307,12 @@ export function handleRenderReport(input: {
 			};
 		}
 
-		const rawSources: ReportSource[] =
-			(evidenceCommit?.sources as ReportSource[] | undefined) ??
-			(bundle?.sources as unknown as ReportSource[] | undefined) ??
-			(inventory?.records ?? []).map((rec) => ({
-				id: rec.recordId,
-				title: rec.title,
-				url: rec.doiUrl ?? rec.url,
-				authors: rec.authors,
-				year: rec.year,
-				venue: rec.venue,
-				doi: rec.doi,
-				arxivId: rec.arxivId,
-				pmid: rec.pmid,
-				integrity: rec.integrity,
-			}));
+		const rawSources = resolveScopedPublicationSources({
+			synthesis: validatedSynthesis.value,
+			evidence: evidenceCommit,
+			resolvedBundle: bundle,
+			inventory,
+		}) as ReportSource[];
 		const sources = enrichSourcesFromInventory(rawSources, inventory);
 
 		const workflow = state?.workflow ?? "derinarastir";
@@ -432,10 +424,33 @@ export function handleRenderReport(input: {
 				revalidatedPath = written.validatedPath;
 			}
 			if (state) {
-				const draftStep = stepFor(state, "draft", state.activeAttempt) ?? lastStepFor(state, "draft");
+				const attempt = state.activeAttempt;
+				const currentDraftStep = stepFor(state, "draft", attempt);
+				if (!currentDraftStep) {
+					const draftProposalTarget = resolveWorkspacePath({
+						workspaceRoot: input.workspaceRoot,
+						target: join("outputs", ".drafts", `${slug}-draft-a${attempt}.proposed.json`),
+						label: "taslak commit önerisi",
+					});
+					writeFileAtomicSync(
+						draftProposalTarget.absolute,
+						`${JSON.stringify(
+							{
+								schemaVersion: 1,
+								stage: "draft",
+								attempt,
+								synthesis: validatedSynthesis.value,
+								markdownPath: target.relative,
+							},
+							null,
+							2,
+						)}\n`,
+					);
+					proposalPath = draftProposalTarget.relative;
+				}
 				const verifyProposalTarget = resolveWorkspacePath({
 					workspaceRoot: input.workspaceRoot,
-					target: join("outputs", ".drafts", `${slug}-verify-a${state.activeAttempt}.proposed.json`),
+					target: join("outputs", ".drafts", `${slug}-verify-a${attempt}.proposed.json`),
 					label: "doğrulama commit önerisi",
 				});
 				writeFileAtomicSync(
@@ -444,8 +459,8 @@ export function handleRenderReport(input: {
 						{
 							schemaVersion: 1,
 							stage: "verify",
-							attempt: state.activeAttempt,
-							...(draftStep?.commitHash ? { candidateDigest: draftStep.commitHash } : {}),
+							attempt,
+							...(currentDraftStep?.commitHash ? { candidateDigest: currentDraftStep.commitHash } : {}),
 							...(revalidatedPath ? { claimsValidated: revalidatedPath } : {}),
 							markdown: target.relative,
 							synthesis: validatedSynthesis.value,
@@ -466,6 +481,9 @@ export function handleRenderReport(input: {
 			...(proposalPath ? [`- Taslak önerisi: ${proposalPath}`] : []),
 			...(revalidatedPath ? [`- Yeniden doğrulanan kanıt: ${revalidatedPath}`] : []),
 			...(verifyProposalPath ? [`- Doğrulama önerisi: ${verifyProposalPath}`] : []),
+			...(bundle && input.autoRevalidate === true && proposalPath
+				? [`- Hatırlatma: Bu deneme (attempt ${state?.activeAttempt ?? 1}) için henüz commit edilmiş \`draft\` aşaması yok; \`verify\` aşamasından önce \`asama_kaydet(slug: "${slug}", stage: "draft", proposalPath: "${proposalPath}")\` ile taslağı commit edin.`]
+				: []),
 		];
 		if (rendered.lint.warnings.length > 0) {
 			lines.push(`- Linter notları (${rendered.lint.warnings.length}): ${rendered.lint.warnings.map((w) => w.message).join("; ")}`);

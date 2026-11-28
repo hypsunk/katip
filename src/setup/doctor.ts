@@ -11,7 +11,12 @@ import {
 } from "../../scripts/lib/research/doi-integrity.mjs";
 import { verifyAlphaAuthStatus } from "../alpha-auth-status.js";
 import { GLOBAL_RESEARCH_ENV_KEYS, type ProjectEnvContext } from "../config/env-file.js";
-import { formatPiWebAccessDoctorLines, getPiWebAccessStatus } from "../pi/web-access.js";
+import {
+	formatPiWebAccessDoctorLines,
+	formatScraplingDoctorLine,
+	getPiWebAccessStatus,
+	probeScraplingRuntime,
+} from "../pi/web-access.js";
 import { PANDOC_FALLBACK_PATHS, resolveBrowser, resolveExecutable } from "../system/executables.js";
 import { findWindowsBash, validatePiInstallation, WINDOWS_BASH_MISSING_NOTICE } from "../pi/runtime.js";
 import { cliBox, cliIntro, cliLog, cliNote, cliOutro, cliTasks, withCliSpinner } from "./prompts.js";
@@ -369,6 +374,8 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 	for (const line of formatPiWebAccessDoctorLines()) {
 		cliLog.info(line);
 	}
+	const scraplingStatus = probeScraplingRuntime();
+	(scraplingStatus.available ? cliLog.success : cliLog.info)(formatScraplingDoctorLine(scraplingStatus));
 	const quietStartup = settings.getQuietStartup();
 	cliLog.info(`Sessiz başlangıç: ${quietStartup === "header" ? "yalnızca başlık" : quietStartup === true ? "etkin" : "devre dışı"}`);
 	cliLog.info(`Tema: ${settings.getThemeSetting() ?? "ayarlanmadı"}`);

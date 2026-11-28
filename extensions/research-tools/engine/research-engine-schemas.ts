@@ -5,6 +5,13 @@ import { Type } from "typebox";
 const NUM_OR_STR = Type.Union([Type.Number(), Type.String()]);
 const STR_ARRAY = Type.Array(Type.String());
 const OPT_STR_ARRAY = Type.Union([STR_ARRAY, Type.String(), Type.Null()]);
+const CLAIM_IDS_SCHEMA = Type.Union([STR_ARRAY, Type.String()]);
+
+export const STAGE_PROPOSAL_PARAM_SCHEMA = Type.Unsafe<Record<string, unknown>>({
+	type: "object",
+	description: "asama_kaydet için satır içi aşama önerisi JSON nesnesi (schemaVersion, stage ve attempt otomatik doldurulup .proposed.json olarak diske yazılır).",
+	additionalProperties: true,
+});
 
 export const QUICK_SCAN_PARAM_SCHEMA = Type.Object(
 	{
@@ -166,8 +173,8 @@ export const SYNTHESIS_PARAM_SCHEMA = Type.Object(
 						Type.Object(
 							{
 								kind: Type.String({ description: "claim | context | limitation" }),
-								text: Type.String(),
-								claimIds: Type.Optional(OPT_STR_ARRAY),
+								text: Type.Optional(Type.String()),
+								claimIds: Type.Optional(CLAIM_IDS_SCHEMA),
 								table: Type.Optional(
 									Type.Object(
 										{

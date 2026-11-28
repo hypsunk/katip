@@ -11,6 +11,7 @@ import { registerDiscoveryCommands } from "./research-tools/providers/discovery.
 import { registerDocxFallback } from "./research-tools/providers/docx-fallback.js";
 import { installKatipEditor, installKatipWorkingIndicator } from "./research-tools/ui/editor.js";
 import { registerPubMedFetchFallback } from "./research-tools/databases/fetch-content-pubmed.js";
+import { registerWebFetchFallback } from "./research-tools/databases/fetch-content-fallback.js";
 import { hideCommandsFromAutocomplete, hiddenCommandNames } from "./research-tools/ui/command-filter.js";
 import { createKatipCommandAutocomplete } from "./research-tools/ui/command-autocomplete.js";
 import { registerKatipCommandWizard } from "./research-tools/ui/command-wizard.js";
@@ -82,8 +83,9 @@ export default function researchTools(pi: ExtensionAPI): void {
 	registerOutputsCommand(pi);
 	registerServiceTierControls(pi);
 	registerSetupCommand(pi);
-	// PubMed düzeltmesi gözlemciden önce kurulur; motor onarılmış sonucu görür.
+	// PubMed ve genel web yedekleri gözlemciden önce kurulur; motor onarılmış sonucu görür.
 	registerPubMedFetchFallback(pi);
+	registerWebFetchFallback(pi);
 	registerReferenceThesisTools(pi);
 	registerResearchEngine(pi);
 	registerResearchCommand(pi);

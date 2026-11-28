@@ -1,5 +1,7 @@
 // Yayın protokolü.
-import type { PublicationResult, PendingPublication, PublishedManifest, RunState, RunStage } from "./types.mjs";
+import type { ResearchInventory } from "./inventory.mjs";
+import type { ReportSource, ResearchSynthesis } from "./render.mjs";
+import type { EvidenceBundle, PublicationResult, PendingPublication, PublishedManifest, RunState } from "./types.mjs";
 
 export interface RetractedSourceHit {
 	id?: string;
@@ -33,6 +35,13 @@ export declare function publicationStatus(input: { workspace: string; slug: stri
 	stageAttempts: string[];
 	hasFreshVerification: boolean;
 }>;
+
+export declare function resolveScopedPublicationSources(input: {
+	synthesis?: ResearchSynthesis | Record<string, unknown> | null;
+	evidence?: Record<string, unknown> | null;
+	resolvedBundle?: EvidenceBundle | Record<string, unknown> | null;
+	inventory?: ResearchInventory | null;
+}): ReportSource[];
 
 export declare function buildPublicationFiles(workspace: string, slug: string): {
 	final: string;

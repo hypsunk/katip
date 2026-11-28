@@ -110,12 +110,14 @@ export function parseTolerantJson(raw) {
 }
 
 /**
- * Nesne ağacında enum alanlarını kanonik değerlere dönüştürür ve "null"/"" dize
- * olarak gönderilen opsiyonel alanları temizler.
+ * Nesne ağacında enum alanlarını kanonik değerlere dönüştürür; opsiyonel olarak
+ * JSON `null`, `"null"` veya `""` değerli alanları temizler.
  */
 export function normalizeEnumFields(value, enumRules = {}, options = {}) {
 	const stripNullStrings = options.stripNullStrings !== false;
 	const stripEmptyStrings = options.stripEmptyStrings === true;
+	const stripNullFields = options.stripNullFields === true;
+	const preserveNullKeys = options.preserveNullKeys ? new Set(options.preserveNullKeys) : null;
 	const walk = (node, fieldName) => {
 		if (Array.isArray(node)) {
 			return node.map((item) => walk(item, undefined));
@@ -124,6 +126,7 @@ export function normalizeEnumFields(value, enumRules = {}, options = {}) {
 			const out = {};
 			for (const [key, entry] of Object.entries(node)) {
 				if (entry === undefined) continue;
+				if (stripNullFields && entry === null && (!preserveNullKeys || !preserveNullKeys.has(key))) continue;
 				if (stripNullStrings && entry === "null") continue;
 				if (stripEmptyStrings && entry === "") continue;
 				const normalized = walk(entry, key);

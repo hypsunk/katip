@@ -31,47 +31,47 @@ test("verifyReferencesIntegrity: doğrulanmış DOI, uydurma/404 DOI, concern, c
 	const concernDoi = "10.1136/bmj.concern.2024";
 	const correctedDoi = "10.1000/erratum.2023";
 
+	const crossrefRecords: Record<string, Record<string, unknown>> = {
+		[cleanDoi]: { DOI: cleanDoi, title: ["Deep learning"] },
+		[concernDoi]: {
+			DOI: concernDoi,
+			"updated-by": [{
+				DOI: "10.1136/bmj.eoc.2025",
+				type: "expression_of_concern",
+				label: "Expression of Concern",
+				source: "publisher",
+				updated: { "date-parts": [[2025, 4, 15]] },
+			}],
+		},
+		[correctedDoi]: {
+			DOI: correctedDoi,
+			"updated-by": [{
+				DOI: "10.1000/erratum.notice.2024",
+				type: "correction",
+				label: "Correction",
+				source: "publisher",
+				updated: { "date-parts": [[2024, 2, 1]] },
+			}],
+		},
+	};
+
 	const requestedUrls: string[] = [];
 	const fakeFetch = (async (input: string | URL | Request) => {
 		const url = new URL(input instanceof Request ? input.url : String(input));
 		requestedUrls.push(url.toString());
 		if (url.hostname === "api.crossref.org") {
+			if (url.pathname === "/works") {
+				const dois = (url.searchParams.get("filter") ?? "")
+					.split(",")
+					.map((part) => part.trim())
+					.filter((part) => part.toLowerCase().startsWith("doi:"))
+					.map((part) => part.slice(4).toLowerCase());
+				const items = dois.flatMap((d) => (crossrefRecords[d] ? [crossrefRecords[d]] : []));
+				return jsonResponse({ status: "ok", message: { items } });
+			}
 			const doi = decodeURIComponent(url.pathname.replace(/^\/works\//, "")).toLowerCase();
-			if (doi === cleanDoi) {
-				return jsonResponse({
-					status: "ok",
-					message: { DOI: cleanDoi, title: ["Deep learning"] },
-				});
-			}
-			if (doi === concernDoi) {
-				return jsonResponse({
-					status: "ok",
-					message: {
-						DOI: concernDoi,
-						"updated-by": [{
-							DOI: "10.1136/bmj.eoc.2025",
-							type: "expression_of_concern",
-							label: "Expression of Concern",
-							source: "publisher",
-							updated: { "date-parts": [[2025, 4, 15]] },
-						}],
-					},
-				});
-			}
-			if (doi === correctedDoi) {
-				return jsonResponse({
-					status: "ok",
-					message: {
-						DOI: correctedDoi,
-						"updated-by": [{
-							DOI: "10.1000/erratum.notice.2024",
-							type: "correction",
-							label: "Correction",
-							source: "publisher",
-							updated: { "date-parts": [[2024, 2, 1]] },
-						}],
-					},
-				});
+			if (crossrefRecords[doi]) {
+				return jsonResponse({ status: "ok", message: crossrefRecords[doi] });
 			}
 			return jsonResponse({ status: "error" }, 404);
 		}
@@ -119,7 +119,8 @@ test("verifyReferencesIntegrity: doğrulanmış DOI, uydurma/404 DOI, concern, c
 	assert.equal(report.results[4]?.status, "unverified");
 	assert.equal(report.results[4]?.doi, undefined);
 	assert.match(report.results[4]?.reason ?? "", /DOI eksik/);
-	assert.equal(requestedUrls.length, 4);
+	// 4 benzersiz Crossref DOI'si artık tek toplu /works?filter=... çağrısında doğrulanır.
+	assert.equal(requestedUrls.length, 1);
 
 	const formatted = formatIntegrityReportTurkish(report);
 	assert.match(formatted, /Kaynak Bütünlük ve DOI Doğrulama Raporu/);

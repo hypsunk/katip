@@ -147,7 +147,7 @@ export interface ArxivBatchLookupOptions extends SemanticScholarRetryOptions {
 	signal?: AbortSignal;
 }
 
-const S2_BATCH_SIZE = 100;
+export const S2_BATCH_SIZE = 400;
 
 /**
  * Birden fazla DOI için `POST /paper/batch` ile tek seferde arXiv kimliği çözer.

@@ -16,7 +16,7 @@ import {
 	verifyReferencesIntegrity,
 } from "./doi-integrity.mjs";
 import { validateEvidenceBundleSync } from "./evidence.mjs";
-import { enrichSourcesFromInventory } from "./inventory.mjs";
+import { enrichSourcesFromInventory, mergeScopedPublicationSources } from "./inventory.mjs";
 import { lintRenderedReport } from "./output-linter.mjs";
 import { getProfile } from "./profiles.mjs";
 import { renderResearchReport } from "./render.mjs";
@@ -518,6 +518,7 @@ function readDraftMarkdown(workspace, step) {
 function inventoryRecordToSource(rec) {
 	return {
 		id: rec.recordId,
+		recordId: rec.recordId,
 		title: rec.title,
 		url: rec.doiUrl ?? rec.url,
 		authors: rec.authors,
@@ -526,6 +527,7 @@ function inventoryRecordToSource(rec) {
 		doi: rec.doi,
 		arxivId: rec.arxivId,
 		pmid: rec.pmid,
+		...(rec.pmcid != null ? { pmcid: rec.pmcid } : {}),
 		integrity: rec.integrity,
 	};
 }
@@ -565,10 +567,10 @@ function extractSynthesisRecordIds(synthesis) {
 	return ordered;
 }
 
-function resolveScopedPublicationSources({ synthesis, evidence, resolvedBundle, inventory }) {
+export function resolveScopedPublicationSources({ synthesis, evidence, resolvedBundle, inventory }) {
 	const records = Array.isArray(inventory?.records) ? inventory.records : [];
 	const byRecordId = new Map(records.filter((r) => typeof r?.recordId === "string").map((r) => [r.recordId, r]));
-	const orderedIds = extractSynthesisRecordIds(synthesis);
+	const orderedIds = synthesis && typeof synthesis === "object" ? extractSynthesisRecordIds(synthesis) : [];
 	const selectedFromInventory = orderedIds
 		.map((id) => byRecordId.get(id))
 		.filter(Boolean)
@@ -579,12 +581,10 @@ function resolveScopedPublicationSources({ synthesis, evidence, resolvedBundle, 
 			? resolvedBundle.sources
 			: null;
 	if (selectedFromInventory.length > 0 && baseSources) {
-		const seenIds = new Set(selectedFromInventory.map((s) => s.id));
-		const extras = baseSources.filter((s) => s && typeof s.id === "string" && !seenIds.has(s.id));
-		return [...selectedFromInventory, ...extras];
+		return mergeScopedPublicationSources(selectedFromInventory, baseSources, inventory);
 	}
 	if (selectedFromInventory.length > 0) return selectedFromInventory;
-	if (baseSources) return baseSources;
+	if (baseSources) return mergeScopedPublicationSources([], baseSources, inventory);
 	return records.map(inventoryRecordToSource);
 }
 

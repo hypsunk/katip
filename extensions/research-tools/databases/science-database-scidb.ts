@@ -1,5 +1,10 @@
 import { createRequestPacer } from "./request-pacer.js";
-import { fetchScidbViaBrowser, scidbBrowserEnabled } from "./scidb-browser.js";
+import {
+	fetchScidbViaBrowser,
+	isScidbBrowserNetworkError,
+	scidbBrowserEnabled,
+	type ScidbBrowserPage,
+} from "./scidb-browser.js";
 
 // SciDB (annas-archive.gl/scidb) is Sci-Hub's continuation: a DOI resolves to a
 // record page with the paper's PDF viewer. It has no JSON API, and every page is
@@ -19,6 +24,7 @@ export const SCIDB_BASE_ENV = "ANNAS_ARCHIVE_MIRROR";
 export const SCIDB_COOKIE_ENV = "ANNAS_ARCHIVE_COOKIE";
 export const SCIDB_UA_ENV = "ANNAS_ARCHIVE_USER_AGENT";
 export const SCIDB_MIN_GAP_MS = 1500;
+export const SCIDB_INFRA_BLOCK_TTL_MS = 10 * 60 * 1000;
 
 const REQUEST_TIMEOUT_MS = 25_000;
 const USER_AGENT =
@@ -31,7 +37,64 @@ const ABSTRACT_CHARS = 600;
 // an error the caller can act on.
 const CHALLENGE_MARKERS = [/DDoS-Guard/i, /Checking your browser before accessing/i, /\.well-known\/ddos-guard/i];
 
-const scidbPacer = createRequestPacer();
+// Pacing is scoped per mirror host: repeated calls to a working mirror stay
+// polite (`SCIDB_MIN_GAP_MS`), while failing over across dead mirrors or moving
+// straight to browser fallback never wastes 1500 ms after a failed mirror.
+const scidbHostPacers = new Map<string, ReturnType<typeof createRequestPacer>>();
+
+function scidbPacerForHost(host: string): ReturnType<typeof createRequestPacer> {
+	let pacer = scidbHostPacers.get(host);
+	if (!pacer) {
+		pacer = createRequestPacer();
+		scidbHostPacers.set(host, pacer);
+	}
+	return pacer;
+}
+
+// Process-level SciDB infra-block cooldown: when all mirrors and browser
+// fallback fail at the network/ISP layer, avoid paying repeat multi-second
+// stalls for 10 minutes across subsequent lookups and reconcile runs.
+let scidbInfraBlockedUntil = 0;
+let scidbInfraBlockedReason: string | undefined;
+
+export function isScidbInfraBlocked(now = Date.now()): boolean {
+	if (scidbInfraBlockedUntil <= 0) return false;
+	if (now >= scidbInfraBlockedUntil) {
+		scidbInfraBlockedUntil = 0;
+		scidbInfraBlockedReason = undefined;
+		return false;
+	}
+	return true;
+}
+
+export function markScidbInfraBlocked(reason: string, now = Date.now()): void {
+	scidbInfraBlockedUntil = now + SCIDB_INFRA_BLOCK_TTL_MS;
+	scidbInfraBlockedReason = reason.trim() || "SciDB altyapı/ağ engeli";
+}
+
+export function resetScidbInfraBlockForTests(): void {
+	scidbInfraBlockedUntil = 0;
+	scidbInfraBlockedReason = undefined;
+}
+
+let testBrowserEnabled: (() => boolean) | undefined;
+let testBrowserFetch: ((url: string) => Promise<ScidbBrowserPage>) | undefined;
+
+export function setSciDbBrowserHooksForTests(hooks?: {
+	enabled?: () => boolean;
+	fetchViaBrowser?: (url: string) => Promise<ScidbBrowserPage>;
+}): void {
+	testBrowserEnabled = hooks?.enabled;
+	testBrowserFetch = hooks?.fetchViaBrowser;
+}
+
+function browserFallbackEnabled(): boolean {
+	return testBrowserEnabled ? testBrowserEnabled() : scidbBrowserEnabled();
+}
+
+function fetchViaBrowser(url: string): Promise<ScidbBrowserPage> {
+	return testBrowserFetch ? testBrowserFetch(url) : fetchScidbViaBrowser(url);
+}
 
 export class SciDbBlockedError extends Error {
 	constructor(message: string) {
@@ -65,6 +128,9 @@ let preferredSetting: string | undefined;
 export function resetSciDbTransportForTests(): void {
 	preferredMirror = undefined;
 	preferredSetting = undefined;
+	scidbHostPacers.clear();
+	resetScidbInfraBlockForTests();
+	setSciDbBrowserHooksForTests(undefined);
 }
 
 // A changed ANNAS_ARCHIVE_MIRROR invalidates the remembered host: the setting is
@@ -351,15 +417,17 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 	const failures: Array<{ host: string; code: string; label: string }> = [];
 	for (const mirror of mirrorCandidates()) {
 		const url = `${mirror}${path}`;
+		const mirrorHost = new URL(mirror).host;
+		const hostPacer = scidbPacerForHost(mirrorHost);
 		attempts.push(url);
 		let result: { body: string; status: number; url: string };
 		try {
-			result = await scidbPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedHost)));
+			result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedHost)));
 		} catch (error) {
 			const failure = preHttpNetworkFailure(error);
 			// A budget abort or a code error is not a mirror problem: today's error stands.
 			if (!failure) throw error;
-			failures.push({ host: new URL(mirror).host, ...failure });
+			failures.push({ host: mirrorHost, ...failure });
 			continue;
 		}
 		// Any HTTP response ends the mirror walk: the host answered, so its status
@@ -368,7 +436,7 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 		// A challenge on a fresh jar means the hop-rotated cookies were the problem,
 		// not the configured one: drop them and retry exactly once from the seed.
 		if (seed && isBotChallenge(result.status, result.body)) {
-			result = await scidbPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedHost)));
+			result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedHost)));
 		}
 		if (!isBotChallenge(result.status, result.body)) {
 			if (result.status >= 400) {
@@ -386,9 +454,9 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 		// DDoS-Guard binds the session to the TLS/HTTP2 fingerprint, so a copied
 		// cookie cannot be a durable answer. A real browser passes the check itself.
 		let browserFailure: string | undefined;
-		if (scidbBrowserEnabled()) {
+		if (browserFallbackEnabled()) {
 			try {
-				const page = await fetchScidbViaBrowser(url);
+				const page = await fetchViaBrowser(url);
 				if (!isBotChallenge(page.status, page.body) && page.status < 400) {
 					return {
 						html: page.body,
@@ -412,9 +480,11 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 	const detail = failures.map((failure) => `${failure.host} (${failure.code}: ${failure.label})`).join("; ");
 	// Node fetch ağ katmanında düştüyse gerçek tarayıcı farklı bir ağ yığınıyla yine de ulaşabilir.
 	let networkBrowserFailure: string | undefined;
-	if (scidbBrowserEnabled()) {
+	let browserNetworkBlocked = false;
+	const browserAllowed = browserFallbackEnabled();
+	if (browserAllowed) {
 		try {
-			const page = await fetchScidbViaBrowser(attempts[0] ?? `${mirrorCandidates()[0]}${path}`);
+			const page = await fetchViaBrowser(attempts[0] ?? `${mirrorCandidates()[0]}${path}`);
 			if (!isBotChallenge(page.status, page.body) && page.status < 400) {
 				return {
 					html: page.body,
@@ -427,9 +497,15 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 			networkBrowserFailure = `tarayıcı HTTP ${page.status} döndürdü`;
 		} catch (error) {
 			networkBrowserFailure = error instanceof Error ? error.message : String(error);
+			browserNetworkBlocked = isScidbBrowserNetworkError(error);
 		}
 	} else {
 		networkBrowserFailure = "kapalı (KATIP_SCIDB_BROWSER ile açılabilir)";
+	}
+	if (failures.length > 0 && (browserNetworkBlocked || !browserAllowed)) {
+		markScidbInfraBlocked(
+			browserNetworkBlocked && networkBrowserFailure ? `${networkBrowserFailure} (${detail})` : detail,
+		);
 	}
 	throw new SciDbBlockedError(
 		`${networkBrowserFailure ? `Otomatik tarayıcı yedeği de başarısız: ${networkBrowserFailure}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).`,
@@ -625,11 +701,42 @@ function scidbSearchPath(query: string): string {
 	return `/search?${params.toString()}`;
 }
 
+function safeScidbDocsUrl(): string {
+	try {
+		return `${scidbBase()}/scidb`;
+	} catch {
+		return `${SCIDB_DEFAULT_BASE}/scidb`;
+	}
+}
+
 export async function searchSciDb(params: SciDbSearchParams): Promise<Record<string, unknown>> {
 	const query = params.query.trim();
 	if (!query) throw new Error("SciDB araması için boş olmayan bir sorgu veya DOI gerekir.");
 	const limit = safeLimit(params.limit);
 	const doi = scidbDoi(query);
+	if (isScidbInfraBlocked()) {
+		const reason = scidbInfraBlockedReason ?? "SciDB altyapı/ağ engeli";
+		const remainingMinutes = Math.max(1, Math.ceil((scidbInfraBlockedUntil - Date.now()) / 60_000));
+		return {
+			schema: "katip.scienceDatabaseSearch.v1",
+			source: "scidb",
+			mode: doi ? "doi" : "search",
+			query,
+			...(doi ? { doi } : {}),
+			status: "blocked",
+			skipped: true,
+			infraBlocked: true,
+			blockedReason: reason,
+			returned: 0,
+			results: [],
+			note: `SciDB altyapı/ağ engeli soğuma süresinde olduğu için atlandı (~${remainingMinutes} dk kaldı): ${reason}. Ağ engeli bir kaydın yokluğu değildir.`,
+			provenance: {
+				docs: safeScidbDocsUrl(),
+				endpoints: [],
+				resolvedVia: "infra-block-cache",
+			},
+		};
+	}
 	const path = doi ? `/scidb/${scidbDoiPath(doi)}/` : scidbSearchPath(query);
 	const page = await fetchSciDbPage(path);
 	// A DOI SciDB does not hold is redirected to a journal search for that DOI,

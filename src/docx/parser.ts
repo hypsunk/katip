@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
+import { foldTurkish, normalizeArxivId, normalizeDoi, normalizePmid } from "../../scripts/lib/research/identity.mjs";
 import { readReferenceLibrary, resolveCitekeysInMarkdown } from "../../scripts/lib/research/reference-library.mjs";
 import { assignFigureAndTableNumbers, consumeFigureBlock, consumePrecedingTableCaption, isFigureOrCaptionStart } from "./figures.js";
 import {
@@ -28,11 +29,13 @@ export interface ParseKatipWorkspaceOptions {
 
 interface RawInventoryRecord {
 	recordId?: unknown;
+	citekey?: unknown;
 	title?: unknown;
 	authors?: unknown;
 	year?: unknown;
 	venue?: unknown;
 	doi?: unknown;
+	doiUrl?: unknown;
 	arxivId?: unknown;
 	pmid?: unknown;
 	url?: unknown;
@@ -443,44 +446,122 @@ function extractPrisma(sections: DocxSection[]): DocxPrismaCounts | null {
 	return Object.keys(counts).length > 0 ? counts : null;
 }
 
-const BIBLIOGRAPHY_TITLE_RE = /^kaynak(?:ça|ca|lar)$/iu;
+const BIBLIOGRAPHY_TITLE_RE = /^(?:kaynak(?:ça|ca|lar)|references)$/iu;
+const EMPTY_BIB_PLACEHOLDER_RE = /^(?:kayıtlı kaynak yok|kaynak bulunmamaktadır|no references)\.?$/iu;
+const SPECIAL_BIB_SEGMENT_RE = /^(?:https?:\/\/|doi:|arxiv:|pmid:|\d{4}$|bütünlük:|\(yerel kaynak:)/iu;
 
-function isSpecialBibSegment(segment: string): boolean {
-	return /^https?:\/\//iu.test(segment) || /^doi:/iu.test(segment) || /^\d{4}$/u.test(segment) || /^bütünlük:/iu.test(segment);
+const normUrl = (raw: string): string => raw.trim().replace(/\/+$/u, "").toLowerCase();
+const normTitleKey = (raw: string): string =>
+	foldTurkish(raw).replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/gu, " ").trim();
+const nonEmptyStr = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
+
+/** Belgede açık bir `## Kaynakça` / `## Kaynaklar` / `## References` bölümü olup olmadığını döndürür. */
+export function hasBibliographySection(sections: DocxSection[]): boolean {
+	return sections.some((s) => BIBLIOGRAPHY_TITLE_RE.test(s.title.trim()));
 }
 
-function parseBibliographyFromMarkdown(sections: DocxSection[]): DocxSource[] {
-	const bibSec = sections.find((s) => BIBLIOGRAPHY_TITLE_RE.test(s.title.trim()));
-	if (!bibSec) return [];
-	const listBlock =
-		bibSec.blocks.find((b) => b.type === "list" && b.ordered) ?? bibSec.blocks.find((b) => b.type === "list");
-	if (!listBlock || listBlock.type !== "list") return [];
-	return listBlock.items.map((item, idx) => {
-		const segments = item.split(" — ").map((s) => s.trim());
-		const single = segments.length === 1;
-		const title = segments[0] ?? "";
-		const doiSeg = segments.find((s) => /^doi:/iu.test(s));
-		const urlSeg = segments.find((s) => /^https?:\/\//iu.test(s));
-		const yearSeg = segments.find((s) => /^\d{4}$/u.test(s)) ?? (single ? /\((\d{4})[a-z]?\)/u.exec(item)?.[1] : undefined);
-		const integritySeg = segments.find((s) => /^bütünlük:/iu.test(s));
-		const otherSegs = segments.slice(1).filter((s) => s.length > 0 && !isSpecialBibSegment(s));
-		const inlineDoi = single ? /(?:doi\.org\/|doi:\s*)(10\.\S+?)[.,;]?(?:\s|$)/iu.exec(item)?.[1] : undefined;
-		const inlineUrl = single ? /https?:\/\/\S+?(?=[.,;]?(?:\s|$))/iu.exec(item)?.[0] : undefined;
-		return {
-			index: idx + 1,
-			id: `R${idx + 1}`,
-			citekey: `ref${idx + 1}`,
-			title,
-			authors: otherSegs[0] ? [otherSegs[0]] : [],
-			year: yearSeg ? Number.parseInt(yearSeg, 10) : null,
-			venue: otherSegs[1] ?? null,
-			doi: doiSeg ? doiSeg.replace(/^doi:/iu, "").trim() : (inlineDoi ?? null),
-			arxivId: null,
-			pmid: null,
-			url: urlSeg ?? inlineUrl ?? null,
+function extractBibliographyItems(bibSec: DocxSection): string[] {
+	const listItems = bibSec.blocks
+		.filter((b): b is Extract<DocxBlock, { type: "list" }> => b.type === "list")
+		.flatMap((b) => b.items)
+		.map((item) => item.trim())
+		.filter((item) => item.length > 0 && !EMPTY_BIB_PLACEHOLDER_RE.test(item));
+	if (listItems.length > 0) return listItems;
+
+	const paraItems: string[] = [];
+	for (const block of bibSec.blocks) {
+		if (block.type !== "paragraph") continue;
+		const text = block.text.trim();
+		if (!text || EMPTY_BIB_PLACEHOLDER_RE.test(text)) continue;
+		if (/^\[\d+\]\s+/u.test(text)) paraItems.push(...text.split(/\s+(?=\[\d+\]\s+)/u).map((s) => s.trim()).filter(Boolean));
+		else paraItems.push(text);
+	}
+	return paraItems;
+}
+
+function parseBibItemWithHint(rawItem: string, idx: number): { source: DocxSource; explicitRecordId: string | null } {
+	const item = rawItem.trim().replace(/^(?:\[\d+\]|\d+\.)\s+/u, "");
+	const explicitRecordId =
+		/(?:^|\s)\[(R\d+|s-[a-z0-9-]+)\]/iu.exec(item)?.[1] ??
+		/^(R\d+|s-[a-z0-9-]+)\s*[:—-]\s*/iu.exec(item)?.[1] ?? null;
+	const segments = /^—\s*/u.test(item)
+		? ["", ...item.replace(/^—\s*/u, "").split(" — ").map((s) => s.trim())]
+		: item.split(" — ").map((s) => s.trim());
+	const single = segments.length === 1;
+	const firstSeg = (segments[0] ?? "").trim();
+	const firstIsTitle = firstSeg.length > 0 && !SPECIAL_BIB_SEGMENT_RE.test(firstSeg);
+	const doiSeg = segments.find((s) => /^doi:/iu.test(s));
+	const arxivSeg = segments.find((s) => /^arxiv:/iu.test(s));
+	const pmidSeg = segments.find((s) => /^pmid:/iu.test(s));
+	const urlSeg = segments.find((s) => /^https?:\/\//iu.test(s));
+	const yearSeg = segments.find((s) => /^\d{4}$/u.test(s)) ?? (single ? /\((\d{4})[a-z]?\)/u.exec(item)?.[1] : undefined);
+	const integritySeg = segments.find((s) => /^bütünlük:/iu.test(s));
+	const otherSegs = (firstIsTitle ? segments.slice(1) : segments).filter((s) => s.length > 0 && !SPECIAL_BIB_SEGMENT_RE.test(s));
+	const url = urlSeg ?? (single ? /https?:\/\/[^\s<>]+/iu.exec(item)?.[0]?.replace(/[.,;)\]]+$/u, "") : undefined) ?? null;
+	const doi = doiSeg ? doiSeg.replace(/^doi:/iu, "").trim() : ((single ? /(?:doi\.org\/|doi:\s*)(10\.\S+?)[.,;)\]]?(?:\s|$)/iu.exec(item)?.[1] : undefined) ?? normalizeDoi(url) ?? null);
+	const arxivId = arxivSeg ? arxivSeg.replace(/^arxiv:/iu, "").trim() : ((single ? /\barXiv:\s*([^\s.,;)\]]+)/iu.exec(item)?.[1] : undefined) ?? normalizeArxivId(url) ?? null);
+	const pmid = pmidSeg ? pmidSeg.replace(/^pmid:/iu, "").trim() : ((single ? /\bPMID:\s*(\d{5,9})\b/iu.exec(item)?.[1] : undefined) ?? normalizePmid(url) ?? null);
+
+	return {
+		explicitRecordId,
+		source: {
+			index: idx + 1, id: explicitRecordId ?? `R${idx + 1}`, citekey: `ref${idx + 1}`,
+			title: firstIsTitle ? firstSeg : "", authors: otherSegs[0] ? [otherSegs[0]] : [],
+			year: yearSeg ? Number.parseInt(yearSeg, 10) : null, venue: otherSegs[1] ?? null,
+			doi, arxivId, pmid, url,
 			integrity: integritySeg ? integritySeg.replace(/^bütünlük:/iu, "").trim() : "unknown",
 			channel: null,
-		};
+		},
+	};
+}
+
+function matchPoolSource(entry: DocxSource, explicitRecordId: string | null, pool: DocxSource[]): DocxSource | undefined {
+	if (pool.length === 0) return undefined;
+	const doi = normalizeDoi(entry.doi) ?? normalizeDoi(entry.url);
+	const pmid = normalizePmid(entry.pmid) ?? normalizePmid(entry.url);
+	const arxiv = normalizeArxivId(entry.arxivId) ?? normalizeArxivId(entry.url);
+	const targetUrl = entry.url ? normUrl(entry.url) : null;
+	const targetId = explicitRecordId?.toLowerCase() ?? null;
+	const titleKey = normTitleKey(entry.title);
+	const yearOk = (r: DocxSource) => entry.year === null || r.year === null || r.year === entry.year;
+
+	return (
+		(doi ? pool.find((r) => (normalizeDoi(r.doi) ?? normalizeDoi(r.url)) === doi) : undefined) ??
+		(pmid ? pool.find((r) => (normalizePmid(r.pmid) ?? normalizePmid(r.url)) === pmid) : undefined) ??
+		(arxiv ? pool.find((r) => (normalizeArxivId(r.arxivId) ?? normalizeArxivId(r.url)) === arxiv) : undefined) ??
+		(targetUrl ? pool.find((r) => r.url !== null && normUrl(r.url) === targetUrl) : undefined) ??
+		(targetId ? pool.find((r) => r.id.toLowerCase() === targetId || r.citekey.toLowerCase() === targetId) : undefined) ??
+		(titleKey ? pool.find((r) => { const k = normTitleKey(r.title); return k.length > 0 && k === titleKey && yearOk(r); }) : undefined) ??
+		(titleKey ? pool.find((r) => { const k = normTitleKey(r.title); return k.length >= 12 && titleKey.includes(k) && yearOk(r); }) : undefined)
+	);
+}
+
+function mergeEnrichedSource(parsed: DocxSource, matched: DocxSource): DocxSource {
+	return {
+		index: parsed.index, id: matched.id || parsed.id, citekey: parsed.citekey,
+		title: parsed.title.trim() ? (matched.title.trim() || parsed.title) : "",
+		authors: matched.authors.length > 0 ? matched.authors : parsed.authors,
+		year: matched.year ?? parsed.year, venue: matched.venue?.trim() ? matched.venue : parsed.venue,
+		doi: matched.doi?.trim() ? matched.doi : parsed.doi,
+		arxivId: matched.arxivId?.trim() ? matched.arxivId : parsed.arxivId,
+		pmid: matched.pmid?.trim() ? matched.pmid : parsed.pmid,
+		url: matched.url?.trim() ? matched.url : parsed.url,
+		integrity: matched.integrity && matched.integrity !== "unknown" ? matched.integrity : parsed.integrity,
+		channel: matched.channel ?? parsed.channel,
+	};
+}
+
+/**
+ * Belgedeki `## Kaynakça` girdilerini ayrıştırır ve varsa eşleşen envanter/kaynak
+ * üstverileriyle zenginleştirir; kaynakçada yer almayan ham envanter satırlarını eklemez.
+ */
+export function resolveBibliographySources(sections: DocxSection[], enrichmentPool: DocxSource[] = []): DocxSource[] {
+	const bibSec = sections.find((s) => BIBLIOGRAPHY_TITLE_RE.test(s.title.trim()));
+	if (!bibSec) return [];
+	return extractBibliographyItems(bibSec).map((item, idx) => {
+		const { source, explicitRecordId } = parseBibItemWithHint(item, idx);
+		const matched = matchPoolSource(source, explicitRecordId, enrichmentPool);
+		return matched ? mergeEnrichedSource(source, matched) : source;
 	});
 }
 
@@ -529,21 +610,21 @@ function mapInventoryRecordToSource(rec: RawInventoryRecord, idx: number): DocxS
 	const yearNum = typeof rec.year === "number" ? rec.year : null;
 	return {
 		index: idx + 1,
-		id: typeof rec.recordId === "string" && rec.recordId.length > 0 ? rec.recordId : `R${idx + 1}`,
-		citekey: `ref${idx + 1}`,
+		id: nonEmptyStr(rec.recordId) ?? `R${idx + 1}`,
+		citekey: nonEmptyStr(rec.citekey) ?? `ref${idx + 1}`,
 		title: typeof rec.title === "string" ? rec.title : "",
 		authors: Array.isArray(rec.authors)
-			? rec.authors.filter((a): a is string => typeof a === "string")
+			? rec.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
 			: [],
 		year: yearNum,
-		venue: typeof rec.venue === "string" ? rec.venue : null,
-		doi: typeof rec.doi === "string" ? rec.doi : null,
-		arxivId: typeof rec.arxivId === "string" ? rec.arxivId : null,
-		pmid: typeof rec.pmid === "string" ? rec.pmid : null,
-		url: typeof rec.url === "string" ? rec.url : null,
-		integrity: typeof rec.integrity === "string" ? rec.integrity : "unknown",
+		venue: nonEmptyStr(rec.venue),
+		doi: nonEmptyStr(rec.doi),
+		arxivId: nonEmptyStr(rec.arxivId),
+		pmid: nonEmptyStr(rec.pmid),
+		url: nonEmptyStr(rec.url) ?? nonEmptyStr(rec.doiUrl),
+		integrity: nonEmptyStr(rec.integrity) ?? "unknown",
 		channel: Array.isArray(rec.sources)
-			? rec.sources.filter((s): s is string => typeof s === "string").join(", ")
+			? rec.sources.filter((s): s is string => typeof s === "string").join(", ") || null
 			: null,
 	};
 }
@@ -620,11 +701,15 @@ export function parseKatipWorkspace(options: ParseKatipWorkspaceOptions): DocxIr
 	const inventory = readOptionalJson(paths.inventory);
 
 	let parsed = parseMarkdownStructure(markdownRaw);
+	const inventorySources =
+		inventory && Array.isArray(inventory.records) && inventory.records.length > 0
+			? inventory.records.map((rec, idx) => mapInventoryRecordToSource((rec ?? {}) as RawInventoryRecord, idx))
+			: [];
 	let sources: DocxSource[] = isQuickScan
 		? parseQuickScanSources(parsed.sections, inventory?.records)
-		: inventory && Array.isArray(inventory.records) && inventory.records.length > 0
-			? inventory.records.map((rec, idx) => mapInventoryRecordToSource((rec ?? {}) as RawInventoryRecord, idx))
-			: parseBibliographyFromMarkdown(parsed.sections);
+		: hasBibliographySection(parsed.sections)
+			? resolveBibliographySources(parsed.sections, inventorySources)
+			: inventorySources;
 	const library = resolveLibraryCitekeys(workspaceRoot, markdownRaw, sources.length);
 	if (library) {
 		markdownRaw = library.markdown;

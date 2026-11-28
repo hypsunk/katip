@@ -151,7 +151,15 @@ export declare function renderCoverageTableMarkdown(channelStats: ChannelStat[])
 
 export declare function renderQueryLogMarkdown(queryLog: QueryLogEntry[]): string;
 
-export declare function enrichSourcesFromInventory<T extends {
+export declare function extractDoiFromUrl(url: unknown): string | undefined;
+
+export declare function extractArxivIdFromUrl(url: unknown): string | undefined;
+
+export declare function normalizeComparableUrl(url: unknown): string | undefined;
+
+export interface EnrichableSource {
+	id?: string;
+	recordId?: string;
 	title?: string;
 	url?: string | null;
 	authors?: string[];
@@ -166,4 +174,16 @@ export declare function enrichSourcesFromInventory<T extends {
 	pages?: string | null;
 	type?: string | null;
 	integrity?: string;
-}>(sources: T[], inventory: ResearchInventory | null | undefined): T[];
+	aliases?: string[];
+}
+
+export declare function enrichSourcesFromInventory<T extends EnrichableSource>(
+	sources: T[],
+	inventory: ResearchInventory | null | undefined,
+): Array<T & EnrichableSource>;
+
+export declare function mergeScopedPublicationSources<T extends EnrichableSource>(
+	selectedFromInventory: T[],
+	baseSources: T[] | null | undefined,
+	inventory: ResearchInventory | null | undefined,
+): Array<T & EnrichableSource>;

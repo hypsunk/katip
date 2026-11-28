@@ -443,6 +443,45 @@ function buildDiscoveryQueryLog(settled: SettledCall[]): QueryLogEntry[] {
 	return queryLog;
 }
 
+const MAX_DISCOVERY_PREVIEW_BYTES = 1500;
+const TR_PREVIEW_ORDER = ["dergipark", "trdizin", "yoktez", "harman"] as const;
+
+function compactPreviewTitle(title: string, maxChars = 64): string {
+	const cleaned = cleanText(title);
+	return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function formatDiscoveryPreviewLines(records: readonly CanonicalRecord[], channelStats: readonly ChannelStat[]): string[] {
+	const statByChannel = new Map(channelStats.map((s) => [s.channel, s]));
+	const trParts = TR_PREVIEW_ORDER
+		.filter((ch) => statByChannel.has(ch))
+		.map((ch) => {
+			const st = statByChannel.get(ch)!;
+			return `${ch}=${st.returned !== null ? st.returned : st.status}`;
+		});
+	const lines: string[] = [];
+	if (trParts.length > 0) lines.push(`TR kanalları: ${trParts.join(", ")}`);
+	if (records.length === 0) return lines;
+
+	const top = records.slice(0, 15);
+	const header = `Ön sıralanan ilk ${top.length}/${records.length} kayıt:`;
+	const previewLines: string[] = [header];
+	let usedBytes = Buffer.byteLength(lines.concat(header).join("\n"), "utf8");
+	for (const rec of top) {
+		const year = rec.year ?? "yok";
+		const title = compactPreviewTitle(rec.title || "(başlıksız)");
+		const source = (rec.sources?.slice(0, 2).join(",")) || "-";
+		const idTag = rec.doi ? `doi:${rec.doi}` : rec.arxivId ? `arXiv:${rec.arxivId}` : rec.pmid ? `PMID:${rec.pmid}` : "-";
+		const row = `${rec.recordId}: ${year} | ${title} | ${source} | ${idTag}`;
+		const nextBytes = usedBytes + 1 + Buffer.byteLength(row, "utf8");
+		if (nextBytes > MAX_DISCOVERY_PREVIEW_BYTES) break;
+		previewLines.push(row);
+		usedBytes = nextBytes;
+	}
+	if (previewLines.length > 1) lines.push(...previewLines);
+	return lines;
+}
+
 /**
  * Konu kanallarında toplu keşif çalıştırır, sonuçları alaka sırasına göre
  * tekilleştirip `outputs/.drafts/<slug>-inventory.json` dosyasına atomik yazar.
@@ -618,6 +657,7 @@ export async function runBatchDiscovery(
 	const skippedList = channelPlan.skippedChannels.map((item) => item.channel);
 	const doiCount = rankedRecords.filter((record) => Boolean(record.doi)).length;
 
+	const previewLines = formatDiscoveryPreviewLines(rankedRecords, channelStats);
 	const summaryLines = [
 		`Keşif tamamlandı: ${target.relative}`,
 		`Çalıştırılan konu kanalı: ${okChannels}/${channelStats.length} · Ham kayıt: ${rawRows.length} · Tekil çalışma: ${rankedRecords.length} (${deduped.duplicates} tekrar birleştirildi · ön sıralanan aday: ${ranked.topCandidateCount})`,
@@ -625,6 +665,7 @@ export async function runBatchDiscovery(
 		...(skippedList.length > 0 ? [`Alan yönlendirmesiyle atlanan kanallar (n/a): ${skippedList.join(", ")}`] : []),
 		...(blockedChannels.length > 0 ? [`Engellenen kanallar: ${blockedChannels.join(", ")}`] : []),
 		...(errorChannels.length > 0 ? [`Hata veren kanallar: ${errorChannels.join(", ")}`] : []),
+		...previewLines,
 		"Sonraki adım: varsa web_search/alpha_search akademik kayıtlarıyla birlikte `katip_kimlik_uzlastir` aracını çağırın.",
 	];
 	return { inventoryPath: target.relative, inventory, summaryText: summaryLines.join("\n") };

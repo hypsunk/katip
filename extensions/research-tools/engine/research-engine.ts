@@ -46,6 +46,7 @@ import {
 	EVIDENCE_JUDGMENT_PARAM_SCHEMA,
 	QUICK_SCAN_PARAM_SCHEMA,
 	REVIEW_PARAM_SCHEMA,
+	STAGE_PROPOSAL_PARAM_SCHEMA,
 	SYNTHESIS_PARAM_SCHEMA,
 } from "./research-engine-schemas.js";
 import { WorkspaceReceiptStore, resolveReceiptFilter, resolveRecordingScope } from "./research-receipt-store.js";
@@ -195,44 +196,20 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 			"`hizli_yayinla` için `slug` ve `judgment` JSON nesnesini verin; en iyi 3–6 erişilebilir makaleyi okuduktan sonra `directAnswer`, `themes`, `summaries[]` (`readingDepth`, `methodology`, `sampleOrSetting`, `keyFindings`, `caveat`), `takeaways[].evidenceLevel`, `practicalGuidance` ve `openQuestions` alanlarını akıcı Türkçeyle doldurun. Motor `outputs/<slug>-hizli.md` ve `.provenance.md` dosyalarını yazar.",
 			"`kanit_paketi_kur` için `documentPath` ve kompakt `evidenceJudgment` (`{ claims, evidence }`) verin; alıntılar snapshot'larda otomatik konumlandırılır, `.claims.proposed.json` + `.claims.validated.json` üretilir.",
 			"`rapor_uret` için `slug` ve yapılandırılmış `synthesis` JSON nesnesi verin; motor atıflı/tablo-ekli Markdown taslağı veya atıflı raporu deterministik biçimde yazar.",
-			"`inceleme_kaydet` için `slug` ve `review` JSON nesnesi verin; motor `-verification.md` ve `review-a<attempt>.proposed.json` dosyalarını yazar.",
-			"`belge_uret` için `slug`, `docKind` (`ozet|karsilastir|denetle|incele|tarif|taslak|tekrarla|oneri`) ve `payload` JSON nesnesi verin; motor şema doğrulamalı Türkçe belgeyi yazar.",
+			"`asama_kaydet` satır içi `proposal` nesnesini kabul eder (`schemaVersion`, `stage`, `attempt` otomatik doldurulup `.proposed.json` yazılır); öneri JSON'u üretmek için bash kullanmayın.",
+			"`inceleme_kaydet` için `slug` ve `review` JSON nesnesi verin (`candidateDigest` isteğe bağlıdır, commit edilmiş `draft` özetinden otomatik doldurulur); motor `-verification.md` ve `review-a<attempt>.proposed.json` dosyalarını yazar.",
+			"`belge_uret` için `slug`, `docKind` (`ozet|karsilastir|denetle|incele|tarif|taslak|tekrarla|oneri`) ve `payload` JSON nesnesi verin; çıkarılmış büyük PDF metinlerini okumak için bash `grep` yerine `belge_parcala` kullanın.",
 		],
 		prepareArguments: (args) => {
 			if (!args || typeof args !== "object" || Array.isArray(args)) return args as never;
 			const input = { ...(args as Record<string, unknown>) };
 			for (const key of [
-				"documentPath",
-				"proposalPath",
-				"snapshotId",
-				"quote",
-				"slug",
-				"stage",
-				"inputDigest",
-				"reviewDigest",
-				"reason",
-				"planDigest",
-				"candidateAttempt",
-				"evidenceTasks",
-				"judgment",
-				"webCoverage",
-				"evidenceJudgment",
-				"synthesis",
-				"review",
-				"outputPath",
-				"validatedBundlePath",
-				"autoRevalidate",
-				"overwrite",
-				"saveToLibrary",
-				"exportFormats",
-				"attempt",
-				"docKind",
-				"payload",
-				"sourcePath",
-				"maxChunkChars",
-				"overlapChars",
-				"experiment",
-				"ledgerPath",
+				"documentPath", "proposalPath", "proposal", "snapshotId", "quote", "slug", "stage",
+				"inputDigest", "reviewDigest", "reason", "planDigest", "candidateAttempt", "evidenceTasks",
+				"judgment", "webCoverage", "evidenceJudgment", "synthesis", "review", "outputPath",
+				"validatedBundlePath", "autoRevalidate", "overwrite", "saveToLibrary", "exportFormats",
+				"attempt", "docKind", "payload", "sourcePath", "maxChunkChars", "overlapChars",
+				"experiment", "ledgerPath",
 			]) {
 				if (input[key] === null || input[key] === "" || input[key] === "null") delete input[key];
 			}
@@ -240,12 +217,36 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				const rawNum = input[numKey];
 				if (typeof rawNum === "string" && /^\d+$/u.test(rawNum.trim())) input[numKey] = Number(rawNum.trim());
 			}
-			for (const jsonKey of ["judgment", "evidenceJudgment", "synthesis", "review", "payload", "experiment"]) {
+			for (const jsonKey of ["judgment", "evidenceJudgment", "synthesis", "review", "payload", "experiment", "proposal"]) {
 				if (typeof input[jsonKey] === "string") {
 					const parsed = parseTolerantJson(input[jsonKey]);
 					if (parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)) {
 						input[jsonKey] = parsed.value;
 					}
+				}
+			}
+			if (input.synthesis && typeof input.synthesis === "object" && !Array.isArray(input.synthesis)) {
+				const syn = input.synthesis as Record<string, unknown>;
+				if (Array.isArray(syn.sections)) {
+					input.synthesis = {
+						...syn,
+						sections: syn.sections.map((sec) => {
+							if (!sec || typeof sec !== "object" || Array.isArray(sec)) return sec;
+							const secObj = sec as Record<string, unknown>;
+							if (!Array.isArray(secObj.blocks)) return sec;
+							return {
+								...secObj,
+								blocks: secObj.blocks.map((blk) => {
+									if (!blk || typeof blk !== "object" || Array.isArray(blk)) return blk;
+									const copy = { ...(blk as Record<string, unknown>) };
+									if (copy.claimIds === null) delete copy.claimIds;
+									if (copy.text === null) delete copy.text;
+									if (copy.table === null) delete copy.table;
+									return copy;
+								}),
+							};
+						}),
+					};
 				}
 			}
 			if (input.evidenceJudgment && typeof input.evidenceJudgment === "object" && !Array.isArray(input.evidenceJudgment)) {
@@ -287,6 +288,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				]),
 				documentPath: Type.Optional(Type.String({ description: "Doğrulanacak belgenin çalışma alanına göreli yolu (kaynak_hazirla, pasaj_bul ve kanit_kontrol için zorunlu)." })),
 				proposalPath: Type.Optional(Type.String({ description: "kanit_kontrol veya asama_kaydet için öneri JSON yolu." })),
+				proposal: Type.Optional(STAGE_PROPOSAL_PARAM_SCHEMA),
 				snapshotId: Type.Optional(Type.String({ description: "pasaj_bul için kaynak_hazirla'nın döndürdüğü snapshot kimliği." })),
 				quote: Type.Optional(Type.String({ description: "pasaj_bul için kaynak metinde birebir geçen alıntı." })),
 				slug: Type.Optional(Type.String({ description: "Koşu veya belge slug'ı." })),
@@ -613,6 +615,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					stage: params.stage,
 					attempt: params.attempt,
 					proposalPath: params.proposalPath,
+					proposal: params.proposal,
 					inputDigest: params.inputDigest,
 				});
 				return { ...(outcome.ok ? {} : { isError: true }), content: [{ type: "text", text: outcome.text }], details: outcome.details };

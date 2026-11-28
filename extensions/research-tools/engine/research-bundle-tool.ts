@@ -1,7 +1,8 @@
 // Kanıt paketi snapshot yakalama/konumlandırma yardımcıları. `hizli_yayinla`
 // yayın akışı `research-quickscan-publish.ts` üzerinden yeniden dışa aktarılır.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import { locateQuoteInArtifact } from "../../../scripts/lib/research/bundle-builder.mjs";
 import { EVIDENCE_SOURCES_DIR_SUFFIX, normalizeDoi, resolveWorkspacePath, sha256 } from "../../../scripts/lib/research/index.mjs";
@@ -67,7 +68,7 @@ export interface SnapshotInspection {
 }
 
 const MAX_ARTIFACT_CHARS = 4_000_000;
-const PDF_STUB_RE = /^\s*PDF extracted and saved to:/iu;
+const PDF_STUB_RE = /^\s*PDF extracted and saved to:[ \t]*([^\r\n]+)/iu;
 const PAYWALL_CUE_RE =
 	/\b(?:paywall|subscribe|subscription required|sign in|log in|login required|institutional access|purchase access|rent this article|access denied|403 forbidden|401 unauthorized|forbidden|cloudflare|just a moment|enable javascript|captcha|ddos-guard|verify you are human|cookie consent)\b|(?:abonelik|üye girişi|oturum aç|erişim engellendi|ödeme duvarı)/iu;
 
@@ -128,7 +129,30 @@ function captureSourceCheck(event: { toolCallId: string; details: unknown }, cap
 	return receipts;
 }
 
-/** `fetch_content`: her URL için tam metin snapshot'ı; PubMed özeti, PDF yol özeti ve kısa ödeme duvarı tam metin sayılmaz. */
+function readConfinedPdfExtract(rawPath: string): { text: string; truncated: boolean; resolvedPath: string } | null {
+	const trimmed = rawPath.trim().replace(/^["']|["']$/gu, "");
+	if (!trimmed) return null;
+	const allowedRoot = resolve(tmpdir(), "pi-web-pdf");
+	const resolved = resolve(trimmed);
+	const rel = relative(allowedRoot, resolved);
+	if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+	try {
+		if (!existsSync(allowedRoot)) return null;
+		const realRoot = realpathSync(allowedRoot);
+		const realFile = realpathSync(resolved);
+		const realRel = relative(realRoot, realFile);
+		if (!realRel || realRel.startsWith("..") || isAbsolute(realRel)) return null;
+		if (!statSync(realFile).isFile()) return null;
+		const content = readFileSync(realFile, "utf8");
+		if (!content.trim()) return null;
+		const bounded = truncateArtifact(content);
+		return { text: bounded.text, truncated: bounded.truncated, resolvedPath: realFile };
+	} catch {
+		return null;
+	}
+}
+
+/** `fetch_content`: her URL için tam metin snapshot'ı; PubMed özeti, okunamayan PDF yol özeti ve kısa ödeme duvarı tam metin sayılmaz. */
 function captureFetchContent(event: { toolCallId: string; structuredContent?: unknown }, capturedAt: string): CapturedReceipt[] {
 	const urls = Array.isArray(asRecord(event.structuredContent)?.urls) ? (asRecord(event.structuredContent)!.urls as unknown[]) : [];
 	const receipts: CapturedReceipt[] = [];
@@ -149,7 +173,22 @@ function captureFetchContent(event: { toolCallId: string; structuredContent?: un
 			}));
 			continue;
 		}
-		const isPdfStub = PDF_STUB_RE.test(content);
+		const pdfStubMatch = PDF_STUB_RE.exec(content);
+		const isPdfStub = Boolean(pdfStubMatch);
+		if (pdfStubMatch?.[1]) {
+			const extracted = readConfinedPdfExtract(pdfStubMatch[1]);
+			if (extracted) {
+				receipts.push(makeReceipt(event.toolCallId, "fetch_content", capturedAt, {
+					url, title, localLabel: null, scope: "full_text", complete: !extracted.truncated,
+					completenessEvidence: extracted.truncated
+						? `PDF çıkarılmış metni ${MAX_ARTIFACT_CHARS} karakterde kesildi (${extracted.resolvedPath})`
+						: `PDF çıkarılmış tam metni (${extracted.text.length} karakter)`,
+					artifact: { kind: "text", text: extracted.text },
+					raw: { url, title: rawTitle, status, pdfExtractedPath: extracted.resolvedPath },
+				}));
+				continue;
+			}
+		}
 		const isShortPaywalled = !isPdfStub && content.length < 1200 && (status === 401 || status === 403 || PAYWALL_CUE_RE.test(content));
 		if (isPdfStub || isShortPaywalled) {
 			receipts.push(makeReceipt(event.toolCallId, "fetch_content", capturedAt, {
@@ -566,18 +605,19 @@ export function formatPreparedSourcesSummary(input: {
 		`Öneri iskeleti diske yazıldı: ${proposalPath}`,
 	];
 	if (materialized.snapshots.length > 0) {
-		lines.push("", "| snapshotId | kapsam | tam | kaynak |", "| --- | --- | --- | --- |");
+		lines.push("", "| snapshotId | sourceId | kapsam | tam | kaynak |", "| --- | --- | --- | --- | --- |");
 		const maxRows = 40;
 		for (const snap of materialized.snapshots.slice(0, maxRows)) {
 			const src = sourceById.get(snap.sourceId);
 			const label = compactLabel(src?.localLabel ?? src?.title ?? src?.url ?? snap.sourceId).replace(/\|/gu, "\\|");
-			lines.push(`| \`${snap.id}\` | ${snap.scope} | ${snap.complete ? "evet" : "hayır"} | ${label} |`);
+			lines.push(`| \`${snap.id}\` | \`${snap.sourceId}\` | ${snap.scope} | ${snap.complete ? "evet" : "hayır"} | ${label} |`);
 		}
 		if (materialized.snapshots.length > maxRows) {
 			lines.push(`_... ve ${materialized.snapshots.length - maxRows} snapshot daha; tam liste \`${proposalPath}\` dosyasında._`);
 		}
 		lines.push(
 			"",
+			'kanit_paketi_kur evidence öğelerinde snapshotId ("n-...") alanını kullanın.',
 			`Sonraki adım: \`katip_arastirma(islem: "kanit_paketi_kur", documentPath: "${documentPath}", evidenceJudgment: { schemaVersion: 1, claims: [...], evidence: [...] })\` çağırın. Kaynak bütünlüğü (integrity/integrityEvidenceRef) gözlenen makbuzlardan ve envanterden otomatik bağlanır; tam snapshot ayrıntıları \`${proposalPath}\` dosyasındadır.`,
 		);
 	} else {

@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { parseJsonText, readJsonFile } from "../config/json-file.js";
 import { getKatipAgentDir, getKatipHome } from "../config/paths.js";
+import { findWindowsPython } from "./runtime.js";
 
 // pi-web-access's search providers (SEARCH_PROVIDERS in its gemini-search.ts;
 // a test keeps this list in step with the installed package).
@@ -321,4 +323,82 @@ export function formatPiWebAccessDoctorLines(
 		lines.push("  ipucu: web aramasını yapılandırmak için `katip ara ayarla <saglayici> [api-anahtari]` çalıştırın (`katip ara ayarla` sağlayıcıları listeler)");
 	}
 	return lines;
+}
+
+export const SCRAPLING_INSTALL_HINT = "pip install scrapling curl_cffi";
+
+export type ScraplingRuntimeStatus = {
+	available: boolean;
+	pythonCommand: string | null;
+	missingPackages: string[];
+	installHint: string;
+};
+
+/**
+ * İsteğe bağlı yerel Scrapling HTTP/TLS (`scrapling` + `curl_cffi`) yedek
+ * ortamını denetler. Eksik olması asla hata değildir.
+ */
+export function probeScraplingRuntime(options: {
+	platform?: NodeJS.Platform;
+	candidates?: string[];
+	runProbe?: (command: string) => { ok: boolean; stdout: string };
+} = {}): ScraplingRuntimeStatus {
+	const platform = options.platform ?? process.platform;
+	const candidates = options.candidates ?? (
+		platform === "win32"
+			? [findWindowsPython() ?? "python"]
+			: ["python3", "python"]
+	);
+	const probeCode =
+		"import importlib.util, json; pkgs = ['scrapling', 'curl_cffi']; print(json.dumps([p for p in pkgs if importlib.util.find_spec(p) is None]))";
+	const runProbe = options.runProbe ?? ((command: string) => {
+		const res = spawnSync(command, ["-c", probeCode], {
+			encoding: "utf8",
+			env: { ...process.env, PYTHONUTF8: "1" },
+			timeout: 5_000,
+		});
+		return { ok: !res.error && res.status === 0, stdout: res.stdout ?? "" };
+	});
+
+	let foundPython: string | null = null;
+	let missingPackages = ["scrapling", "curl_cffi"];
+
+	for (const candidate of candidates) {
+		const res = runProbe(candidate);
+		if (!res.ok) continue;
+		foundPython = candidate;
+		try {
+			const parsed = JSON.parse(res.stdout.trim()) as unknown;
+			if (Array.isArray(parsed)) {
+				missingPackages = parsed.filter((item): item is string => typeof item === "string");
+				if (missingPackages.length === 0) {
+					return {
+						available: true,
+						pythonCommand: candidate,
+						missingPackages: [],
+						installHint: SCRAPLING_INSTALL_HINT,
+					};
+				}
+			}
+		} catch {
+			// Bir sonraki adaya geç
+		}
+	}
+
+	return {
+		available: false,
+		pythonCommand: foundPython,
+		missingPackages,
+		installHint: SCRAPLING_INSTALL_HINT,
+	};
+}
+
+export function formatScraplingDoctorLine(status: ScraplingRuntimeStatus): string {
+	if (status.available) {
+		return `Scrapling TLS web yedeği (isteğe bağlı): hazır (${status.pythonCommand ?? "python"})`;
+	}
+	const detail = status.pythonCommand
+		? `eksik paketler: ${status.missingPackages.join(", ")}`
+		: "Python/scrapling bulunamadı";
+	return `Scrapling TLS web yedeği (isteğe bağlı): kurulu değil (${detail}; kurmak için: ${status.installHint})`;
 }

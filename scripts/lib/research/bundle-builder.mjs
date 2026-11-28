@@ -146,6 +146,19 @@ function normalizeWithIndexMap(text) {
 			i += step;
 			continue;
 		}
+		if (rawCh === "\\") {
+			let slashEnd = i;
+			while (slashEnd < text.length && text[slashEnd] === "\\") slashEnd += 1;
+			const escapedCh = text[slashEnd];
+			if (escapedCh && /[%_&{}#$]/u.test(escapedCh)) {
+				flushSpace();
+				chars.push(escapedCh);
+				origStart.push(i);
+				origEnd.push(slashEnd + 1);
+				i = slashEnd + 1;
+				continue;
+			}
+		}
 		flushSpace();
 		const mapped = rawCh
 			.normalize("NFC")
@@ -481,19 +494,39 @@ export function buildEvidenceBundleProposal({ workspace, documentPath, judgment,
 		}
 
 		let snapshot = item.snapshotId ? snapshotById.get(item.snapshotId) : undefined;
+		let resolvedViaPrefixSwap = false;
 		if (!snapshot && !item.snapshotId && item.sourceId) {
-			snapshot = (snapshotsBySourceId.get(item.sourceId) ?? [])[0];
+			const bySource = snapshotsBySourceId.get(item.sourceId) ?? [];
+			if (bySource.length === 1) {
+				snapshot = bySource[0];
+			} else if (bySource.length > 1) {
+				snapshot = bySource[0];
+			} else if (/^s-/u.test(item.sourceId)) {
+				const swapped = snapshotById.get(`n-${item.sourceId.slice(2)}`);
+				if (swapped) {
+					snapshot = swapped;
+					resolvedViaPrefixSwap = true;
+				}
+			} else if (snapshotById.has(item.sourceId)) {
+				snapshot = snapshotById.get(item.sourceId);
+				resolvedViaPrefixSwap = true;
+			}
 		}
 		if (!snapshot) {
+			const availableList = snapshots.slice(0, 15).map((s) => `${s.id} (sourceId: ${s.sourceId})`);
+			const moreSuffix = snapshots.length > 15 ? ` (+${snapshots.length - 15} daha)` : "";
+			const availableHint = availableList.length > 0
+				? ` Geçerli snapshotId listesi: ${availableList.join(", ")}${moreSuffix}.`
+				: " (önce kaynakları getirin veya kaynak_hazirla çalıştırın).";
 			domainErrors.push({
 				path: `${where}/snapshotId`,
 				message: item.snapshotId
-					? `Snapshot "${item.snapshotId}" bulunamadı (önce kaynakları getirin veya kaynak_hazirla çalıştırın).`
-					: "Snapshot kimliği (snapshotId) veya geçerli bir sourceId gerekli.",
+					? `Snapshot "${item.snapshotId}" bulunamadı.${availableHint}`
+					: `Snapshot kimliği (snapshotId) veya geçerli bir sourceId gerekli.${availableHint}`,
 			});
 			continue;
 		}
-		if (item.sourceId && item.sourceId !== snapshot.sourceId) {
+		if (!resolvedViaPrefixSwap && item.sourceId && item.sourceId !== snapshot.sourceId) {
 			domainErrors.push({
 				path: `${where}/sourceId`,
 				message: `sourceId "${item.sourceId}" snapshot'ın kaynağıyla ("${snapshot.sourceId}") uyuşmuyor.`,

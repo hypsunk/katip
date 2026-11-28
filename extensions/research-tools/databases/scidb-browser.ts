@@ -17,9 +17,16 @@ import { readDatabaseEnv } from "./database-env.js";
 
 export type ScidbBrowserPage = { body: string; status: number; url: string };
 
-export class ScidbBrowserError extends Error {}
+export class ScidbBrowserError extends Error {
+	readonly networkBlocked: boolean;
+	constructor(message: string, options?: { networkBlocked?: boolean }) {
+		super(message);
+		this.networkBlocked = options?.networkBlocked === true;
+	}
+}
 
 const READY_BUDGET_MS = 60_000;
+export const SCIDB_NETWORK_ERROR_BUDGET_MS = 8_000;
 const CALL_TIMEOUT_MS = 120_000;
 const LAUNCH_BUDGET_MS = 20_000;
 const POLL_MS = 400;
@@ -88,7 +95,7 @@ function browserStateDir(): string {
 	return join(home, ".state", "scidb-browser");
 }
 
-type CdpSocket = {
+export type CdpSocket = {
 	close: () => void;
 	send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
 };
@@ -302,53 +309,125 @@ export function scidbNavigationRetryable(errorText: string | undefined): boolean
 	return failure !== undefined && TRANSIENT_NAVIGATION_FAILURES.has(failure.toUpperCase());
 }
 
-const ERROR_PAGE_GRACE_MS = 30_000;
-const ERROR_PAGE_RELOAD_MS = 8_000;
-const MAX_ERROR_PAGE_RELOADS = 3;
+const ERROR_PAGE_RELOAD_DELAY_MS = 1_500;
+const MAX_ERROR_PAGE_RELOADS = 1;
+
+const BROWSER_NETWORK_ERROR_PATTERN =
+	/chrome-error:\/\/|chrome-error|net::ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_ABORTED|CONNECTION_REFUSED|CONNECTION_TIMED_OUT|TIMED_OUT|NAME_NOT_RESOLVED|EMPTY_RESPONSE|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|NETWORK_CHANGED|SSL_PROTOCOL_ERROR|HTTP2_PROTOCOL_ERROR)/i;
+
+export function isScidbBrowserNetworkError(error: unknown): boolean {
+	if (error instanceof ScidbBrowserError && error.networkBlocked) return true;
+	const message = error instanceof Error ? error.message : String(error);
+	return BROWSER_NETWORK_ERROR_PATTERN.test(message);
+}
+
+export type WaitForChallengeOptions = {
+	now?: () => number;
+	sleepMs?: (ms: number) => Promise<void>;
+	pollMs?: number;
+	readyBudgetMs?: number;
+	networkErrorBudgetMs?: number;
+	errorPageReloadDelayMs?: number;
+	maxErrorPageReloads?: number;
+};
 
 // The bot check resolves itself after a few seconds; nothing is spoofed, the
 // browser just has to be allowed to finish it. Reloading keeps the same URL, so
-// the check never sees a DevTools-driven navigation.
-async function waitForChallenge(socket: CdpSocket, expectHost: string, url: string): Promise<void> {
+// the check never sees a DevTools-driven navigation. Network/ISP errors
+// (`chrome-error://` or `net::ERR_*`) fail fast within `SCIDB_NETWORK_ERROR_BUDGET_MS`
+// after at most one quick reload; the longer `READY_BUDGET_MS` is reserved for
+// hosts that actually answered with a DDoS-Guard challenge page.
+export async function waitForChallenge(
+	socket: CdpSocket,
+	expectHost: string,
+	url: string,
+	options: WaitForChallengeOptions = {},
+): Promise<void> {
+	const now = options.now ?? Date.now;
+	const sleepMs = options.sleepMs ?? sleep;
+	const pollMs = options.pollMs ?? POLL_MS;
+	const readyBudgetMs = options.readyBudgetMs ?? READY_BUDGET_MS;
+	const networkErrorBudgetMs = options.networkErrorBudgetMs ?? SCIDB_NETWORK_ERROR_BUDGET_MS;
+	const errorPageReloadDelayMs = options.errorPageReloadDelayMs ?? ERROR_PAGE_RELOAD_DELAY_MS;
+	const maxErrorPageReloads = options.maxErrorPageReloads ?? MAX_ERROR_PAGE_RELOADS;
+
+	const startedAt = now();
 	const navigation = await socket.send("Page.navigate", { url });
 	let failure = scidbNavigationFailure(typeof navigation.errorText === "string" ? navigation.errorText : undefined);
 	const initialFailure = failure;
 	let errorPageReloads = 0;
+	let networkErrorStartedAt: number | undefined;
+	let hostResponded = false;
+
 	if (failure && scidbNavigationRetryable(failure)) {
-		debug(`ilk yükleme ${failure}; F5 benzeri yenileme`);
-		await sleep(1_500);
-		await socket.send("Page.reload", { ignoreCache: false });
+		networkErrorStartedAt = startedAt;
+		debug(`ilk yükleme ${failure}; F5 benzeri tek yenileme`);
+		await sleepMs(Math.min(errorPageReloadDelayMs, networkErrorBudgetMs));
+		const reload = await socket.send("Page.reload", { ignoreCache: false });
 		errorPageReloads = 1;
+		const reloadFailure = scidbNavigationFailure(typeof reload.errorText === "string" ? reload.errorText : undefined);
+		if (reloadFailure) {
+			throw new ScidbBrowserError(
+				`Tarayıcı ${url} adresini açamadı (yenileme sonrası ağ engeli: ${reloadFailure}).`,
+				{ networkBlocked: true },
+			);
+		}
 		failure = undefined;
 	}
-	if (failure) throw new ScidbBrowserError(`Tarayıcı ${url} adresini açamadı: ${failure}`);
-	const deadline = Date.now() + READY_BUDGET_MS;
+	if (failure) {
+		throw new ScidbBrowserError(`Tarayıcı ${url} adresini açamadı: ${failure}`, { networkBlocked: true });
+	}
+
+	const deadline = startedAt + readyBudgetMs;
 	let ticks = 0;
 	let lastLength = -1;
-	let errorPageSince: number | undefined;
-	while (Date.now() < deadline) {
-		await sleep(POLL_MS);
+	while (now() < deadline) {
+		const effectiveDeadline =
+			networkErrorStartedAt !== undefined ? Math.min(deadline, networkErrorStartedAt + networkErrorBudgetMs) : deadline;
+		const remaining = effectiveDeadline - now();
+		if (remaining > 0) await sleepMs(Math.min(pollMs, remaining));
 		const page = await currentPage(socket);
 		if (ticks++ % 10 === 0) debug(`bekliyor: ${JSON.stringify(page.slice(0, 90))}`);
 		const [title = "", href = "", , size = "0"] = page.split("|");
-		if (href.startsWith("chrome-error://")) {
-			errorPageSince ??= Date.now();
-			if (errorPageReloads < MAX_ERROR_PAGE_RELOADS && Date.now() - errorPageSince >= ERROR_PAGE_RELOAD_MS) {
+		const onErrorPage = href.startsWith("chrome-error://");
+		if (onErrorPage) {
+			networkErrorStartedAt ??= hostResponded ? now() : startedAt;
+			const elapsed = now() - networkErrorStartedAt;
+			if (
+				errorPageReloads < maxErrorPageReloads
+				&& elapsed >= errorPageReloadDelayMs
+				&& elapsed < networkErrorBudgetMs
+			) {
 				errorPageReloads += 1;
-				debug(`hata sayfası sürüyor; yeniden yenileme (${errorPageReloads}/${MAX_ERROR_PAGE_RELOADS})`);
-				await socket.send("Page.reload", { ignoreCache: false });
-				errorPageSince = undefined;
+				debug(`chrome-error sürüyor; hızlı tek yenileme (${errorPageReloads}/${maxErrorPageReloads})`);
+				const reload = await socket.send("Page.reload", { ignoreCache: false });
+				const reloadFailure = scidbNavigationFailure(typeof reload.errorText === "string" ? reload.errorText : undefined);
+				if (reloadFailure) {
+					throw new ScidbBrowserError(
+						`Tarayıcı ${url} adresini açamadı: chrome-error (${reloadFailure}).`,
+						{ networkBlocked: true },
+					);
+				}
 				lastLength = -1;
-			} else if (errorPageReloads >= MAX_ERROR_PAGE_RELOADS && Date.now() - errorPageSince >= ERROR_PAGE_GRACE_MS) {
-				throw new ScidbBrowserError(`Tarayıcı ${url} adresini açamadı: yenileme sonrası da hata sayfasında kaldı.`);
+			} else if (elapsed >= networkErrorBudgetMs) {
+				throw new ScidbBrowserError(
+					`Tarayıcı ${url} adresini açamadı: chrome-error ağ engeli${initialFailure ? ` (${initialFailure})` : ""}.`,
+					{ networkBlocked: true },
+				);
 			}
-		} else {
-			errorPageSince = undefined;
+		} else if (href.includes(expectHost)) {
+			hostResponded = true;
+			networkErrorStartedAt = undefined;
+		} else if (networkErrorStartedAt !== undefined && now() - networkErrorStartedAt >= networkErrorBudgetMs) {
+			throw new ScidbBrowserError(
+				`Tarayıcı ${url} adresini açamadı: chrome-error ağ engeli${initialFailure ? ` (${initialFailure})` : ""}.`,
+				{ networkBlocked: true },
+			);
 		}
 		// The record page keeps a PDF viewport open, so readyState never settles; the
 		// page is ready once it is past the small challenge document and stops growing.
 		const length = Number(size);
-		const settled = href.includes(expectHost) && length > 4000 && length === lastLength && !CHALLENGE.test(title);
+		const settled = !onErrorPage && href.includes(expectHost) && length > 4000 && length === lastLength && !CHALLENGE.test(title);
 		lastLength = length;
 		if (settled) return;
 	}

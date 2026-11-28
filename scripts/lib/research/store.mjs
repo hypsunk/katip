@@ -512,61 +512,48 @@ export async function submitStage(input) {
 			}
 		}
 		if (stage === "verify") {
-			const draft = state.steps.filter((step) => step.stage === "draft" && step.attempt === attempt).at(-1)
-				?? state.steps.filter((step) => step.stage === "draft").at(-1);
+			const draftStep = stepFor(state, "draft", attempt);
+			if (draftStep?.commitHash) {
+				const rawDigest = parsed.candidateDigest;
+				const missingDigest = rawDigest === undefined || rawDigest === null || (typeof rawDigest === "string" && rawDigest.trim().length === 0);
+				if (missingDigest) {
+					parsed.candidateDigest = draftStep.commitHash;
+					raw = JSON.stringify(parsed);
+				} else {
+					const provided = typeof rawDigest === "string" ? rawDigest.trim() : String(rawDigest);
+					if (provided !== draftStep.commitHash) {
+						throw new ResearchError("E_VERIFICATION_STALE", `Verify candidateDigest (${provided}) güncel draft-a${attempt} commit özetiyle (${draftStep.commitHash}) uyuşmuyor; beklenen değeri kullanın veya otomatik bağlanması için boş bırakın.`);
+					}
+					if (parsed.candidateDigest !== provided) { parsed.candidateDigest = provided; raw = JSON.stringify(parsed); }
+				}
+			}
+			const draft = draftStep ?? lastStepFor(state, "draft");
 			const draftDocument = draft ? readDraftDocument(workspaceRoot, draft.commitPath) : undefined;
 			const verifyDocument = typeof parsed.markdown === "string" ? parsed.markdown.trim() : "";
 			if (draftDocument && draftDocument.trim().length > 0 && !verificationCoversDraft(draftDocument, verifyDocument)) {
-				throw new ResearchError(
-					"E_VERIFICATION_INCOMPLETE",
-					`Doğrulama commit'i tam atıflı belgeyi taşımıyor: markdown ${verifyDocument.length}, draft ${draftDocument.trim().length} (eşik: %60). Tam belgeyi veya belge yolunu yazın.`,
-				);
+				throw new ResearchError("E_VERIFICATION_INCOMPLETE", `Doğrulama commit'i tam atıflı belgeyi taşımıyor: markdown ${verifyDocument.length}, draft ${draftDocument.trim().length} (eşik: %60). Tam belgeyi veya belge yolunu yazın.`);
 			}
 		}
 		if (state.workflow === "literatur" && (stage === "draft" || stage === "verify" || stage === "review")) {
 			const draftStep = stepFor(state, "draft", attempt) ?? lastStepFor(state, "draft");
 			const draftPayload = stage === "verify" ? readCommitPayload(workspaceRoot, draftStep?.commitPath) : undefined;
-			const synthesisToCheck = parsed.synthesis !== undefined
-				? parsed.synthesis
-				: stage === "verify" ? draftPayload?.synthesis : undefined;
+			const synthesisToCheck = parsed.synthesis !== undefined ? parsed.synthesis : stage === "verify" ? draftPayload?.synthesis : undefined;
 			if (stage === "verify" && (synthesisToCheck === undefined || synthesisToCheck === null)) {
-				throw new ResearchError(
-					"E_SYNTHESIS_REQUIRED",
-					"Literatür iş akışında doğrulama (verify) aşamasına kadar yapılandırılmış `synthesis` nesnesi zorunludur. `katip_arastirma(islem: \"rapor_uret\")` ile sentez üretin veya draft/verify önerisine geçerli `synthesis` ekleyin.",
-				);
+				throw new ResearchError("E_SYNTHESIS_REQUIRED", "Literatür iş akışında doğrulama (verify) aşamasına kadar yapılandırılmış `synthesis` nesnesi zorunludur. `katip_arastirma(islem: \"rapor_uret\")` ile sentez üretin veya draft/verify önerisine geçerli `synthesis` ekleyin.");
 			}
 			if (synthesisToCheck !== undefined && synthesisToCheck !== null) {
 				const evidencePayload = readCommitPayload(workspaceRoot, lastStepFor(state, "evidence")?.commitPath);
-				const validatedPayload = stage === "verify" && typeof parsed.claimsValidated === "string"
-					? readCommitPayload(workspaceRoot, parsed.claimsValidated)
-					: undefined;
+				const validatedPayload = stage === "verify" && typeof parsed.claimsValidated === "string" ? readCommitPayload(workspaceRoot, parsed.claimsValidated) : undefined;
 				const bundleClaims = validatedPayload?.bundle?.claims ?? evidencePayload?.bundle?.claims;
-				const claimIds = Array.isArray(bundleClaims)
-					? bundleClaims.map((claim) => claim?.id).filter((id) => typeof id === "string" && id.length > 0)
-					: undefined;
+				const claimIds = Array.isArray(bundleClaims) ? bundleClaims.map((claim) => claim?.id).filter((id) => typeof id === "string" && id.length > 0) : undefined;
 				const checked = validateResearchSynthesis(synthesisToCheck, claimIds && claimIds.length > 0 ? { claimIds } : {});
-				if (!checked.ok) {
-					throw new ResearchError(
-						"E_SYNTHESIS_INVALID",
-						`Literatür sentezi (${stage}) şema denetiminden geçemedi:\n${checked.feedback}`,
-					);
-				}
+				if (!checked.ok) throw new ResearchError("E_SYNTHESIS_INVALID", `Literatür sentezi (${stage}) şema denetiminden geçemedi:\n${checked.feedback}`);
 			}
 		}
-		if (
-			stage === "review"
-			&& parsed.review
-			&& typeof parsed.review === "object"
-			&& !Array.isArray(parsed.review)
-			&& typeof parsed.review.candidateDigest === "string"
-			&& parsed.review.candidateDigest.trim().length > 0
-		) {
+		if (stage === "review" && parsed.review && typeof parsed.review === "object" && !Array.isArray(parsed.review) && typeof parsed.review.candidateDigest === "string" && parsed.review.candidateDigest.trim().length > 0) {
 			const commitDigest = typeof parsed.candidateDigest === "string" ? parsed.candidateDigest.trim() : "";
 			if (!commitDigest || parsed.review.candidateDigest.trim() !== commitDigest) {
-				throw new ResearchError(
-					"E_REVIEW_STALE",
-					`İnceleme nesnesindeki candidateDigest (${parsed.review.candidateDigest}) review commit'inin candidateDigest değeriyle (${commitDigest || "yok"}) uyuşmuyor; güncel taslak için inceleme_kaydet çalıştırın.`,
-				);
+				throw new ResearchError("E_REVIEW_STALE", `İnceleme nesnesindeki candidateDigest (${parsed.review.candidateDigest}) review commit'inin candidateDigest değeriyle (${commitDigest || "yok"}) uyuşmuyor; güncel taslak için inceleme_kaydet çalıştırın.`);
 			}
 		}
 		const proposalHash = sha256(raw);

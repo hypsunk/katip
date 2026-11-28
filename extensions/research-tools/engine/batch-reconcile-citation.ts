@@ -2,6 +2,7 @@
 // künye çözümlemesini sınırlı eşzamanlılıkla (3 işçi) yürütür.
 import {
 	extractCanonicalRow,
+	normalizeArxivId,
 	normalizeDoi,
 	normalizePmid,
 	normalizePmcid,
@@ -12,6 +13,9 @@ import {
 import type { ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 import type { ToolProgressReporter } from "../ui/tool-progress.js";
 import type { ReconcileRecord } from "./batch-reconcile-abstracts.js";
+
+export const DEFAULT_CITATION_BUDGET_MS = 20_000;
+export const ARXIV_ID_BATCH_SIZE = 50;
 
 export type CitationSearchFn = (params: ScienceDatabaseSearchParams) => Promise<Record<string, unknown>>;
 
@@ -102,24 +106,38 @@ export async function resolveMissingDoisByCitation(input: {
 	logReceipt: CitationReceiptLogger;
 	progress?: ToolProgressReporter;
 	signal?: AbortSignal;
+	budgetMs?: number;
 }): Promise<{
 	crossrefTried: number;
 	crossrefSolved: number;
 	crossrefErrors: number;
 	openalexFallbackSolved: number;
+	newlyResolvedRecords: CanonicalRecord[];
+	budgetExhausted: boolean;
 }> {
 	const citationCandidates = input.records.filter(isCitationLookupCandidate);
+	const budgetMs =
+		typeof input.budgetMs === "number" && Number.isFinite(input.budgetMs) && input.budgetMs > 0
+			? input.budgetMs
+			: DEFAULT_CITATION_BUDGET_MS;
+	const deadline = Date.now() + budgetMs;
 	let crossrefTried = 0;
 	let crossrefSolved = 0;
 	let crossrefErrors = 0;
 	let openalexFallbackSolved = 0;
 	let cursor = 0;
+	let budgetExhausted = false;
+	const newlyResolvedRecords: CanonicalRecord[] = [];
 
 	const workerCount = Math.min(3, Math.max(1, citationCandidates.length));
 	const runWorker = async () => {
 		while (cursor < citationCandidates.length) {
-			const record = citationCandidates[cursor++]! as ReconcileRecord;
 			if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+			if (Date.now() >= deadline) {
+				budgetExhausted = true;
+				break;
+			}
+			const record = citationCandidates[cursor++]! as ReconcileRecord;
 			const titleWords = record.title.trim().split(/\s+/u).filter(Boolean);
 			if (record.title.trim().length < 12 || titleWords.length < 2) {
 				record.doiResolution = "unresolved";
@@ -180,6 +198,7 @@ export async function resolveMissingDoisByCitation(input: {
 					fillMissingFromCandidate(record, matchedHit);
 					solvedByCrossref = true;
 					crossrefSolved += 1;
+					newlyResolvedRecords.push(record);
 					input.queryLog.push({
 						stage: "kimlik",
 						source: "crossref",
@@ -216,6 +235,10 @@ export async function resolveMissingDoisByCitation(input: {
 			}
 
 			if (solvedByCrossref) continue;
+			if (Date.now() >= deadline) {
+				budgetExhausted = true;
+				break;
+			}
 
 			try {
 				const oaRes = await input.searchFn({ source: "openalex", query: citationQuery, limit: 3 });
@@ -245,6 +268,7 @@ export async function resolveMissingDoisByCitation(input: {
 						record.doiUrl = `https://doi.org/${doi}`;
 						record.doiResolution = "openalex";
 						openalexFallbackSolved += 1;
+						newlyResolvedRecords.push(record);
 					}
 					fillMissingFromCandidate(record, matchedHit);
 					input.queryLog.push({
@@ -288,10 +312,22 @@ export async function resolveMissingDoisByCitation(input: {
 	};
 
 	await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-	return { crossrefTried, crossrefSolved, crossrefErrors, openalexFallbackSolved };
+	if (budgetExhausted && cursor < citationCandidates.length) {
+		const skipped = citationCandidates.length - cursor;
+		input.queryLog.push({
+			stage: "kimlik",
+			source: "crossref",
+			query: `${skipped} kalan künye`,
+			status: "n/a",
+			returned: 0,
+			used: 0,
+			reason: `künye→DOI yumuşak zaman bütçesi (${budgetMs} ms) doldu; kalan ${skipped} aday atlandı`,
+		});
+	}
+	return { crossrefTried, crossrefSolved, crossrefErrors, openalexFallbackSolved, newlyResolvedRecords, budgetExhausted };
 }
 
-/** Bilinen arXiv kimliği olan ama DOI'si olmayan adayları arXiv üzerinden tamamlar. */
+/** Bilinen arXiv kimliği olan ama DOI'si olmayan adayları 50'lik toplu arXiv istekleriyle tamamlar. */
 export async function resolveArxivIdsFromRecords(input: {
 	candidates: CanonicalRecord[];
 	totalWork: number;
@@ -302,50 +338,105 @@ export async function resolveArxivIdsFromRecords(input: {
 	signal?: AbortSignal;
 }): Promise<Set<string>> {
 	const attemptedArxivIds = new Set<string>();
-	let done = 0;
+	const byNormalizedId = new Map<string, CanonicalRecord[]>();
+	const orderedIds: string[] = [];
+
 	for (const record of input.candidates) {
-		if (!record.arxivId || record.doi || attemptedArxivIds.has(record.arxivId)) continue;
-		if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+		if (!record.arxivId || record.doi) continue;
+		const normalized = normalizeArxivId(record.arxivId) ?? record.arxivId.trim();
+		if (!normalized) continue;
+		const key = normalized.toLowerCase();
 		attemptedArxivIds.add(record.arxivId);
-		done += 1;
+		attemptedArxivIds.add(normalized);
+		const bucket = byNormalizedId.get(key);
+		if (bucket) {
+			bucket.push(record);
+		} else {
+			byNormalizedId.set(key, [record]);
+			orderedIds.push(normalized);
+		}
+	}
+
+	let done = 0;
+	for (let offset = 0; offset < orderedIds.length; offset += ARXIV_ID_BATCH_SIZE) {
+		if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+		const chunk = orderedIds.slice(offset, offset + ARXIV_ID_BATCH_SIZE);
+		const query = chunk.join(",");
 		input.progress?.update({
 			phase: "arXiv kimlikleri çözümleniyor",
-			detail: `${record.arxivId} · ${record.title.slice(0, 56)}`,
+			detail: chunk.length === 1 ? chunk[0]! : `${chunk.length} arXiv kimliği (toplu)`,
 			completed: done,
 			total: Math.max(1, input.totalWork),
 		});
 		input.progress?.setStage("arxiv_id", { status: "running", completed: done, total: input.candidates.length });
 		try {
-			const res = await input.searchFn({ source: "arxiv", query: record.arxivId, limit: 1 });
+			const res = await input.searchFn({ source: "arxiv", query, limit: chunk.length });
 			const hits = Array.isArray(res.results) ? res.results : [];
-			input.logReceipt({ source: "arxiv", query: record.arxivId, status: hits.length > 0 ? "ok" : "empty", results: hits.length });
-			const hit = asObj(hits[0]);
-			const doi = normalizeDoi(hit.doi);
-			if (doi) {
-				record.doi = doi;
-				record.doiUrl = `https://doi.org/${doi}`;
-				record.doiResolution = "arxiv";
+			input.logReceipt({ source: "arxiv", query, status: hits.length > 0 ? "ok" : "empty", results: hits.length });
+			const hitById = new Map<string, Record<string, unknown>>();
+			for (const rawHit of hits) {
+				const hit = asObj(rawHit);
+				const resolvedId = normalizeArxivId(hit.arxiv_id ?? hit.arxivId ?? hit.id_versioned ?? hit.id);
+				if (resolvedId) {
+					hitById.set(resolvedId.toLowerCase(), hit);
+				} else if (chunk.length === 1 && hits.length === 1) {
+					hitById.set(chunk[0]!.toLowerCase(), hit);
+				}
 			}
-			if (hits.length > 0) {
-				fillMissingFromCandidate(record, hit);
-				record.arxivDoiStatus = "found";
-			} else {
-				record.arxivDoiStatus = "not_found";
+			let chunkDoisSolved = 0;
+			let chunkMatched = 0;
+			for (const id of chunk) {
+				const hit = hitById.get(id.toLowerCase());
+				const targets = byNormalizedId.get(id.toLowerCase()) ?? [];
+				const doi = hit ? normalizeDoi(hit.doi) : null;
+				for (const record of targets) {
+					if (doi) {
+						record.doi = doi;
+						record.doiUrl = `https://doi.org/${doi}`;
+						record.doiResolution = "arxiv";
+						chunkDoisSolved += 1;
+					}
+					if (hit) {
+						fillMissingFromCandidate(record, hit);
+						record.arxivDoiStatus = "found";
+						chunkMatched += 1;
+					} else {
+						record.arxivDoiStatus = "not_found";
+					}
+				}
+				done += targets.length;
 			}
 			input.queryLog.push({
 				stage: "kimlik",
 				source: "arxiv",
-				query: record.arxivId,
-				status: hits.length > 0 ? "ok" : "not_found",
+				query: chunk.length === 1 ? chunk[0]! : `${chunk.length} arXiv kimliği (toplu)`,
+				status: chunkMatched > 0 ? "ok" : "not_found",
 				returned: hits.length,
-				used: doi ? 1 : 0,
-				reason: doi ? `arXiv kimliğinden resmî DOI çözüldü (${doi})` : "arXiv kaydı getirildi; resmî yayıncı DOI'si yok",
+				used: chunkDoisSolved,
+				reason:
+					chunkDoisSolved > 0
+						? `${chunkDoisSolved} arXiv kimliğinden resmî DOI çözüldü`
+						: chunkMatched > 0
+							? "arXiv kayıtları getirildi; resmî yayıncı DOI'si yok"
+							: "arXiv kayıtları bulunamadı",
 			});
 		} catch (error) {
-			record.arxivDoiStatus = "error";
 			const message = error instanceof Error ? error.message : String(error);
-			input.logReceipt({ source: "arxiv", query: record.arxivId, status: "error", results: 0, error: message });
-			input.queryLog.push({ stage: "kimlik", source: "arxiv", query: record.arxivId, status: "error", returned: 0, used: 0, reason: message.slice(0, 140) });
+			for (const id of chunk) {
+				const targets = byNormalizedId.get(id.toLowerCase()) ?? [];
+				for (const record of targets) record.arxivDoiStatus = "error";
+				done += targets.length;
+			}
+			input.logReceipt({ source: "arxiv", query, status: "error", results: 0, error: message });
+			input.queryLog.push({
+				stage: "kimlik",
+				source: "arxiv",
+				query: chunk.length === 1 ? chunk[0]! : `${chunk.length} arXiv kimliği (toplu)`,
+				status: "error",
+				returned: 0,
+				used: 0,
+				reason: message.slice(0, 140),
+			});
 		}
 	}
 	if (input.candidates.length > 0) {

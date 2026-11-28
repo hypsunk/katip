@@ -6,6 +6,12 @@ export declare const RETRACTION_WATCH_ENV: string;
 export declare const RETRACTION_WATCH_TTL_MS: number;
 export declare const RETRACTION_WATCH_TIMEOUT_MS: number;
 export declare const DEFAULT_REQUEST_TIMEOUT_MS: number;
+export declare const EUROPE_PMC_INTEGRITY_TIMEOUT_MS: number;
+export declare const CROSSREF_BATCH_CHUNK_SIZE: number;
+export declare const CROSSREF_BATCH_CONCURRENCY: number;
+export declare const EUROPE_PMC_BATCH_CHUNK_SIZE: number;
+export declare const NON_CROSSREF_DOI_PREFIXES: readonly string[];
+export declare const BIOMEDICAL_INTEGRITY_SOURCES: ReadonlySet<string>;
 
 export type IntegrityStatus =
 	| "corrected"
@@ -66,14 +72,21 @@ export interface CrossrefFetchOptions {
 	mailto?: string;
 	timeoutMs?: number;
 	pacer?: RequestPacer;
+	signal?: AbortSignal;
+	maxAttempts?: number;
+	baseDelayMs?: number;
+	maxDelayMs?: number;
+	sleepFn?: (ms: number) => Promise<void>;
 }
 
 export interface EuropePmcFetchOptions {
 	endpoints?: string[];
 	fetchFn?: typeof fetch;
 	timeoutMs?: number;
+	synonym?: string;
+	signal?: AbortSignal;
 	fetchJsonFn?: (url: URL) => Promise<Record<string, unknown>>;
-	fetchPostJsonFn?: (url: URL, formParams: Record<string, string>) => Promise<Record<string, unknown>>;
+	fetchPostJsonFn?: (url: URL, formParams: Record<string, string>, signal?: AbortSignal) => Promise<Record<string, unknown>>;
 }
 
 export interface DoiIntegrityRecord {
@@ -94,6 +107,14 @@ export interface ReferenceIntegrityInput {
 	doiUrl?: string | null;
 	DOI?: string | null;
 	url?: string | null;
+	pmid?: string | number | null;
+	pmcid?: string | null;
+	source?: string | null;
+	sources?: readonly string[] | null;
+	provider?: string | null;
+	biomedical?: boolean | null;
+	retracted?: boolean | null;
+	isRetracted?: boolean | null;
 	[key: string]: unknown;
 }
 
@@ -101,8 +122,15 @@ export interface VerifyReferencesIntegrityOptions {
 	offlineOnly?: boolean;
 	cachePath?: string;
 	fetchFn?: typeof fetch;
+	fetchImpl?: typeof fetch;
 	mailto?: string;
 	timeoutMs?: number;
+	europePmcTimeoutMs?: number;
+	crossrefBatchSize?: number;
+	crossrefConcurrency?: number;
+	europePmcBatchSize?: number;
+	biomedicalDois?: Iterable<string>;
+	pacer?: RequestPacer;
 	checkEuropePmc?: boolean;
 	allowRetractionWatchDownload?: boolean;
 }
@@ -144,9 +172,13 @@ export interface ReferenceIntegrityReport {
 
 export declare class IntegrityRequestError extends Error {
 	readonly status: number;
-	constructor(message: string, status: number);
+	readonly retryAfterMs?: number;
+	constructor(message: string, status: number, retryAfterMs?: number);
 }
 
+export declare function resolveCrossrefMailto(explicitMailto?: string): string | undefined;
+export declare function isNonCrossrefDoiPrefix(doi: unknown): boolean;
+export declare function isBiomedicalIntegrityEntry(entry: ReferenceIntegrityInput): boolean | undefined;
 export declare function normalizeIntegrityDoi(value: unknown): string | undefined;
 export declare function parseDois(input: string): string[];
 export declare function noticeStatus(type: string): IntegrityStatus | undefined;

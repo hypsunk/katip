@@ -8,7 +8,7 @@ export type UnpaywallSearchParams = { limit?: number; query: string };
 
 export const UNPAYWALL_DOCS = "https://unpaywall.org/products/api";
 export const UNPAYWALL_EMAIL_ENV = "UNPAYWALL_EMAIL";
-export const UNPAYWALL_MIN_GAP_MS = 500;
+export const UNPAYWALL_MIN_GAP_MS = 150;
 
 const UNPAYWALL_API_BASE = "https://api.unpaywall.org/v2";
 const REQUEST_TIMEOUT_MS = 25_000;

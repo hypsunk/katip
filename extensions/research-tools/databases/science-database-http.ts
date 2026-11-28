@@ -361,11 +361,30 @@ async function semanticScholarAttempts(
 			assertNotCompromised(gate);
 		}
 		try {
+			const startedAt = Date.now();
 			const requestPromise = runRequest();
 			// İstek başlangıç zamanını gerçek fetch çağrısından hemen sonra yenile:
 			// önceki atomik yazım veya zamanlayıcı gecikmesi sonraki sürecin aralığını kısaltmasın.
-			if (gate) refreshQuotaStartedAt(gate, Date.now());
-			const payload = await requestPromise;
+			if (gate) refreshQuotaStartedAt(gate, startedAt);
+			let payload: unknown;
+			let requestFailed = false;
+			try {
+				payload = await requestPromise;
+			} catch (error) {
+				requestFailed = true;
+				throw error;
+			} finally {
+				// Çok parçalı/yavaş istekler (>1 sn) tamamlandığında sonraki çağrı bitişten
+				// 0 ms sonra ateşlenip S2'nin kayan pencere 429 sınırına çarpmasın:
+				// tamamlanma zamanı da kota damgasını ileri taşır.
+				if (gate && !gate.compromised()) {
+					try {
+						refreshQuotaStartedAt(gate, Math.max(startedAt, Date.now()));
+					} catch (refreshError) {
+						if (!requestFailed) throw refreshError;
+					}
+				}
+			}
 			if (gate) assertNotCompromised(gate);
 			return payload;
 		} catch (error) {

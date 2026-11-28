@@ -2,8 +2,9 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import { XMLValidator } from "fast-xml-parser";
 import JSZip from "jszip";
 
+import { hasBibliographySection, resolveBibliographySources } from "./parser.js";
 import type { DocxProfile } from "./profiles.js";
-import type { DocxBlock, DocxIr } from "./types.js";
+import type { DocxBlock, DocxIr, DocxSource } from "./types.js";
 
 export type PreflightCheckStatus = "pass" | "warn" | "fail";
 export interface OrcidValidationResult { valid: boolean; normalized: string | null; reason?: string; }
@@ -492,6 +493,17 @@ export async function stripDocxCoreMetadata(docxPath: string): Promise<StripDocx
 	return { stripped };
 }
 
+/** Ön kontrol kaynakça denetimini belgedeki `## Kaynakça` girdileriyle sınırlar; bölüm yoksa `ir.sources`'a düşer. */
+function resolvePreflightBibliographySources(ir: DocxIr): DocxSource[] {
+	const irSources = ir.sources ?? [];
+	const sections = ir.sections ?? [];
+	if (!hasBibliographySection(sections)) return irSources;
+	const scoped = resolveBibliographySources(sections, irSources);
+	const matchedIds = new Set(scoped.map((s) => s.id));
+	const libraryExtras = irSources.filter((s) => s.channel === "kaynak-kutuphanesi" && !matchedIds.has(s.id));
+	return [...scoped, ...libraryExtras];
+}
+
 /** YÖK Tez çıktısı öncesi kapak meta verileri, özetler, anahtar kelimeler, yer tutucular ve kaynakçayı denetler. */
 export function runYokTezPreflight(ir: DocxIr, profile?: DocxProfile): DocxPreflightReport {
 	const md = ir.metadata ?? {};
@@ -577,7 +589,7 @@ export function runYokTezPreflight(ir: DocxIr, profile?: DocxProfile): DocxPrefl
 			? { id: "placeholders", label: "Yer Tutucu Taraması", status: "warn", message: `${softHits.length} adet doldurulması gereken yer tutucu metin bulundu.`, details: softHits }
 			: { id: "placeholders", label: "Yer Tutucu Taraması", status: "pass", message: "Metinde TODO/TBD veya doldurulmamış yer tutucu tespit edilmedi." };
 
-	const sources = ir.sources ?? [];
+	const sources = resolvePreflightBibliographySources(ir);
 	const incompleteSources = sources.filter((s) => !s.title?.trim() || (!s.doi?.trim() && !s.url?.trim()));
 	const bibCheck: DergiparkPreflightCheck = sources.length === 0
 		? { id: "bibliography", label: "Kaynakça Kontrolü", status: "fail", message: "Kaynakça boş; YÖK Tez çıktısı için en az bir kaynak beklenir." }

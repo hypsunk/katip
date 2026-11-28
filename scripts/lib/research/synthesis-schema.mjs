@@ -16,7 +16,7 @@ const TABLE_SCHEMA = Type.Object(
 const SECTION_BLOCK_SCHEMA = Type.Object(
 	{
 		kind: Type.Union([Type.Literal("claim"), Type.Literal("context"), Type.Literal("limitation")]),
-		text: Type.String({ minLength: 1, maxLength: 8000 }),
+		text: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
 		claimIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 50 })),
 		table: Type.Optional(TABLE_SCHEMA),
 	},
@@ -191,7 +191,7 @@ export function validateResearchSynthesis(raw, options = {}) {
 	const normalized = normalizeEnumFields(
 		{ ...parsed.value },
 		SYNTHESIS_ENUM_RULES,
-		{ stripNullStrings: true, stripEmptyStrings: true },
+		{ stripNullStrings: true, stripEmptyStrings: true, stripNullFields: true },
 	);
 	if (normalized.schemaVersion === undefined || normalized.schemaVersion === "1") {
 		normalized.schemaVersion = 1;
@@ -206,6 +206,11 @@ export function validateResearchSynthesis(raw, options = {}) {
 	for (const [sIdx, section] of normalized.sections.entries()) {
 		for (const [bIdx, block] of section.blocks.entries()) {
 			const where = `/sections/${sIdx}/blocks/${bIdx}`;
+			const hasText = typeof block.text === "string" && block.text.trim().length > 0;
+			const hasTable = Boolean(block.table && Array.isArray(block.table.headers) && block.table.headers.length > 0 && Array.isArray(block.table.rows));
+			if (!hasText && !hasTable) {
+				domainErrors.push({ path: `${where}/text`, message: "Blok boş olmayan `text` veya geçerli bir `table` içermelidir." });
+			}
 			if (block.kind === "claim") {
 				if (!Array.isArray(block.claimIds) || block.claimIds.length === 0) {
 					domainErrors.push({ path: `${where}/claimIds`, message: "İddia bloğu en az bir claimId gerektirir." });
@@ -244,7 +249,7 @@ export function validateReviewReport(raw, options = {}) {
 	const normalized = normalizeEnumFields(
 		{ ...parsed.value },
 		REVIEW_ENUM_RULES,
-		{ stripNullStrings: true, stripEmptyStrings: true },
+		{ stripNullStrings: true, stripEmptyStrings: true, stripNullFields: true },
 	);
 	if (normalized.schemaVersion === undefined || normalized.schemaVersion === "1") {
 		normalized.schemaVersion = 1;

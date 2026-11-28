@@ -18,12 +18,34 @@ import { fetchEuropePmcJson, fetchEuropePmcPostJson } from "./science-database-e
 // The notice record itself points back with `update-to`, and Europe PMC exposes
 // the same events as comment/correction links. Retraction Watch's bulk CSV is
 // an optional third source because it is a 67 MB download.
-export type IntegrityParams = { limit?: number; query: string };
+export type IntegrityParams = {
+	limit?: number;
+	query: string;
+	biomedicalDois?: ReadonlySet<string> | readonly string[];
+	europePmcTimeoutMs?: number;
+	allowAllUnknown?: boolean;
+};
 export type { IntegrityStatus };
 export { parseDois };
 
 const DEFAULT_LIMIT = 20;
-const MAX_LIMIT = 20;
+const MAX_LIMIT = 40;
+export const EUROPE_PMC_SOFT_TIMEOUT_MS = 8_000;
+
+// DataCite / arXiv-only repository prefixes are not indexed by Crossref;
+// rely on Retraction Watch and OpenAlex `is_retracted` for these DOIs.
+export const DATACITE_OR_ARXIV_PREFIXES = [
+	"10.48550/arxiv.",
+	"10.5281/zenodo.",
+	"10.6084/",
+	"10.17605/",
+	"10.13140/",
+] as const;
+
+export function isDataCiteOrArxivDoi(doi: string): boolean {
+	const lower = doi.trim().toLowerCase();
+	return DATACITE_OR_ARXIV_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
 
 // Crossref's public pool allows one request at a time, the polite pool (mailto
 // set) three per second; parallel DOI checks otherwise spend the run on 429s.
@@ -34,21 +56,59 @@ function safeLimit(value: number | undefined): number {
 	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
 }
 
-function crossrefMailto(): string | undefined {
-	return readDatabaseEnv("CROSSREF_MAILTO") || readDatabaseEnv("NCBI_EMAIL");
+export function resolveCrossrefMailto(): string | undefined {
+	return (
+		readDatabaseEnv("CROSSREF_MAILTO") ||
+		readDatabaseEnv("NCBI_EMAIL") ||
+		readDatabaseEnv("UNPAYWALL_EMAIL") ||
+		readDatabaseEnv("OPENALEX_MAILTO")
+	);
 }
 
-async function checkDoi(
-	doi: string,
-	endpoints: string[],
-	retractionWatch: Map<string, RetractionWatchEntry> | undefined,
-): Promise<{ found: boolean; result: Record<string, unknown> }> {
-	const mailto = crossrefMailto();
-	const [message, europePmcResult] = await Promise.all([
-		fetchCrossrefMessage(doi, { endpoints, mailto, pacer: crossrefPacer }),
-		fetchEuropePmcResult(doi, { endpoints, fetchJsonFn: fetchEuropePmcJson }),
-	]);
-	return buildDoiIntegrityResult(doi, message, europePmcResult, retractionWatch);
+function isSoftTimeoutError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	return error.name === "AbortError" || error.name === "TimeoutError" || /aborted|timed?\s*out|zaman aşımı/iu.test(error.message);
+}
+
+async function runWithEuropePmcSoftTimeout<T>(
+	timeoutMs: number,
+	run: (signal: AbortSignal) => Promise<T>,
+	fallback: T,
+	onTimeout: () => void,
+): Promise<T> {
+	const controller = new AbortController();
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort(new Error(`Europe PMC bütünlük sorgusu ${timeoutMs} ms sınırını aştı.`));
+	}, timeoutMs);
+	try {
+		return await run(controller.signal);
+	} catch (error) {
+		if (timedOut || isSoftTimeoutError(error)) {
+			onTimeout();
+			return fallback;
+		}
+		throw error;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function withNoSynonymsUrl(url: URL): URL {
+	const next = new URL(url.toString());
+	next.searchParams.set("synonym", "FALSE");
+	return next;
+}
+
+function normalizeBiomedicalSet(input: ReadonlySet<string> | readonly string[] | undefined): Set<string> | undefined {
+	if (input === undefined) return undefined;
+	const set = new Set<string>();
+	for (const doi of input) {
+		const clean = doi.trim().toLowerCase();
+		if (clean) set.add(clean);
+	}
+	return set;
 }
 
 export async function checkIntegrity(params: IntegrityParams): Promise<Record<string, unknown>> {
@@ -65,26 +125,78 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 	if (rw.note) notes.push(rw.note);
 
 	const endpoints: string[] = [];
+	const mailto = resolveCrossrefMailto();
+	const crossrefDois = selected.filter((doi) => !isDataCiteOrArxivDoi(doi));
+	const skippedCrossrefCount = selected.length - crossrefDois.length;
+	if (skippedCrossrefCount > 0) {
+		notes.push(`${skippedCrossrefCount} DataCite/arXiv DOI için Crossref atlandı (Retraction Watch/OpenAlex kullanılır).`);
+	}
+	const bioSet = normalizeBiomedicalSet(params.biomedicalDois);
+	const epmcDois = bioSet === undefined ? selected : selected.filter((doi) => bioSet.has(doi.toLowerCase()));
+	const epmcTimeoutMs =
+		typeof params.europePmcTimeoutMs === "number" && Number.isFinite(params.europePmcTimeoutMs) && params.europePmcTimeoutMs > 0
+			? params.europePmcTimeoutMs
+			: EUROPE_PMC_SOFT_TIMEOUT_MS;
+	let epmcTimedOut = false;
+
+	const crossrefPromise: Promise<Map<string, Record<string, unknown>>> =
+		crossrefDois.length === 0
+			? Promise.resolve(new Map())
+			: crossrefDois.length === 1
+				? fetchCrossrefMessage(crossrefDois[0]!, { endpoints, mailto, pacer: crossrefPacer }).then((msg) => {
+						const map = new Map<string, Record<string, unknown>>();
+						if (msg) map.set(crossrefDois[0]!.toLowerCase(), msg);
+						return map;
+					})
+				: fetchCrossrefBatch(crossrefDois, { endpoints, mailto, pacer: crossrefPacer });
+
+	const epmcPromise: Promise<Map<string, Record<string, unknown>>> =
+		epmcDois.length === 0
+			? Promise.resolve(new Map())
+			: epmcDois.length === 1
+				? runWithEuropePmcSoftTimeout(
+						epmcTimeoutMs,
+						async (signal) => {
+							const res = await fetchEuropePmcResult(epmcDois[0]!, {
+								endpoints,
+								fetchJsonFn: (url) => fetchEuropePmcJson(withNoSynonymsUrl(url), signal),
+							});
+							const map = new Map<string, Record<string, unknown>>();
+							if (res) map.set(epmcDois[0]!.toLowerCase(), res);
+							return map;
+						},
+						new Map<string, Record<string, unknown>>(),
+						() => {
+							epmcTimedOut = true;
+						},
+					)
+				: runWithEuropePmcSoftTimeout(
+						epmcTimeoutMs,
+						(signal) =>
+							fetchEuropePmcBatch(epmcDois, {
+								endpoints,
+								fetchPostJsonFn: (url, formParams) => fetchEuropePmcPostJson(url, { ...formParams, synonym: "FALSE" }, signal),
+							}),
+						new Map<string, Record<string, unknown>>(),
+						() => {
+							epmcTimedOut = true;
+						},
+					);
+
+	const [crossrefMap, europePmcMap] = await Promise.all([crossrefPromise, epmcPromise]);
+	if (epmcTimedOut) {
+		notes.push("Europe PMC bütünlük sorgusu zaman aşımına uğradı; Crossref/Retraction Watch sonucu kullanıldı.");
+	}
+
 	const results: Record<string, unknown>[] = [];
 	const notFound: string[] = [];
-	if (selected.length === 1) {
-		const { found, result } = await checkDoi(selected[0]!, endpoints, rw.index);
+	for (const doi of selected) {
+		const key = doi.toLowerCase();
+		const { found, result } = buildDoiIntegrityResult(doi, crossrefMap.get(key), europePmcMap.get(key), rw.index);
 		results.push(result);
-		if (!found) notFound.push(selected[0]!);
-	} else {
-		const mailto = crossrefMailto();
-		const [crossrefMap, europePmcMap] = await Promise.all([
-			fetchCrossrefBatch(selected, { endpoints, mailto, pacer: crossrefPacer }),
-			fetchEuropePmcBatch(selected, { endpoints, fetchPostJsonFn: fetchEuropePmcPostJson }),
-		]);
-		for (const doi of selected) {
-			const key = doi.toLowerCase();
-			const { found, result } = buildDoiIntegrityResult(doi, crossrefMap.get(key), europePmcMap.get(key), rw.index);
-			results.push(result);
-			if (!found) notFound.push(doi);
-		}
+		if (!found) notFound.push(doi);
 	}
-	if (results.every((result) => result.status === "unknown")) {
+	if (!params.allowAllUnknown && (crossrefDois.length > 0 || epmcDois.length > 0) && results.every((result) => result.status === "unknown")) {
 		throw new Error(`Verilen DOI'ler için hiçbir kayıt bulunamadı: ${selected.join(", ")}. DOI'lerin doğru yazıldığını kontrol edin.`);
 	}
 

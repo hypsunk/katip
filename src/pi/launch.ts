@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
+import { resolve } from "node:path";
 
 import {
 	buildPiArgs,
@@ -9,6 +10,7 @@ import {
 	type PiRuntimeOptions,
 	resolvePiCliPath,
 } from "./runtime.js";
+import { ensureKatipWebSearchConfig } from "./web-access.js";
 import { maximizeTerminalWindow } from "./window.js";
 import { resolveAllExecutables } from "../system/executables.js";
 
@@ -125,10 +127,21 @@ export function shouldPlayStartupSplash(
 	return !(modeIndex >= 0 && args[modeIndex + 1] === "regular");
 }
 
+export function ensureLaunchWebSearchConfig(
+	katipAgentDir: string,
+): { created: boolean; configPath: string } | undefined {
+	try {
+		return ensureKatipWebSearchConfig(resolve(katipAgentDir, "web-search.json"));
+	} catch {
+		return undefined;
+	}
+}
+
 export async function launchPiChat(options: PiRuntimeOptions): Promise<void> {
 	const executables = await resolveAllExecutables();
 	ensureKatipCommandShim(options.appRoot, options.katipAgentDir);
 	ensureKatipWorkspaceScaffold(options.workingDir);
+	ensureLaunchWebSearchConfig(options.katipAgentDir);
 	// Outside RPC mode Pi reads piped stdin until EOF and prepends it to the
 	// prompt, so an open but idle stdin from a non-TTY parent would hang an
 	// explicit prompt forever.

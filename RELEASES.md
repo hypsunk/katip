@@ -4,6 +4,12 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.6.7-dev001 — 2026-11-28
+
+- **Dalga 1 — 17x–33x DOI uzlaştırma ve bütünlük denetimi hızlandırması:** SciDB tarayıcı düşüşünde `chrome-error://` ISP/ağ engelleri hızlı başarısızlığa (`<= 8 sn`) ve süreç içi 10 dakikalık soğuma süresine (`isScidbInfraBlocked`) geçirildi; Semantic Scholar toplu eşleme boyutu `400`'e çıkarılıp tamamlanma zamanı kota yenilemesiyle 429 dalgaları önlendi; Unpaywall bekleme aralığı `150 ms`'ye indirildi ve Crossref `mailto` çözümüne `UNPAYWALL_EMAIL`/`NCBI_EMAIL` yedekleri eklendi; `katip_kimlik_uzlastir` içindeki arXiv, Unpaywall, SciDB ve Crossref/Retraction Watch bütünlük aşamaları yüksek eşzamanlılık ve bellek-içi toplu denetimle hızlandırıldı.
+- **Dalga 2 — Oturum P0/P1 düzeltmeleri (çift kaynakça, `E_VERIFICATION_STALE`, PDF saplama tuzağı, şema ve alıntı eşleşmesi):** `rapor_uret` / `renderResearchReport` içindeki yinelenen `## Kaynakça` üretimi ve `E_VERIFICATION_STALE` döngüsü giderildi; `fetch_content` ile indirilen geçici PDF `.md` dosyaları makbuzlara tam metin olarak otomatik aktarılır; `synthesis` doğrulaması `claimIds: null` ve `table`-only blokları kabul eder; `asama_kaydet` satır içi `proposal` nesnesini destekler, `kaynak_hazirla`/`kanit_paketi_kur` `snapshotId` (`n-` vs `s-`) ve LaTeX/Markdown kaçışlı alıntı eşleşmesini (`\%`) iyileştirir; DOCX ön kontrolü ham envanter yerine alıntılanan kaynakçaya daraltıldı ve `katip_kesif_yurut` özeti üst başlıkları + TR kanal dökümünü doğrudan döndürür.
+- **Dalga 3 — İsteğe bağlı Scrapling TLS-HTTP + Akademik API web getirme yedeği ve istem/sürüm hizalaması:** Yayıncı 403/bot engellerine karşı isteğe bağlı yerel Scrapling TLS-HTTP (`Tier 1`) ve DOI/SSRN/IEEE/ACM/ScienceDirect akademik API özet/OA PDF (`Tier 2`) web getirme yedeği eklendi ve eksik `web-search.json` açılışta tohumlanır; `prompts/literatur.md` (`hizli` satır içi `proposal` plan commit'i, isteğe bağlı `inceleme_kaydet` `candidateDigest`, `teslim` `docxWritten` sonrası gereksiz `katip_docx_kaeu` çağrısından kaçınma, `belge_parcala` ve `get_search_content` `limit: 2000`) ile `prompts/arastir.md` ve `prompts/derinarastir.md` hizalandı.
+
 ## v0.6.6 — 2026-11-28
 
 - **Kararlı sürüm CI parite testi düzeltmesi (`v0.6.6`):** `tests/session-fix-w3-prompts-setup.test.ts` içindeki sürüm paritesi denetimi artık hem kararlı SemVer (`X.Y.Z`) hem de ön sürüm (`X.Y.Z-devNNN`) biçimlerini kabul eder; kararlı sürüm etiketlerinde (`v0.6.5` ve sonrası) Ubuntu, macOS ve Windows CI koşularının tamamı yeşil doğrulandı.

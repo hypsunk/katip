@@ -173,13 +173,17 @@ function parseDateYearFlags(raw: string): { query: string; fromDate?: string; to
 	return { query: stripped, ...(fromDate ? { fromDate } : {}), ...(toDate ? { toDate } : {}), ...(fromYear ? { fromYear } : {}), ...(toYear ? { toYear } : {}), hasFullDate };
 }
 
+export function resolveCrossrefMailto(): string | undefined {
+	return readDatabaseEnv("CROSSREF_MAILTO") || readDatabaseEnv("NCBI_EMAIL") || readDatabaseEnv("UNPAYWALL_EMAIL") || readDatabaseEnv("OPENALEX_MAILTO");
+}
+
 async function searchCrossref(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
 	const rawQuery = cleanQuery(params.query);
 	const parsed = parseDateYearFlags(rawQuery);
 	const query = parsed.query || rawQuery;
 	const limit = safeLimit(params.limit);
 	const url = new URL(`${CROSSREF_BASE}/works`);
-	const mailto = readDatabaseEnv("CROSSREF_MAILTO") || readDatabaseEnv("NCBI_EMAIL");
+	const mailto = resolveCrossrefMailto();
 	const filters = [
 		...(parsed.fromDate ? [`from-pub-date:${parsed.fromDate}`] : []),
 		...(parsed.toDate ? [`until-pub-date:${parsed.toDate}`] : []),

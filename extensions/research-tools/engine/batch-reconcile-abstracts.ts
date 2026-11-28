@@ -15,24 +15,25 @@ import { readEnvFallbackValue } from "../../../dist/config/env-file.js";
 import type { ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 
 const PUBMED_ABSTRACT_BATCH_SIZE = 100;
-const OPENALEX_DOI_BATCH_SIZE = 40;
+export const OPENALEX_DOI_BATCH_SIZE = 50;
+const OPENALEX_BATCH_CONCURRENCY = 3;
 const OPENALEX_TIMEOUT_MS = 15_000;
+const BIOMEDICAL_SOURCES = new Set(["pubmed", "europepmc", "biorxiv", "medrxiv", "bioc", "clinicaltrials"]);
+
+export function isBiomedicalRecord(record: CanonicalRecord): boolean {
+	if (record.pmid || record.pmcid) return true;
+	return record.sources.some((source) => BIOMEDICAL_SOURCES.has(source.toLowerCase()));
+}
 
 export type StudyDesign =
-	| "rct"
-	| "meta_analysis"
-	| "systematic_review"
-	| "clinical_trial"
-	| "observational"
-	| "review"
-	| "preprint"
-	| "thesis"
-	| "article";
+	| "rct" | "meta_analysis" | "systematic_review" | "clinical_trial"
+	| "observational" | "review" | "preprint" | "thesis" | "article";
 
 export type ReconcileRecord = CanonicalRecord & {
 	publicationTypes?: string[];
 	studyDesign?: StudyDesign | null;
 	isPreprint?: boolean;
+	retracted?: boolean;
 	oaStatus?: string | null;
 	oaLandingUrl?: string | null;
 	scidbUrl?: string | null;
@@ -234,17 +235,13 @@ export async function enrichRecordsByDoiBatch(input: {
 		if (!record.doi) continue;
 		const r = record as ReconcileRecord;
 		if (r.abstractEnriched === true && !input.newlyAddedRecords?.has(record)) continue;
-		const needsWork =
-			!r.abstract ||
-			!r.venue ||
-			isGenericVenue(r.venue) ||
-			!r.pmid ||
-			r.authors.length === 0 ||
-			!r.openAccessPdf ||
-			!r.studyDesign ||
-			!r.oaStatus ||
-			r.referencedWorksCount === undefined ||
-			r.referencedWorksCount === null;
+		const biomed = isBiomedicalRecord(r);
+		const hasVenue = Boolean(r.venue && !isGenericVenue(r.venue));
+		const hasOaInfo = Boolean(r.oaStatus || r.openAccessPdf);
+		const hasCitations = r.citationCount !== null && r.citationCount !== undefined;
+		const needsWork = biomed
+			? !r.abstract || !hasVenue || !r.pmid || r.authors.length === 0 || !r.openAccessPdf || !r.studyDesign || !r.oaStatus || r.referencedWorksCount == null
+			: !r.abstract || !hasOaInfo || !hasVenue || !hasCitations;
 		if (!needsWork) {
 			r.abstractEnriched = true;
 			continue;
@@ -258,12 +255,16 @@ export async function enrichRecordsByDoiBatch(input: {
 	if (dois.length === 0) return { requested: 0, enriched: 0, errors: 0 };
 
 	const lookupFn = input.batchOpenAlexLookupFn ?? fetchOpenAlexWorksByDois;
+	const chunks: string[][] = [];
+	for (let offset = 0; offset < dois.length; offset += OPENALEX_DOI_BATCH_SIZE) {
+		chunks.push(dois.slice(offset, offset + OPENALEX_DOI_BATCH_SIZE));
+	}
 	let enriched = 0;
 	let errors = 0;
+	let chunkCursor = 0;
 
-	for (let offset = 0; offset < dois.length; offset += OPENALEX_DOI_BATCH_SIZE) {
+	const processChunk = async (chunk: string[]) => {
 		if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
-		const chunk = dois.slice(offset, offset + OPENALEX_DOI_BATCH_SIZE);
 		const queryLabel = `${chunk.length} DOI (toplu üstveri/özet)`;
 		try {
 			const works = await lookupFn(chunk);
@@ -306,51 +307,33 @@ export async function enrichRecordsByDoiBatch(input: {
 				const pages = (firstPage && lastPage ? (firstPage === lastPage ? firstPage : `${firstPage}-${lastPage}`) : firstPage) ?? cleanStr(biblio.pages) ?? cleanStr(work.pages);
 				const publicationTypes = collectPubTypes([work.type, work.type_crossref, work.publicationTypes, work.publication_types]);
 				const isPreprint =
-					work.type === "preprint" ||
-					work.type_crossref === "posted-content" ||
-					cleanStr(sourceObj.type)?.toLowerCase() === "repository" ||
-					work.isPreprint === true;
+					work.type === "preprint" || work.type_crossref === "posted-content" ||
+					cleanStr(sourceObj.type)?.toLowerCase() === "repository" || work.isPreprint === true;
+				const isRetracted = work.is_retracted === true || work.isRetracted === true;
 				const studyDesign = classifyStudyDesign(publicationTypes, cleanStr(work.title) ?? targets[0]?.title, isPreprint);
 				const authors = Array.isArray(work.authorships)
-					? work.authorships
-							.map((a) => cleanStr(asObj(asObj(a).author).display_name))
-							.filter((n): n is string => Boolean(n))
-							.slice(0, 12)
+					? work.authorships.map((a) => cleanStr(asObj(asObj(a).author).display_name)).filter((n): n is string => Boolean(n)).slice(0, 12)
 					: [];
 				const citedBy = typeof work.cited_by_count === "number" && Number.isFinite(work.cited_by_count) ? work.cited_by_count : null;
 
 				for (const target of targets) {
 					let touched = false;
-					if (abstract && (!target.abstract || abstract.length > target.abstract.length)) {
-						target.abstract = abstract;
-						touched = true;
+					if (abstract && (!target.abstract || abstract.length > target.abstract.length)) { target.abstract = abstract; touched = true; }
+					if (venue && !isGenericVenue(venue) && (!target.venue || isGenericVenue(target.venue))) { target.venue = venue; touched = true; }
+					if (pmid && !target.pmid) { target.pmid = pmid; touched = true; }
+					if (pmcid && !target.pmcid) { target.pmcid = pmcid; touched = true; }
+					if (authors.length > 0 && target.authors.length === 0) { target.authors = authors; touched = true; }
+					if (oaPdf && !target.openAccessPdf) { target.openAccessPdf = oaPdf; touched = true; }
+					if (citedBy !== null && (target.citationCount === null || citedBy > target.citationCount)) target.citationCount = citedBy;
+					if (isRetracted) {
+						target.retracted = true;
+						if (target.integrity !== "retracted") { target.integrity = "retracted"; touched = true; }
+						if (!Array.isArray(target.integrityNotices)) target.integrityNotices = [];
+						if (!target.integrityNotices.some((n) => n.type === "retraction" && n.source === "openalex")) {
+							target.integrityNotices.push({ type: "retraction", source: "openalex" });
+						}
 					}
-					if (venue && !isGenericVenue(venue) && (!target.venue || isGenericVenue(target.venue))) {
-						target.venue = venue;
-						touched = true;
-					}
-					if (pmid && !target.pmid) {
-						target.pmid = pmid;
-						touched = true;
-					}
-					if (pmcid && !target.pmcid) {
-						target.pmcid = pmcid;
-						touched = true;
-					}
-					if (authors.length > 0 && target.authors.length === 0) {
-						target.authors = authors;
-						touched = true;
-					}
-					if (oaPdf && !target.openAccessPdf) {
-						target.openAccessPdf = oaPdf;
-						touched = true;
-					}
-					if (citedBy !== null && (target.citationCount === null || citedBy > target.citationCount)) {
-						target.citationCount = citedBy;
-					}
-					if (applyStudyMetadata(target, { publicationTypes, studyDesign, isPreprint, oaStatus, oaLandingUrl, referencedWorksCount, volume, issue, pages })) {
-						touched = true;
-					}
+					if (applyStudyMetadata(target, { publicationTypes, studyDesign, isPreprint, oaStatus, oaLandingUrl, referencedWorksCount, volume, issue, pages })) touched = true;
 					if (touched) chunkEnriched += 1;
 				}
 			}
@@ -361,39 +344,29 @@ export async function enrichRecordsByDoiBatch(input: {
 				}
 			}
 			enriched += chunkEnriched;
-			input.logReceipt({
-				source: "openalex",
-				query: queryLabel,
-				status: works.length > 0 ? "ok" : "empty",
-				results: works.length,
-				channels: ["openalex"],
-			});
+			input.logReceipt({ source: "openalex", query: queryLabel, status: works.length > 0 ? "ok" : "empty", results: works.length, channels: ["openalex"] });
 			input.queryLog.push({
-				stage: "kimlik",
-				source: "openalex",
-				query: queryLabel,
-				status: chunkEnriched > 0 ? "ok" : "empty",
-				returned: works.length,
-				used: chunkEnriched,
-				reason: chunkEnriched > 0
-					? `${chunkEnriched} kaydın eksik üstveri/özet alanı OpenAlex toplu DOI ile tamamlandı`
-					: "OpenAlex toplu sorguda ek eksik alan bulunamadı",
+				stage: "kimlik", source: "openalex", query: queryLabel, status: chunkEnriched > 0 ? "ok" : "empty",
+				returned: works.length, used: chunkEnriched,
+				reason: chunkEnriched > 0 ? `${chunkEnriched} kaydın eksik üstveri/özet alanı OpenAlex toplu DOI ile tamamlandı` : "OpenAlex toplu sorguda ek eksik alan bulunamadı",
 			});
 		} catch (error) {
 			errors += 1;
 			const message = error instanceof Error ? error.message : String(error);
 			input.logReceipt({ source: "openalex", query: queryLabel, status: "error", results: 0, channels: ["openalex"], error: message });
-			input.queryLog.push({
-				stage: "kimlik",
-				source: "openalex",
-				query: queryLabel,
-				status: "error",
-				returned: 0,
-				used: 0,
-				reason: message.slice(0, 140),
-			});
+			input.queryLog.push({ stage: "kimlik", source: "openalex", query: queryLabel, status: "error", returned: 0, used: 0, reason: message.slice(0, 140) });
 		}
-	}
+	};
+
+	const workerCount = Math.min(OPENALEX_BATCH_CONCURRENCY, chunks.length);
+	await Promise.all(
+		Array.from({ length: workerCount }, async () => {
+			while (chunkCursor < chunks.length) {
+				const chunk = chunks[chunkCursor++]!;
+				await processChunk(chunk);
+			}
+		}),
+	);
 
 	return { requested: dois.length, enriched, errors };
 }

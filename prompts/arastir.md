@@ -38,7 +38,7 @@ Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hı
      - `document_parse`: **yalnızca yerel disk üzerindeki PDF dosyaları** için kullan; uzak URL'lere `document_parse` verme.
      - `alpha_get_paper({ paper: "<arxivId>", fullText: true })`: arXiv makalelerinin tam metni için (oturumda `alpha_get_paper` varsa).
      - `katip_science_database_search`: PMC tam metni için `{ source: "europepmc", query: "fulltext:PMC..." }` veya `{ source: "bioc", query: "PMC..." }`.
-     - `katip_arastirma` (`{ islem: "belge_parcala", sourcePath: "<yol>" }`): çıkarılmış PDF `.md` veya `document_parse` çıktısı tek `read` sınırını aştığında metni bölümlere ayırıp ilgili parçaları oku.
+     - `katip_arastirma` (`{ islem: "belge_parcala", sourcePath: "<yol>" }`): çıkarılmış PDF `.md` (`fetch_content` PDF'leri makbuzlara otomatik aktarılır) veya `document_parse` çıktısı tek `read` sınırını aştığında metni `bash` üzerinden `grep` ile taramak yerine bölümlere ayırıp ilgili parçaları oku; `get_search_content` `findText` çağrılarını kısa tut (`limit: 2000`).
    - Okuduğun her çalışmadan yöntem, örneklem/bağlam, temel nicel ve nitel bulgular, etki yönü, geçerlilik koşulları ve yazarların belirttiği sınırlılıkları çıkar; tam metnini gerçekten okuduğun kayıt kimliklerini `readFullTextIds` içine ekle.
    - Tam metnine erişilemeyen kayıtlarda dürüstçe yalnız özet ve üstveriye dayan (`"readingDepth": "abstract_only"`); kesinlikle sayı, p-değeri, örneklem veya bulgu uydurma.
 

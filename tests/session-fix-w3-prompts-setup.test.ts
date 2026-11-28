@@ -19,8 +19,13 @@ function readRoot(relPath: string): string {
 }
 
 describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version parity", () => {
-	it("keeps pure LF line endings (zero CR) in .katip/SYSTEM.md and prompts/literatur.md", () => {
-		for (const relPath of [".katip/SYSTEM.md", "prompts/literatur.md"]) {
+	it("keeps pure LF line endings (zero CR) in .katip/SYSTEM.md and workflow prompts", () => {
+		for (const relPath of [
+			".katip/SYSTEM.md",
+			"prompts/literatur.md",
+			"prompts/arastir.md",
+			"prompts/derinarastir.md",
+		]) {
 			const raw = readRoot(relPath);
 			assert.equal(raw.includes("\r"), false, `${relPath} must use LF-only line endings (0 \\r)`);
 			assert.ok(raw.includes("\n"), `${relPath} must contain valid LF newlines`);
@@ -59,6 +64,16 @@ describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version 
 		for (const op of ["asama_once", "asama_kaydet", "kaynak_hazirla", "kanit_paketi_kur", "rapor_uret", "inceleme_kaydet", "revize", "teslim"]) {
 			assert.ok(literatur.includes(op), `prompts/literatur.md should mention katip_arastirma op: ${op}`);
 		}
+		// Wave 3 session-friction clarifications in prompts/literatur.md
+		assert.match(literatur, /asama_kaydet.*stage:\s*"plan".*proposal:/);
+		assert.match(literatur, /\.proposed\.json/);
+		assert.match(literatur, /candidateDigest.*isteğe bağlı/);
+		assert.match(literatur, /cited\.md/);
+		assert.match(literatur, /docxWritten/);
+		assert.match(literatur, /katip_docx_kaeu.*elle yeniden çağırma/);
+		assert.match(literatur, /fetch_content.*PDF.*makbuzlara otomatik/);
+		assert.match(literatur, /grep.*belge_parcala/);
+		assert.match(literatur, /get_search_content.*findText.*limit:\s*2000/);
 	});
 
 	it("ensureKatipWebSearchConfig seeds missing web-search.json with browser UA and opt-in remote fallback without overwriting existing config", () => {

@@ -586,39 +586,105 @@ function resolveEnrichedIntegrity(current, incoming) {
 	return (INTEGRITY_RANK[incoming] ?? 0) > (INTEGRITY_RANK[current] ?? 0) ? incoming : current;
 }
 
+export function extractDoiFromUrl(url) {
+	const raw = cleanStr(url);
+	if (!raw) return undefined;
+	const direct = normalizeDoi(raw);
+	if (direct) return direct;
+	const stripped = raw.split(/[?#]/u)[0].replace(/\/+$/u, "");
+	const strippedDirect = normalizeDoi(stripped);
+	if (strippedDirect) return strippedDirect;
+	const match =
+		/(?:doi\.org\/|\/doi\/(?:(?:abs|full|pdf|epdf|pdfdirect|book|chapter)\/)?|\/(?:article|chapter|paper)\/)(10\.\d{4,9}\/[^\s?#]+)/iu.exec(
+			stripped,
+		);
+	if (!match?.[1]) return undefined;
+	let candidate = match[1].replace(/\/+$/u, "");
+	try {
+		candidate = decodeURIComponent(candidate);
+	} catch {
+		// Geçersiz yüzde kodlamasını ham haliyle dene.
+	}
+	return normalizeDoi(candidate);
+}
+
+export function extractArxivIdFromUrl(url) {
+	const raw = cleanStr(url);
+	if (!raw) return undefined;
+	const stripped = raw.split(/[?#]/u)[0].replace(/\/+$/u, "");
+	const direct = normalizeArxivId(stripped);
+	if (direct) return direct;
+	const match =
+		/(?:arxiv\.org|alphaxiv\.org|ar5iv\.labs\.arxiv\.org)\/(?:abs|html|pdf|src|e-print)\/((?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})(?:v\d+)?)(?:\.pdf)?$/iu.exec(
+			stripped,
+		);
+	return match?.[1] ? normalizeArxivId(match[1]) : undefined;
+}
+
+export function normalizeComparableUrl(url) {
+	const raw = cleanStr(url);
+	if (!raw) return undefined;
+	try {
+		const parsed = new URL(raw);
+		const host = parsed.hostname.toLowerCase().replace(/^www\./u, "");
+		const path = parsed.pathname.replace(/\/+$/u, "") || "/";
+		return `${host}${path}${parsed.search}`.toLowerCase();
+	} catch {
+		return raw.split("#")[0].replace(/\/+$/u, "").toLowerCase();
+	}
+}
+
 /** Rapor kaynak listesini envanterdeki yazar/yıl/dergi/künye/DOI/bütünlük bilgisiyle tamamlar. */
 export function enrichSourcesFromInventory(sources, inventory) {
 	if (!Array.isArray(sources) || !inventory || !Array.isArray(inventory.records) || inventory.records.length === 0) {
 		return Array.isArray(sources) ? sources : [];
 	}
+	const byRecordId = new Map();
 	const byDoi = new Map();
 	const byArxiv = new Map();
 	const byPmid = new Map();
 	const byPmcid = new Map();
 	const byUrl = new Map();
+	const byNormUrl = new Map();
 	const byTitle = new Map();
 	for (const rec of inventory.records) {
-		if (rec.doi) byDoi.set(rec.doi.toLowerCase(), rec);
-		if (rec.arxivId) byArxiv.set(rec.arxivId.toLowerCase(), rec);
+		if (!rec || typeof rec !== "object") continue;
+		if (rec.recordId) byRecordId.set(String(rec.recordId).toLowerCase(), rec);
+		const recDoi = normalizeDoi(rec.doi) ?? extractDoiFromUrl(rec.doiUrl) ?? extractDoiFromUrl(rec.url);
+		if (recDoi) byDoi.set(recDoi.toLowerCase(), rec);
+		const recArxiv =
+			normalizeArxivId(rec.arxivId) ?? extractArxivIdFromUrl(rec.url) ?? extractArxivIdFromUrl(rec.openAccessPdf);
+		if (recArxiv) byArxiv.set(recArxiv.toLowerCase(), rec);
 		if (rec.pmid) byPmid.set(rec.pmid, rec);
 		if (rec.pmcid) byPmcid.set(rec.pmcid.toUpperCase(), rec);
-		if (rec.url) byUrl.set(rec.url, rec);
-		if (rec.doiUrl) byUrl.set(rec.doiUrl, rec);
+		for (const candidateUrl of [rec.url, rec.doiUrl, rec.openAccessPdf, rec.oaLandingUrl]) {
+			if (!candidateUrl) continue;
+			if (!byUrl.has(candidateUrl)) byUrl.set(candidateUrl, rec);
+			const norm = normalizeComparableUrl(candidateUrl);
+			if (norm && !byNormUrl.has(norm)) byNormUrl.set(norm, rec);
+		}
 		const recNormTitle = rec.title ? normalizeTitle(rec.title) : undefined;
-		if (recNormTitle) byTitle.set(recNormTitle, rec);
+		if (recNormTitle && !byTitle.has(recNormTitle)) byTitle.set(recNormTitle, rec);
 	}
 	return sources.map((src) => {
-		const doi = normalizeDoi(src.doi);
-		const arxiv = normalizeArxivId(src.arxivId);
-		const pmid = normalizePmid(src.pmid);
-		const pmcid = normalizePmcid(src.pmcid);
+		if (!src || typeof src !== "object") return src;
+		const srcRecordKey = cleanStr(src.recordId) ?? cleanStr(src.id);
+		const doiFromUrl = extractDoiFromUrl(src.url);
+		const arxivFromUrl = extractArxivIdFromUrl(src.url);
+		const doi = normalizeDoi(src.doi) ?? doiFromUrl;
+		const arxiv = normalizeArxivId(src.arxivId) ?? arxivFromUrl;
+		const pmid = normalizePmid(src.pmid) ?? normalizePmid(src.url);
+		const pmcid = normalizePmcid(src.pmcid) ?? normalizePmcid(src.url);
+		const normUrl = normalizeComparableUrl(src.url);
 		const srcNormTitle = src.title ? normalizeTitle(src.title) : undefined;
 		const matched =
+			(srcRecordKey ? byRecordId.get(srcRecordKey.toLowerCase()) : undefined) ??
 			(doi ? byDoi.get(doi.toLowerCase()) : undefined) ??
 			(arxiv ? byArxiv.get(arxiv.toLowerCase()) : undefined) ??
 			(pmid ? byPmid.get(pmid) : undefined) ??
 			(pmcid ? byPmcid.get(pmcid.toUpperCase()) : undefined) ??
 			(src.url ? byUrl.get(src.url) : undefined) ??
+			(normUrl ? byNormUrl.get(normUrl) : undefined) ??
 			(srcNormTitle ? byTitle.get(srcNormTitle) : undefined);
 		if (!matched) return src;
 		const matchedType =
@@ -629,11 +695,12 @@ export function enrichSourcesFromInventory(sources, inventory) {
 			cleanStr(matched.studyDesign);
 		return {
 			...src,
+			...(src.recordId !== undefined || matched.recordId ? { recordId: src.recordId ?? matched.recordId } : {}),
 			authors: Array.isArray(src.authors) && src.authors.length > 0 ? src.authors : matched.authors,
 			year: src.year ?? matched.year,
 			venue: src.venue ?? matched.venue,
-			doi: src.doi ?? matched.doi,
-			arxivId: src.arxivId ?? matched.arxivId,
+			doi: src.doi ?? matched.doi ?? doiFromUrl ?? matched.doi,
+			arxivId: src.arxivId ?? matched.arxivId ?? arxivFromUrl ?? matched.arxivId,
 			pmid: src.pmid ?? matched.pmid,
 			url: src.url ?? matched.doiUrl ?? matched.url,
 			...(src.pmcid !== undefined || matched.pmcid != null ? { pmcid: src.pmcid ?? matched.pmcid } : {}),
@@ -644,4 +711,81 @@ export function enrichSourcesFromInventory(sources, inventory) {
 			integrity: resolveEnrichedIntegrity(src.integrity, matched.integrity),
 		};
 	});
+}
+
+/**
+ * Seçili envanter kaynakları (`R...`) ile kanıt/paket kaynaklarını (`s-...`)
+ * kimlik/DOI/arXiv/URL/başlık üzerinden tek kanonik kayıtta birleştirir ve
+ * ikincil kimlikleri `aliases` dizisinde korur.
+ */
+export function mergeScopedPublicationSources(selectedFromInventory, baseSources, inventory) {
+	const enrichedBase = Array.isArray(baseSources) ? enrichSourcesFromInventory(baseSources, inventory) : [];
+	const result = [];
+	const byId = new Map();
+	const byDoi = new Map();
+	const byArxiv = new Map();
+	const byUrl = new Map();
+	const byTitle = new Map();
+
+	const register = (entry) => {
+		const idKeys = [entry.id, entry.recordId, ...(Array.isArray(entry.aliases) ? entry.aliases : [])];
+		for (const rawKey of idKeys) {
+			const key = cleanStr(rawKey)?.toLowerCase();
+			if (key && !byId.has(key)) byId.set(key, entry);
+		}
+		const doi = normalizeDoi(entry.doi) ?? extractDoiFromUrl(entry.url);
+		if (doi && !byDoi.has(doi.toLowerCase())) byDoi.set(doi.toLowerCase(), entry);
+		const arxiv = normalizeArxivId(entry.arxivId) ?? extractArxivIdFromUrl(entry.url);
+		if (arxiv && !byArxiv.has(arxiv.toLowerCase())) byArxiv.set(arxiv.toLowerCase(), entry);
+		const normUrl = normalizeComparableUrl(entry.url);
+		if (normUrl && !byUrl.has(normUrl)) byUrl.set(normUrl, entry);
+		const normTitle = entry.title ? normalizeTitle(entry.title) : undefined;
+		if (normTitle && !byTitle.has(normTitle)) byTitle.set(normTitle, entry);
+	};
+
+	const findMatch = (src) => {
+		const recordKey = cleanStr(src.recordId)?.toLowerCase();
+		if (recordKey && byId.has(recordKey)) return byId.get(recordKey);
+		const idKey = cleanStr(src.id)?.toLowerCase();
+		if (idKey && byId.has(idKey)) return byId.get(idKey);
+		const doi = normalizeDoi(src.doi) ?? extractDoiFromUrl(src.url);
+		if (doi && byDoi.has(doi.toLowerCase())) return byDoi.get(doi.toLowerCase());
+		const arxiv = normalizeArxivId(src.arxivId) ?? extractArxivIdFromUrl(src.url);
+		if (arxiv && byArxiv.has(arxiv.toLowerCase())) return byArxiv.get(arxiv.toLowerCase());
+		const normUrl = normalizeComparableUrl(src.url);
+		if (normUrl && byUrl.has(normUrl)) return byUrl.get(normUrl);
+		const normTitle = src.title ? normalizeTitle(src.title) : undefined;
+		if (normTitle && byTitle.has(normTitle)) return byTitle.get(normTitle);
+		return undefined;
+	};
+
+	const mergeInto = (target, incoming) => {
+		const aliases = new Set(Array.isArray(target.aliases) ? target.aliases : []);
+		for (const candidate of [incoming.id, incoming.recordId, ...(Array.isArray(incoming.aliases) ? incoming.aliases : [])]) {
+			const cleaned = cleanStr(candidate);
+			if (cleaned && cleaned !== target.id && cleaned !== target.recordId) aliases.add(cleaned);
+		}
+		if (aliases.size > 0) target.aliases = [...aliases];
+		if (!target.recordId && incoming.recordId) target.recordId = incoming.recordId;
+		if (!target.doi) target.doi = incoming.doi ?? extractDoiFromUrl(incoming.url) ?? target.doi;
+		if (!target.arxivId) target.arxivId = incoming.arxivId ?? extractArxivIdFromUrl(incoming.url) ?? target.arxivId;
+		for (const field of ["pmid", "pmcid", "venue", "url", "volume", "issue", "pages", "type"]) {
+			if (!target[field] && incoming[field]) target[field] = incoming[field];
+		}
+		if ((!Array.isArray(target.authors) || target.authors.length === 0) && Array.isArray(incoming.authors) && incoming.authors.length > 0) {
+			target.authors = incoming.authors;
+		}
+		if (target.year == null && incoming.year != null) target.year = incoming.year;
+		target.integrity = resolveEnrichedIntegrity(target.integrity, incoming.integrity);
+	};
+
+	for (const raw of [...(Array.isArray(selectedFromInventory) ? selectedFromInventory : []), ...enrichedBase]) {
+		if (!raw || typeof raw !== "object") continue;
+		const existing = findMatch(raw);
+		if (existing) { mergeInto(existing, raw); register(existing); continue; }
+		const entry = { ...raw, ...(Array.isArray(raw.aliases) ? { aliases: [...raw.aliases] } : {}) };
+		result.push(entry);
+		register(entry);
+	}
+	return result;
 }

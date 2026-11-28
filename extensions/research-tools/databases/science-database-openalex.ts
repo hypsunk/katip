@@ -60,14 +60,7 @@ function stripModePrefix(query: string, pattern: RegExp): string {
 	return query.replace(pattern, "").trim();
 }
 
-function openAlexDocs(): string[] {
-	return [
-		"https://developers.openalex.org/api-reference/introduction",
-		"https://developers.openalex.org/api-reference/authentication",
-		"https://developers.openalex.org/api-reference/works",
-		"https://developers.openalex.org/api-entities/works/work-object",
-	];
-}
+const OPENALEX_DOCS_URL = "https://developers.openalex.org/";
 
 function endpointPath(path: string): URL {
 	return new URL(`${OPENALEX_BASE}${path.startsWith("/") ? path : `/${path}`}`);
@@ -359,7 +352,7 @@ function withMeta(payload: Record<string, unknown>, mode: string, query: string,
 		query,
 		mode,
 		credentialStatus,
-		provenance: { docs: openAlexDocs(), endpoints },
+		provenance: { docs: OPENALEX_DOCS_URL, endpoints },
 		...payload,
 	};
 }

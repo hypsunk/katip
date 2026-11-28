@@ -407,12 +407,11 @@ describe("research batch tools", () => {
 			assert.equal(arxivQueries.includes("2001.08361"), true);
 			assert.equal(arxivQueries.includes("10.1000/arxiv.solved"), false);
 
-			// All 22 unique DOIs reach integrity, and all 21 non-arXiv DOIs reach SciDB (no 10/15/20 cap; R1 already has arxivId)
+			// All 22 unique DOIs reach integrity (now 40-DOI batches), and all 21 non-arXiv DOIs reach SciDB (no 10/15/20 cap; R1 already has arxivId)
 			assert.equal(scidbQueries.length, 21);
 			assert.equal(unpaywallQueries.length, 0);
-			assert.equal(integrityBatches.length, 2);
-			assert.equal(integrityBatches[0].split(",").length, 20);
-			assert.equal(integrityBatches[1].split(",").length, 2);
+			assert.equal(integrityBatches.length, 1);
+			assert.equal(integrityBatches[0].split(",").length, 22);
 
 			// R2 resolved via OpenAlex to 10.1000/doi.01 and post-enrichment dedupe merged it with R3
 			assert.equal(blockedResult.inventory.records.length, 22);

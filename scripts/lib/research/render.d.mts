@@ -9,7 +9,7 @@ export declare const BLOCK_KINDS: readonly string[];
 
 export interface SynthesisBlock {
 	kind: "claim" | "context" | "limitation";
-	text: string;
+	text?: string;
 	claimIds?: string[];
 	table?: { headers: string[]; rows: string[][]; artifactRefs: string[] };
 }
@@ -29,6 +29,8 @@ export interface ResearchSynthesis {
 	evidenceGaps?: string[];
 	whatWouldChangeAnswer?: string[];
 	openQuestions?: string[];
+	includedRecordIds?: string[];
+	citedRecordIds?: string[];
 	profileExtras?: {
 		shortcuts?: Array<{ step: string; shortcut: string; compensation: string; notClaimed: string }>;
 		delta?: Array<{ item: string; status: string; impact: string }>;
@@ -37,6 +39,8 @@ export interface ResearchSynthesis {
 
 export interface ReportSource {
 	id: string;
+	recordId?: string;
+	aliases?: string[];
 	title: string;
 	url: string | null;
 	authors?: string[];

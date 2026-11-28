@@ -12,6 +12,25 @@ export const RETRACTION_WATCH_ENV = "KATIP_RETRACTION_WATCH";
 export const RETRACTION_WATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const RETRACTION_WATCH_TIMEOUT_MS = 120_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
+export const EUROPE_PMC_INTEGRITY_TIMEOUT_MS = 8_000;
+export const CROSSREF_BATCH_CHUNK_SIZE = 40;
+export const CROSSREF_BATCH_CONCURRENCY = 2;
+export const EUROPE_PMC_BATCH_CHUNK_SIZE = 25;
+export const NON_CROSSREF_DOI_PREFIXES = Object.freeze([
+	"10.48550/arxiv.",
+	"10.5281/zenodo.",
+	"10.6084/",
+	"10.17605/",
+	"10.13140/",
+]);
+export const BIOMEDICAL_INTEGRITY_SOURCES = new Set([
+	"pubmed",
+	"europepmc",
+	"biorxiv",
+	"medrxiv",
+	"bioc",
+	"clinicaltrials",
+]);
 
 const DOI_PATTERN = /^10\.\d{4,9}\/\S+$/i;
 const STATUS_RANK = { unknown: 0, clean: 0, reinstated: 1, corrected: 2, expression_of_concern: 3, retracted: 4 };
@@ -47,6 +66,64 @@ const errMsg = (err) => (err instanceof Error ? err.message : String(err));
 const crossrefHeaders = (mailto) => ({ "user-agent": mailto ? `${CROSSREF_USER_AGENT} (mailto:${mailto})` : CROSSREF_USER_AGENT });
 const runPaced = (pacer, minGapMs, fn) => (pacer ? pacer(minGapMs, fn) : fn());
 const defaultSleep = (ms) => (ms > 0 ? new Promise((resolveSleep) => setTimeout(resolveSleep, ms)) : Promise.resolve());
+
+/** Crossref polite pool e-posta adresini seçenek ve ortam değişkenlerinden çözer. */
+export function resolveCrossrefMailto(explicitMailto) {
+	return stringValue(explicitMailto)
+		?? stringValue(process.env.CROSSREF_MAILTO)
+		?? stringValue(process.env.NCBI_EMAIL)
+		?? stringValue(process.env.UNPAYWALL_EMAIL)
+		?? stringValue(process.env.OPENALEX_MAILTO);
+}
+
+/** DataCite/arXiv gibi Crossref dizininde yer almayan bilinen DOI öneklerini saptar. */
+export function isNonCrossrefDoiPrefix(doi) {
+	const normalized = stringValue(doi)?.toLowerCase();
+	if (!normalized) return false;
+	return NON_CROSSREF_DOI_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+/** Kayıt üstverisinden biyomedikal alan ipucunu çözer; üstveri yoksa undefined döner. */
+export function isBiomedicalIntegrityEntry(entry) {
+	const rec = recordValue(entry);
+	if (rec.biomedical === true) return true;
+	const hasPmid = Boolean(stringValue(rec.pmid) || (typeof rec.pmid === "number" && Number.isFinite(rec.pmid)));
+	const hasPmcid = Boolean(stringValue(rec.pmcid));
+	if (hasPmid || hasPmcid) return true;
+	const sources = [];
+	const directSource = stringValue(rec.source);
+	if (directSource) sources.push(directSource.toLowerCase());
+	const provider = stringValue(rec.provider);
+	if (provider) sources.push(provider.toLowerCase());
+	for (const item of arrayValue(rec.sources)) {
+		const s = stringValue(item);
+		if (s) sources.push(s.toLowerCase());
+	}
+	if (sources.some((s) => BIOMEDICAL_INTEGRITY_SOURCES.has(s))) return true;
+	if (rec.biomedical === false || sources.length > 0) return false;
+	return undefined;
+}
+
+function chunkArray(items, size) {
+	const chunks = [];
+	const step = Math.max(1, Math.trunc(size));
+	for (let i = 0; i < items.length; i += step) chunks.push(items.slice(i, i + step));
+	return chunks;
+}
+
+async function runWithConcurrency(items, concurrency, worker) {
+	if (!items.length) return;
+	const limit = Math.max(1, Math.min(Math.trunc(concurrency), items.length));
+	let nextIndex = 0;
+	const runners = Array.from({ length: limit }, async () => {
+		while (nextIndex < items.length) {
+			const idx = nextIndex;
+			nextIndex += 1;
+			await worker(items[idx], idx);
+		}
+	});
+	await Promise.all(runners);
+}
 
 function parseRetryAfterMs(headerValue) {
 	const raw = stringValue(headerValue);
@@ -86,30 +163,57 @@ export function parseDois(input) {
 async function fetchJson(url, options = {}) {
 	const fetchFn = options.fetchFn ?? globalThis.fetch;
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+	const externalSignal = options.signal;
+	let rejectAbort;
+	const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
+	abortPromise.catch(() => {});
+	const onExternalAbort = () => {
+		const reason = externalSignal?.reason ?? new Error("İstek iptal edildi");
+		controller.abort(reason);
+		rejectAbort(reason instanceof Error ? reason : new Error(String(reason)));
+	};
+	if (externalSignal) {
+		if (externalSignal.aborted) onExternalAbort();
+		else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+	}
+	const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+	const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+		? setTimeout(() => {
+			const timeoutErr = new Error(`İstek zaman aşımına uğradı (${timeoutMs} ms)`);
+			controller.abort(timeoutErr);
+			rejectAbort(timeoutErr);
+		}, timeoutMs)
+		: undefined;
 	try {
-		const response = await fetchFn(url, {
-			method: options.method ?? "GET",
-			headers: { accept: "application/json", ...(options.headers ?? {}) },
-			...(options.body !== undefined ? { body: options.body } : {}),
-			signal: controller.signal,
-		});
+		const response = await Promise.race([
+			fetchFn(url, {
+				method: options.method ?? "GET",
+				headers: { accept: "application/json", ...(options.headers ?? {}) },
+				...(options.body !== undefined ? { body: options.body } : {}),
+				signal: controller.signal,
+			}),
+			abortPromise,
+		]);
 		if (!response.ok) {
 			const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
 			throw new IntegrityRequestError(`${url.hostname} isteği başarısız: ${response.status} ${response.statusText}`, response.status, retryAfterMs);
 		}
-		return await response.json();
-	} finally { clearTimeout(timeout); }
+		return await Promise.race([response.json(), abortPromise]);
+	} finally {
+		if (timeout !== undefined) clearTimeout(timeout);
+		if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+	}
 }
 
 /** Crossref `/works/<doi>` tekil DOI kaydını getirir; 404 için undefined döner. */
 export async function fetchCrossrefMessage(doi, options = {}) {
 	const url = new URL(`${CROSSREF_BASE}/works/${doi.split("/").map(encodeURIComponent).join("/")}`);
 	const mailto = stringValue(options.mailto);
+	if (mailto) url.searchParams.set("mailto", mailto);
 	options.endpoints?.push(url.toString());
 	try {
 		const payload = await runPaced(options.pacer, mailto ? 400 : 1200, () =>
-			fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, headers: crossrefHeaders(mailto) }),
+			fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, signal: options.signal, headers: crossrefHeaders(mailto) }),
 		);
 		const message = recordValue(payload).message;
 		return message ? recordValue(message) : undefined;
@@ -130,7 +234,13 @@ export async function fetchCrossrefBatch(dois, options = {}) {
 	if (!batchDois.length) return map;
 	const mailto = stringValue(options.mailto);
 	const url = new URL(`${CROSSREF_BASE}/works`);
-	url.search = new URLSearchParams({ filter: batchDois.map((d) => `doi:${d}`).join(","), rows: String(batchDois.length), select: "DOI,updated-by,update-to" }).toString();
+	const queryParams = {
+		filter: batchDois.map((d) => `doi:${d}`).join(","),
+		rows: String(batchDois.length),
+		select: "DOI,title,updated-by,update-to",
+		...(mailto ? { mailto } : {}),
+	};
+	url.search = new URLSearchParams(queryParams).toString();
 	options.endpoints?.push(url.toString());
 
 	const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? CROSSREF_BATCH_MAX_ATTEMPTS));
@@ -143,7 +253,7 @@ export async function fetchCrossrefBatch(dois, options = {}) {
 	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
 		try {
 			payload = await runPaced(options.pacer, mailto ? 400 : 1200, () =>
-				fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, headers: crossrefHeaders(mailto) }),
+				fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, signal: options.signal, headers: crossrefHeaders(mailto) }),
 			);
 			lastError = undefined;
 			break;
@@ -184,12 +294,14 @@ function assertNoEuropePmcErrorEnvelope(payload) {
 /** Europe PMC `resultType=core` tekil DOI bütünlük kaydı. */
 export async function fetchEuropePmcResult(doi, options = {}) {
 	const url = new URL(`${EUROPE_PMC_REST_BASE}/search`);
-	url.search = new URLSearchParams({ query: `DOI:"${doi}"`, format: "json", resultType: "core" }).toString();
+	const synonym = options.synonym ?? "FALSE";
+	const timeoutMs = options.timeoutMs ?? EUROPE_PMC_INTEGRITY_TIMEOUT_MS;
+	url.search = new URLSearchParams({ query: `DOI:"${doi}"`, format: "json", resultType: "core", synonym }).toString();
 	options.endpoints?.push(url.toString());
 	try {
 		const payload = options.fetchJsonFn
 			? await options.fetchJsonFn(url)
-			: await fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, headers: { "user-agent": CROSSREF_USER_AGENT } });
+			: await fetchJson(url, { fetchFn: options.fetchFn, timeoutMs, signal: options.signal, headers: { "user-agent": CROSSREF_USER_AGENT } });
 		if (!options.fetchJsonFn) assertNoEuropePmcErrorEnvelope(payload);
 		const first = arrayValue(recordValue(recordValue(payload).resultList).result)[0];
 		return first && typeof first === "object" ? recordValue(first) : undefined;
@@ -205,17 +317,43 @@ export async function fetchEuropePmcBatch(dois, options = {}) {
 	if (!dois.length) return map;
 	const query = dois.map((d) => `DOI:"${d.replace(/"/g, '\\"')}"`).join(" OR ");
 	const url = new URL(`${EUROPE_PMC_REST_BASE}/searchPOST`);
-	options.endpoints?.push(`${EUROPE_PMC_REST_BASE}/searchPOST?query=${encodeURIComponent(query)}&resultType=core`);
-	const formParams = { query, format: "json", resultType: "core", pageSize: String(Math.max(dois.length + 5, 25)) };
+	const synonym = options.synonym ?? "FALSE";
+	const timeoutMs = options.timeoutMs ?? EUROPE_PMC_INTEGRITY_TIMEOUT_MS;
+	options.endpoints?.push(`${EUROPE_PMC_REST_BASE}/searchPOST?query=${encodeURIComponent(query)}&resultType=core&synonym=${encodeURIComponent(synonym)}`);
+	const formParams = {
+		query,
+		format: "json",
+		resultType: "core",
+		synonym,
+		pageSize: String(Math.max(dois.length + 5, 25)),
+	};
 	try {
-		const payload = options.fetchPostJsonFn
-			? await options.fetchPostJsonFn(url, formParams)
-			: await fetchJson(url, {
-				method: "POST", fetchFn: options.fetchFn, timeoutMs: options.timeoutMs,
+		let payload;
+		if (options.fetchPostJsonFn) {
+			const controller = new AbortController();
+			const externalSignal = options.signal;
+			const onExternalAbort = () => controller.abort(externalSignal?.reason);
+			if (externalSignal) {
+				if (externalSignal.aborted) controller.abort(externalSignal.reason);
+				else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+			}
+			const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
+				? setTimeout(() => controller.abort(new Error(`Europe PMC zaman aşımına uğradı (${timeoutMs} ms)`)), timeoutMs)
+				: undefined;
+			try {
+				payload = await options.fetchPostJsonFn(url, formParams, controller.signal);
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+				if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+			}
+		} else {
+			payload = await fetchJson(url, {
+				method: "POST", fetchFn: options.fetchFn, timeoutMs, signal: options.signal,
 				headers: { "user-agent": CROSSREF_USER_AGENT, "content-type": "application/x-www-form-urlencoded" },
 				body: new URLSearchParams(formParams).toString(),
 			});
-		if (!options.fetchPostJsonFn) assertNoEuropePmcErrorEnvelope(payload);
+			assertNoEuropePmcErrorEnvelope(payload);
+		}
 		for (const item of arrayValue(recordValue(recordValue(payload).resultList).result)) {
 			const record = recordValue(item);
 			const key = stringValue(record.doi)?.toLowerCase();
@@ -427,12 +565,17 @@ function mapToLibraryStatus(builtStatus, offlineOnly, crossrefState) {
 	if (builtStatus === "retracted") return "retracted";
 	if (builtStatus === "expression_of_concern") return "concern";
 	if (builtStatus === "corrected") return "corrected";
-	if (offlineOnly) return "unverified";
+	if (offlineOnly || crossrefState === "skipped") return "unverified";
 	return crossrefState === "found" ? "verified" : crossrefState === "not_found" ? "not_found" : "unverified";
 }
 
 function buildReferenceReason(status, offlineOnly, crossrefState, rwLoaded) {
 	if (status === "not_found") return "DOI Crossref kayıtlarında bulunamadı (olası uydurma veya hatalı DOI).";
+	if (crossrefState === "skipped" && status === "unverified") {
+		return rwLoaded
+			? "DataCite/arXiv öneki Crossref taramasından atlandı; yerel Retraction Watch önbelleğinde eşleşme yok."
+			: "DataCite/arXiv öneki Crossref taramasından atlandı (Crossref dizininde yer almaz).";
+	}
 	if (crossrefState === "error") {
 		if (status === "retracted" || status === "concern" || status === "corrected") return "Crossref erişilemedi; yerel Retraction Watch önbelleği ile eşleşti.";
 		return rwLoaded ? "Crossref erişilemedi; yerel Retraction Watch önbelleğinde eşleşme yok." : "Crossref erişilemedi ve Retraction Watch önbelleği yüklü değil.";
@@ -443,13 +586,32 @@ function buildReferenceReason(status, offlineOnly, crossrefState, rwLoaded) {
 	return undefined;
 }
 
+function shouldQueryEuropePmcForDoi(doi, entriesForDoi, biomedicalDoiSet) {
+	if (biomedicalDoiSet) return biomedicalDoiSet.has(doi);
+	let sawExplicitNonBiomed = false;
+	for (const entry of entriesForDoi) {
+		const hint = isBiomedicalIntegrityEntry(entry);
+		if (hint === true) return true;
+		if (hint === false) sawExplicitNonBiomed = true;
+	}
+	if (sawExplicitNonBiomed) return false;
+	return !isNonCrossrefDoiPrefix(doi);
+}
+
 /** Kaynak listesini/kütüphanesini Crossref + Retraction Watch (+ isteğe bağlı Europe PMC) ile doğrular. */
 export async function verifyReferencesIntegrity(entries, options = {}) {
 	const list = Array.isArray(entries) ? entries : [];
 	const offlineOnly = Boolean(options.offlineOnly), checkEuropePmc = Boolean(options.checkEuropePmc);
-	const fetchFn = options.fetchFn ?? globalThis.fetch;
-	const mailto = stringValue(options.mailto) ?? stringValue(process.env.CROSSREF_MAILTO) ?? stringValue(process.env.NCBI_EMAIL);
+	const fetchFn = options.fetchFn ?? options.fetchImpl ?? globalThis.fetch;
+	const mailto = resolveCrossrefMailto(options.mailto);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+	const europePmcTimeoutMs = options.europePmcTimeoutMs ?? Math.min(timeoutMs, EUROPE_PMC_INTEGRITY_TIMEOUT_MS);
+	const crossrefBatchSize = Math.max(1, Math.trunc(options.crossrefBatchSize ?? CROSSREF_BATCH_CHUNK_SIZE));
+	const crossrefConcurrency = Math.max(1, Math.trunc(options.crossrefConcurrency ?? CROSSREF_BATCH_CONCURRENCY));
+	const europePmcBatchSize = Math.max(1, Math.trunc(options.europePmcBatchSize ?? EUROPE_PMC_BATCH_CHUNK_SIZE));
+	const biomedicalDoiSet = options.biomedicalDois
+		? new Set([...options.biomedicalDois].map((d) => normalizeIntegrityDoi(d) ?? stringValue(d)?.toLowerCase()).filter(Boolean))
+		: undefined;
 	const allowDownload = !offlineOnly && (options.allowRetractionWatchDownload ?? (process.env[RETRACTION_WATCH_ENV] === "1"));
 	const notes = [];
 	const rw = await loadRetractionWatch({ cachePath: options.cachePath, offlineOnly, allowDownload, requireOptIn: false, fetchFn, timeoutMs });
@@ -457,25 +619,97 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 
 	const prepared = list.map((entry) => {
 		const rec = recordValue(entry), rawDoi = extractEntryRawDoi(rec);
-		return { citekey: stringValue(rec.citekey), title: stringValue(rec.title), rawDoi, doi: rawDoi ? normalizeIntegrityDoi(rawDoi) : undefined };
+		return {
+			citekey: stringValue(rec.citekey),
+			title: stringValue(rec.title),
+			rawDoi,
+			doi: rawDoi ? normalizeIntegrityDoi(rawDoi) : undefined,
+			entry: rec,
+			metadataRetracted: rec.retracted === true || rec.isRetracted === true,
+		};
 	});
+	const entriesByDoi = new Map();
+	const metadataRetractedDois = new Set();
+	for (const item of prepared) {
+		if (!item.doi) continue;
+		const bucket = entriesByDoi.get(item.doi);
+		if (bucket) bucket.push(item.entry);
+		else entriesByDoi.set(item.doi, [item.entry]);
+		if (item.metadataRetracted) metadataRetractedDois.add(item.doi);
+	}
+
+	const uniqueDois = [...entriesByDoi.keys()];
 	const crossrefMap = new Map(), europePmcMap = new Map();
 	let crossrefErrors = 0;
-	if (!offlineOnly) {
-		for (const doi of [...new Set(prepared.map((i) => i.doi).filter(Boolean))]) {
-			try {
-				const message = await fetchCrossrefMessage(doi, { fetchFn, mailto, timeoutMs });
-				crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" });
-			} catch (error) { crossrefErrors += 1; crossrefMap.set(doi, { state: "error", error: errMsg(error) }); }
-			if (checkEuropePmc) {
-				try { europePmcMap.set(doi, { state: "ok", result: await fetchEuropePmcResult(doi, { fetchFn, timeoutMs }) }); }
-				catch (error) { europePmcMap.set(doi, { state: "error", error: errMsg(error) }); }
-			}
+	let europePmcErrors = 0;
+	if (!offlineOnly && uniqueDois.length > 0) {
+		const crossrefDois = [];
+		for (const doi of uniqueDois) {
+			if (isNonCrossrefDoiPrefix(doi)) crossrefMap.set(doi, { state: "skipped" });
+			else crossrefDois.push(doi);
 		}
+		const europePmcDois = checkEuropePmc
+			? uniqueDois.filter((doi) => shouldQueryEuropePmcForDoi(doi, entriesByDoi.get(doi) ?? [], biomedicalDoiSet))
+			: [];
+
+		const runCrossref = async () => {
+			if (crossrefDois.length === 1) {
+				const doi = crossrefDois[0];
+				try {
+					const message = await fetchCrossrefMessage(doi, { fetchFn, mailto, timeoutMs, pacer: options.pacer });
+					crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" });
+				} catch (error) {
+					crossrefErrors += 1;
+					crossrefMap.set(doi, { state: "error", error: errMsg(error) });
+				}
+				return;
+			}
+			const chunks = chunkArray(crossrefDois, crossrefBatchSize);
+			await runWithConcurrency(chunks, crossrefConcurrency, async (chunk) => {
+				try {
+					const batchMap = await fetchCrossrefBatch(chunk, { fetchFn, mailto, timeoutMs, pacer: options.pacer });
+					for (const doi of chunk) {
+						const message = batchMap.get(doi);
+						crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" });
+					}
+				} catch (error) {
+					const msg = errMsg(error);
+					for (const doi of chunk) {
+						crossrefErrors += 1;
+						crossrefMap.set(doi, { state: "error", error: msg });
+					}
+				}
+			});
+		};
+
+		const runEuropePmc = async () => {
+			if (!checkEuropePmc || !europePmcDois.length) return;
+			const chunks = chunkArray(europePmcDois, europePmcBatchSize);
+			for (const chunk of chunks) {
+				try {
+					const batchMap = await fetchEuropePmcBatch(chunk, { fetchFn, timeoutMs: europePmcTimeoutMs, synonym: "FALSE" });
+					for (const doi of chunk) {
+						europePmcMap.set(doi, { state: "ok", result: batchMap.get(doi) });
+					}
+				} catch (error) {
+					const msg = errMsg(error);
+					for (const doi of chunk) {
+						europePmcErrors += 1;
+						europePmcMap.set(doi, { state: "error", error: msg });
+					}
+				}
+			}
+		};
+
+		await Promise.all([runCrossref(), runEuropePmc()]);
+
 		if (crossrefErrors > 0) {
 			notes.push(rw.loaded
 				? `Crossref erişim hatası nedeniyle ${crossrefErrors} DOI için yerel Retraction Watch önbelleğine düşüldü.`
 				: `Crossref erişim hatası nedeniyle ${crossrefErrors} DOI doğrulanamadı.`);
+		}
+		if (europePmcErrors > 0) {
+			notes.push(`Europe PMC erişim/zaman aşımı nedeniyle ${europePmcErrors} DOI için Crossref/Retraction Watch sonuçları korundu.`);
 		}
 	}
 
@@ -493,10 +727,18 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		}
 		const cr = crossrefMap.get(item.doi), epmc = europePmcMap.get(item.doi);
 		const built = buildDoiIntegrityResult(item.doi, cr?.message, epmc?.result, rw.index);
-		const status = mapToLibraryStatus(built.result.status, offlineOnly, cr?.state);
+		const notices = [...built.result.notices];
+		let effectiveBuiltStatus = built.result.status;
+		if (metadataRetractedDois.has(item.doi) && effectiveBuiltStatus !== "retracted") {
+			effectiveBuiltStatus = "retracted";
+			if (!notices.some((n) => noticeStatus(n.type) === "retracted")) {
+				notices.push({ type: "retraction", label: "Retracted (metadata)", source: "metadata" });
+			}
+		}
+		const status = mapToLibraryStatus(effectiveBuiltStatus, offlineOnly, cr?.state);
 		summary[summaryKey[status]] += 1;
 		const sourcesChecked = [
-			...(!offlineOnly && cr && cr.state !== "error" ? ["crossref"] : []),
+			...(!offlineOnly && cr && cr.state !== "error" && cr.state !== "skipped" ? ["crossref"] : []),
 			...(rw.loaded ? ["retraction-watch"] : []),
 			...(!offlineOnly && checkEuropePmc && epmc?.state === "ok" ? ["europepmc"] : []),
 		];
@@ -504,7 +746,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		const crossrefTitle = stringValue(arrayValue(recordValue(cr?.message).title)[0]);
 		results.push({
 			...(item.citekey ? { citekey: item.citekey } : {}), ...(item.title ? { title: item.title } : {}),
-			doi: item.doi, status, isRetracted: status === "retracted", notices: built.result.notices, sourcesChecked, url: built.result.url,
+			doi: item.doi, status, isRetracted: status === "retracted", notices, sourcesChecked, url: built.result.url,
 			...(crossrefTitle ? { crossrefTitle } : {}), ...(built.result.retractionWatch ? { retractionWatch: built.result.retractionWatch } : {}),
 			...(built.result.europePmc ? { europePmc: built.result.europePmc } : {}), ...(reason ? { reason } : {}), ...(cr?.error ? { error: cr.error } : {}),
 		});

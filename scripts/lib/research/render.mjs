@@ -63,7 +63,9 @@ export function validateSynthesis(synthesis, options = {}) {
 		for (const [blockIndex, block] of section.blocks.entries()) {
 			const where = `Bölüm ${sectionIndex + 1} blok ${blockIndex + 1}`;
 			if (!BLOCK_KINDS.includes(block?.kind)) problems.push(`${where}: blockKind geçersiz.`);
-			if (typeof block?.text !== "string" || block.text.trim().length === 0) problems.push(`${where}: metin boş.`);
+			const hasText = typeof block?.text === "string" && block.text.trim().length > 0;
+			const hasTable = Boolean(block?.table && typeof block.table === "object");
+			if (!hasText && !hasTable) problems.push(`${where}: metin boş (veya geçerli bir tablo sağlanmalı).`);
 			if (block?.kind === "claim") {
 				if (!Array.isArray(block.claimIds) || block.claimIds.length === 0) problems.push(`${where}: iddia bloğu en az bir claimId istiyor.`);
 				for (const claimId of block.claimIds ?? []) {
@@ -71,7 +73,9 @@ export function validateSynthesis(synthesis, options = {}) {
 				}
 			}
 			if (block?.table) {
-				if (!Array.isArray(block.table.headers) || !Array.isArray(block.table.rows)) problems.push(`${where}: tablo başlık/satır eksik.`);
+				if (!Array.isArray(block.table.headers) || block.table.headers.length === 0 || !Array.isArray(block.table.rows)) {
+					problems.push(`${where}: tablo başlık/satır eksik.`);
+				}
 				if (!Array.isArray(block.table.artifactRefs) || block.table.artifactRefs.length === 0) {
 					problems.push(`${where}: sayısal tablo artefakt bağlantısı istiyor.`);
 				}
@@ -183,14 +187,17 @@ function collectSynthesisStrings(synthesis) {
 	return texts;
 }
 
+function sourceLookupKeys(source) {
+	if (!source || typeof source !== "object") return [];
+	const keys = [source.id, source.recordId, ...(Array.isArray(source.aliases) ? source.aliases : [])];
+	return keys.filter((key) => typeof key === "string" && key.trim().length > 0).map((key) => key.trim());
+}
+
 function resolveSourcesAndCitationTokens(synthesis, allSources, bundle) {
 	const exactMap = new Map();
 	const lowerMap = new Map();
 	for (const source of allSources) {
-		if (!source || typeof source !== "object") continue;
-		for (const key of [source.id, source.recordId]) {
-			if (typeof key !== "string" || !key.trim()) continue;
-			const trimmed = key.trim();
+		for (const trimmed of sourceLookupKeys(source)) {
 			if (!exactMap.has(trimmed)) exactMap.set(trimmed, source);
 			const lower = trimmed.toLowerCase();
 			if (!lowerMap.has(lower)) lowerMap.set(lower, source);
@@ -262,9 +269,7 @@ function resolveSourcesAndCitationTokens(synthesis, allSources, bundle) {
 	const numByLower = new Map();
 	scopedSources.forEach((source, index) => {
 		const num = index + 1;
-		for (const key of [source?.id, source?.recordId]) {
-			if (typeof key !== "string" || !key.trim()) continue;
-			const trimmed = key.trim();
+		for (const trimmed of sourceLookupKeys(source)) {
 			if (!numByExact.has(trimmed)) numByExact.set(trimmed, num);
 			const lower = trimmed.toLowerCase();
 			if (!numByLower.has(lower)) numByLower.set(lower, num);
@@ -293,12 +298,22 @@ function resolveSourcesAndCitationTokens(synthesis, allSources, bundle) {
 
 /** İddia → kaynak numarası eşlemesi yalnız kayıtlı hükümlerden üretilir. */
 export function buildCitationMap(bundle, sources) {
-	const order = new Map(sources.map((source, index) => [source.id, index + 1]));
+	const order = new Map();
+	const orderLower = new Map();
+	(sources ?? []).forEach((source, index) => {
+		const num = index + 1;
+		for (const key of sourceLookupKeys(source)) {
+			if (!order.has(key)) order.set(key, num);
+			const lower = key.toLowerCase();
+			if (!orderLower.has(lower)) orderLower.set(lower, num);
+		}
+	});
 	const byClaim = new Map();
 	for (const assessment of bundle?.assessments ?? []) {
 		if (assessment.assessment !== "assessed") continue;
 		if (assessment.verdict !== "supports" && assessment.verdict !== "contradicts") continue;
-		const number = order.get(assessment.sourceId);
+		const rawId = typeof assessment.sourceId === "string" ? assessment.sourceId.trim() : "";
+		const number = rawId ? (order.get(rawId) ?? orderLower.get(rawId.toLowerCase())) : undefined;
 		if (!number) continue;
 		const entry = byClaim.get(assessment.claimId) ?? { supports: new Set(), contradicts: new Set() };
 		entry[assessment.verdict].add(number);
@@ -307,14 +322,39 @@ export function buildCitationMap(bundle, sources) {
 	return byClaim;
 }
 
-function citationMarker(entry) {
+function extractEmittedCitationNumbers(text) {
+	const found = new Set();
+	if (typeof text !== "string" || !text.includes("[")) return found;
+	const stripped = text.replace(/```[\s\S]*?```/gu, " ").replace(/`[^`]*`/gu, " ");
+	for (const match of stripped.matchAll(/\[(\d+(?:\s*[,;]\s*\d+)*)\](?![\(:])/gu)) {
+		for (const numMatch of match[1].matchAll(/\d+/gu)) {
+			const n = Number.parseInt(numMatch[0], 10);
+			if (Number.isInteger(n) && n > 0) found.add(n);
+		}
+	}
+	return found;
+}
+
+function citationMarker(entry, alreadyCited) {
 	if (!entry) return "";
-	const numbers = [...entry.supports].sort((left, right) => left - right);
-	const contradicted = [...entry.contradicts].sort((left, right) => left - right);
+	const skip = alreadyCited ?? new Set();
+	const numbers = [...entry.supports].filter((n) => !skip.has(n)).sort((left, right) => left - right);
+	const contradicted = [...entry.contradicts].filter((n) => !skip.has(n)).sort((left, right) => left - right);
 	const parts = [];
 	if (numbers.length > 0) parts.push(numbers.join(", "));
 	if (contradicted.length > 0) parts.push(`çelişki: ${contradicted.join(", ")}`);
 	return parts.length > 0 ? ` [${parts.join("; ")}]` : "";
+}
+
+function claimBlockMarker(claimIds, citationMap, alreadyCited) {
+	const combined = { supports: new Set(), contradicts: new Set() };
+	for (const claimId of claimIds ?? []) {
+		const entry = citationMap.get(claimId);
+		if (!entry) continue;
+		for (const n of entry.supports) combined.supports.add(n);
+		for (const n of entry.contradicts) combined.contradicts.add(n);
+	}
+	return citationMarker(combined, alreadyCited);
 }
 
 function prismaSection(prisma) {
@@ -408,15 +448,20 @@ export function renderResearchReport(input) {
 	for (const section of synthesis.sections) {
 		lines.push(`## ${section.title}`, "");
 		for (const block of section.blocks) {
-			const marker =
-				block.kind === "claim"
-					? block.claimIds.map((claimId) => citationMarker(citationMap.get(claimId))).filter(Boolean).join("")
-					: "";
-			lines.push(`${resolveText(block.text.trim())}${marker}`, "");
+			const rawText = typeof block.text === "string" ? block.text.trim() : "";
+			const resolvedText = rawText.length > 0 ? resolveText(rawText) : "";
+			const resolvedRows = block.table ? block.table.rows.map((row) => row.map((cell) => resolveText(cell))) : null;
+			const alreadyCited = extractEmittedCitationNumbers(
+				resolvedText.length > 0 ? resolvedText : (resolvedRows?.flat().join(" ") ?? ""),
+			);
+			const marker = block.kind === "claim" ? claimBlockMarker(block.claimIds, citationMap, alreadyCited) : "";
+			if (resolvedText.length > 0 || marker.length > 0) {
+				lines.push(`${resolvedText}${marker}`.trim(), "");
+			}
 			if (block.table) {
 				lines.push(`| ${block.table.headers.map(escapeCell).join(" | ")} |`);
 				lines.push(`| ${block.table.headers.map(() => "---").join(" | ")} |`);
-				for (const row of block.table.rows) lines.push(`| ${row.map((cell) => escapeCell(resolveText(cell))).join(" | ")} |`);
+				for (const row of resolvedRows) lines.push(`| ${row.map(escapeCell).join(" | ")} |`);
 				lines.push("", `_Tablo artefaktları: ${block.table.artifactRefs.map((ref) => `\`${ref}\``).join(", ")}_`, "");
 			}
 		}
@@ -478,7 +523,12 @@ export function renderResearchReport(input) {
 		);
 		lines.push("| İddia | Ajan hükmü | Kaynak | Pasaj |");
 		lines.push("| --- | --- | --- | --- |");
-		const sourceById = new Map(sources.map((source) => [source.id, source]));
+		const sourceById = new Map();
+		for (const source of sources) {
+			for (const key of sourceLookupKeys(source)) {
+				if (!sourceById.has(key)) sourceById.set(key, source);
+			}
+		}
 		for (const assessment of input.bundle.assessments) {
 			const source = sourceById.get(assessment.sourceId);
 			lines.push(

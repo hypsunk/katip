@@ -85,18 +85,28 @@ function writeRetractionCsv(workspace: string): string {
 }
 
 function createMockCrossrefFetch(): typeof fetch {
+	const records: Record<string, Record<string, unknown>> = {
+		"10.1038/clean.2024": { DOI: "10.1038/clean.2024", title: ["Yapay Zeka ile Literatür Taraması"] },
+		"10.1002/retracted.2020": { DOI: "10.1002/retracted.2020" },
+	};
 	return (async (input: string | URL | Request) => {
 		const url = new URL(input instanceof Request ? input.url : String(input));
 		if (url.hostname === "api.crossref.org") {
-			const doi = decodeURIComponent(url.pathname.replace(/^\/works\//, "")).toLowerCase();
-			if (doi === "10.1038/clean.2024") {
-				return new Response(JSON.stringify({ status: "ok", message: { DOI: doi, title: ["Yapay Zeka ile Literatür Taraması"] } }), {
+			if (url.pathname === "/works") {
+				const dois = (url.searchParams.get("filter") ?? "")
+					.split(",")
+					.map((part) => part.trim())
+					.filter((part) => part.toLowerCase().startsWith("doi:"))
+					.map((part) => part.slice(4).toLowerCase());
+				const items = dois.flatMap((d) => (records[d] ? [records[d]] : []));
+				return new Response(JSON.stringify({ status: "ok", message: { items } }), {
 					status: 200,
 					headers: { "content-type": "application/json" },
 				});
 			}
-			if (doi === "10.1002/retracted.2020") {
-				return new Response(JSON.stringify({ status: "ok", message: { DOI: doi } }), {
+			const doi = decodeURIComponent(url.pathname.replace(/^\/works\//, "")).toLowerCase();
+			if (records[doi]) {
+				return new Response(JSON.stringify({ status: "ok", message: records[doi] }), {
 					status: 200,
 					headers: { "content-type": "application/json" },
 				});

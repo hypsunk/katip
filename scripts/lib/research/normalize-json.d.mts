@@ -21,7 +21,12 @@ export declare function parseTolerantJson(raw: unknown): TolerantJsonResult;
 export declare function normalizeEnumFields<T>(
 	value: T,
 	enumRules?: Record<string, Record<string, string>>,
-	options?: { stripNullStrings?: boolean; stripEmptyStrings?: boolean },
+	options?: {
+		stripNullStrings?: boolean;
+		stripEmptyStrings?: boolean;
+		stripNullFields?: boolean;
+		preserveNullKeys?: Iterable<string>;
+	},
 ): T;
 
 export declare function formatRepairFeedback(

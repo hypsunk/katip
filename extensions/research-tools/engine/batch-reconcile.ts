@@ -30,10 +30,11 @@ import {
 } from "../../../scripts/lib/research/index.mjs";
 import { rankDiscoveryRecords } from "./batch-discovery-ranker.js";
 import { resolvePmcFullTextLinks, type PmcFullTextLinks } from "./batch-doi-enrich.js";
-import { reconcileDoiAccessAndIntegrity } from "./batch-reconcile-access.js";
+import { reconcileWaveA, reconcileWaveB, type DoiAccessProgressInfo, type IntegrityCheckFn } from "./batch-reconcile-access.js";
 import { enrichRecordsByDoiBatch, fillMissingPubmedAbstracts, updateReconcileChannelStats, type OpenAlexBatchLookupFn } from "./batch-reconcile-abstracts.js";
 import { isCitationLookupCandidate, resolveArxivIdsFromRecords, resolveMissingDoisByCitation } from "./batch-reconcile-citation.js";
 import { resolveArxivDoisBatch, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
+import { checkIntegrity } from "../databases/science-database-integrity.js";
 import { scienceDatabaseSearch, type ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 import { getSessionResearchBinding, setSessionResearchBinding } from "./research-session-state.js";
 import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
@@ -75,6 +76,7 @@ export interface BatchReconcileResult {
 	ndjsonPath: string;
 	inventory: ResearchInventory;
 	summaryText: string;
+	stageTimingsMs: Record<string, number>;
 	compactRecords: Array<{
 		recordId: string;
 		title: string;
@@ -160,7 +162,11 @@ export async function runBatchReconcile(
 		searchFn?: ReconcileSearchFn;
 		batchArxivLookupFn?: (dois: string[]) => Promise<Map<string, ArxivBatchLookupEntry>>;
 		batchOpenAlexLookupFn?: OpenAlexBatchLookupFn;
+		integrityCheckFn?: IntegrityCheckFn;
 		unpaywallEmail?: string | null;
+		citationBudgetMs?: number;
+		scidbBudgetMs?: number;
+		isScidbInfraBlockedFn?: () => boolean;
 		progress?: ToolProgressReporter;
 		signal?: AbortSignal;
 	} = {},
@@ -168,6 +174,16 @@ export async function runBatchReconcile(
 	if (deps.signal?.aborted) {
 		throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	}
+	const runStartMs = Date.now();
+	const stageTimingsMs: Record<string, number> = {};
+	const measureStage = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+		const s = Date.now();
+		try {
+			return await fn();
+		} finally {
+			stageTimingsMs[key] = (stageTimingsMs[key] ?? 0) + (Date.now() - s);
+		}
+	};
 	const searchFn = deps.searchFn ?? scienceDatabaseSearch;
 	const workspaceRoot = resolveWorkspaceRoot(input.workspace);
 	const slug = normalizeSlug(input.slug);
@@ -310,138 +326,140 @@ export async function runBatchReconcile(
 		{ force: true },
 	);
 
-	// Adım 1: Bilinen arXiv kimliği olan ama DOI'si olmayan kayıtları arXiv'den tamamla.
-	const attemptedArxivIds = await resolveArxivIdsFromRecords({
-		candidates: arxivCandidates,
-		totalWork: arxivCandidates.length + missingDoiCountInitial,
-		queryLog,
-		searchFn,
-		logReceipt,
-		progress: deps.progress,
-		signal: deps.signal,
-	});
+	// Adım 1: Bilinen arXiv kimliği olan ama DOI'si olmayan kayıtları 50'lik toplu arXiv istekleriyle tamamla.
+	const attemptedArxivIds = await measureStage("arxivIdResolveMs", () =>
+		resolveArxivIdsFromRecords({
+			candidates: arxivCandidates, totalWork: arxivCandidates.length + missingDoiCountInitial,
+			queryLog, searchFn, logReceipt, progress: deps.progress, signal: deps.signal,
+		}),
+	);
 
-	// Adım 2: DOI eksik kalan öncelikli kayıtlar için Crossref (limit 3) → OpenAlex (limit 3) künye araması.
 	const missingDoiRecords = sequentialTargets.filter(isCitationLookupCandidate);
-	if (missingDoiRecords.length === 0) {
-		deps.progress?.setStage("citation_doi", { status: "skipped" }, { force: true });
-	} else {
-		deps.progress?.setStage("citation_doi", { status: "running", completed: 0, total: missingDoiRecords.length });
-		deps.progress?.update(
-			{
-				phase: "Eksik DOI'ler künye ile aranıyor",
-				detail: `${missingDoiRecords.length} çalışma Crossref → OpenAlex ile eşleştirilecek`,
-				completed: 0,
-				total: missingDoiRecords.length,
-			},
-			{ force: true },
-		);
-	}
-	const { crossrefTried, crossrefSolved, crossrefErrors, openalexFallbackSolved } = await resolveMissingDoisByCitation({
-		records: sequentialTargets,
-		totalMissing: missingDoiRecords.length,
-		queryLog,
-		searchFn,
-		logReceipt,
-		progress: deps.progress,
-		signal: deps.signal,
-	});
+	const knownDoisBeforeWaveA = new Set(batchTargets.map((r) => r.doi?.toLowerCase()).filter((d): d is string => Boolean(d)));
+	const useOpenAlexBatch = Boolean(deps.batchOpenAlexLookupFn || !deps.searchFn);
+	const batchArxivLookupFn = deps.batchArxivLookupFn ?? (deps.searchFn ? undefined : resolveArxivDoisBatch);
+	const integrityCheckFn = deps.integrityCheckFn ?? (deps.searchFn ? undefined : checkIntegrity);
+	const seqScope = requestedIdSet.size > 0 ? undefined : sequentialTargets;
 
+	deps.progress?.setStage("citation_doi", { status: missingDoiRecords.length > 0 ? "running" : "skipped", completed: 0, total: missingDoiRecords.length });
+	deps.progress?.setStage("doi_access", { status: knownDoisBeforeWaveA.size > 0 ? "running" : "skipped", completed: 0, total: knownDoisBeforeWaveA.size });
+	deps.progress?.setStage("integrity", { status: knownDoisBeforeWaveA.size > 0 ? "running" : "skipped", completed: 0, total: knownDoisBeforeWaveA.size });
+	deps.progress?.update(
+		{
+			phase: "Faz 1: Künye→DOI, OpenAlex, arXiv ve Bütünlük eşzamanlı yürütülüyor",
+			detail: `${knownDoisBeforeWaveA.size} bilinen DOI · ${missingDoiRecords.length} künye adayı`,
+			completed: 0, total: Math.max(1, knownDoisBeforeWaveA.size + missingDoiRecords.length),
+		},
+		{ force: true },
+	);
+
+	const onAccessProgressTick = (info: DoiAccessProgressInfo) => {
+		const accessTotal = info.arxivTotal + info.scidbTotal + info.unpaywallTotal;
+		const accessDone = info.arxivDone + info.scidbDone + info.unpaywallDone;
+		const grandTotal = Math.max(1, accessTotal + info.integrityTotal);
+		const parts = [
+			info.arxivTotal > 0 ? `arXiv ${info.arxivDone}/${info.arxivTotal}` : "",
+			info.scidbTotal > 0 ? `SciDB ${info.scidbDone}/${info.scidbTotal}` : "",
+			info.unpaywallTotal > 0 ? `Unpaywall ${info.unpaywallDone}/${info.unpaywallTotal}` : "",
+		].filter(Boolean);
+		if (accessTotal > 0) deps.progress?.setStage("doi_access", { status: accessDone >= accessTotal ? "done" : "running", completed: accessDone, total: accessTotal });
+		if (info.integrityTotal > 0) deps.progress?.setStage("integrity", { status: info.integrityDone >= info.integrityTotal ? "done" : "running", completed: info.integrityDone, total: info.integrityTotal });
+		deps.progress?.update({
+			completed: accessDone + info.integrityDone, total: grandTotal,
+			detail: parts.length > 0 ? `${parts.join(" · ")}${info.lastDetail ? ` (${info.lastDetail})` : ""}` : info.lastDetail,
+			stats: [`SciDB: ${info.scidbFound}`, `OA: ${info.unpaywallOa}`, ...(info.errors > 0 ? [`hata: ${info.errors}`] : [])],
+		});
+	};
+
+	// Faz 1 (Wave A): Künye→DOI (20 sn bütçe), OpenAlex toplu zenginleştirme, arXiv ve Integrity paralel.
+	const [citationRes, waveARes] = await measureStage("waveAMs", () =>
+		Promise.all([
+			measureStage("citationDoiMs", () =>
+				resolveMissingDoisByCitation({
+					records: sequentialTargets, totalMissing: missingDoiRecords.length, queryLog, searchFn,
+					logReceipt, progress: deps.progress, signal: deps.signal, budgetMs: deps.citationBudgetMs,
+				}),
+			),
+			reconcileWaveA({
+				records: batchTargets, sequentialRecords: seqScope, attemptedArxivIds, queryLog, searchFn,
+				batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick,
+			}),
+			useOpenAlexBatch
+				? measureStage("openAlexBatchMs", () =>
+						enrichRecordsByDoiBatch({
+							records: batchTargets, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
+							logReceipt, queryLog, signal: deps.signal,
+						}),
+					)
+				: Promise.resolve({ requested: 0, enriched: 0, errors: 0 }),
+		]),
+	);
+	stageTimingsMs.openAlexBatchMs = stageTimingsMs.openAlexBatchMs ?? 0;
+	stageTimingsMs.arxivDoiMs = waveARes.arxivDoiMs;
+	stageTimingsMs.integrityMs = waveARes.integrityMs;
+	const { crossrefTried, crossrefSolved, crossrefErrors, openalexFallbackSolved } = citationRes;
 	if (missingDoiRecords.length > 0) {
 		deps.progress?.setStage("citation_doi", { status: "done", completed: missingDoiRecords.length, total: missingDoiRecords.length }, { force: true });
 	}
 
-	// Adım 3 & 4: DOI erişimi (arXiv/SciDB/Unpaywall), Integrity (tüm envanter) ve OpenAlex/PubMed toplu zenginleştirme.
-	const existingDoisCount = new Set(batchTargets.map((r) => r.doi).filter(Boolean)).size;
-	deps.progress?.setStage("doi_access", { status: existingDoisCount > 0 ? "running" : "skipped", completed: 0, total: existingDoisCount });
-	deps.progress?.setStage("integrity", { status: existingDoisCount > 0 ? "running" : "skipped", completed: 0, total: existingDoisCount });
+	// Delta geçişi: Künye çözümlemesinden YENİ DOI kazanan kayıtlar için OpenAlex + arXiv + Integrity.
+	const deltaRecords = citationRes.newlyResolvedRecords.filter((r) => r.doi && !knownDoisBeforeWaveA.has(r.doi.toLowerCase()));
+	let integrityErrors = waveARes.integrityErrors;
+	if (deltaRecords.length > 0) {
+		const [deltaWaveA] = await measureStage("deltaMs", () =>
+			Promise.all([
+				reconcileWaveA({
+					records: deltaRecords, sequentialRecords: deltaRecords, attemptedArxivIds, queryLog, searchFn,
+					batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick,
+				}),
+				useOpenAlexBatch
+					? measureStage("openAlexBatchMs", () =>
+							enrichRecordsByDoiBatch({
+								records: deltaRecords, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
+								logReceipt, queryLog, signal: deps.signal,
+							}),
+						)
+					: Promise.resolve({ requested: 0, enriched: 0, errors: 0 }),
+			]),
+		);
+		integrityErrors += deltaWaveA.integrityErrors;
+		stageTimingsMs.arxivDoiMs += deltaWaveA.arxivDoiMs;
+		stageTimingsMs.integrityMs += deltaWaveA.integrityMs;
+	} else {
+		stageTimingsMs.deltaMs = 0;
+	}
+
+	// Faz 2 (Wave B): OpenAlex tamamlandıktan SONRA PubMed özetleri, Unpaywall (3 işçi) ve SciDB (15 sn bütçe) paralel.
 	deps.progress?.update(
 		{
-			phase: existingDoisCount > 0 ? "DOI erişimi ve bütünlük denetleniyor" : "DOI erişim adımı atlanıyor (DOI yok)",
-			detail: existingDoisCount > 0 ? `${existingDoisCount} tekil DOI için arXiv, SciDB, Unpaywall ve Integrity çalıştırılıyor` : undefined,
-			completed: 0,
-			total: Math.max(1, existingDoisCount),
+			phase: "Faz 2: DOI erişimi (Unpaywall, PubMed ve SciDB) yürütülüyor",
+			detail: `${batchTargets.filter((r) => Boolean(r.doi)).length} DOI için erişim ve özet zenginleştirmesi`,
 		},
 		{ force: true },
 	);
-
-	const [{ uniqueDois, unpaywallEmail, integrityErrors }] = await Promise.all([
-		reconcileDoiAccessAndIntegrity({
-			records: batchTargets,
-			sequentialRecords: requestedIdSet.size > 0 ? undefined : sequentialTargets,
-			attemptedArxivIds,
-			skipSciDb: input.skipSciDb,
-			unpaywallEmail: deps.unpaywallEmail,
-			queryLog,
-			searchFn,
-			batchArxivLookupFn: deps.batchArxivLookupFn ?? (deps.searchFn ? undefined : resolveArxivDoisBatch),
-			logReceipt,
-			signal: deps.signal,
-			onProgressTick: (info) => {
-				const accessTotal = info.arxivTotal + info.scidbTotal + info.unpaywallTotal;
-				const accessDone = info.arxivDone + info.scidbDone + info.unpaywallDone;
-				const grandTotal = Math.max(1, accessTotal + info.integrityTotal);
-				const grandDone = accessDone + info.integrityDone;
-				const parts = [
-					info.arxivTotal > 0 ? `arXiv ${info.arxivDone}/${info.arxivTotal}` : "",
-					info.scidbTotal > 0 ? `SciDB ${info.scidbDone}/${info.scidbTotal}` : "",
-					info.unpaywallTotal > 0 ? `Unpaywall ${info.unpaywallDone}/${info.unpaywallTotal}` : "",
-				].filter(Boolean);
-				deps.progress?.setStage("doi_access", {
-					status: accessTotal > 0 && accessDone >= accessTotal ? "done" : "running",
-					completed: accessDone,
-					total: accessTotal,
-				});
-				deps.progress?.setStage("integrity", {
-					status: info.integrityTotal > 0 && info.integrityDone >= info.integrityTotal ? "done" : "running",
-					completed: info.integrityDone,
-					total: info.integrityTotal,
-				});
-				deps.progress?.update({
-					completed: grandDone,
-					total: grandTotal,
-					detail: parts.length > 0 ? `${parts.join(" · ")}${info.lastDetail ? ` (${info.lastDetail})` : ""}` : info.lastDetail,
-					stats: [
-						`SciDB: ${info.scidbFound}`,
-						`OA: ${info.unpaywallOa}`,
-						...(info.errors > 0 ? [`hata: ${info.errors}`] : []),
-					],
-				});
-			},
-		}),
-		(deps.batchOpenAlexLookupFn || !deps.searchFn
-			? enrichRecordsByDoiBatch({
-					records: batchTargets,
-					newlyAddedRecords,
-					batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
-					logReceipt,
-					queryLog,
-					signal: deps.signal,
-				})
-			: Promise.resolve({ requested: 0, enriched: 0, errors: 0 })
-		).then(() =>
-			fillMissingPubmedAbstracts({
-				records: batchTargets,
-				newlyAddedRecords,
-				searchFn,
-				logReceipt,
-				queryLog,
-				signal: deps.signal,
+	const [waveBRes] = await measureStage("waveBMs", () =>
+		Promise.all([
+			reconcileWaveB({
+				records: batchTargets, sequentialRecords: seqScope, skipSciDb: input.skipSciDb, unpaywallEmail: deps.unpaywallEmail,
+				scidbBudgetMs: deps.scidbBudgetMs, isScidbInfraBlockedFn: deps.isScidbInfraBlockedFn, queryLog, searchFn,
+				logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick,
 			}),
-		),
-	]);
+			measureStage("pubmedAbstractsMs", () =>
+				fillMissingPubmedAbstracts({ records: batchTargets, newlyAddedRecords, searchFn, logReceipt, queryLog, signal: deps.signal }),
+			),
+		]),
+	);
+	stageTimingsMs.unpaywallMs = waveBRes.unpaywallMs;
+	stageTimingsMs.scidbMs = waveBRes.scidbMs;
+	const { uniqueDois, unpaywallEmail } = waveBRes;
 
 	deps.progress?.setStage("doi_access", { status: uniqueDois.length > 0 ? "done" : "skipped" });
 	deps.progress?.setStage("integrity", { status: uniqueDois.length > 0 ? "done" : "skipped" });
 	deps.progress?.update(
-		{
-			phase: "Envanter yeniden tekilleştirilip kaydediliyor",
-			detail: `${records.length} çalışma birleştiriliyor`,
-			completed: 1,
-			total: 1,
-		},
+		{ phase: "Envanter yeniden tekilleştirilip kaydediliyor", detail: `${records.length} çalışma birleştiriliyor`, completed: 1, total: 1 },
 		{ force: true },
 	);
+	const tFinalize = Date.now();
 
 	// Adım 5: Zenginleşen envanteri yeniden tekilleştir ve tüm kayıtlar üzerinden kanal özetini güncelle.
 	const selectedFinalKeys = new Set<string>();
@@ -510,94 +528,49 @@ export async function runBatchReconcile(
 	const compactRecords = displayRecords.map((record) => {
 		const access = resolveFullTextAccess(record);
 		return {
-			recordId: record.recordId,
-			title: record.title,
-			authors: record.authors.slice(0, 4),
-			year: record.year,
-			venue: record.venue,
-			doi: record.doi,
-			arxivId: record.arxivId,
-			pmid: record.pmid,
-			pmcid: record.pmcid,
-			url: record.url,
-			openAccessPdf: record.openAccessPdf,
-			oaLandingUrl: record.oaLandingUrl ?? null,
-			scidbPdf: record.scidbPdf,
-			citationCount: record.citationCount,
-			referencedWorksCount: record.referencedWorksCount ?? null,
-			studyDesign: record.studyDesign ?? null,
-			isPreprint: Boolean(record.isPreprint || record.studyDesign === "preprint" || record.publishedVersionDoi),
-			oaStatus: record.oaStatus ?? null,
-			fullTextUrl: access.fullTextUrl,
-			fullTextSource: access.fullTextSource,
-			pmcLinks: resolvePmcFullTextLinks(record.pmcid),
-			sources: record.sources,
-			integrity: record.integrity,
+			recordId: record.recordId, title: record.title, authors: record.authors.slice(0, 4), year: record.year,
+			venue: record.venue, doi: record.doi, arxivId: record.arxivId, pmid: record.pmid, pmcid: record.pmcid,
+			url: record.url, openAccessPdf: record.openAccessPdf, oaLandingUrl: record.oaLandingUrl ?? null, scidbPdf: record.scidbPdf,
+			citationCount: record.citationCount, referencedWorksCount: record.referencedWorksCount ?? null,
+			studyDesign: record.studyDesign ?? null, isPreprint: Boolean(record.isPreprint || record.studyDesign === "preprint" || record.publishedVersionDoi),
+			oaStatus: record.oaStatus ?? null, fullTextUrl: access.fullTextUrl, fullTextSource: access.fullTextSource,
+			pmcLinks: resolvePmcFullTextLinks(record.pmcid), sources: record.sources, integrity: record.integrity,
 			abstractSnippet: shortAbstract(record.abstract),
 		};
 	});
 
-	const toFullNdjsonLine = (record: (typeof compactRecords)[number]) => {
+	const serializeCompact = (record: (typeof compactRecords)[number], inline: boolean, includeAbstract = true) => {
 		const pruned: Record<string, unknown> = { recordId: record.recordId, title: record.title };
-		if (record.authors.length > 0) pruned.authors = record.authors;
+		if (record.authors.length > 0) pruned.authors = inline ? record.authors.slice(0, 3) : record.authors;
 		if (record.year !== null) pruned.year = record.year;
 		if (record.venue) pruned.venue = record.venue;
 		if (record.doi) pruned.doi = record.doi;
 		if (record.arxivId) pruned.arxivId = record.arxivId;
 		if (record.pmid) pruned.pmid = record.pmid;
 		if (record.pmcid) pruned.pmcid = record.pmcid;
-		if (record.url) pruned.url = record.url;
+		if (record.url && (!inline || (!record.doi && !record.fullTextUrl))) pruned.url = record.url;
 		if (record.openAccessPdf) pruned.openAccessPdf = record.openAccessPdf;
 		if (record.oaLandingUrl) pruned.oaLandingUrl = record.oaLandingUrl;
 		if (record.scidbPdf) pruned.scidbPdf = record.scidbPdf;
 		if (record.citationCount !== null) pruned.citationCount = record.citationCount;
-		if (record.referencedWorksCount !== null) pruned.referencedWorksCount = record.referencedWorksCount;
+		if (!inline && record.referencedWorksCount !== null) pruned.referencedWorksCount = record.referencedWorksCount;
 		if (record.studyDesign) pruned.studyDesign = record.studyDesign;
 		if (record.isPreprint) pruned.isPreprint = true;
 		if (record.oaStatus) pruned.oaStatus = record.oaStatus;
 		if (record.fullTextUrl) pruned.fullTextUrl = record.fullTextUrl;
 		if (record.fullTextSource) pruned.fullTextSource = record.fullTextSource;
-		if (record.pmcLinks) pruned.pmcLinks = record.pmcLinks;
-		if (record.sources.length > 0) pruned.sources = record.sources;
-		pruned.integrity = record.integrity;
-		if (record.abstractSnippet) pruned.abstractSnippet = record.abstractSnippet;
-		return JSON.stringify(pruned);
-	};
-
-	const ndjsonPath = resolveWorkspacePath({
-		workspaceRoot,
-		target: join("outputs", ".drafts", `${slug}-reconciled.ndjson`),
-		label: "uzlaştırılmış NDJSON dosyası",
-	});
-	const fullNdjsonContent = compactRecords.length > 0 ? `${compactRecords.map(toFullNdjsonLine).join("\n")}\n` : "";
-	writeFileAtomicSync(ndjsonPath.absolute, fullNdjsonContent);
-
-	const toInlineNdjsonLine = (record: (typeof compactRecords)[number], includeAbstract = true) => {
-		const pruned: Record<string, unknown> = { recordId: record.recordId, title: record.title };
-		if (record.authors.length > 0) pruned.authors = record.authors.slice(0, 3);
-		if (record.year !== null) pruned.year = record.year;
-		if (record.venue) pruned.venue = record.venue;
-		if (record.doi) pruned.doi = record.doi;
-		if (record.arxivId) pruned.arxivId = record.arxivId;
-		if (record.pmid) pruned.pmid = record.pmid;
-		if (record.pmcid) pruned.pmcid = record.pmcid;
-		if (record.url && !record.doi && !record.fullTextUrl) pruned.url = record.url;
-		if (record.openAccessPdf) pruned.openAccessPdf = record.openAccessPdf;
-		if (record.oaLandingUrl) pruned.oaLandingUrl = record.oaLandingUrl;
-		if (record.scidbPdf) pruned.scidbPdf = record.scidbPdf;
-		if (record.citationCount !== null) pruned.citationCount = record.citationCount;
-		if (record.studyDesign) pruned.studyDesign = record.studyDesign;
-		if (record.isPreprint) pruned.isPreprint = true;
-		if (record.oaStatus) pruned.oaStatus = record.oaStatus;
-		if (record.fullTextUrl) pruned.fullTextUrl = record.fullTextUrl;
-		if (record.fullTextSource) pruned.fullTextSource = record.fullTextSource;
+		if (!inline && record.pmcLinks) pruned.pmcLinks = record.pmcLinks;
 		if (record.sources.length > 0) pruned.sources = record.sources;
 		pruned.integrity = record.integrity;
 		if (includeAbstract && record.abstractSnippet) {
-			pruned.abstractSnippet = shortAbstract(record.abstractSnippet, INLINE_ABSTRACT_MAX_CHARS);
+			pruned.abstractSnippet = inline ? shortAbstract(record.abstractSnippet, INLINE_ABSTRACT_MAX_CHARS) : record.abstractSnippet;
 		}
 		return JSON.stringify(pruned);
 	};
+
+	const ndjsonPath = resolveWorkspacePath({ workspaceRoot, target: join("outputs", ".drafts", `${slug}-reconciled.ndjson`), label: "uzlaştırılmış NDJSON dosyası" });
+	writeFileAtomicSync(ndjsonPath.absolute, compactRecords.length > 0 ? `${compactRecords.map((r) => serializeCompact(r, false)).join("\n")}\n` : "");
+	const toInlineNdjsonLine = (record: (typeof compactRecords)[number], includeAbstract = true) => serializeCompact(record, true, includeAbstract);
 
 	const fullTextReadyCount = compactRecords.filter((r) => r.fullTextUrl !== null).length;
 	const scidbLine = aggStats.scidb.blocked > 0
@@ -649,11 +622,15 @@ export async function runBatchReconcile(
 		summaryText = buildSummary(inlineLines, makeOmittedNote(inlineLines.length));
 	}
 
+	stageTimingsMs.finalizeMs = Date.now() - tFinalize;
+	stageTimingsMs.totalMs = Date.now() - runStartMs;
+
 	return {
 		inventoryPath: invPath.relative,
 		ndjsonPath: ndjsonPath.relative,
 		inventory: updatedInventory,
 		summaryText,
+		stageTimingsMs,
 		compactRecords,
 	};
 }
@@ -663,7 +640,7 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 		name: "katip_kimlik_uzlastir",
 		label: "KATIP Kimlik ve Erişim Uzlaştırıcı",
 		description:
-			"`katip_kesif_yurut` sonrası envanterdeki çalışmalar için künye çözümlemesini (arXiv → Crossref → OpenAlex), DOI arXiv/SciDB/Unpaywall erişim sorgularını ve 20'lik integrity (geri çekme) denetimini deterministik olarak tamamlar; öncelikli puanlanacak kayıtları döndürür.",
+			"`katip_kesif_yurut` sonrası envanterdeki çalışmalar için künye çözümlemesini (arXiv → Crossref → OpenAlex), DOI arXiv/SciDB/Unpaywall erişim sorgularını ve 40'lık integrity (geri çekme) denetimini deterministik olarak tamamlar; öncelikli puanlanacak kayıtları döndürür.",
 		promptSnippet:
 			"Keşif sonrasında kayıtların DOI, arXiv, SciDB, Unpaywall ve integrity durumlarını tamamlamak için `katip_kimlik_uzlastir` çağırın.",
 		promptGuidelines: [
@@ -761,6 +738,7 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 						uniqueCount: result.inventory.records.length,
 						channelStats: result.inventory.channelStats,
 						records: result.compactRecords,
+						stageTimingsMs: result.stageTimingsMs,
 					},
 				};
 			} catch (error) {
