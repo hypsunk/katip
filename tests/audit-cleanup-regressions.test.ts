@@ -176,7 +176,6 @@ test("3 & 4 docs, metadata/commands.mjs, AGENTS.md, and commands.json are consis
 
 test("5 cleanups removed approved dead artifacts/exports and preserved protected workspace directories", async () => {
 	for (const removedPath of [
-		".gitattributes",
 		"CLAUDE.md",
 		"tests/e2e",
 		"tests/release-notes.test.ts",
@@ -188,6 +187,10 @@ test("5 cleanups removed approved dead artifacts/exports and preserved protected
 	]) {
 		assert.equal(existsSync(resolve(appRoot, removedPath)), false, `${removedPath} should be deleted`);
 	}
+	const gitattributes = readFileSync(resolve(appRoot, ".gitattributes"), "utf8");
+	assert.doesNotMatch(gitattributes, /pi-web-access-0\.28\.0/i);
+	assert.match(gitattributes, /eol=lf/);
+	assert.equal(existsSync(resolve(appRoot, ".npmignore")), true, ".npmignore must exist to exclude nested AGENTS.md across all npm versions");
 
 	const notesEntries = readdirSync(resolve(appRoot, "notes"));
 	assert.deepEqual(

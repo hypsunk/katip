@@ -81,19 +81,20 @@ export function resolveWorkspacePath({ workspaceRoot, target, label = "path", mu
 	if (target.includes("\0")) {
 		throw new ResearchError("E_PATH_INVALID", `${label} geçersiz karakter içeriyor.`);
 	}
-	const absolute = isAbsolute(target) ? resolve(target) : resolve(workspaceRoot, target);
+	const realRoot = existsSync(workspaceRoot) ? realpathSync.native(workspaceRoot) : resolve(workspaceRoot);
+	const absolute = isAbsolute(target) ? resolve(target) : resolve(realRoot, target);
 	const ancestorReal = realpathExistingAncestor(dirname(absolute));
-	if (!isInside(workspaceRoot, ancestorReal) && ancestorReal !== workspaceRoot) {
+	if (!isInside(realRoot, ancestorReal) && ancestorReal !== realRoot) {
 		throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} çalışma alanının dışına çıkıyor: ${target}`);
 	}
 	if (!existsSync(absolute)) {
 		if (mustExist) {
 			throw new ResearchError("E_PATH_MISSING", `${label} bulunamadı: ${target}`);
 		}
-		return { absolute, relative: toWorkspaceRelative(workspaceRoot, absolute) };
+		return { absolute, relative: toWorkspaceRelative(realRoot, absolute) };
 	}
 	const real = realpathSync.native(absolute);
-	if (!isInside(workspaceRoot, real)) {
+	if (!isInside(realRoot, real)) {
 		throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} sembolik bağlantıyla çalışma alanının dışına çıkıyor: ${target}`);
 	}
 	if (mustExist) {
@@ -105,7 +106,7 @@ export function resolveWorkspacePath({ workspaceRoot, target, label = "path", mu
 			throw new ResearchError("E_PATH_NOT_REGULAR", `${label} düzenli bir dosya değil: ${target}`);
 		}
 	}
-	return { absolute, relative: toWorkspaceRelative(workspaceRoot, real) };
+	return { absolute, relative: toWorkspaceRelative(realRoot, real) };
 }
 
 export function toWorkspaceRelative(workspaceRoot, absolute) {

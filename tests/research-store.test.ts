@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -163,7 +163,7 @@ test("ölü PID claim'i yok sayılır ve generation artırılarak ilerlenir", ()
 	// 0x7FFFFFFF Windows'ta da pratikte kullanılmayan bir PID'dir.
 	writeFileSync(
 		join(paths.claimDirectory, `${run.slug}-g3.claim.json`),
-		JSON.stringify({ generation: 3, baseRevision: state.revision, baseStateDigest: stateDigest(state), host: process.env.COMPUTERNAME ?? "unknown", pid: 2147483646, nonce: "abcdefgh" }),
+		JSON.stringify({ generation: 3, baseRevision: state.revision, baseStateDigest: stateDigest(state), host: hostname(), pid: 2147483646, nonce: "abcdefgh" }),
 		"utf8",
 	);
 	const claim = acquireClaim({ claimDirectory: paths.claimDirectory, slug: run.slug, state, stateDigest: stateDigest(state) });

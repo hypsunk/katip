@@ -1,0 +1,13 @@
+# Alt dizin AGENTS.md dosyaları GitHub'da tutulur ancak npm paketine girmez (kök AGENTS.md korunur).
+extensions/**/AGENTS.md
+scripts/**/AGENTS.md
+src/**/AGENTS.md
+tests/**/AGENTS.md
+
+# Çalışma zamanı önbellekleri, harici ajan dizinleri ve prototipler
+**/__pycache__/
+*.pyc
+.omc/
+.omo/
+.senpi/
+docxdeneme/

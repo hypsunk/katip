@@ -216,8 +216,8 @@ function publishedTargetSlug(cwd: string, relativePath: string): string | undefi
 export function isBlockedCanonicalWrite(cwd: string, target: string): { blocked: true; reason: string } | { blocked: false } {
 	const relativePath = toWorkspaceRelative(cwd, target);
 	if (!relativePath) return { blocked: false };
-	// Windows yolları büyük/küçük harf duyarsızdır; koruma desenleri de öyle olmalı.
-	const normalized = process.platform === "win32" ? relativePath.toLowerCase() : relativePath;
+	// Windows ve macOS varsayılan dosya sistemleri büyük/küçük harf duyarsızdır.
+	const normalized = process.platform === "win32" || process.platform === "darwin" ? relativePath.toLowerCase() : relativePath;
 	if (STATE_PATH_PATTERN.test(normalized)) {
 		return { blocked: true, reason: "Canonical koşu durumu doğrudan düzenlenemez; motor komutlarını kullanın." };
 	}

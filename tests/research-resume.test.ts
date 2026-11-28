@@ -239,7 +239,9 @@ test("canonical state, commit dizini ve yayın hedefleri doğrudan yazılamaz", 
 	if (publishedGuard.blocked) assert.match(publishedGuard.reason, /teslim/u);
 	assert.equal(isBlockedCanonicalWrite(workspace, "outputs/yazma-kilidi.provenance.md").blocked, true);
 	assert.equal(isBlockedCanonicalWrite(workspace, "outputs/yazma-kilidi-verification.md").blocked, true);
-	assert.equal(isBlockedCanonicalWrite(workspace, "OUTPUTS/YAZMA-KILIDI.PROVENANCE.MD").blocked, true);
+	if (process.platform === "win32" || process.platform === "darwin") {
+		assert.equal(isBlockedCanonicalWrite(workspace, "OUTPUTS/YAZMA-KILIDI.PROVENANCE.MD").blocked, true);
+	}
 });
 
 test("--devam isteği Pi başlatılmadan önce katı biçimde doğrulanır", () => {

@@ -1,0 +1,4 @@
+# Platformlar arası satır sonu tutarlılığı (Pi prompt/frontmatter ve kabuk betikleri için LF zorunlu)
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

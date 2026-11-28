@@ -1,6 +1,6 @@
 {
   "name": "@hypsunk/katip",
-  "version": "0.6.4",
+  "version": "0.6.5-dev001",
   "private": false,
   "publishConfig": {
     "access": "public"
