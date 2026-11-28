@@ -3,7 +3,7 @@
 **Generated:** 2026-11-28 · **Branch:** main
 
 ## GENEL BAKIŞ
-KATIP (`@hypsunk/katip` 0.6.5-dev004), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
+KATIP (`@hypsunk/katip` 0.6.5-dev005), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
 
 ## YAPI
 ```text
@@ -23,7 +23,7 @@ outputs/ papers/ notes/ experiments/   # üretilen, git dışı
 | Model/sağlayıcı | `src/model/`, `src/setup/model-providers.ts` | `createModelRuntime`; Magpie/Evren |
 | Araştırma motoru | `scripts/lib/research/index.mjs`, `src/commands/research.ts` | model çağırmaz |
 | Pi araştırma araçları | `extensions/research-tools.ts` + alt dizinler | 28 akademik kaynak |
-| DOCX | `src/docx/`, `extensions/docx-export/` | YÖK Tez + DergiPark |
+| DOCX | `src/docx/`, `extensions/docx-export/` | KAEÜ Tez + YÖK Tez + DergiPark |
 | Komut kataloğu | `metadata/commands.mjs` | CLI değişiminde güncelle |
 | Ajan istemleri | `.katip/SYSTEM.md`, `.katip/agents/*.md` | alt-ajanların tek kaynağı |
 | Testler | `tests/*.test.ts` | node:test, seri |

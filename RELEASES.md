@@ -4,6 +4,8 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+- **Semantic Scholar süreçler arası hız sınırlayıcı zaman damgası düzeltmesi (`v0.6.5-dev005`):** `extensions/research-tools/databases/science-database-http.ts` içinde bekleme döngüsü kalan süreyi kesinleştirir ve `lastStartedAt` zaman damgası gerçek `fetch` çağrısı başladıktan hemen sonra yenilenerek yoğun CI makinelerinde atomik yazım/zamanlayıcı gecikmesinin ardışık süreç aralığını kısaltması engellendi.
+
 - **Çapraz platform CI ve paketleme düzeltmeleri + görsel README yenilemesi (`v0.6.5-dev004`):** `scripts/lib/deterministic-archive.mjs` içinde GNU `tar` için `--force-local` bayrağı eklenerek Windows Git Bash ortamındaki `tar: Cannot connect to C:` hatası giderildi; `package.json` `files` alanında kök `AGENTS.md` `"/AGENTS.md"` ve alt dizin hariç tutmalarıyla (`!extensions/**/AGENTS.md`, `!scripts/**/AGENTS.md`) npm 10+ paket uyumluluğu sağlandı; `README.md` yeni SVG görsellerle (`assets/`) yenilendi.
 
 - **Oturum adli analiz düzeltmeleri (`v0.6.5-dev003`): deterministik `/literatur` sentez/atıf boru hattı, koşular arası makbuz yalıtımı, bağlam taşması koruması, Windows `python3` sarmalayıcısı ve kurulum iyileştirmeleri.**

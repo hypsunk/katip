@@ -316,14 +316,26 @@ async function waitForQuotaSlot(
 	if (signal?.aborted) throw abortError(signal);
 	assertNotCompromised(gate);
 	const state = readQuotaState(gate.statePath);
-	const wait = Math.max(state.lastStartedAt + SEMANTIC_SCHOLAR_MIN_GAP_MS, state.cooldownUntil) - Date.now();
-	if (wait > maxRetryWaitMs) throw new ScienceDatabaseRequestError(cooldownMessage(wait, apiKey), 429, wait);
-	if (wait > 0) {
+	const targetAt = Math.max(state.lastStartedAt + SEMANTIC_SCHOLAR_MIN_GAP_MS, state.cooldownUntil);
+	const initialWait = targetAt - Date.now();
+	if (initialWait > maxRetryWaitMs) throw new ScienceDatabaseRequestError(cooldownMessage(initialWait, apiKey), 429, initialWait);
+	while (true) {
+		const remaining = targetAt - Date.now();
+		if (remaining <= 0) break;
 		assertNotCompromised(gate);
-		await sleep(wait, signal);
+		await sleep(remaining, signal);
 		assertNotCompromised(gate);
 	}
 	writeQuotaState(gate.statePath, { lastStartedAt: Date.now(), cooldownUntil: state.cooldownUntil });
+}
+
+function refreshQuotaStartedAt(gate: QuotaGate, startedAt: number): void {
+	const state = readQuotaState(gate.statePath);
+	if (startedAt <= state.lastStartedAt) return;
+	writeQuotaState(gate.statePath, {
+		lastStartedAt: startedAt,
+		cooldownUntil: state.cooldownUntil,
+	});
 }
 
 function publishCooldown(gate: QuotaGate, waitMs: number): void {
@@ -349,7 +361,11 @@ async function semanticScholarAttempts(
 			assertNotCompromised(gate);
 		}
 		try {
-			const payload = await runRequest();
+			const requestPromise = runRequest();
+			// İstek başlangıç zamanını gerçek fetch çağrısından hemen sonra yenile:
+			// önceki atomik yazım veya zamanlayıcı gecikmesi sonraki sürecin aralığını kısaltmasın.
+			if (gate) refreshQuotaStartedAt(gate, Date.now());
+			const payload = await requestPromise;
 			if (gate) assertNotCompromised(gate);
 			return payload;
 		} catch (error) {

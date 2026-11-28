@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-cb3837?style=flat-square&logo=npm" alt="npm paketi" /></a>
-  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev004-0ea5e9?style=flat-square" alt="Sürüm" /></a>
+  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev005-0ea5e9?style=flat-square" alt="Sürüm" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-22c55e?style=flat-square&logo=node.js" alt="Node.js" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-10b981?style=flat-square" alt="MIT Lisansı" /></a>
