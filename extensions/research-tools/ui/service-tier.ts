@@ -97,6 +97,15 @@ function parseRequestedTier(rawArgs: string): KatipServiceTier | null | undefine
 	return normalizeServiceTier(trimmed);
 }
 
+const SERVICE_TIER_COMPLETIONS = [
+	{ value: "auto", label: "auto", description: "Sağlayıcı varsayılanını kullanır (OpenAI / Anthropic)" },
+	{ value: "default", label: "default", description: "Standart hizmet katmanı (OpenAI)" },
+	{ value: "flex", label: "flex", description: "Düşük maliyetli esnek katman (OpenAI)" },
+	{ value: "priority", label: "priority", description: "Düşük gecikmeli öncelikli katman (OpenAI)" },
+	{ value: "standard_only", label: "standard_only", description: "Yalnızca standart kapasite (Anthropic)" },
+	{ value: "temizle", label: "temizle", description: "Kayıtlı hizmet katmanı tercihini kaldırır" },
+] as const;
+
 export function registerServiceTierControls(pi: ExtensionAPI): void {
 	pi.on("before_provider_request", (event, ctx) => {
 		if (!ctx.model || !event.payload || typeof event.payload !== "object") {
@@ -117,6 +126,13 @@ export function registerServiceTierControls(pi: ExtensionAPI): void {
 
 	pi.registerCommand("hizmet-katmani", {
 		description: "Desteklenen modeller için sağlayıcı hizmet katmanı tercihini gösterir veya ayarlar.",
+		getArgumentCompletions: (prefix: string) => {
+			const trimmedStart = prefix.trimStart();
+			if (/\s/u.test(trimmedStart)) return null;
+			const needle = trimmedStart.toLowerCase();
+			const matches = SERVICE_TIER_COMPLETIONS.filter((item) => !needle || item.value.startsWith(needle));
+			return matches.length > 0 ? [...matches] : null;
+		},
 		handler: async (args, ctx) => {
 			const settingsPath = resolveKatipSettingsPath();
 			const requested = parseRequestedTier(args);

@@ -1,14 +1,14 @@
 # KATIP
 
 [![npm paketi](https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-cb3837?logo=npm)](https://www.npmjs.com/package/@hypsunk/katip)
-[![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev001-blue)](RELEASES.md)
+[![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev002-blue)](RELEASES.md)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.22.0-339933?logo=node.js)](.nvmrc)
 [![Lisans](https://img.shields.io/badge/lisans-MIT-green)](LICENSE)
 [![Çalışma Zamanı](https://img.shields.io/badge/runtime-Pi-6c5ce7)](https://github.com/earendil-works/pi)
 
 **KATIP** (`@hypsunk/katip`), [Pi](https://github.com/earendil-works/pi) çalışma zamanı üzerinde çalışan, tam Türkçe arayüzlü açık kaynak yapay zekâ araştırma CLI'ıdır. 28 akademik kaynaktan kanıta dayalı literatür taraması, gerçek CSL kaynakça ve DOI bütünlük doğrulaması, çok bölümlü tez yönetimi ile YÖK Tez ve DergiPark uyumlu Microsoft Word (`.docx`) dışa aktarma iş akışlarını tek bir terminal ortamında birleştirir.
 
-> **Depo:** `https://github.com/hypsunk/katip` · **Paket:** `@hypsunk/katip` · **Sürüm:** `v0.6.5-dev001` · **Lisans:** MIT · **Node.js:** `>=22.22.0`
+> **Depo:** `https://github.com/hypsunk/katip` · **Paket:** `@hypsunk/katip` · **Sürüm:** `v0.6.5-dev002` · **Lisans:** MIT · **Node.js:** `>=22.22.0`
 
 ---
 

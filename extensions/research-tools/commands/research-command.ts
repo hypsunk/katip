@@ -12,6 +12,41 @@ import { collectResearchRunItems, openResearchInspectorOverlay } from "../ui/res
 
 const USAGE = "Kullanım: /arastirma [panel] · /arastirma liste · /arastirma durum <slug> · /arastirma kontrol <slug> · /arastirma kanal_durum <slug>. Diğer alt komutlar (kanit, asama, teslim) araç veya kabuktadır.";
 
+const RESEARCH_SUBCOMMANDS = [
+	{ value: "panel", label: "panel", description: "Etkileşimli araştırma koşu denetleyicisini açar" },
+	{ value: "liste", label: "liste", description: "Kayıtlı araştırma koşularını listeler" },
+	{ value: "durum", label: "durum", description: "Bir koşunun durumunu ve aşamalarını gösterir" },
+	{ value: "kontrol", label: "kontrol", description: "Bir koşunun commit ve aşama tutarlılığını denetler" },
+	{ value: "kanal_durum", label: "kanal_durum", description: "Bir koşunun kanal makbuzlarını özetler" },
+] as const;
+
+const SLUG_SUBCOMMANDS = new Set(["durum", "kontrol", "kanal_durum"]);
+
+function listResearchRunCompletions(cwd: string): Array<{ value: string; label: string; description: string }> {
+	const plansDir = join(cwd, "outputs", ".plans");
+	if (!existsSync(plansDir)) return [];
+	const files = readdirSync(plansDir).filter((name) => name.endsWith(".state.json")).sort();
+	const items: Array<{ value: string; label: string; description: string }> = [];
+	for (const file of files) {
+		try {
+			const state = JSON.parse(readFileSync(join(plansDir, file), "utf8")) as {
+				slug?: string;
+				workflow?: string;
+				mode?: string | null;
+				status?: string;
+			};
+			const slug = typeof state.slug === "string" && state.slug.trim() ? state.slug.trim() : file.replace(/\.state\.json$/u, "");
+			const workflow = state.workflow ? `${state.workflow}${state.mode ? `(${state.mode})` : ""}` : "koşu";
+			const status = state.status ?? "?";
+			items.push({ value: slug, label: slug, description: `${workflow} · ${status}` });
+		} catch {
+			const slug = file.replace(/\.state\.json$/u, "");
+			items.push({ value: slug, label: slug, description: "araştırma koşusu" });
+		}
+	}
+	return items;
+}
+
 function formatRunStatus(status: ReturnType<typeof runStatus>): string {
 	return [
 		`${status.slug} · ${status.workflow}${status.mode ? ` (${status.mode})` : ""}`,
@@ -25,10 +60,26 @@ function formatRunStatus(status: ReturnType<typeof runStatus>): string {
 export function registerResearchCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("arastirma", {
 		description: "Kalıcı araştırma koşularını etkileşimli [panel] görünümünde inceler, listeler, durum/kanal makbuzlarını gösterir veya commit tutarlılığını denetler (model çağırmaz).",
+		getArgumentCompletions: (prefix: string) => {
+			const trimmedStart = prefix.trimStart();
+			if (!/\s/u.test(trimmedStart)) {
+				const needle = trimmedStart.toLowerCase();
+				const matches = RESEARCH_SUBCOMMANDS.filter((item) => !needle || item.value.startsWith(needle));
+				return matches.length > 0 ? [...matches] : null;
+			}
+			const match = /^(\S+)\s+(.*)$/u.exec(trimmedStart);
+			if (!match) return null;
+			const sub = match[1]!.toLowerCase();
+			const rest = match[2]!;
+			if (!SLUG_SUBCOMMANDS.has(sub) || /\s/u.test(rest)) return null;
+			const needle = rest.toLowerCase();
+			const matches = listResearchRunCompletions(process.cwd()).filter((item) => !needle || item.value.toLowerCase().startsWith(needle));
+			return matches.length > 0 ? matches : null;
+		},
 		handler: async (args, ctx) => {
 			const tokens = args.trim().split(/\s+/u).filter(Boolean);
 			const subcommand = tokens[0];
-			const slug = tokens[1];
+			let slug = tokens[1];
 
 			if (!subcommand || subcommand === "panel") {
 				if (tokens.length > 1) {
@@ -91,6 +142,23 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 				});
 				ctx.ui.notify(`Araştırma koşuları (${rows.length}):\n${rows.join("\n")}`, "info");
 				return;
+			}
+			if (!slug && tokens.length === 1 && SLUG_SUBCOMMANDS.has(subcommand) && typeof ctx.ui.select === "function") {
+				const items = collectResearchRunItems(ctx.cwd);
+				if (items.length === 0) {
+					ctx.ui.notify("Bu çalışma alanında kayıtlı araştırma koşusu yok.", "info");
+					return;
+				}
+				const options = items.map((item) => ({
+					label: `${item.slug} — ${item.workflow}${item.mode ? `(${item.mode})` : ""} · ${item.status}`,
+					slug: item.slug,
+				}));
+				const selected = await ctx.ui.select(
+					`/${subcommand} için araştırma koşusu seçin`,
+					options.map((option) => option.label),
+				);
+				if (!selected) return;
+				slug = options.find((option) => option.label === selected)?.slug ?? selected.split(" — ")[0];
 			}
 			if (!slug || tokens.length > 2) {
 				ctx.ui.notify(`Eksik ya da fazla argüman.\n${USAGE}`, "warning");

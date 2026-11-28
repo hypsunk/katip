@@ -4,10 +4,15 @@ import {
 	type ExtensionContext,
 	type KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { EditorTheme, TUI } from "@earendil-works/pi-tui";
+import type { EditorTheme, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { formatDuration } from "./builtin-tool-renderers.js";
+import {
+	formatLiveCommandHint,
+	getCommandGuide,
+	type CommandGuideSpec,
+} from "./command-guide-catalog.js";
 import { readStatusPartsForWidth } from "./statusline.js";
 import { extractToolProgress, formatProgressHeadlineForEditor } from "./tool-progress.js";
 
@@ -248,13 +253,244 @@ function ensureLifecycleListeners(pi: ExtensionAPI, ctx: ExtensionContext): void
 	});
 }
 
+type InternalEditorView = {
+	autocompleteState: "regular" | "force" | null;
+	autocompleteList?: {
+		render: (width: number) => string[];
+		handleMouse?: (event: TuiMouseEvent) => TuiMouseEventResult | undefined;
+	};
+	autocompletePrefix?: string;
+	autocompleteProvider?: unknown;
+	renderedAutocompleteHeight?: number;
+	tryTriggerAutocomplete?: (explicitTab?: boolean) => void;
+};
+
+function padPopupLine(content: string, innerWidth: number): string {
+	const clipped = visibleWidth(content) > innerWidth ? truncateToWidth(content, innerWidth, "…") : content;
+	const gap = Math.max(0, innerWidth - visibleWidth(clipped));
+	return `${clipped}${" ".repeat(gap)}`;
+}
+
+function buildGuidePreviewEntries(guide: CommandGuideSpec): Array<{ label: string; description: string }> {
+	if (guide.modes && guide.modes.length > 0) {
+		return guide.modes.map((mode) => ({
+			label: `kip:${mode.value}`,
+			description: mode.description,
+		}));
+	}
+	if (guide.subcommands && guide.subcommands.length > 0) {
+		return guide.subcommands.slice(0, 6).map((sub) => ({
+			label: sub.value,
+			description: sub.description,
+		}));
+	}
+	if (guide.flags && guide.flags.length > 0) {
+		return guide.flags.slice(0, 5).map((flag) => ({
+			label: flag.flag,
+			description: flag.description,
+		}));
+	}
+	return [];
+}
+
 export class KatipEditor extends CustomEditor {
 	private readonly ctx: ExtensionContext;
+	private renderedPopupHeight = 0;
+	private renderedPopupItemCount = 0;
+	private renderedPopupKind: "none" | "autocomplete" | "guide" = "none";
+	private guideDismissedForText: string | undefined;
 
 	constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager, ctx: ExtensionContext) {
 		super(tui, theme, keybindings);
 		this.ctx = ctx;
 		editorState.activeTui = tui;
+	}
+
+	private get internal(): InternalEditorView {
+		return this as unknown as InternalEditorView;
+	}
+
+	private shouldAutoTriggerSlashArgs(): boolean {
+		const cursor = this.getCursor();
+		if (cursor.line !== 0) return false;
+		const firstLine = this.getLines()[0] ?? "";
+		const beforeCursor = firstLine.slice(0, cursor.col);
+		return /^\/[^\s]+\s+(?:.*\s)?$/u.test(beforeCursor.trimStart());
+	}
+
+	override setText(text: string): void {
+		this.guideDismissedForText = undefined;
+		this.renderedPopupHeight = 0;
+		this.renderedPopupItemCount = 0;
+		this.renderedPopupKind = "none";
+		super.setText(text);
+		if (
+			this.internal.autocompleteProvider &&
+			!text.includes("\n") &&
+			/^\/[^\s]+\s+$/u.test(text.trimStart())
+		) {
+			this.internal.tryTriggerAutocomplete?.(false);
+		}
+	}
+
+	override handleInput(data: string): void {
+		const isEsc = data === "\x1b";
+		const prevText = this.getText();
+		if (
+			isEsc &&
+			!this.isShowingAutocomplete() &&
+			prevText.trimStart().startsWith("/") &&
+			this.guideDismissedForText !== prevText &&
+			(this.renderedPopupKind === "guide" || Boolean(formatLiveCommandHint(prevText)))
+		) {
+			this.guideDismissedForText = prevText;
+			this.tui.requestRender();
+			return;
+		}
+
+		const wasAutocomplete = this.isShowingAutocomplete();
+		super.handleInput(data);
+		const nextText = this.getText();
+
+		if (nextText !== prevText) {
+			this.guideDismissedForText = undefined;
+			if (!this.isShowingAutocomplete() && this.shouldAutoTriggerSlashArgs()) {
+				this.internal.tryTriggerAutocomplete?.(false);
+			}
+		} else if (wasAutocomplete && !this.isShowingAutocomplete()) {
+			// Esc dismissed active autocomplete: keep static guide suppressed for this exact text.
+			this.guideDismissedForText = nextText;
+		}
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.renderedPopupHeight > 0) {
+			if (
+				this.renderedPopupKind === "autocomplete" &&
+				this.internal.autocompleteList &&
+				event.y >= 1 &&
+				event.y < 1 + this.renderedPopupItemCount
+			) {
+				const innerWidth = Math.max(8, event.width - 4);
+				const result = this.internal.autocompleteList.handleMouse?.({
+					...event,
+					x: Math.max(0, event.x - 2),
+					y: event.y - 1,
+					width: innerWidth,
+					height: this.renderedPopupItemCount,
+				});
+				return result ? { ...result, focus: true } : { handled: true, focus: true };
+			}
+			if (event.y < this.renderedPopupHeight) {
+				return { handled: true, focus: true };
+			}
+			return super.handleMouse({
+				...event,
+				y: event.y - this.renderedPopupHeight,
+			});
+		}
+		return super.handleMouse(event);
+	}
+
+	private renderAutocompletePopup(width: number): string[] | undefined {
+		const acList = this.internal.autocompleteList;
+		if (!this.internal.autocompleteState || !acList || width < 28 || editorState.isWorking) {
+			return undefined;
+		}
+		const theme = this.ctx.ui.theme;
+		const borderFn = (text: string) => theme.fg("borderAccent", text);
+		const innerWidth = Math.max(8, width - 4);
+		const rawRows = acList.render(innerWidth);
+		if (rawRows.length === 0) return undefined;
+
+		const firstLine = this.getText().split(/\r?\n/, 1)[0]?.trimStart() ?? "";
+		const argMatch = /^\/([^\s]+)\s+/u.exec(firstLine);
+		let titleLabel = "Tamamlama";
+		if (argMatch) {
+			const cmd = argMatch[1]!.toLowerCase();
+			if (cmd === "literatur") {
+				titleLabel = "/literatur · Tarama Kipi & Seçenekler";
+			} else {
+				const guide = getCommandGuide(cmd);
+				titleLabel = guide ? `/${guide.name} · Argüman Seçenekleri` : `/${cmd} · Öneriler`;
+			}
+		} else if (this.internal.autocompletePrefix?.startsWith("/")) {
+			titleLabel = "KATIP Komutları";
+		}
+
+		const left = `${borderFn("─")} ${theme.fg("accent", theme.bold(`◆ ${titleLabel}`))} `;
+		const rightHint =
+			width >= 60
+				? ` ${theme.fg("dim", "↑↓ Seç · Tab/Enter · Esc")} ${borderFn("─")}`
+				: width >= 40
+					? ` ${theme.fg("dim", "Tab · Esc")} ${borderFn("─")}`
+					: "";
+		const topBorder = fitBorder(left, rightHint, width, borderFn, ["╭", "╮"]);
+		const bottomBorder = fitBorder("", "", width, borderFn, ["╰", "╯"]);
+		const boxedRows = rawRows.map((row) => {
+			const line = `${borderFn("│")} ${padPopupLine(row, innerWidth)} ${borderFn("│")}`;
+			return visibleWidth(line) > width ? truncateToWidth(line, width, "") : line;
+		});
+
+		this.renderedPopupKind = "autocomplete";
+		this.renderedPopupItemCount = rawRows.length;
+		return [topBorder, ...boxedRows, bottomBorder];
+	}
+
+	private renderStaticGuidePopup(width: number): string[] | undefined {
+		if (width < 36 || editorState.isWorking) return undefined;
+		const text = this.getText();
+		if (!text.trimStart().startsWith("/") || this.guideDismissedForText === text) {
+			return undefined;
+		}
+		const firstLine = text.split(/\r?\n/, 1)[0]?.trimStart() ?? "";
+		const exactCmdMatch = /^\/([^\s]+)\s*$/u.exec(firstLine);
+		const liveHint = formatLiveCommandHint(text);
+		if (!exactCmdMatch && !liveHint?.warning) return undefined;
+
+		const cmdName = exactCmdMatch ? exactCmdMatch[1]! : liveHint?.command;
+		if (!cmdName) return undefined;
+		const guide = getCommandGuide(cmdName);
+		if (!guide) return undefined;
+
+		const entries = buildGuidePreviewEntries(guide);
+		if (entries.length === 0) return undefined;
+
+		const theme = this.ctx.ui.theme;
+		const borderFn = (s: string) => theme.fg("borderAccent", s);
+		const innerWidth = Math.max(8, width - 4);
+		const sectionLabel = guide.modes
+			? "Tarama Kipleri"
+			: guide.subcommands
+				? "Alt Komutlar"
+				: "Bayraklar";
+		const headerText = liveHint?.warning
+			? theme.fg("warning", `⚠ /${guide.name} · Geçersiz kip — Geçerli Kipler`)
+			: theme.fg("accent", theme.bold(`◆ /${guide.name} · ${sectionLabel}`));
+		const left = `${borderFn("─")} ${headerText} `;
+		const rightHint =
+			width >= 68
+				? ` ${theme.fg("dim", "Boşluk: Seç · Enter: Sihirbaz · Esc")} ${borderFn("─")}`
+				: width >= 48
+					? ` ${theme.fg("dim", "Boşluk · Enter · Esc")} ${borderFn("─")}`
+					: "";
+		const topBorder = fitBorder(left, rightHint, width, borderFn, ["╭", "╮"]);
+		const bottomBorder = fitBorder("", "", width, borderFn, ["╰", "╯"]);
+
+		const labelColW = Math.min(20, Math.max(10, ...entries.map((e) => visibleWidth(e.label))));
+		const rows = entries.map((entry) => {
+			const clippedLabel = truncateToWidth(entry.label, labelColW, "…");
+			const gap = " ".repeat(Math.max(2, labelColW - visibleWidth(clippedLabel) + 2));
+			const descBudget = Math.max(0, innerWidth - 2 - visibleWidth(clippedLabel) - gap.length);
+			const desc = descBudget > 4 ? truncateToWidth(entry.description, descBudget, "…") : "";
+			const content = `  ${theme.fg("accent", clippedLabel)}${gap}${theme.fg("dim", desc)}`;
+			const line = `${borderFn("│")} ${padPopupLine(content, innerWidth)} ${borderFn("│")}`;
+			return visibleWidth(line) > width ? truncateToWidth(line, width, "") : line;
+		});
+
+		this.renderedPopupKind = "guide";
+		this.renderedPopupItemCount = 0;
+		return [topBorder, ...rows, bottomBorder];
 	}
 
 	protected override renderTopBorder(width: number, hiddenLineCount: number): string {
@@ -271,7 +507,18 @@ export class KatipEditor extends CustomEditor {
 			const elapsedTag = elapsedMs >= 2000 && width >= 44 ? ` ${theme.fg("dim", `· ${formatDuration(elapsedMs)}`)}` : "";
 			left = `${borderFn("─")} ${frame} ${theme.fg("accent", label)}${elapsedTag} `;
 		} else if (width >= 28) {
-			left = `${borderFn("─")} ${theme.fg("dim", "KATIP")} `;
+			const editorText = this.getText();
+			const liveHint = editorText.trimStart().startsWith("/")
+				? formatLiveCommandHint(editorText)
+				: undefined;
+			if (liveHint) {
+				const hintText = liveHint.warning
+					? theme.fg("warning", `⚠ ${liveHint.warning}`)
+					: `${theme.fg("accent", `/${liveHint.command}`)} ${theme.fg("dim", liveHint.hint)}`;
+				left = `${borderFn("─")} ${hintText} `;
+			} else {
+				left = `${borderFn("─")} ${theme.fg("dim", "KATIP")} `;
+			}
 		}
 
 		return fitBorder(left, scrollTag, width, borderFn, ["╭", "╮"]);
@@ -295,26 +542,48 @@ export class KatipEditor extends CustomEditor {
 	}
 
 	override render(width: number): string[] {
-		const lines = super.render(width);
-		if (this.getText() !== "" || lines.length < 3 || width < 32) {
-			return lines;
+		this.renderedPopupHeight = 0;
+		this.renderedPopupItemCount = 0;
+		this.renderedPopupKind = "none";
+
+		const baseLines = super.render(width);
+		const acHeight = this.internal.renderedAutocompleteHeight ?? 0;
+		const editorLines =
+			acHeight > 0 && width >= 28 && !editorState.isWorking
+				? baseLines.slice(0, Math.max(0, baseLines.length - acHeight))
+				: [...baseLines];
+
+		if (this.getText() === "" && editorLines.length >= 3 && width >= 32) {
+			const target = editorLines[1];
+			if (target) {
+				const trailing = /( +)$/.exec(target);
+				if (trailing && trailing[1]!.length >= 16) {
+					const spaceLen = trailing[1]!.length;
+					const prefix = target.slice(0, target.length - spaceLen);
+					const placeholder = truncateToWidth(
+						"Bir araştırma sorusu yazın veya /yardim...",
+						Math.max(8, spaceLen - 2),
+						"…",
+					);
+					const styled = this.ctx.ui.theme.fg("dim", placeholder);
+					const restSpaces = " ".repeat(Math.max(0, spaceLen - visibleWidth(styled)));
+					const candidate = `${prefix}${styled}${restSpaces}`;
+					if (visibleWidth(candidate) <= width) {
+						editorLines[1] = candidate;
+					}
+				}
+			}
 		}
-		const target = lines[1];
-		if (!target) return lines;
-		const trailing = /( +)$/.exec(target);
-		if (!trailing || trailing[1]!.length < 16) {
-			return lines;
+
+		const popupLines =
+			(acHeight > 0 ? this.renderAutocompletePopup(width) : undefined) ??
+			this.renderStaticGuidePopup(width);
+		if (popupLines && popupLines.length > 0) {
+			this.renderedPopupHeight = popupLines.length;
+			return [...popupLines, ...editorLines];
 		}
-		const spaceLen = trailing[1]!.length;
-		const prefix = target.slice(0, target.length - spaceLen);
-		const placeholder = truncateToWidth("Bir araştırma sorusu yazın veya /yardim...", Math.max(8, spaceLen - 2), "…");
-		const styled = this.ctx.ui.theme.fg("dim", placeholder);
-		const restSpaces = " ".repeat(Math.max(0, spaceLen - visibleWidth(styled)));
-		const candidate = `${prefix}${styled}${restSpaces}`;
-		if (visibleWidth(candidate) <= width) {
-			lines[1] = candidate;
-		}
-		return lines;
+
+		return editorLines;
 	}
 
 	dispose(): void {

@@ -410,6 +410,12 @@ function rowsOf(result: Record<string, unknown>): Array<Record<string, unknown>>
 	return [];
 }
 
+const SEARCH_FLAG_COMPLETIONS = [
+	{ value: "--sayfa", label: "--sayfa", description: "Belirli sayfa numarasını getirir (ör. --sayfa 2)" },
+	{ value: "--oku", label: "--oku", description: "Listelenen kaydın tam özetini ve bağlantılarını okur (ör. --oku 1)" },
+	{ value: "--kaydet", label: "--kaydet", description: "Sonuçları yerel kaynak kütüphanesine kaydeder" },
+] as const;
+
 export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps = {}): void {
 	const run = deps.search ?? defaultRunner;
 	const limit = deps.limit ?? 10;
@@ -554,10 +560,18 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 		description:
 			"KATIP'in okuyabildiği kaynakları listeler, tek kaynakta sayfalı arama yapar ve bir sonucu okur: /arama <kaynak> [--sayfa <no>] [--oku <no>] [--kaydet] <sorgu>.",
 		getArgumentCompletions: (prefix: string) => {
-			const folded = fold(prefix.split(/\s+/)[0] ?? "");
-			if (prefix.trim().includes(" ")) return null;
-			const matches = SEARCH_SITES.filter((site) => !folded || fold(site.id).startsWith(folded) || fold(site.label).includes(folded));
-			return matches.map((site) => ({ value: site.id, label: site.id, description: `${site.label} — ${site.description}` }));
+			const trimmedStart = prefix.trimStart();
+			if (!/\s/u.test(trimmedStart)) {
+				const folded = fold(trimmedStart);
+				const matches = SEARCH_SITES.filter((site) => !folded || fold(site.id).startsWith(folded) || fold(site.label).includes(folded));
+				return matches.map((site) => ({ value: site.id, label: site.id, description: `${site.label} — ${site.description}` }));
+			}
+			if (/\s$/u.test(prefix)) return null;
+			const lastToken = trimmedStart.split(/\s+/u).at(-1) ?? "";
+			if (!lastToken.startsWith("--")) return null;
+			const needle = lastToken.toLowerCase();
+			const matches = SEARCH_FLAG_COMPLETIONS.filter((flag) => flag.value.startsWith(needle));
+			return matches.length > 0 ? [...matches] : null;
 		},
 		handler: async (args, ctx) => {
 			const { site: siteId, query, read, page, save } = splitSearchInvocation(args);

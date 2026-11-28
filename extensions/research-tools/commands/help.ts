@@ -125,6 +125,16 @@ export function buildHelpSections(pi: ExtensionAPI): HelpSection[] {
 		.filter((section) => section.commands.length > 0);
 }
 
+export function toEditableCommandPrefix(usage: string): string {
+	const trimmed = usage.trim();
+	if (!trimmed) return "";
+	const placeholderIndex = trimmed.search(/\s+(?:<|\[|\.\.\.)/u);
+	if (placeholderIndex === -1) {
+		return trimmed;
+	}
+	return `${trimmed.slice(0, placeholderIndex).trimEnd()} `;
+}
+
 export function registerHelpCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("yardim", {
 		description:
@@ -160,8 +170,9 @@ export function registerHelpCommand(pi: ExtensionAPI): void {
 			}
 
 			if (!usage) return;
-			ctx.ui.setEditorText(usage);
-			ctx.ui.notify(`${usage} düzenleyiciye yerleştirildi.`, "info");
+			const editorText = toEditableCommandPrefix(usage);
+			ctx.ui.setEditorText(editorText);
+			ctx.ui.notify(`${editorText.trim()} düzenleyiciye yerleştirildi.`, "info");
 		},
 	});
 }

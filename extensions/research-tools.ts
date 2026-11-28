@@ -12,6 +12,8 @@ import { registerDocxFallback } from "./research-tools/providers/docx-fallback.j
 import { installKatipEditor, installKatipWorkingIndicator } from "./research-tools/ui/editor.js";
 import { registerPubMedFetchFallback } from "./research-tools/databases/fetch-content-pubmed.js";
 import { hideCommandsFromAutocomplete, hiddenCommandNames } from "./research-tools/ui/command-filter.js";
+import { createKatipCommandAutocomplete } from "./research-tools/ui/command-autocomplete.js";
+import { registerKatipCommandWizard } from "./research-tools/ui/command-wizard.js";
 import { installKatipHeader } from "./research-tools/ui/header.js";
 import { registerHelpCommand } from "./research-tools/commands/help.js";
 import { registerHuggingFaceTools } from "./research-tools/providers/huggingface.js";
@@ -42,6 +44,7 @@ export default function researchTools(pi: ExtensionAPI): void {
 
 	registerKatipToolRenderers(pi);
 	registerKatipMarkdownPolish(pi);
+	registerKatipCommandWizard(pi);
 
 	// Pi folds post-switch/resume lifecycle into session_start.
 	pi.on("session_start", async (_event, ctx) => {
@@ -54,8 +57,9 @@ export default function researchTools(pi: ExtensionAPI): void {
 			const hidden = hiddenCommandNames();
 			if (hidden.size > 0) {
 				ctx.ui.addAutocompleteProvider(hideCommandsFromAutocomplete(hidden));
-				autocompleteFilterInstalled = true;
 			}
+			ctx.ui.addAutocompleteProvider(createKatipCommandAutocomplete(() => ctx.cwd));
+			autocompleteFilterInstalled = true;
 		}
 		await installKatipHeader(pi, ctx, cache);
 	});

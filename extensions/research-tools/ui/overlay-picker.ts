@@ -274,6 +274,125 @@ export function createOverlayPickerComponent<T>(
 	};
 }
 
+export interface OverlayInputOptions {
+	title: string;
+	subtitle?: string;
+	placeholder?: string;
+	initialValue?: string;
+}
+
+export function createOverlayInputComponent(
+	options: OverlayInputOptions,
+	tui: TUI,
+	theme: Theme,
+	keybindings: KeybindingsManager,
+	done: (result: string | undefined) => void,
+): Component & Focusable {
+	const input = new Input({
+		prompt: "› ",
+		placeholder: options.placeholder ?? "Değer yazın...",
+		placeholderStyle: (s) => theme.fg("dim", s),
+	});
+	if (options.initialValue) {
+		input.setValue(options.initialValue);
+	}
+
+	let focusedValue = false;
+	let cachedWidth: number | undefined;
+	let cachedLines: string[] | undefined;
+
+	const invalidate = () => {
+		cachedWidth = undefined;
+		cachedLines = undefined;
+	};
+
+	return {
+		get focused(): boolean {
+			return focusedValue;
+		},
+		set focused(value: boolean) {
+			focusedValue = value;
+			input.focused = value;
+		},
+		invalidate,
+		render(width: number): string[] {
+			const safeW = Math.max(16, Math.floor(width));
+			if (cachedLines && cachedWidth === safeW) return cachedLines;
+
+			const innerW = Math.max(6, safeW - 4);
+			const border = (s: string) => theme.fg("borderAccent", s);
+			const boxRow = (content: string): string => {
+				const line = `${border("│")} ${padLine(content, innerW)} ${border("│")}`;
+				return visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line;
+			};
+
+			const titleText = ` ◆ ${options.title} `;
+			const topFill = Math.max(0, safeW - 2 - visibleWidth(titleText));
+			const topBorder = truncateToWidth(
+				`${border("╭")}${theme.fg("accent", theme.bold(titleText))}${border("─".repeat(topFill))}${border("╮")}`,
+				safeW,
+				"",
+			);
+			const sep = truncateToWidth(
+				`${border("├")}${border("─".repeat(Math.max(0, safeW - 2)))}${border("┤")}`,
+				safeW,
+				"",
+			);
+			const bottomBorder = truncateToWidth(
+				`${border("╰")}${border("─".repeat(Math.max(0, safeW - 2)))}${border("╯")}`,
+				safeW,
+				"",
+			);
+
+			const inputLine = input.render(innerW)[0] ?? "";
+			const footerHint = theme.fg("dim", "Enter Onayla · Esc İptal");
+
+			cachedWidth = safeW;
+			cachedLines = [
+				topBorder,
+				...(options.subtitle ? [boxRow(theme.fg("dim", options.subtitle))] : []),
+				boxRow(inputLine),
+				sep,
+				boxRow(footerHint),
+				bottomBorder,
+			];
+			return cachedLines;
+		},
+		handleInput(data: string): void {
+			if (keybindings.matches(data, "tui.select.cancel") || matchesKey(data, Key.escape)) {
+				done(undefined);
+				return;
+			}
+			if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, Key.enter)) {
+				done(input.getValue());
+				return;
+			}
+			input.handleInput(data);
+			invalidate();
+			tui.requestRender();
+		},
+	};
+}
+
+export async function openCommandInputOverlay(
+	ctx: ExtensionContext,
+	options: OverlayInputOptions,
+): Promise<string | undefined> {
+	return ctx.ui.custom<string | undefined>(
+		(tui, theme, keybindings, done) => createOverlayInputComponent(options, tui, theme, keybindings, done),
+		{
+			overlay: true,
+			overlayOptions: {
+				width: "78%",
+				minWidth: 44,
+				maxHeight: "45%",
+				anchor: "center",
+				margin: 1,
+			},
+		},
+	);
+}
+
 export async function openSearchableOverlay<T>(
 	ctx: ExtensionContext,
 	options: OverlayPickerOptions<T>,
