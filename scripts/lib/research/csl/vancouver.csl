@@ -1,0 +1,268 @@
+<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" demote-non-dropping-particle="sort-only">
+  <info>
+    <title>Vancouver (Kırşehir Ahi Evran Üniversitesi)</title>
+    <title-short>Vancouver</title-short>
+    <id>http://katip.local/styles/vancouver-kaeu</id>
+    <category citation-format="numeric"/>
+    <category field="medicine"/>
+    <summary>Kırşehir Ahi Evran Üniversitesi Tez Yazım Kılavuzu uyumlu Vancouver atıf ve kaynakça stili.</summary>
+    <updated>2026-11-27T00:00:00+00:00</updated>
+    <rights license="http://creativecommons.org/licenses/by-sa/3.0/">This work is licensed under a Creative Commons Attribution-ShareAlike 3.0 License</rights>
+  </info>
+
+  <locale xml:lang="tr">
+    <terms>
+      <term name="et-al">ve ark.</term>
+      <term name="available at">Erişim Adresi</term>
+      <term name="accessed">Erişim Tarihi</term>
+      <term name="internet">Internet</term>
+      <term name="in">İçinde</term>
+      <term name="edition" form="short">bs.</term>
+      <term name="editor" form="short">
+        <single>ed.</single>
+        <multiple>ed.</multiple>
+      </term>
+      <term name="page" form="short">
+        <single>s.</single>
+        <multiple>s.</multiple>
+      </term>
+    </terms>
+  </locale>
+
+  <locale xml:lang="en">
+    <terms>
+      <term name="et-al">et al.</term>
+      <term name="available at">Available from</term>
+      <term name="accessed">cited</term>
+      <term name="internet">Internet</term>
+      <term name="in">In</term>
+      <term name="edition" form="short">ed.</term>
+      <term name="editor" form="short">
+        <single>editor</single>
+        <multiple>editors</multiple>
+      </term>
+      <term name="page" form="short">
+        <single>p.</single>
+        <multiple>p.</multiple>
+      </term>
+    </terms>
+  </locale>
+
+  <!-- Macros -->
+  <macro name="author">
+    <names variable="author">
+      <name sort-separator=" " initialize-with="" name-as-sort-order="all" delimiter=", " delimiter-precedes-last="always" delimiter-precedes-et-al="always" et-al-min="7" et-al-use-first="6"/>
+      <label form="short" prefix=", "/>
+      <substitute>
+        <names variable="editor"/>
+      </substitute>
+    </names>
+  </macro>
+
+  <macro name="editor">
+    <names variable="editor">
+      <name sort-separator=" " initialize-with="" name-as-sort-order="all" delimiter=", " delimiter-precedes-last="always" delimiter-precedes-et-al="always" et-al-min="7" et-al-use-first="6"/>
+      <label form="short" prefix=", "/>
+    </names>
+  </macro>
+
+  <macro name="year-date">
+    <date variable="issued">
+      <date-part name="year"/>
+    </date>
+  </macro>
+
+  <macro name="edition">
+    <choose>
+      <if is-numeric="edition">
+        <group delimiter=" ">
+          <number variable="edition" form="ordinal"/>
+          <text term="edition" form="short"/>
+        </group>
+      </if>
+      <else>
+        <text variable="edition"/>
+      </else>
+    </choose>
+  </macro>
+
+  <macro name="publisher">
+    <group delimiter="; ">
+      <group delimiter=": ">
+        <text variable="publisher-place"/>
+        <text variable="publisher"/>
+      </group>
+      <text macro="year-date"/>
+    </group>
+  </macro>
+
+  <macro name="journal-locator">
+    <group>
+      <text macro="year-date"/>
+      <choose>
+        <if variable="issued">
+          <group prefix=";">
+            <text variable="volume"/>
+            <text variable="issue" prefix="(" suffix=")"/>
+          </group>
+        </if>
+        <else>
+          <group>
+            <text variable="volume"/>
+            <text variable="issue" prefix="(" suffix=")"/>
+          </group>
+        </else>
+      </choose>
+      <text variable="page" prefix=":"/>
+    </group>
+  </macro>
+
+  <macro name="access">
+    <choose>
+      <if type="webpage post post-weblog" match="any">
+        <choose>
+          <if variable="URL">
+            <group prefix=" " delimiter=": ">
+              <text term="available at"/>
+              <text variable="URL"/>
+            </group>
+          </if>
+        </choose>
+      </if>
+      <else-if variable="DOI">
+        <text variable="DOI" prefix=" doi:"/>
+      </else-if>
+      <else-if variable="URL">
+        <group prefix=" " delimiter=": ">
+          <text term="available at"/>
+          <text variable="URL"/>
+        </group>
+      </else-if>
+    </choose>
+  </macro>
+
+  <!-- In-text citation -->
+  <citation collapse="citation-number">
+    <sort>
+      <key variable="citation-number"/>
+    </sort>
+    <layout prefix="(" suffix=")" delimiter=", ">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+
+  <!-- Appearance-order numbered bibliography -->
+  <bibliography entry-spacing="0" second-field-align="flush">
+    <layout>
+      <text variable="citation-number" suffix=". "/>
+      <choose>
+        <if type="webpage post post-weblog" match="any">
+          <group delimiter=". ">
+            <text macro="author"/>
+            <group delimiter=" ">
+              <text variable="title"/>
+              <text term="internet" prefix="[" suffix="]"/>
+            </group>
+            <group delimiter=" ">
+              <text macro="year-date"/>
+              <choose>
+                <if variable="accessed">
+                  <group prefix="[" suffix="]" delimiter=": ">
+                    <text term="accessed"/>
+                    <date variable="accessed" form="text"/>
+                  </group>
+                </if>
+              </choose>
+            </group>
+          </group>
+          <text value="."/>
+          <text macro="access"/>
+        </if>
+
+        <else-if type="article-journal article-magazine article-newspaper article" match="any">
+          <group delimiter=". ">
+            <text macro="author"/>
+            <text variable="title"/>
+            <text variable="container-title"/>
+            <text macro="journal-locator"/>
+          </group>
+          <text value="."/>
+          <text macro="access"/>
+        </else-if>
+
+        <else-if type="chapter" match="any">
+          <group delimiter=". ">
+            <text macro="author"/>
+            <text variable="title"/>
+            <group delimiter=": ">
+              <text term="in"/>
+              <group delimiter=". ">
+                <text macro="editor"/>
+                <text variable="container-title"/>
+              </group>
+            </group>
+            <text macro="edition"/>
+            <text macro="publisher"/>
+            <group delimiter=" ">
+              <label variable="page" form="short"/>
+              <text variable="page"/>
+            </group>
+          </group>
+          <text value="."/>
+          <text macro="access"/>
+        </else-if>
+
+        <else-if type="thesis" match="any">
+          <group delimiter=". ">
+            <text macro="author"/>
+            <group delimiter=" ">
+              <text variable="title"/>
+              <text variable="genre" prefix="[" suffix="]"/>
+            </group>
+            <text macro="publisher"/>
+          </group>
+          <text value="."/>
+          <text macro="access"/>
+        </else-if>
+
+        <else-if type="book report standard pamphlet" match="any">
+          <group delimiter=". ">
+            <text macro="author"/>
+            <text variable="title"/>
+            <text macro="edition"/>
+            <text macro="publisher"/>
+          </group>
+          <text value="."/>
+          <text macro="access"/>
+        </else-if>
+
+        <else-if type="paper-conference" match="any">
+          <group delimiter=". ">
+            <text macro="author"/>
+            <text variable="title"/>
+            <text variable="container-title"/>
+            <text macro="publisher"/>
+            <group delimiter=" ">
+              <label variable="page" form="short"/>
+              <text variable="page"/>
+            </group>
+          </group>
+          <text value="."/>
+          <text macro="access"/>
+        </else-if>
+
+        <else>
+          <group delimiter=". ">
+            <text macro="author"/>
+            <text variable="title"/>
+            <text variable="container-title"/>
+            <text macro="publisher"/>
+          </group>
+          <text value="."/>
+          <text macro="access"/>
+        </else>
+      </choose>
+    </layout>
+  </bibliography>
+</style>

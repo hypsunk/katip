@@ -1,0 +1,524 @@
+// `katip arastirma` — model çağırmayan, sonlu (finite) araştırma motoru komutları.
+//
+// Bu dosya Pi başlatmaz, telemetri başlatmaz ve ayar yazmaz. Yalnız yerel dosya
+// doğrulaması yapar; bu yüzden `src/cli.ts` içinde SettingsManager/Pi spawn
+// hazırlığından önce dispatch edilir.
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+import {
+	ResearchError,
+	RUN_STAGES,
+	beforeStage,
+	buildPublicationFiles,
+	checkRun,
+	formatIntegrityReportTurkish,
+	publishRun,
+	readChannelReceipts,
+	readJsonFile,
+	readReferenceLibrary,
+	readRun,
+	resolveWorkspaceRoot,
+	resumeRun,
+	reviseCandidate,
+	runStatus,
+	submitStage,
+	summarizeChannelReceipts,
+	validateEvidenceBundle,
+	verifyReferencesIntegrity,
+	writeEvidenceArtifacts,
+} from "../../scripts/lib/research/index.mjs";
+import {
+	exportDocxOnPublish,
+	normalizeDocxCitationStyle,
+	normalizeDocxExportFormat,
+	normalizeDocxLocale,
+	resolveActiveDocxExport,
+} from "../docx/settings.js";
+import type { DocxExportFormat } from "../docx/types.js";
+import type {
+	EvidenceValidationResult,
+	ReferenceIntegrityInput,
+	RunStage,
+	RunState,
+	VerifyReferencesIntegrityOptions,
+} from "../../scripts/lib/research/index.mjs";
+
+export const RESEARCH_USAGE = [
+	"Kullanım: katip arastirma <alt-komut>",
+	"",
+	"  kanit <belge-yolu> <oneri-yolu>   Ajanın kanıt paketini belgeye ve kaynak artefaktlarına karşı doğrular.",
+	"  liste                             Kayıtlı araştırma koşularının slug, iş akışı, aşama ve durum özetini listeler.",
+	"  durum <slug>                      Kalıcı araştırma koşusunun durumunu gösterir.",
+	"  kanal_durum <slug>                Koşunun gerçek kanal makbuzlarını özetler.",
+	"  kontrol <slug>                    Koşunun commit/aşama tutarlılığını denetler.",
+	"  asama <slug> <asama> <attempt> <once|kaydet>",
+	"                                    Workflow host kapısı; once JSON action döndürür, kaydet aşamayı commit eder.",
+	"  teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati]",
+	"                                    Doğrulanmış belgeyi yayınlar (render snapshot + manifest) ve isteğe bağlı DOCX üretir.",
+	"  revize <slug> <review-digest> <gerekçe>",
+	"                                    İnceleme sonrası yeni bir draft/verify/review attempt'i açar.",
+	"  yardim                            Bu yardımı gösterir.",
+	"",
+	"Yollar --cwd ile verilen çalışma alanına görelidir. Motor bilimsel doğruluk üretmez;",
+	"yalnız kayıt, pasaj ve kapsam bağlantılarını denetler.",
+].join("\n");
+
+export interface ResearchCommandInput {
+	subcommand: string | undefined;
+	args: string[];
+	cwd: string | undefined;
+	settingsPath?: string;
+	appRoot?: string;
+	integrityOptions?: VerifyReferencesIntegrityOptions;
+}
+
+export interface EvidenceCheckOutcome {
+	result: EvidenceValidationResult;
+	written: { validatedPath: string; reportPath: string; reused: boolean } | null;
+}
+
+function formatSummary(result: EvidenceValidationResult): string[] {
+	const lines: string[] = [];
+	lines.push(`Motor hükmü: ${result.verdict}`);
+	lines.push(
+		`Kaynak ${result.summary.sources} · Snapshot ${result.summary.snapshots} · Pasaj ${result.summary.passages} · İddia ${result.summary.claims} · Hüküm kaydı ${result.summary.assessments}`,
+	);
+	lines.push(
+		`Destekliyor ${result.summary.supports} · Çelişiyor ${result.summary.contradicts} · Ele almıyor ${result.summary.doesNotAddress} · Değerlendirilemedi ${result.summary.unassessable}`,
+	);
+	if (result.summary.criticalWithoutSupport.length > 0) {
+		lines.push(`Kritik iddialar yalnız erişilemeyen kayıtlara dayanıyor: ${result.summary.criticalWithoutSupport.join(", ")}`);
+	}
+	if (result.warnings.length > 0) {
+		lines.push("Notlar:");
+		for (const item of result.warnings) lines.push(`  ${item.code} ${item.path}: ${item.message}`);
+	}
+	if (result.diagnostics.length > 0) {
+		lines.push("Tanılar:");
+		for (const item of result.diagnostics) lines.push(`  ${item.code} ${item.path}: ${item.message}`);
+	}
+	return lines;
+}
+
+function isRunStage(value: string): value is RunStage {
+	return (RUN_STAGES as readonly string[]).includes(value);
+}
+
+function writeLine(text: string): void {
+	process.stdout.write(`${text}\n`);
+}
+
+/** `kanit` alt komutu: doğrular, hüküm raporunu ve validated kaydını üretir. */
+export async function runEvidenceCheck(input: {
+	workspace: string;
+	documentPath: string;
+	proposalPath: string;
+}): Promise<EvidenceCheckOutcome> {
+	const result = await validateEvidenceBundle({
+		workspace: input.workspace,
+		documentPath: input.documentPath,
+		proposalPath: input.proposalPath,
+	});
+	// Yapısal hata varsa kayıt "validated" sayılmaz: hiçbir doğrulama artefaktı yazılmaz.
+	if (result.diagnostics.length > 0) {
+		return { result, written: null };
+	}
+	const written = writeEvidenceArtifacts({
+		workspace: input.workspace,
+		documentPath: input.documentPath,
+		result,
+	});
+	return { result, written };
+}
+
+export interface ResumeRequest {
+	workflow: "derinarastir" | "literatur";
+	slug: string;
+}
+
+/**
+ * `--devam` isteğini Pi başlatılmadan önce doğrular. Bozuk/eksik/yabancı
+ * workspace state'i ya da hash değişimi burada hata verir; --devam Pi argv'sine
+ * hiçbir zaman geçmez.
+ */
+export function validateResumeRequest(input: {
+	workspace: string;
+	workflow: string | undefined;
+	slug: string | undefined;
+	rest: string[];
+	prompt?: string;
+	mode?: string;
+	sessionFlags: boolean;
+}): ResumeRequest {
+	if (input.workflow !== "derinarastir" && input.workflow !== "literatur") {
+		throw new Error("--devam yalnız /derinarastir ve /literatur için kullanılabilir.");
+	}
+	const slug = input.slug ?? "";
+	if (!/^[a-z0-9][a-z0-9-]{0,79}$/u.test(slug)) {
+		throw new Error(`--devam için geçerli bir çalışma adı (slug) gerekli: ${slug || "(boş)"}`);
+	}
+	if (input.rest.length > 0) {
+		throw new Error("--devam ile yeni konu verilemez; konu kayıtlı koşudan gelir.");
+	}
+	if (input.prompt !== undefined) {
+		throw new Error("--devam ile --prompt birlikte kullanılamaz.");
+	}
+	if (input.mode !== undefined) {
+		throw new Error("--devam ile --mode birlikte kullanılamaz.");
+	}
+	if (input.sessionFlags) {
+		throw new Error("--devam ile --continue/--resume/--session/--fork/--new-session birlikte kullanılamaz.");
+	}
+	try {
+		const context = resumeRun({ workspace: input.workspace, slug });
+		return { workflow: input.workflow, slug: context.state.slug };
+	} catch (error) {
+		if (error instanceof ResearchError) {
+			throw new Error(`${error.code}: ${error.message}`);
+		}
+		throw error;
+	}
+}
+
+export async function runResearchCommand(input: ResearchCommandInput): Promise<number> {
+	const workspace = resolve(input.cwd ?? process.cwd());
+	const subcommand = input.subcommand;
+
+	if (!subcommand || subcommand === "yardim") {
+		if (subcommand === "yardim") {
+			writeLine(RESEARCH_USAGE);
+			return 0;
+		}
+		process.stderr.write(`${RESEARCH_USAGE}\n`);
+		return 1;
+	}
+
+	if (subcommand === "liste") {
+		return runListRunsCommand(workspace, input.args);
+	}
+
+	if (subcommand === "durum" || subcommand === "kanal_durum" || subcommand === "kontrol" || subcommand === "asama" || subcommand === "teslim" || subcommand === "revize") {
+		return runRunCommand({
+			subcommand,
+			args: input.args,
+			workspace,
+			settingsPath: input.settingsPath,
+			appRoot: input.appRoot,
+			integrityOptions: input.integrityOptions,
+		});
+	}
+
+	if (subcommand !== "kanit") {
+		process.stderr.write(`Bilinmeyen arastirma alt komutu: ${subcommand}\n${RESEARCH_USAGE}\n`);
+		return 1;
+	}
+
+	const [documentPath, proposalPath] = input.args;
+	if (!documentPath || !proposalPath || input.args.length > 2) {
+		process.stderr.write(`Eksik ya da fazla argüman.\n${RESEARCH_USAGE}\n`);
+		return 1;
+	}
+
+	try {
+		const { result, written } = await runEvidenceCheck({ workspace, documentPath, proposalPath });
+		writeLine(`Belge: ${result.documentPath} (${result.documentDigest})`);
+		writeLine(`Öneri: ${result.proposalPath}`);
+		for (const line of formatSummary(result)) writeLine(line);
+		if (written) {
+			writeLine(`Yazıldı: ${written.validatedPath}${written.reused ? " (yeniden kullanıldı)" : ""}`);
+			writeLine(`Rapor: ${written.reportPath}${written.reused ? " (yeniden kullanıldı)" : ""}`);
+		} else {
+			process.stderr.write("Yapısal hata nedeniyle validated kayıt ve rapor yazılmadı.\n");
+			return 1;
+		}
+		return result.verdict === "BLOCKED" ? 2 : 0;
+	} catch (error) {
+		if (error instanceof ResearchError) {
+			process.stderr.write(`${error.code}: ${error.message}\n`);
+			return 1;
+		}
+		throw error;
+	}
+}
+
+function runListRunsCommand(workspace: string, args: string[]): number {
+	if (args.length > 0) {
+		process.stderr.write("Kullanım: katip arastirma liste\n");
+		return 1;
+	}
+	const dirs = [join(workspace, "outputs", ".plans"), join(workspace, "outputs", ".drafts")];
+	const seen = new Set<string>();
+	const entries: Array<{ file: string; fullPath: string }> = [];
+	for (const dir of dirs) {
+		if (!existsSync(dir)) continue;
+		for (const file of readdirSync(dir).filter((name) => name.endsWith(".state.json")).sort()) {
+			if (seen.has(file)) continue;
+			seen.add(file);
+			entries.push({ file, fullPath: join(dir, file) });
+		}
+	}
+	if (entries.length === 0) {
+		writeLine("Kayıtlı araştırma koşusu bulunamadı.");
+		return 0;
+	}
+	const rows = entries.map(({ file, fullPath }) => {
+		try {
+			const state = JSON.parse(readFileSync(fullPath, "utf8")) as Partial<RunState>;
+			const slug = typeof state.slug === "string" && state.slug ? state.slug : file.replace(/\.state\.json$/u, "");
+			const workflow = typeof state.workflow === "string" ? state.workflow : "?";
+			const mode = typeof state.mode === "string" && state.mode ? ` (${state.mode})` : "";
+			const stage = typeof state.stage === "string" ? state.stage : "?";
+			const next = typeof state.next === "string" && state.next !== stage ? ` -> ${state.next}` : "";
+			const status = typeof state.status === "string" ? state.status : "?";
+			return `- ${slug}: ${workflow}${mode} · aşama: ${stage}${next} · durum: ${status}`;
+		} catch {
+			return `- ${file}: okunamadı`;
+		}
+	});
+	writeLine(`Kayıtlı araştırma koşuları (${rows.length}):`);
+	for (const row of rows) writeLine(row);
+	return 0;
+}
+
+interface ParsedTeslimArgs {
+	slug?: string;
+	docxFormat?: DocxExportFormat;
+	profile?: string;
+	citationStyle?: string;
+	locale?: string;
+	blindReview: boolean;
+	preflight: boolean;
+	verify: boolean;
+	offlineOnly: boolean;
+	strict: boolean;
+}
+
+function readTeslimFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
+	const token = args[index];
+	const eq = token.indexOf("=");
+	if (eq !== -1) {
+		const val = token.slice(eq + 1);
+		if (!val) throw new Error(`${flag} için değer gerekli.`);
+		return { value: val, nextIndex: index };
+	}
+	const val = args[index + 1];
+	if (!val || val.startsWith("--")) throw new Error(`${flag} için değer gerekli.`);
+	return { value: val, nextIndex: index + 1 };
+}
+
+function parseTeslimArgs(args: string[]): ParsedTeslimArgs {
+	const out: ParsedTeslimArgs = { blindReview: false, preflight: false, verify: false, offlineOnly: false, strict: false };
+	for (let i = 0; i < args.length; i += 1) {
+		const token = args[i];
+		const flag = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+		if (flag === "--docx") {
+			const res = readTeslimFlagValue(args, i, "--docx");
+			const normalized = normalizeDocxExportFormat(res.value);
+			if (!normalized) throw new Error(`Geçersiz --docx biçimi: ${res.value}`);
+			out.docxFormat = normalized;
+			i = res.nextIndex;
+		} else if (flag === "--profil") {
+			const res = readTeslimFlagValue(args, i, "--profil");
+			out.profile = res.value.trim();
+			i = res.nextIndex;
+		} else if (flag === "--stil") {
+			const res = readTeslimFlagValue(args, i, "--stil");
+			const style = normalizeDocxCitationStyle(res.value);
+			if (!style) throw new Error(`Geçersiz --stil değeri: ${res.value}. Desteklenenler: apa, isnad, ieee, vancouver, numeric.`);
+			out.citationStyle = style;
+			i = res.nextIndex;
+		} else if (flag === "--dil") {
+			const res = readTeslimFlagValue(args, i, "--dil");
+			const locale = normalizeDocxLocale(res.value);
+			if (!locale) throw new Error(`Geçersiz --dil değeri: ${res.value}. Desteklenenler: tr-TR, en-US.`);
+			out.locale = locale;
+			i = res.nextIndex;
+		} else if (token === "--kor-hakem") {
+			out.blindReview = true;
+		} else if (token === "--on-kontrol") {
+			out.preflight = true;
+		} else if (token === "--dogrula") {
+			out.verify = true;
+		} else if (token === "--cevrimdisi") {
+			out.offlineOnly = true;
+		} else if (token === "--kati" || token === "--strict") {
+			out.strict = true;
+		} else if (!out.slug && !token.startsWith("-")) {
+			out.slug = token;
+		} else {
+			throw new Error(`Bilinmeyen teslim argümanı: ${token}`);
+		}
+	}
+	return out;
+}
+
+function loadRunSourcesForVerification(workspace: string, slug: string): ReferenceIntegrityInput[] {
+	const root = resolveWorkspaceRoot(workspace);
+	const invPath = join(root, "outputs", ".drafts", `${slug}-inventory.json`);
+	if (existsSync(invPath)) {
+		const inv = readJsonFile(invPath) as { sources?: ReferenceIntegrityInput[]; records?: ReferenceIntegrityInput[] };
+		const items = Array.isArray(inv.records) && inv.records.length > 0 ? inv.records : Array.isArray(inv.sources) ? inv.sources : [];
+		if (items.length > 0) return items;
+	}
+	return readReferenceLibrary(root).entries.map(({ citekey, title, doi, url }) => ({ citekey, title, doi, url }));
+}
+
+/** Model çağırmayan kalıcı koşu komutları. */
+async function runRunCommand(input: {
+	subcommand: string;
+	args: string[];
+	workspace: string;
+	settingsPath?: string;
+	appRoot?: string;
+	integrityOptions?: VerifyReferencesIntegrityOptions;
+}): Promise<number> {
+	try {
+		if (input.subcommand === "durum") {
+			const [slug] = input.args;
+			if (!slug || input.args.length > 1) {
+				process.stderr.write(`Kullanım: katip arastirma durum <slug>\n`);
+				return 1;
+			}
+			const status = runStatus({ workspace: input.workspace, slug });
+			writeLine(JSON.stringify(status, null, 2));
+			return 0;
+		}
+
+		if (input.subcommand === "kanal_durum") {
+			const [slug] = input.args;
+			if (!slug || input.args.length > 1) {
+				process.stderr.write("Kullanım: katip arastirma kanal_durum <slug>\n");
+				return 1;
+			}
+			const state = readRun(input.workspace, slug);
+			const receipts = readChannelReceipts({ workspace: input.workspace, slug: state.slug, runId: state.runId, since: state.createdAt });
+			writeLine(JSON.stringify({ run: state.slug, summary: summarizeChannelReceipts(receipts) }, null, 2));
+			return 0;
+		}
+
+		if (input.subcommand === "kontrol") {
+			const [slug] = input.args;
+			if (!slug || input.args.length > 1) {
+				process.stderr.write(`Kullanım: katip arastirma kontrol <slug>\n`);
+				return 1;
+			}
+			const report = checkRun({ workspace: input.workspace, slug });
+			writeLine(JSON.stringify({ ok: report.ok, slug: report.slug, problems: report.problems }, null, 2));
+			return report.ok ? 0 : 2;
+		}
+
+		if (input.subcommand === "revize") {
+			const [slug, reviewDigest, ...reasonParts] = input.args;
+			const reason = reasonParts.join(" ").trim();
+			if (!slug || !reviewDigest || reason.length === 0) {
+				process.stderr.write("Kullanım: katip arastirma revize <slug> <review-digest> <gerekçe>\n");
+				return 1;
+			}
+			const state = await reviseCandidate({ workspace: input.workspace, slug, reviewDigest, reason });
+			writeLine(JSON.stringify({ ok: true, attempt: state.activeAttempt, next: state.next }, null, 2));
+			return 0;
+		}
+
+		if (input.subcommand === "asama") {
+			const [slug, stage, attemptRaw, mode] = input.args;
+			const attempt = Number.parseInt(attemptRaw ?? "", 10);
+			if (!slug || !stage || !isRunStage(stage) || !Number.isInteger(attempt) || (mode !== "once" && mode !== "kaydet") || input.args.length > 4) {
+				process.stderr.write(`Kullanım: katip arastirma asama <slug> <asama> <attempt> <once|kaydet>\n`);
+				return 1;
+			}
+			if (mode === "once") {
+				const gate = beforeStage({ workspace: input.workspace, slug, stage, attempt });
+				writeLine(JSON.stringify(gate));
+				return 0;
+			}
+			const state = readRun(input.workspace, slug);
+			const inputDigest = beforeStage({ workspace: input.workspace, slug, stage, attempt }).inputDigest;
+			const proposalPath = `outputs/.drafts/${slug}-${stage}-a${attempt}.proposed.json`;
+			const committed = await submitStage({ workspace: input.workspace, slug, stage, attempt, proposalPath, inputDigest });
+			writeLine(JSON.stringify({ ok: true, revision: state.revision + 1, next: committed.next, step: `${stage}-a${attempt}` }));
+			return 0;
+		}
+
+		let parsedTeslim: ParsedTeslimArgs;
+		try {
+			parsedTeslim = parseTeslimArgs(input.args);
+		} catch (error) {
+			process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+			return 1;
+		}
+		const slug = parsedTeslim.slug;
+		if (!slug) {
+			process.stderr.write(`Kullanım: katip arastirma teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati]\n`);
+			return 1;
+		}
+		const context = resumeRun({ workspace: input.workspace, slug });
+		if (parsedTeslim.verify) {
+			const entries = loadRunSourcesForVerification(input.workspace, context.state.slug);
+			const report = await verifyReferencesIntegrity(entries, {
+				...input.integrityOptions,
+				...(parsedTeslim.offlineOnly ? { offlineOnly: true } : {}),
+			});
+			writeLine(formatIntegrityReportTurkish(report));
+			if (report.summary.retracted > 0 || report.summary.notFound > 0) {
+				process.stderr.write(
+					`Uyarı (teslim doğrulama): ${report.summary.retracted} geri çekilmiş ve ${report.summary.notFound} Crossref'te bulunamayan kaynak saptandı.\n`,
+				);
+				if (parsedTeslim.strict) return 1;
+			}
+		}
+		const files = buildPublicationFiles(input.workspace, context.state.slug);
+		const result = await publishRun({ workspace: input.workspace, slug: context.state.slug, files });
+
+		const activeDocx = input.settingsPath ? resolveActiveDocxExport(input.settingsPath) : undefined;
+		let effectiveDocxFormat: DocxExportFormat = "off";
+		if (parsedTeslim.docxFormat !== undefined) {
+			effectiveDocxFormat = parsedTeslim.docxFormat;
+		} else if (activeDocx && (context.state.workflow === "literatur" || context.state.workflow === "derinarastir")) {
+			if (activeDocx.autoOnDeliver && activeDocx.format !== "off") {
+				effectiveDocxFormat = activeDocx.format;
+			}
+		}
+
+		const { docxWritten, docxWarnings, lines } = await exportDocxOnPublish({
+			workspace: input.workspace,
+			slug: context.state.slug,
+			format: effectiveDocxFormat,
+			appRoot: input.appRoot ?? process.cwd(),
+			profile: parsedTeslim.profile ?? activeDocx?.profile,
+			citationStyle: parsedTeslim.citationStyle ?? activeDocx?.citationStyle,
+			locale: parsedTeslim.locale ?? activeDocx?.locale,
+			blindReview: parsedTeslim.blindReview ? true : activeDocx?.blindReview,
+			preflight: parsedTeslim.preflight ? true : activeDocx?.preflight,
+		});
+
+		writeLine(
+			JSON.stringify(
+				{
+					ok: true,
+					digest: result.digest,
+					written: result.written,
+					reused: result.reused,
+					alreadyPublished: result.alreadyPublished,
+					...(docxWritten.length > 0 ? { docxWritten } : {}),
+					...(docxWarnings.length > 0 ? { docxWarnings } : {}),
+				},
+				null,
+				2,
+			),
+		);
+		for (const line of lines) {
+			writeLine(line);
+		}
+		for (const warning of docxWarnings) {
+			process.stderr.write(`${warning}\n`);
+		}
+		return 0;
+	} catch (error) {
+		if (error instanceof ResearchError) {
+			process.stderr.write(`${error.code}: ${error.message}\n`);
+			return 1;
+		}
+		throw error;
+	}
+}

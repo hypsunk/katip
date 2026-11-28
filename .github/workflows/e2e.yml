@@ -1,0 +1,128 @@
+name: KATIP Kaynak ve Yerel Paket Denetimleri
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PI_OFFLINE: "1"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+concurrency:
+  group: katip-checks-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    name: Yerel kaynak (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      KATIP_HOME: ${{ runner.temp }}/katip-home
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Bağımlılıkları kur
+        run: npm ci --no-audit --no-fund
+      - name: Derle (npm run build)
+        run: npm run build
+      - name: Türleri denetle
+        run: npm run typecheck
+      - name: Davranış testlerini çalıştır
+        run: npm test
+      - name: Mimari sınırları denetle
+        run: npm run architecture:check
+      - name: Shell kurucusuyla yerel kaynağı kur
+        if: runner.os != 'Windows'
+        run: |
+          sh scripts/install/install.sh --source "$GITHUB_WORKSPACE" --prefix "$RUNNER_TEMP/katip-npm"
+          "$RUNNER_TEMP/katip-npm/bin/katip" --version
+          "$RUNNER_TEMP/katip-npm/bin/katip" yardim
+      - name: PowerShell kurucusuyla yerel kaynağı kur
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & ./scripts/install/install.ps1 -Source $env:GITHUB_WORKSPACE -Prefix (Join-Path $env:RUNNER_TEMP "katip-npm")
+          & (Join-Path $env:RUNNER_TEMP "katip-npm\katip.cmd") --version
+          if ($LASTEXITCODE -ne 0) { throw "katip --version başarısız" }
+          & (Join-Path $env:RUNNER_TEMP "katip-npm\katip.cmd") yardim
+          if ($LASTEXITCODE -ne 0) { throw "katip yardim başarısız" }
+      - name: Türkçe yerel komutları denetle
+        run: |
+          node bin/katip.js paketler liste
+          node bin/katip.js ara durum
+      - name: Gerçek Pi RPC komut kaydını denetle
+        run: node scripts/check-pi-rpc.mjs
+
+  local-package:
+    name: Elle başlatılan paket denetimi
+    if: github.event_name == 'workflow_dispatch'
+    needs: source
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Paket kimliğini denetle
+        run: |
+          node --input-type=module - <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          assert.equal(pkg.name, '@hypsunk/katip');
+          assert.notEqual(pkg.private, true);
+          assert.equal(pkg.publishConfig?.access, 'public');
+          assert.equal(pkg.bin.katip, 'bin/katip.js');
+          assert.equal(pkg.repository.url, 'git+https://github.com/hypsunk/katip.git');
+          NODE
+      - name: Yerel paketi oluştur ve boyut sınırlarını denetle
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          package_dir="$RUNNER_TEMP/katip-package"
+          mkdir -p "$package_dir"
+          npm pack --ignore-scripts --json --pack-destination "$package_dir" > "$package_dir/pack.json"
+          tarball="$(node --input-type=module -e 'import { readFileSync } from "node:fs"; const data = JSON.parse(readFileSync(process.argv[1], "utf8")); const packed = Array.isArray(data) ? data[0] : Object.hasOwn(data, "filename") ? data : Object.values(data)[0]; console.log(packed.filename)' "$package_dir/pack.json")"
+          node scripts/verify-package-budget.mjs "$package_dir/pack.json" "$package_dir/$tarball"
+          echo "KATIP_TARBALL=$package_dir/$tarball" >> "$GITHUB_ENV"
+      - name: Yerel arşivi ayrı bir dizinde kur ve gerçek Pi ile aç
+        run: |
+          install_dir="$RUNNER_TEMP/katip-packed"
+          mkdir -p "$install_dir"
+          cd "$install_dir"
+          npm init -y
+          npm install --omit=dev --no-audit --no-fund "$KATIP_TARBALL"
+          node node_modules/@hypsunk/katip/bin/katip.js --version
+          node node_modules/@hypsunk/katip/bin/katip.js yardim
+          node node_modules/@hypsunk/katip/scripts/check-pi-rpc.mjs
+      - name: Yalnızca elle indirilebilir yerel paket çıktısını sakla
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: katip-local-package-${{ github.sha }}
+          path: ${{ runner.temp }}/katip-package/*
+          retention-days: 7
+          if-no-files-found: error

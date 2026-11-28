@@ -1,0 +1,597 @@
+import { readdir } from "node:fs/promises";
+import { cpus, homedir, totalmem } from "node:os";
+import { execSync } from "node:child_process";
+import { resolve as resolvePath } from "node:path";
+
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+
+import { readPromptSpecs } from "../../../metadata/commands.mjs";
+
+import {
+	APP_ROOT,
+	KATIP_AGENT_LOGO,
+	KATIP_VERSION,
+} from "../shared.js";
+import { reapplyBgAfterResets } from "./assistant-card.js";
+import {
+	computeHeaderAnimState,
+	HEADER_ENTRANCE_MS,
+	type HeaderAnimState,
+	renderAnimatedLogoLines,
+	shouldAnimateHeader,
+} from "./header-animation.js";
+import { brandTerminalTitle } from "./title.js";
+
+type BentoBgToken = "userMessageBg" | "toolSuccessBg" | "customMessageBg";
+type BentoRailColor = "accent" | "success" | "mdLink";
+
+const DISCOVERY_WORKFLOWS = ["/arastir", "/derinarastir", "/literatur", "/scrape"] as const;
+const ANALYSIS_WORKFLOWS = ["/denetle", "/incele", "/karsilastir", "/ozetle"] as const;
+const EXPERIMENT_WORKFLOWS = ["/deney", "/taslak", "/tekrarla"] as const;
+
+const WORKFLOW_SHORT_DESCRIPTIONS: Record<string, string> = {
+	"/arastir": "Tüm kaynaklarda hızlı tarama ve özet",
+	"/derinarastir": "Paralel ajanlar, atıf ve inceleme turları",
+	"/literatur": "Konu haritalama ve sistemli derleme",
+	"/scrape": "DOI, tam metin, PDF ve kaynakça toplar",
+	"/denetle": "Makale iddialarını açık kodla karşılaştırır",
+	"/incele": "Olası itirazlar ve düzeltme planı çıkarır",
+	"/karsilastir": "Kaynak uzlaşı ve güven matrisi kurar",
+	"/ozetle": "Makale, PDF veya depoyu RLM ile özetler",
+	"/deney": "Hipotez dener, ölçüt kanıtı kaydeder",
+	"/taslak": "Bulguları makale taslağına dönüştürür",
+	"/tekrarla": "Makale veya ölçüt için tekrarlama planı",
+};
+
+const FOOTER_HINT = "Ctrl+O kart aç · Ctrl+T düşünme · /yardim tüm komutlar · /ciktilar son raporlar";
+
+function formatHeaderPath(path: string): string {
+	const home = homedir();
+	return path.startsWith(home) ? `~${path.slice(home.length)}` : path;
+}
+
+function truncateVisible(text: string, maxVisible: number): string {
+	if (maxVisible <= 0) return "";
+	if (visibleWidth(text) <= maxVisible) return text;
+	return truncateToWidth(text, maxVisible, maxVisible <= 1 ? "" : "…");
+}
+
+function padRight(text: string, width: number): string {
+	const clipped = truncateVisible(text, width);
+	const gap = Math.max(0, width - visibleWidth(clipped));
+	return `${clipped}${" ".repeat(gap)}`;
+}
+
+function centerText(text: string, width: number): string {
+	const textWidth = visibleWidth(text);
+	if (textWidth >= width) return truncateToWidth(text, width, "");
+	const left = Math.floor((width - textWidth) / 2);
+	const right = width - textWidth - left;
+	return `${" ".repeat(left)}${text}${" ".repeat(right)}`;
+}
+
+function getCurrentModelLabel(ctx: ExtensionContext): string {
+	if (ctx.model) return `${ctx.model.provider}/${ctx.model.id}`;
+	const branch = ctx.sessionManager.getBranch();
+	for (let index = branch.length - 1; index >= 0; index -= 1) {
+		const entry = branch[index]!;
+		if (entry.type === "model_change") return `${(entry as any).provider}/${(entry as any).modelId}`;
+	}
+	return "seçilmedi";
+}
+
+function extractMessageText(message: unknown): string {
+	if (!message || typeof message !== "object") return "";
+	const content = (message as { content?: unknown }).content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((item) => {
+			if (!item || typeof item !== "object") return "";
+			const record = item as { type?: string; text?: unknown; name?: unknown };
+			if (record.type === "text" && typeof record.text === "string") return record.text;
+			if (record.type === "toolCall") return `[${typeof record.name === "string" ? record.name : "araç"}]`;
+			return "";
+		})
+		.filter(Boolean)
+		.join(" ");
+}
+
+function getRecentActivitySummary(ctx: ExtensionContext): string {
+	const branch = ctx.sessionManager.getBranch();
+	for (let index = branch.length - 1; index >= 0; index -= 1) {
+		const entry = branch[index]!;
+		if (entry.type !== "message") continue;
+		const msg = entry as any;
+		const text = extractMessageText(msg.message).replace(/\s+/g, " ").trim();
+		if (!text) continue;
+		const role = msg.message.role === "assistant"
+			? "ajan"
+			: msg.message.role === "user"
+				? "siz"
+				: msg.message.role === "toolResult"
+					? "araç"
+					: msg.message.role;
+		return `${role}: ${text}`;
+	}
+	return "";
+}
+
+async function buildAgentCatalogSummary(): Promise<{ agents: string[]; chains: string[] }> {
+	const agents: string[] = [];
+	const chains: string[] = [];
+	try {
+		const entries = await readdir(resolvePath(APP_ROOT, ".katip", "agents"), { withFileTypes: true });
+		for (const entry of entries) {
+			if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+			if (entry.name.endsWith(".chain.md")) {
+				chains.push(entry.name.replace(/\.chain\.md$/i, ""));
+			} else {
+				agents.push(entry.name.replace(/\.md$/i, ""));
+			}
+		}
+	} catch {
+		return { agents: [], chains: [] };
+	}
+	agents.sort();
+	chains.sort();
+	return { agents, chains };
+}
+
+type SystemResources = {
+	cpu: string;
+	cores: number;
+	ramTotal: string;
+	ramFree: string;
+	gpu: string | null;
+	docker: boolean;
+};
+
+let cachedResources: SystemResources | null = null;
+
+function detectSystemResources(): SystemResources {
+	if (cachedResources) return cachedResources;
+
+	const cores = cpus().length;
+	const totalBytes = totalmem();
+	const ramTotal = `${Math.round(totalBytes / (1024 ** 3))}GB`;
+
+	cachedResources = { cpu: "", cores, ramTotal, ramFree: "", gpu: null, docker: false };
+
+	try {
+		if (process.platform === "darwin") {
+			const out = execSync("sysctl -n machdep.cpu.brand_string 2>/dev/null", { encoding: "utf8", timeout: 1000 }).trim();
+			if (out) cachedResources.cpu = out;
+		}
+	} catch {}
+
+	try {
+		const probe = process.platform === "win32" ? "where docker" : "command -v docker";
+		execSync(probe, { timeout: 500, stdio: "ignore" });
+		cachedResources.docker = true;
+	} catch {}
+
+	return cachedResources;
+}
+
+const AGENT_ROLE_LABELS: Record<string, string> = {
+	researcher: "Araştırmacı",
+	reviewer: "Hakem",
+	verifier: "Doğrulayıcı",
+};
+
+type WorkflowInfo = { name: string; description: string };
+
+// Only KATIP's own workflows; other packages (pi-subagents) also ship prompt commands.
+// `/tarif` is deliberately hidden from the startup header while remaining a working command.
+export function getResearchWorkflows(pi: Pick<ExtensionAPI, "getCommands">, appRoot = APP_ROOT): WorkflowInfo[] {
+	const katipWorkflows = new Set(
+		readPromptSpecs(appRoot)
+			.filter((spec) => spec.name !== "tarif")
+			.map((spec) => spec.name),
+	);
+	return pi.getCommands()
+		.filter((cmd) => cmd.source === "prompt" && katipWorkflows.has(cmd.name))
+		.map((cmd) => ({ name: `/${cmd.name}`, description: cmd.description ?? "" }))
+		.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function summarizeWorkflowDescription(wf: WorkflowInfo): string {
+	const mapped = WORKFLOW_SHORT_DESCRIPTIONS[wf.name];
+	if (mapped) return mapped;
+	const raw = wf.description.replace(/\s+/g, " ").trim();
+	if (!raw) return "";
+	const clause = raw.split(/[;.]/, 1)[0]?.trim() ?? raw;
+	return clause || raw;
+}
+
+function formatWorkflowRow(theme: Theme, wf: WorkflowInfo, innerW: number): string {
+	const cmdW = innerW >= 36 ? 14 : Math.max(8, Math.floor(innerW * 0.35));
+	const descW = Math.max(0, innerW - cmdW - 1);
+	const cmdText = theme.fg("accent", padRight(wf.name, cmdW));
+	if (descW === 0) return cmdText;
+	const desc = summarizeWorkflowDescription(wf);
+	const descText = theme.fg("dim", truncateVisible(desc, descW));
+	return `${cmdText} ${descText}`;
+}
+
+function formatLabeledRow(
+	theme: Theme,
+	label: string,
+	value: string,
+	innerW: number,
+	valueColor: "text" | "dim" = "dim",
+): string {
+	const labelW = innerW >= 36 ? 13 : Math.max(7, Math.floor(innerW * 0.32));
+	const valW = Math.max(0, innerW - labelW - 1);
+	const labelText = theme.fg("dim", padRight(label, labelW));
+	if (valW === 0) return labelText;
+	return `${labelText} ${theme.fg(valueColor, truncateVisible(value, valW))}`;
+}
+
+function renderBentoCardLine(
+	theme: Theme,
+	cardW: number,
+	bgToken: BentoBgToken,
+	railColor: BentoRailColor,
+	content: string,
+): string {
+	const innerW = Math.max(1, cardW - 3);
+	const rail = theme.fg(railColor, "▌");
+	const hasBg = typeof theme.bg === "function";
+	const bgAnsi = typeof theme.getBgAnsi === "function" ? theme.getBgAnsi(bgToken) : "";
+	const fitted = visibleWidth(content) > innerW
+		? truncateToWidth(content, innerW, innerW <= 1 ? "" : "…")
+		: content;
+	const rightPad = " ".repeat(Math.max(0, innerW - visibleWidth(fitted)));
+	const body = reapplyBgAfterResets(`${rail} ${fitted}${rightPad} `, bgAnsi);
+	const line = hasBg ? theme.bg(bgToken, body) : body;
+	return visibleWidth(line) > cardW ? truncateToWidth(line, cardW, "") : line;
+}
+
+function renderBentoCard(
+	theme: Theme,
+	cardW: number,
+	bgToken: BentoBgToken,
+	railColor: BentoRailColor,
+	title: string,
+	bodyLines: string[],
+): string[] {
+	const lines = [
+		renderBentoCardLine(theme, cardW, bgToken, railColor, theme.fg(railColor, theme.bold(title))),
+	];
+	for (const line of bodyLines) {
+		lines.push(renderBentoCardLine(theme, cardW, bgToken, railColor, line));
+	}
+	return lines;
+}
+
+function renderWorkflowCard(
+	theme: Theme,
+	cardW: number,
+	bgToken: BentoBgToken,
+	railColor: BentoRailColor,
+	title: string,
+	groupWorkflows: WorkflowInfo[],
+): string[] {
+	const innerW = Math.max(1, cardW - 3);
+	const body = groupWorkflows.length > 0
+		? groupWorkflows.map((wf) => formatWorkflowRow(theme, wf, innerW))
+		: [theme.fg("dim", "—")];
+	return renderBentoCard(theme, cardW, bgToken, railColor, title, body);
+}
+
+function createDimmedTheme(theme: Theme): Theme {
+	return {
+		fg: (_color: Parameters<Theme["fg"]>[0], text: string) => theme.fg("dim", text),
+		bold: (text: string) => text,
+		bg: typeof theme.bg === "function" ? theme.bg.bind(theme) : undefined,
+		getBgAnsi: typeof theme.getBgAnsi === "function" ? theme.getBgAnsi.bind(theme) : undefined,
+	} as unknown as Theme;
+}
+
+function equalizeCardPair(
+	theme: Theme,
+	dimTheme: Theme,
+	colW: number,
+	leftSpec: { lines: string[]; bg: BentoBgToken; rail: BentoRailColor; dimmed?: boolean },
+	rightSpec: { lines: string[]; bg: BentoBgToken; rail: BentoRailColor; dimmed?: boolean },
+): string[] {
+	const maxH = Math.max(leftSpec.lines.length, rightSpec.lines.length);
+	const left = leftSpec.lines.slice();
+	const right = rightSpec.lines.slice();
+	const leftTheme = leftSpec.dimmed ? dimTheme : theme;
+	const rightTheme = rightSpec.dimmed ? dimTheme : theme;
+	while (left.length < maxH) {
+		left.push(renderBentoCardLine(leftTheme, colW, leftSpec.bg, leftSpec.rail, ""));
+	}
+	while (right.length < maxH) {
+		right.push(renderBentoCardLine(rightTheme, colW, rightSpec.bg, rightSpec.rail, ""));
+	}
+	const combined: string[] = [];
+	for (let i = 0; i < maxH; i += 1) {
+		combined.push(`${left[i]}  ${right[i]}`);
+	}
+	return combined;
+}
+
+export function installKatipHeader(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	cache: { agentSummaryPromise?: Promise<{ agents: string[]; chains: string[] }> },
+): void | Promise<void> {
+	if (!ctx.hasUI) return;
+
+	cache.agentSummaryPromise ??= buildAgentCatalogSummary();
+
+	return cache.agentSummaryPromise.then((agentData) => {
+		const resources = detectSystemResources();
+		const workflows = getResearchWorkflows(pi);
+		const toolCount = pi.getAllTools().length;
+		const commandCount = pi.getCommands().length;
+		const agentCount = agentData.agents.length + agentData.chains.length;
+		const agentLabels = agentData.agents.map((name) => AGENT_ROLE_LABELS[name] ?? name);
+		const activitySnapshot = getRecentActivitySummary(ctx);
+
+		const visibleWorkflows = workflows.filter((wf) => wf.name !== "/gunluk");
+		const byName = new Map(visibleWorkflows.map((wf) => [wf.name, wf]));
+		const groupedNames = new Set<string>([
+			...DISCOVERY_WORKFLOWS,
+			...ANALYSIS_WORKFLOWS,
+			...EXPERIMENT_WORKFLOWS,
+		]);
+		const discoveryGroup = DISCOVERY_WORKFLOWS
+			.map((name) => byName.get(name))
+			.filter((wf): wf is WorkflowInfo => Boolean(wf));
+		const analysisGroup = ANALYSIS_WORKFLOWS
+			.map((name) => byName.get(name))
+			.filter((wf): wf is WorkflowInfo => Boolean(wf));
+		const extraGroup = visibleWorkflows.filter((wf) => !groupedNames.has(wf.name));
+		const experimentGroup = [
+			...EXPERIMENT_WORKFLOWS
+				.map((name) => byName.get(name))
+				.filter((wf): wf is WorkflowInfo => Boolean(wf)),
+			...extraGroup,
+		];
+
+		ctx.ui.setHeader((tui, theme) => {
+			brandTerminalTitle(tui?.terminal);
+			const maxLogoW = Math.max(...KATIP_AGENT_LOGO.map((line) => line.length));
+			const dimTheme = createDimmedTheme(theme);
+
+			const animate = shouldAnimateHeader(tui);
+			let startAt = Date.now();
+			let paused = false;
+			let pausedElapsed = 0;
+			let lastRenderKey = "";
+			let timer: ReturnType<typeof setInterval> | null = null;
+
+			const getAnimState = (): HeaderAnimState => {
+				if (!animate) return computeHeaderAnimState(0, false);
+				const elapsed = paused ? pausedElapsed : Math.max(0, Date.now() - startAt);
+				return computeHeaderAnimState(elapsed, true);
+			};
+
+			const clearAnimTimer = () => {
+				if (timer !== null) {
+					clearInterval(timer);
+					timer = null;
+				}
+			};
+
+			const animKey = (state: HeaderAnimState): string =>
+				`${state.phase}:${state.frame}:${state.revealedInfoLines}:${state.revealedCards}`;
+
+			if (animate) {
+				lastRenderKey = animKey(getAnimState());
+				timer = setInterval(() => {
+					if (paused) return;
+					const state = getAnimState();
+					const key = animKey(state);
+					if (key !== lastRenderKey) {
+						lastRenderKey = key;
+						tui.requestRender();
+					}
+				}, 75);
+				timer.unref?.();
+
+				if (typeof pi.on === "function") {
+					pi.on("agent_start", () => {
+						if (!paused) {
+							pausedElapsed = Math.max(0, Date.now() - startAt);
+							paused = true;
+						}
+					});
+					pi.on("agent_settled", () => {
+						if (paused) {
+							paused = false;
+							startAt = Date.now() - Math.max(pausedElapsed, HEADER_ENTRANCE_MS);
+							const state = getAnimState();
+							const key = animKey(state);
+							if (key !== lastRenderKey) {
+								lastRenderKey = key;
+								tui.requestRender();
+							}
+						}
+					});
+					pi.on("session_shutdown", () => {
+						clearAnimTimer();
+					});
+				}
+			}
+
+			const render = (width: number): string[] => {
+				const safeW = Math.max(1, Math.floor(width));
+				const gridW = safeW >= 4 ? Math.min(safeW - 2, 136) : safeW;
+				const outerPad = " ".repeat(Math.max(0, Math.floor((safeW - gridW) / 2)));
+				const isWide = gridW >= 88;
+				const animState = getAnimState();
+				const isEntrance = animState.phase === "entrance";
+				const lines: string[] = [];
+
+				const push = (line: string) => {
+					const full = `${outerPad}${line}`;
+					lines.push(visibleWidth(full) > safeW ? truncateToWidth(full, safeW, "") : full);
+				};
+
+				const modelLabel = getCurrentModelLabel(ctx);
+				const sessionId = ctx.sessionManager.getSessionName()?.trim() || ctx.sessionManager.getSessionId();
+				const dirLabel = formatHeaderPath(ctx.cwd);
+				const sysParts = [`${resources.cores} çekirdek`, resources.ramTotal];
+				if (resources.docker) sysParts.push("docker");
+				const sysSummary = sysParts.join(" · ");
+				const agentsSummary = agentLabels.length > 0
+					? agentLabels.join(" · ")
+					: "Araştırmacı · Hakem · Doğrulayıcı";
+
+				// 1. Centered KATIP Logo at very top
+				push("");
+				if (gridW >= maxLogoW) {
+					const logoLines = renderAnimatedLogoLines(KATIP_AGENT_LOGO, animState, theme);
+					for (const logoLine of logoLines) {
+						push(centerText(logoLine, gridW));
+					}
+				} else {
+					const compactLogo = theme.fg("accent", theme.bold(`◆ KATIP v${KATIP_VERSION}`));
+					push(centerText(truncateVisible(compactLogo, gridW), gridW));
+				}
+				push("");
+
+				// 2. Centered Info Card directly below KATIP Logo
+				const infoCardW = Math.min(gridW, Math.max(58, Math.floor(gridW * 0.56)));
+				const infoInnerW = Math.max(1, infoCardW - 3);
+				const infoPad = " ".repeat(Math.max(0, Math.floor((gridW - infoCardW) / 2)));
+				const infoRows: Array<{ styled: string; plain: string }> = [
+					{
+						styled: `${theme.fg("accent", theme.bold(`◆ KATIP v${KATIP_VERSION}`))} ${theme.fg("dim", "· Yapay Zekâ Araştırma Ajanı")}`,
+						plain: `◆ KATIP v${KATIP_VERSION} · Yapay Zekâ Araştırma Ajanı`,
+					},
+					{
+						styled: `${theme.fg("success", "●")} ${theme.fg("text", truncateVisible(modelLabel, Math.max(1, infoInnerW - 2)))}`,
+						plain: `● ${truncateVisible(modelLabel, Math.max(1, infoInnerW - 2))}`,
+					},
+					{
+						styled: theme.fg("dim", `${toolCount} araç · ${agentCount} ajan · ${commandCount} komut`),
+						plain: `${toolCount} araç · ${agentCount} ajan · ${commandCount} komut`,
+					},
+					{
+						styled: `${theme.fg("dim", "sistem:")} ${theme.fg("dim", truncateVisible(sysSummary, Math.max(1, infoInnerW - 8)))}`,
+						plain: `sistem: ${truncateVisible(sysSummary, Math.max(1, infoInnerW - 8))}`,
+					},
+					{
+						styled: `${theme.fg("dim", "dizin:")} ${theme.fg("text", truncateVisible(dirLabel, Math.max(1, infoInnerW - 7)))}`,
+						plain: `dizin: ${truncateVisible(dirLabel, Math.max(1, infoInnerW - 7))}`,
+					},
+				];
+				for (let i = 0; i < infoRows.length; i += 1) {
+					const row = infoRows[i]!;
+					const rowDimmed = isEntrance && i >= animState.revealedInfoLines;
+					const content = rowDimmed
+						? theme.fg("dim", centerText(truncateVisible(row.plain, infoInnerW), infoInnerW))
+						: centerText(truncateVisible(row.styled, infoInnerW), infoInnerW);
+					push(`${infoPad}${renderBentoCardLine(theme, infoCardW, "customMessageBg", "accent", content)}`);
+				}
+				push("");
+
+				// 3. 2x2 Bento Cards below Info Card
+				const colW = isWide ? Math.floor((gridW - 2) / 2) : gridW;
+				const sessionInnerW = Math.max(1, colW - 3);
+
+				const card0Dimmed = isEntrance && 0 >= animState.revealedCards;
+				const card1Dimmed = isEntrance && 1 >= animState.revealedCards;
+				const card2Dimmed = isEntrance && 2 >= animState.revealedCards;
+				const card3Dimmed = isEntrance && 3 >= animState.revealedCards;
+
+				const sessionTheme = card3Dimmed ? dimTheme : theme;
+				const sessionBody: string[] = [
+					formatLabeledRow(sessionTheme, "dizin", dirLabel, sessionInnerW, "text"),
+					formatLabeledRow(sessionTheme, "oturum", sessionId, sessionInnerW, "dim"),
+					formatLabeledRow(sessionTheme, "sistem", sysSummary, sessionInnerW, "dim"),
+					formatLabeledRow(sessionTheme, "ajanlar", agentsSummary, sessionInnerW, "dim"),
+				];
+				if (agentData.chains.length > 0) {
+					sessionBody.push(formatLabeledRow(sessionTheme, "zincirler", agentData.chains.join(" · "), sessionInnerW, "dim"));
+				}
+				if (activitySnapshot) {
+					sessionBody.push(formatLabeledRow(sessionTheme, "son etkinlik", activitySnapshot, sessionInnerW, "dim"));
+				}
+
+				const topLeftLines = renderWorkflowCard(
+					card0Dimmed ? dimTheme : theme,
+					colW,
+					"userMessageBg",
+					"accent",
+					"◆ Keşif & Literatür",
+					discoveryGroup,
+				);
+				const topRightLines = renderWorkflowCard(
+					card1Dimmed ? dimTheme : theme,
+					colW,
+					"toolSuccessBg",
+					"success",
+					"◆ Analiz & Doğrulama",
+					analysisGroup,
+				);
+				const bottomLeftLines = renderWorkflowCard(
+					card2Dimmed ? dimTheme : theme,
+					colW,
+					"customMessageBg",
+					"mdLink",
+					"◆ Deney & Yazım",
+					experimentGroup,
+				);
+				const bottomRightLines = renderBentoCard(
+					sessionTheme,
+					colW,
+					"userMessageBg",
+					"accent",
+					"◆ Oturum & Ajanlar",
+					sessionBody,
+				);
+
+				if (isWide) {
+					for (const line of equalizeCardPair(
+						theme,
+						dimTheme,
+						colW,
+						{ lines: topLeftLines, bg: "userMessageBg", rail: "accent", dimmed: card0Dimmed },
+						{ lines: topRightLines, bg: "toolSuccessBg", rail: "success", dimmed: card1Dimmed },
+					)) {
+						push(line);
+					}
+					push("");
+					for (const line of equalizeCardPair(
+						theme,
+						dimTheme,
+						colW,
+						{ lines: bottomLeftLines, bg: "customMessageBg", rail: "mdLink", dimmed: card2Dimmed },
+						{ lines: bottomRightLines, bg: "userMessageBg", rail: "accent", dimmed: card3Dimmed },
+					)) {
+						push(line);
+					}
+				} else {
+					for (const cardLines of [topLeftLines, topRightLines, bottomLeftLines, bottomRightLines]) {
+						for (const line of cardLines) {
+							push(line);
+						}
+						push("");
+					}
+				}
+
+				if (isWide) push("");
+				push(theme.fg("dim", centerText(truncateVisible(FOOTER_HINT, gridW), gridW)));
+				push("");
+				return lines;
+			};
+
+			return {
+				render,
+				invalidate() {},
+				dispose() {
+					clearAnimTimer();
+				},
+			};
+		});
+	});
+}

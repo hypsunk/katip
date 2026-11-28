@@ -1,0 +1,472 @@
+// `/scrape` deterministik kaynak taraması rapor ve köken dosyası üreticisi.
+import {
+	closeSync,
+	existsSync,
+	fsyncSync,
+	lstatSync,
+	mkdtempSync,
+	openSync,
+	renameSync,
+	rmSync,
+	unlinkSync,
+	writeSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
+
+import { formatSingleReference, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
+import { lintRenderedReport } from "./output-linter.mjs";
+import { ResearchError, ensureDir, resolveWorkspacePath, sha256 } from "./workspace.mjs";
+
+export const SCRAPE_DISCOVERY_CHANNELS = [
+	"semanticscholar",
+	"openalex",
+	"crossref",
+	"pubmed",
+	"europepmc",
+	"trdizin",
+	"yoktez",
+	"dergipark",
+	"doaj",
+	"core",
+	"biorxiv",
+	"medrxiv",
+];
+
+export const EN_ONLY_DISCOVERY_CHANNELS = [
+	"semanticscholar",
+	"pubmed",
+	"europepmc",
+	"biorxiv",
+	"medrxiv",
+	"crossref",
+	"datacite",
+	"osf",
+	"zenodo",
+	"clinicaltrials",
+	"dblp",
+	"eric",
+];
+
+export const MULTILINGUAL_DISCOVERY_CHANNELS = [
+	"openalex",
+	"trdizin",
+	"yoktez",
+	"dergipark",
+	"doaj",
+	"core",
+	"openaire",
+	"harman",
+];
+
+export const SCRAPE_EXTENDED_DISCOVERY_CHANNELS = [
+	...SCRAPE_DISCOVERY_CHANNELS,
+	"openaire",
+	"datacite",
+	"harman",
+	"osf",
+	"zenodo",
+	"clinicaltrials",
+	"dblp",
+	"eric",
+];
+
+export const SCRAPE_DOI_MATRIX_CHANNELS = [
+	"crossref",
+	"openalex",
+	"trdizin",
+	"dergipark",
+	"doaj",
+	"core",
+	"biorxiv",
+	"medrxiv",
+	"pubmed",
+	"europepmc",
+	"arxiv",
+	"scidb",
+	"unpaywall",
+];
+
+function escapeCell(value) {
+	return String(value ?? "")
+		.replace(/\r?\n/gu, " ")
+		.replace(/\s+/gu, " ")
+		.replace(/\|/gu, "\\|")
+		.trim();
+}
+
+/** Scrape paketini oluşturan beş dosya; `report` hem rezervasyon hem tamamlanma işaretidir. */
+const SCRAPE_BUNDLE_SPECS = [
+	{ key: "report", suffix: "-scrape.md", label: "scrape raporu" },
+	{ key: "provenance", suffix: "-scrape.provenance.md", label: "scrape kaynak kökeni" },
+	{ key: "bib", suffix: "-scrape.bib", label: "scrape BibTeX kaynakçası" },
+	{ key: "json", suffix: "-scrape.json", label: "scrape CSL-JSON verisi" },
+	{ key: "csv", suffix: "-scrape.csv", label: "scrape CSV tablosu" },
+];
+
+function resolveScrapeBundle(workspaceRoot, candidateSlug, reportPath) {
+	const bundle = {
+		slug: candidateSlug,
+		reportPath:
+			reportPath ??
+			resolveWorkspacePath({
+				workspaceRoot,
+				target: join("outputs", `${candidateSlug}-scrape.md`),
+				label: "scrape raporu",
+			}),
+	};
+	for (const spec of SCRAPE_BUNDLE_SPECS) {
+		if (spec.key === "report") continue;
+		bundle[`${spec.key}Path`] = resolveWorkspacePath({
+			workspaceRoot,
+			target: join("outputs", `${candidateSlug}${spec.suffix}`),
+			label: spec.label,
+		});
+	}
+	return bundle;
+}
+
+/**
+ * `reportPath` dosyasını `wx` ile atomik olarak sahiplenir; aynı slug için yarışan
+ * ikinci çağrı EEXIST alır ve bir sonraki `-N` ekine geçer. Diğer dört dosyadan
+ * biri eski bir koşudan duruyorsa rezervasyon geri alınır, ek dolu sayılır.
+ */
+function reserveScrapeBundle(workspaceRoot, candidateSlug) {
+	const reportPath = resolveWorkspacePath({
+		workspaceRoot,
+		target: join("outputs", `${candidateSlug}-scrape.md`),
+		label: "scrape raporu",
+	});
+	ensureDir(dirname(reportPath.absolute));
+	let handle;
+	try {
+		handle = openSync(reportPath.absolute, "wx");
+	} catch (error) {
+		if (error?.code === "EEXIST") return null;
+		throw error;
+	}
+	closeSync(handle);
+	try {
+		const bundle = resolveScrapeBundle(workspaceRoot, candidateSlug, reportPath);
+		const siblingTaken = SCRAPE_BUNDLE_SPECS.some(
+			(spec) => spec.key !== "report" && existsSync(bundle[`${spec.key}Path`].absolute),
+		);
+		if (siblingTaken) {
+			removeFileQuietly(bundle.reportPath.absolute);
+			return null;
+		}
+		return bundle;
+	} catch (error) {
+		removeFileQuietly(reportPath.absolute);
+		throw error;
+	}
+}
+
+function removeFileQuietly(path) {
+	try {
+		unlinkSync(path);
+	} catch {
+		// dosya zaten yok veya başka bir süreç tarafından alınmış olabilir
+	}
+}
+
+/**
+ * Var olan `outputs/<slug>-scrape.{md,provenance.md,bib,json,csv}` dosyalarından
+ * hiçbirini ezmeden ilk boş ortak eki (`-2`, `-3`, …) atomik olarak rezerve eder.
+ * Rezerve edilen `.md` dosyası boş bırakılır; `writeScrapeBundle` onu gerçek içerikle değiştirir.
+ */
+export function allocateScrapePaths(workspaceRoot, baseSlug) {
+	const initial = reserveScrapeBundle(workspaceRoot, baseSlug);
+	if (initial) return initial;
+	for (let suffix = 2; suffix < 1000; suffix += 1) {
+		const candidate = reserveScrapeBundle(workspaceRoot, `${baseSlug}-${suffix}`);
+		if (candidate) return candidate;
+	}
+	throw new ResearchError("E_SCRAPE_SLUG_EXHAUSTED", `"${baseSlug}" için boş scrape dosya eki bulunamadı.`);
+}
+
+/**
+ * Scrape paketini (rapor, köken ve isteğe bağlı bib/json/csv) tek seferde yazar.
+ * Dosyalar önce `outputs` içindeki geçici dizine yazılıp fsync edilir, sonra
+ * yerlerine taşınır; rapor en son taşınır. Hata durumunda taşınmış dosyalar ve
+ * `allocateScrapePaths` rezervasyonu temizlenir, geçici dizin kaldırılır:
+ * diskte yarım paket kalmaz.
+ */
+export function writeScrapeBundle(allocated, contents) {
+	if (!allocated || typeof allocated !== "object") {
+		throw new ResearchError("E_SCRAPE_BUNDLE_INVALID", "scrape paketi için allocateScrapePaths çıktısı gerekli.");
+	}
+	const entries = [];
+	for (const spec of SCRAPE_BUNDLE_SPECS) {
+		const content = contents?.[spec.key];
+		if (content === undefined) continue;
+		const target = allocated[`${spec.key}Path`]?.absolute;
+		if (typeof target !== "string" || target.length === 0) {
+			throw new ResearchError("E_SCRAPE_BUNDLE_INVALID", `scrape paketinde "${spec.key}" için hedef yol yok.`);
+		}
+		entries.push({ key: spec.key, path: target, content });
+	}
+	if (entries.length === 0) {
+		throw new ResearchError("E_SCRAPE_BUNDLE_INVALID", "scrape paketi en az bir dosya içermeli.");
+	}
+
+	// Dolu bir hedefin üzerine yazmak yasak: yalnızca boş rezervasyon dosyaları kabul edilir.
+	for (const entry of entries) {
+		if (!existsSync(entry.path)) continue;
+		const stat = lstatSync(entry.path);
+		if (!stat.isFile() || stat.size > 0) {
+			throw new ResearchError("E_SCRAPE_BUNDLE_EXISTS", `scrape paketi hedefi dolu: ${entry.path}`);
+		}
+	}
+
+	const directory = dirname(entries[0].path);
+	ensureDir(directory);
+	// Aynı dizinde hazırla: rename aynı dosya sistemi üzerinde kalır.
+	const staging = mkdtempSync(join(directory, ".scrape-bundle-"));
+	const renamed = [];
+	try {
+		for (const entry of entries) {
+			const handle = openSync(join(staging, basename(entry.path)), "wx");
+			try {
+				writeSync(handle, entry.content);
+				fsyncSync(handle);
+			} finally {
+				closeSync(handle);
+			}
+		}
+		const ordered = [...entries].sort((a, b) => (a.key === "report" ? 1 : 0) - (b.key === "report" ? 1 : 0));
+		for (const entry of ordered) {
+			renameSync(join(staging, basename(entry.path)), entry.path);
+			renamed.push(entry.path);
+		}
+	} catch (error) {
+		for (const path of renamed) removeFileQuietly(path);
+		for (const entry of entries) {
+			if (renamed.includes(entry.path)) continue;
+			try {
+				const stat = lstatSync(entry.path);
+				if (stat.isFile() && stat.size === 0) removeFileQuietly(entry.path);
+			} catch {
+				// hedef hiç oluşmamış olabilir
+			}
+		}
+		throw error;
+	} finally {
+		rmSync(staging, { recursive: true, force: true });
+	}
+}
+
+function formatAuthorsApa(authors) {
+	if (!Array.isArray(authors) || authors.length === 0) return "Yazar yok";
+	if (authors.length === 1) return authors[0];
+	if (authors.length <= 20) {
+		return `${authors.slice(0, -1).join(", ")}, & ${authors[authors.length - 1]}`;
+	}
+	return `${authors.slice(0, 19).join(", ")}, … ${authors[authors.length - 1]}`;
+}
+
+/**
+ * Kaydı APA 7 biçiminde tek satırlık numaralı kaynakça maddesine dönüştürür.
+ * Eksik tarih/yazar için (`t.y.`, `Yazar yok`) uydurma yapılmaz.
+ */
+export function formatApa7Citation(record, index) {
+	const authorsText = formatAuthorsApa(record.authors);
+	const authorPart = authorsText.endsWith(".") ? authorsText : `${authorsText}.`;
+	const yearPart = record.year ? `(${record.year}).` : "(t.y.).";
+	const cleanTitle = escapeCell(record.title) || "(Başlıksız kayıt)";
+	const titlePart = /[.!?]$/u.test(cleanTitle) ? cleanTitle : `${cleanTitle}.`;
+
+	const venueParts = [];
+	if (record.venue) venueParts.push(escapeCell(record.venue));
+	if (record.volume) {
+		const issuePart = record.issue ? `(${escapeCell(record.issue)})` : "";
+		venueParts.push(`${escapeCell(record.volume)}${issuePart}`);
+	}
+	if (record.pages) venueParts.push(escapeCell(record.pages));
+	const venueJoined = venueParts.join(", ");
+	const venueSection = venueJoined.length > 0 ? (/[.!?]$/u.test(venueJoined) ? venueJoined : `${venueJoined}.`) : null;
+
+	const link = record.doiUrl ?? record.url ?? "URL sağlanmadı";
+	return `[${index}] ${[authorPart, yearPart, titlePart, venueSection, link].filter(Boolean).join(" ")}`;
+}
+
+const SCRAPE_STYLE_LABELS = {
+	apa: "APA 7",
+	isnad: "İSNAD 2",
+	ieee: "IEEE",
+	vancouver: "Vancouver",
+	numeric: "Sayısal",
+};
+
+function formatScrapeCslReference(record, index, style, locale) {
+	const ref = formatSingleReference(record, { style, locale });
+	if (!ref) return formatApa7Citation(record, index);
+	if (style === "ieee") return `[${index}] ${ref.replace(/^\[\d+\]\s*/u, "")}`;
+	if (style === "vancouver") return `${index}. ${ref.replace(/^\d+\.\s*/u, "")}`;
+	return `[${index}] ${ref}`;
+}
+
+function fieldOrDefault(value, fallback = "sağlanmadı") {
+	if (value === null || value === undefined) return fallback;
+	const str = String(value).trim();
+	return str.length > 0 ? str : fallback;
+}
+
+/**
+ * `/scrape` raporu (`outputs/<slug>-scrape.md`) ile kaynak kökenini
+ * (`outputs/<slug>-scrape.provenance.md`) deterministik olarak üretir.
+ */
+export function renderScrapeOutputs({
+	slug,
+	topic,
+	date,
+	queries,
+	scopeRows,
+	windowNotes,
+	records,
+	provenanceRows,
+	doiStats,
+	reportRelativePath,
+	provenanceRelativePath,
+	bibRelativePath,
+	jsonRelativePath,
+	csvRelativePath,
+	citationStyle,
+	locale,
+}) {
+	const reportDate = date ?? new Date().toISOString().slice(0, 10);
+	const exportMeta = [
+		bibRelativePath ? `BibTeX: \`${bibRelativePath}\`` : null,
+		jsonRelativePath ? `CSL-JSON: \`${jsonRelativePath}\`` : null,
+		csvRelativePath ? `CSV: \`${csvRelativePath}\`` : null,
+	].filter(Boolean);
+	const lines = [
+		`# Kaynak Taraması: ${topic}`,
+		"",
+		`- **Tarih:** ${reportDate}`,
+		`- **Komut:** /scrape`,
+		`- **Çalıştırılan sorgular:** TR: \`${queries.turkishDirect}\`${queries.turkishSynonym ? ` / \`${queries.turkishSynonym}\`` : ""} · EN: \`${queries.englishDirect}\`${queries.englishSynonym ? ` / \`${queries.englishSynonym}\`` : ""}`,
+		`- **Kapsam penceresi:** ${windowNotes || "Keşif çağrısı başına limit: 20, offset: 0 (tek sayfa)"}`,
+		...(exportMeta.length > 0 ? [`- **Dışa aktarılan dosyalar:** ${exportMeta.join(" · ")}`] : []),
+		"",
+		"## 1. Kapsam",
+		"",
+		"| Kaynak | Sorgu | Durum | Kayıt |",
+		"| --- | --- | --- | --- |",
+	];
+
+	for (const row of scopeRows ?? []) {
+		const countText = row.returned === null || row.returned === undefined ? "—" : String(row.returned);
+		lines.push(`| ${escapeCell(row.label)} | ${escapeCell(row.query)} | ${escapeCell(row.status)} | ${countText} |`);
+	}
+	lines.push("");
+
+	lines.push("## 2. Kayıtlar", "");
+	if (!Array.isArray(records) || records.length === 0) {
+		lines.push("Kaynak bulunamadı.", "");
+	} else {
+		records.forEach((rec, idx) => {
+			const num = idx + 1;
+			lines.push(`### [${num}] ${escapeCell(rec.title || "(Başlıksız kayıt)")}`, "");
+			lines.push(`- **Yazarlar:** ${rec.authors?.length ? rec.authors.join("; ") : "sağlanmadı"}`);
+			lines.push(`- **Yayın yılı:** ${rec.year ?? "sağlanmadı"}`);
+			lines.push(`- **Dergi / Kurum:** ${fieldOrDefault(rec.venue)}`);
+			lines.push(`- **Cilt / Sayı / Sayfa:** ${[rec.volume, rec.issue, rec.pages].filter(Boolean).join(" / ") || "sağlanmadı"}`);
+			lines.push(`- **Tür:** ${fieldOrDefault(rec.type)}`);
+			lines.push(
+				`- **Kimlikler:** DOI: ${fieldOrDefault(rec.doi)} · arXiv: ${fieldOrDefault(rec.arxivId)} · PMID: ${fieldOrDefault(rec.pmid)} · PMCID: ${fieldOrDefault(rec.pmcid)}`,
+			);
+			if (rec.preprintOfDoi) lines.push(`- **Ön baskı bağı:** Yayımlanmış DOI \`${rec.preprintOfDoi}\``);
+			if (rec.publishedVersionDoi) lines.push(`- **Yayın sürümü bağı:** Ön baskı DOI \`${rec.publishedVersionDoi}\``);
+			lines.push(`- **Dil:** ${fieldOrDefault(rec.language)}`);
+			lines.push(
+				`- **OA / Lisans / Sürüm:** ${fieldOrDefault(rec.oaStatus)} · Lisans: ${fieldOrDefault(rec.license)} · Sürüm: ${fieldOrDefault(rec.version)}`,
+			);
+			lines.push(`- **Kaynak(lar) / Sorgu varyantı:** ${(rec.sources ?? []).join(", ") || "sağlanmadı"} (${(rec.queryVariants ?? []).join(" | ") || "—"})`);
+			lines.push(`- **Özgün özet:** ${fieldOrDefault(rec.abstract)}`);
+			if (Array.isArray(rec.conflicts) && rec.conflicts.length > 0) {
+				lines.push(`- **Çelişkili alanlar:** ${rec.conflicts.join("; ")}`);
+			}
+			lines.push("");
+		});
+	}
+
+	lines.push("## 3. Bağlantılar", "");
+	if (!Array.isArray(records) || records.length === 0) {
+		lines.push("Kaynak bulunamadı.", "");
+	} else {
+		records.forEach((rec, idx) => {
+			const num = idx + 1;
+			lines.push(`**[${num}]** ${escapeCell(rec.title || "(Başlıksız kayıt)")}`);
+			lines.push(`- Makale/yayıncı sayfası: ${fieldOrDefault(rec.publisherUrl ?? rec.url)}`);
+			lines.push(`- DOI resolver: ${fieldOrDefault(rec.doiUrl)}`);
+			lines.push(`- Tam metin HTML: ${rec.fullTextUrls?.length ? rec.fullTextUrls.join(" · ") : "sağlanmadı"}`);
+			lines.push(`- PDF: ${rec.pdfUrls?.length ? rec.pdfUrls.join(" · ") : "PDF bağlantısı bulunamadı"}`);
+			lines.push(`- Depo/ön baskı sayfası: ${rec.repositoryUrls?.length ? rec.repositoryUrls.join(" · ") : "sağlanmadı"}`);
+			lines.push("");
+		});
+	}
+
+	const hasExplicitStyle = typeof citationStyle === "string" && citationStyle.trim().length > 0;
+	const activeStyle = hasExplicitStyle ? normalizeCitationStyle(citationStyle, "apa") : null;
+	const activeLocale = normalizeCslLocale(locale);
+	const bibHeading = activeStyle ? `4. Kaynakça (${SCRAPE_STYLE_LABELS[activeStyle]})` : "4. Kaynakça (APA 7)";
+
+	lines.push(`## ${bibHeading}`, "");
+	if (!Array.isArray(records) || records.length === 0) {
+		lines.push("Kaynak bulunamadı.", "");
+	} else {
+		records.forEach((rec, idx) => {
+			lines.push(
+				activeStyle
+					? formatScrapeCslReference(rec, idx + 1, activeStyle, activeLocale)
+					: formatApa7Citation(rec, idx + 1),
+			);
+		});
+		lines.push("");
+	}
+
+	const report = lines.join("\n");
+	const lint = lintRenderedReport(report, {
+		requiredHeadings: ["1. Kapsam", "2. Kayıtlar", "3. Bağlantılar", bibHeading],
+		requireCitations: false,
+		language: "tr",
+	});
+	if (!lint.ok) {
+		throw new ResearchError(
+			"E_SCRAPE_LINT",
+			`Üretilen scrape raporu yapısal denetimden geçemedi:\n- ${lint.errors.map((e) => e.message).join("\n- ")}`,
+			{ lint },
+		);
+	}
+
+	const provLines = [
+		`# Kaynak Kökeni: ${topic}`,
+		"",
+		`- **Tarih:** ${reportDate}`,
+		`- **Komut:** /scrape`,
+		`- **Kapsam penceresi:** ${windowNotes || "Keşif çağrısı başına limit: 20, offset: 0"}`,
+		`- **Bulunan tekil kayıt:** ${records.length}`,
+		`- **DOI durumu:** çözülen/mevcut ${doiStats?.resolved ?? 0}, çözülemeyen ${doiStats?.unresolved ?? 0}`,
+		`- **Rapor:** ${reportRelativePath ?? `outputs/${slug}-scrape.md`}`,
+		`- **Köken dosyası:** ${provenanceRelativePath ?? `outputs/${slug}-scrape.provenance.md`}`,
+		...(bibRelativePath ? [`- **BibTeX:** ${bibRelativePath}`] : []),
+		...(jsonRelativePath ? [`- **CSL-JSON:** ${jsonRelativePath}`] : []),
+		...(csvRelativePath ? [`- **CSV:** ${csvRelativePath}`] : []),
+		"",
+		"| Aşama | Kaynak | Etkili Kaynak | Dil | Gerçek Sorgu / DOI / ID | Durum | Dönen | Kayda Bağlanan | Gerekçe |",
+		"| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+	];
+	for (const row of provenanceRows ?? []) {
+		provLines.push(
+			`| ${escapeCell(row.stage)} | ${escapeCell(row.source)} | ${escapeCell(row.effectiveSource ?? row.source)} | ${escapeCell(row.language)} | ${escapeCell(row.query)} | ${escapeCell(row.status)} | ${row.returned ?? "—"} | ${escapeCell(row.linked ?? "—")} | ${escapeCell(row.reason)} |`,
+		);
+	}
+	provLines.push("");
+
+	return {
+		report,
+		provenance: provLines.join("\n"),
+		digest: sha256(report),
+		lint,
+	};
+}

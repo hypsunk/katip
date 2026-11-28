@@ -1,0 +1,482 @@
+// `/derinarastir` ve `/literatur` için deterministik motor işlemleri:
+// `kanit_paketi_kur`, `rapor_uret` ve `inceleme_kaydet`.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import {
+	EVIDENCE_BUNDLE_FILE_SUFFIX,
+	ResearchError,
+	buildEvidenceBundleProposal,
+	enrichSourcesFromInventory,
+	foldSlugText,
+	getProfile,
+	lastStepFor,
+	readJsonFile,
+	readRun,
+	renderProvenance,
+	renderResearchReport,
+	renderReviewMarkdown,
+	resolveWorkspacePath,
+	sha256,
+	stepFor,
+	validateEvidenceBundleSync,
+	validateResearchSynthesis,
+	validateReviewReport,
+	writeEvidenceArtifacts,
+	writeFileAtomicSync,
+	type EvidenceBundle,
+	type EvidenceSnapshot,
+	type EvidenceSource,
+	type EvidenceSummary,
+	type ReportSource,
+	type ResearchInventory,
+	type RunState,
+} from "../../../scripts/lib/research/index.mjs";
+import { materializeSnapshots, type CapturedReceipt } from "./research-bundle-tool.js";
+import { appendSchemaHint } from "./research-engine-schemas.js";
+
+export interface ReportToolOutcome {
+	ok: boolean;
+	text: string;
+	details: Record<string, unknown>;
+}
+
+function mergeById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
+	const map = new Map<string, T>();
+	for (const item of existing) {
+		if (item && typeof item.id === "string") map.set(item.id, item);
+	}
+	for (const item of incoming) {
+		if (item && typeof item.id === "string") map.set(item.id, item);
+	}
+	return [...map.values()];
+}
+
+function inferSlugFromDocumentPath(documentPath: string, explicitSlug?: string): string | null {
+	if (explicitSlug) return foldSlugText(explicitSlug) || null;
+	const base = (documentPath.replace(/\\/gu, "/").split("/").pop() ?? "").replace(/\.md$/iu, "");
+	if (!base) return null;
+	const stripped = base.replace(/(?:-draft|-cited|-hizli|-evidence|-verification|-review|-summary|-comparison|-audit|-recipe|-reproduction|-oneri)(?:-\d+)?$/iu, "");
+	return foldSlugText(stripped || base) || null;
+}
+
+function projectEvidenceSource(source: EvidenceSource & Record<string, unknown>, snapshotIds: Set<string>): EvidenceSource {
+	const hasValidRef = typeof source.integrityEvidenceRef === "string" && snapshotIds.has(source.integrityEvidenceRef);
+	const raw = typeof source.integrity === "string" ? source.integrity : "unknown";
+	const integrity: EvidenceSource["integrity"] =
+		raw === "retracted" || raw === "expression_of_concern"
+			? raw
+			: (raw === "clean" || raw === "corrected") && hasValidRef ? raw : "unknown";
+	const opt = (val: unknown, min: number) => (val === null ? null : typeof val === "string" && val.trim().length >= min ? val.trim() : undefined);
+	const doi = opt(source.doi, 3), arxivId = opt(source.arxivId, 3), pmid = opt(source.pmid, 1), localLabel = opt(source.localLabel, 1);
+	return {
+		id: source.id, url: source.url ?? null, title: source.title, integrity,
+		integrityEvidenceRef: hasValidRef ? source.integrityEvidenceRef : null,
+		...(doi !== undefined ? { doi } : {}), ...(arxivId !== undefined ? { arxivId } : {}),
+		...(pmid !== undefined ? { pmid } : {}), ...(localLabel !== undefined ? { localLabel } : {}),
+	};
+}
+
+/**
+ * Kompakt ajan kanıt yargısını (`evidenceJudgment`) alır, oturum makbuzlarından
+ * eksik snapshot'ları materyalize eder, alıntıları birebir konumlandırır ve
+ * `validateEvidenceBundleSync` + `writeEvidenceArtifacts` çalıştırır.
+ */
+export function handleBuildEvidenceBundle(input: {
+	workspaceRoot: string; workspace: string; documentPath: string; slug?: string; evidenceJudgment: unknown; receipts: CapturedReceipt[];
+}): ReportToolOutcome {
+	try {
+		const proposalResolved = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: `${input.documentPath}${EVIDENCE_BUNDLE_FILE_SUFFIX}`, label: "kanıt önerisi" });
+		let existingSources: EvidenceSource[] = [];
+		let existingSnapshots: EvidenceSnapshot[] = [];
+		if (existsSync(proposalResolved.absolute)) {
+			try {
+				const parsed = readJsonFile(proposalResolved.absolute, { label: "kanıt önerisi iskeleti" }) as { sources?: EvidenceSource[]; snapshots?: EvidenceSnapshot[] };
+				if (Array.isArray(parsed?.sources)) existingSources = parsed.sources;
+				if (Array.isArray(parsed?.snapshots)) existingSnapshots = parsed.snapshots;
+			} catch {
+				// Bozuk önceki iskelet oturum makbuzlarıyla yeniden oluşturulur.
+			}
+		}
+
+		const mat = materializeSnapshots({ workspaceRoot: input.workspaceRoot, workspace: input.workspace, documentPath: input.documentPath, receipts: input.receipts });
+		const mergedSources = mergeById(existingSources, mat.sources as unknown as EvidenceSource[]);
+		const snapshots = mergeById(existingSnapshots, mat.snapshots as unknown as EvidenceSnapshot[]);
+		const inferredSlug = inferSlugFromDocumentPath(input.documentPath, input.slug);
+		const inventory = (inferredSlug ? readOptionalJson(input.workspaceRoot, join("outputs", ".drafts", `${inferredSlug}-inventory.json`)) : null) as unknown as ResearchInventory | null;
+		const enrichedSources = inventory ? enrichSourcesFromInventory(mergedSources, inventory) : mergedSources;
+		const snapshotIdSet = new Set(snapshots.map((item) => item.id));
+		const sources = inventory ? enrichedSources.map((src) => projectEvidenceSource(src as EvidenceSource & Record<string, unknown>, snapshotIdSet)) : mergedSources;
+
+		const built = buildEvidenceBundleProposal({ workspace: input.workspace, documentPath: input.documentPath, judgment: input.evidenceJudgment, materialized: { sources, snapshots } });
+		if (!built.ok) {
+			return { ok: false, text: appendSchemaHint(built.feedback, "kanit_paketi_kur"), details: { error: "E_EVIDENCE_JUDGMENT_INVALID", errors: built.errors } };
+		}
+
+		const result = validateEvidenceBundleSync({ workspace: input.workspace, documentPath: input.documentPath, proposalPath: built.proposalPath });
+		const lines = [
+			`Motor hükmü: ${result.verdict}`,
+			`Kaynak ${result.summary.sources} · Snapshot ${result.summary.snapshots} · Pasaj ${result.summary.passages} · İddia ${result.summary.claims} · Hüküm ${result.summary.assessments}`,
+			`Destekliyor ${result.summary.supports} · Çelişiyor ${result.summary.contradicts} · Ele almıyor ${result.summary.doesNotAddress} · Değerlendirilemedi ${result.summary.unassessable}`,
+		];
+		for (const item of result.warnings) lines.push(`Not ${item.code} ${item.path}: ${item.message}`);
+		if (result.diagnostics.length > 0) {
+			for (const item of result.diagnostics) lines.push(`Tanı ${item.code} ${item.path}: ${item.message}`);
+			lines.push("Yapısal hata nedeniyle validated kayıt yazılmadı.");
+			return {
+				ok: false, text: lines.join("\n"),
+				details: { verdict: result.verdict, documentDigest: result.documentDigest, summary: result.summary, diagnostics: result.diagnostics, warnings: result.warnings, proposalPath: built.proposalPath, ...(inventory ? { enrichedSources } : {}) },
+			};
+		}
+
+		const written = writeEvidenceArtifacts({ workspace: input.workspace, documentPath: input.documentPath, result });
+		lines.push(`Öneri: ${built.proposalPath}`, `Doğrulanan kayıt: ${written.validatedPath}`, `Rapor: ${written.reportPath}`);
+		return {
+			ok: true, text: lines.join("\n"),
+			details: { verdict: result.verdict, documentDigest: result.documentDigest, summary: result.summary, warnings: result.warnings, proposalPath: built.proposalPath, written, ...(inventory ? { enrichedSources } : {}) },
+		};
+	} catch (error) {
+		const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : String(error);
+		return { ok: false, text: message, details: { error: message } };
+	}
+}
+
+function readOptionalJson(workspaceRoot: string, relativePath: string): Record<string, unknown> | null {
+	try {
+		const resolved = resolveWorkspacePath({ workspaceRoot, target: relativePath, label: "JSON artefaktı", mustExist: true });
+		const parsed = JSON.parse(readFileSync(resolved.absolute, "utf8")) as unknown;
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Yapılandırılmış `ResearchSynthesis` JSON'unu doğrular ve motor şablonuyla
+ * deterministik taslak veya atıflı rapor olarak diske yazar.
+ */
+export function handleRenderReport(input: {
+	workspaceRoot: string;
+	workspace: string;
+	slug: string;
+	synthesis: unknown;
+	outputPath?: string;
+	validatedBundlePath?: string;
+	autoRevalidate?: boolean;
+}): ReportToolOutcome {
+	try {
+		const slug = foldSlugText(input.slug);
+		if (!slug) {
+			return { ok: false, text: "Geçerli bir slug zorunlu.", details: { error: "E_SLUG_INVALID" } };
+		}
+
+		let state: RunState | null = null;
+		try {
+			state = readRun(input.workspaceRoot, slug);
+		} catch {
+			state = null;
+		}
+
+		const inventoryRaw = readOptionalJson(input.workspaceRoot, join("outputs", ".drafts", `${slug}-inventory.json`));
+		const inventory = inventoryRaw as unknown as ResearchInventory | null;
+
+		const verifyStep = state ? lastStepFor(state, "verify") : undefined;
+		const verifyCommit = verifyStep ? readOptionalJson(input.workspaceRoot, verifyStep.commitPath) : null;
+		const evidenceStep = state ? lastStepFor(state, "evidence") : undefined;
+		const evidenceCommit = evidenceStep ? readOptionalJson(input.workspaceRoot, evidenceStep.commitPath) : null;
+
+		const validatedPath =
+			input.validatedBundlePath ??
+			(typeof verifyCommit?.claimsValidated === "string" ? verifyCommit.claimsValidated : undefined);
+		const validatedJson = validatedPath ? readOptionalJson(input.workspaceRoot, validatedPath) : null;
+
+		const bundle = (validatedJson?.bundle as EvidenceBundle | undefined) ?? (evidenceCommit?.bundle as EvidenceBundle | undefined) ?? null;
+		const summary =
+			(validatedJson?.summary as EvidenceSummary | Record<string, number> | undefined) ??
+			(evidenceCommit?.summary as Record<string, number> | undefined);
+
+		const claimIds = bundle?.claims?.map((c) => c.id);
+		const validatedSynthesis = validateResearchSynthesis(input.synthesis, { claimIds });
+		if (!validatedSynthesis.ok) {
+			return {
+				ok: false,
+				text: appendSchemaHint(validatedSynthesis.feedback, "rapor_uret"),
+				details: { error: "E_SYNTHESIS_INVALID", errors: validatedSynthesis.errors },
+			};
+		}
+
+		const rawSources: ReportSource[] =
+			(evidenceCommit?.sources as ReportSource[] | undefined) ??
+			(bundle?.sources as unknown as ReportSource[] | undefined) ??
+			(inventory?.records ?? []).map((rec) => ({
+				id: rec.recordId,
+				title: rec.title,
+				url: rec.doiUrl ?? rec.url,
+				authors: rec.authors,
+				year: rec.year,
+				venue: rec.venue,
+				doi: rec.doi,
+				arxivId: rec.arxivId,
+				pmid: rec.pmid,
+				integrity: rec.integrity,
+			}));
+		const sources = enrichSourcesFromInventory(rawSources, inventory);
+
+		const workflow = state?.workflow ?? "derinarastir";
+		const mode = state?.mode ?? null;
+		const profileId = validatedSynthesis.value.profile ?? (workflow === "derinarastir" ? "derinarastir" : (mode ?? "konu"));
+		let profile: { id: string; label: string } | undefined;
+		try {
+			profile = getProfile(profileId);
+		} catch {
+			profile = undefined;
+		}
+
+		const rendered = renderResearchReport({
+			slug,
+			workflow,
+			mode,
+			topic: state?.topic ?? inventory?.topic,
+			profile,
+			synthesis: validatedSynthesis.value,
+			bundle,
+			summary: summary as Record<string, number> | undefined,
+			sources,
+			prisma: (evidenceCommit?.prisma as { counts: never; problems: string[] } | undefined) ?? null,
+			quality: evidenceCommit?.quality as Record<string, unknown>[] | undefined,
+			grade: evidenceCommit?.grade as Record<string, unknown>[] | undefined,
+			checklists: evidenceCommit?.checklists as Record<string, unknown>[] | undefined,
+			scopeNotes: evidenceCommit?.scopeNotes as string[] | undefined,
+			channelStats: inventory?.channelStats,
+			queryLog: inventory?.queryLog,
+			steps: state?.steps ?? [],
+			artifacts: state?.artifacts ?? {},
+		});
+
+		const defaultTarget = bundle
+			? join("outputs", ".drafts", `${slug}-cited.md`)
+			: join("outputs", ".drafts", `${slug}-draft.md`);
+		const target = resolveWorkspacePath({
+			workspaceRoot: input.workspaceRoot,
+			target: input.outputPath ?? defaultTarget,
+			label: "rapor çıktısı",
+		});
+		writeFileAtomicSync(target.absolute, rendered.final);
+
+		const provenanceTarget = resolveWorkspacePath({
+			workspaceRoot: input.workspaceRoot,
+			target: join("outputs", ".drafts", `${slug}-provenance.md`),
+			label: "kaynak kökeni taslağı",
+		});
+		writeFileAtomicSync(provenanceTarget.absolute, rendered.provenance);
+
+		let proposalPath: string | null = null;
+		let verifyProposalPath: string | null = null;
+		let revalidatedPath: string | null = null;
+		if (state && !bundle && target.relative.endsWith(`${slug}-draft.md`)) {
+			const draftProposalTarget = resolveWorkspacePath({
+				workspaceRoot: input.workspaceRoot,
+				target: join("outputs", ".drafts", `${slug}-draft-a${state.activeAttempt}.proposed.json`),
+				label: "taslak commit önerisi",
+			});
+			writeFileAtomicSync(
+				draftProposalTarget.absolute,
+				`${JSON.stringify(
+					{
+						schemaVersion: 1,
+						stage: "draft",
+						attempt: state.activeAttempt,
+						markdownPath: target.relative,
+						synthesis: validatedSynthesis.value,
+					},
+					null,
+					2,
+				)}\n`,
+			);
+			proposalPath = draftProposalTarget.relative;
+		} else if (bundle && input.autoRevalidate === true) {
+			const recheckProposalPath = `${target.relative}${EVIDENCE_BUNDLE_FILE_SUFFIX}`;
+			const recheckResolved = resolveWorkspacePath({
+				workspaceRoot: input.workspaceRoot,
+				target: recheckProposalPath,
+				label: "yeniden doğrulama önerisi",
+			});
+			writeFileAtomicSync(
+				recheckResolved.absolute,
+				`${JSON.stringify(
+					{
+						schemaVersion: 1,
+						documentDigest: rendered.digest,
+						sources: bundle.sources,
+						snapshots: bundle.snapshots,
+						passages: bundle.passages,
+						claims: bundle.claims,
+						assessments: bundle.assessments,
+					},
+					null,
+					2,
+				)}\n`,
+			);
+			const revalidated = validateEvidenceBundleSync({
+				workspace: input.workspace,
+				documentPath: target.relative,
+				proposalPath: recheckResolved.relative,
+			});
+			if (revalidated.diagnostics.length === 0) {
+				const written = writeEvidenceArtifacts({
+					workspace: input.workspace,
+					documentPath: target.relative,
+					result: revalidated,
+				});
+				revalidatedPath = written.validatedPath;
+			}
+			if (state) {
+				const draftStep = stepFor(state, "draft", state.activeAttempt) ?? lastStepFor(state, "draft");
+				const verifyProposalTarget = resolveWorkspacePath({
+					workspaceRoot: input.workspaceRoot,
+					target: join("outputs", ".drafts", `${slug}-verify-a${state.activeAttempt}.proposed.json`),
+					label: "doğrulama commit önerisi",
+				});
+				writeFileAtomicSync(
+					verifyProposalTarget.absolute,
+					`${JSON.stringify(
+						{
+							schemaVersion: 1,
+							stage: "verify",
+							attempt: state.activeAttempt,
+							...(draftStep?.commitHash ? { candidateDigest: draftStep.commitHash } : {}),
+							...(revalidatedPath ? { claimsValidated: revalidatedPath } : {}),
+							markdown: target.relative,
+							synthesis: validatedSynthesis.value,
+						},
+						null,
+						2,
+					)}\n`,
+				);
+				verifyProposalPath = verifyProposalTarget.relative;
+			}
+		}
+
+		const outputUri = pathToFileURL(target.absolute).href;
+		const lines = [
+			`Rapor motor tarafından üretildi (${rendered.digest.slice(0, 19)}…):`,
+			`- Belge: ${target.relative} (${outputUri})`,
+			`- Kaynak kökeni taslağı: ${provenanceTarget.relative}`,
+			...(proposalPath ? [`- Taslak önerisi: ${proposalPath}`] : []),
+			...(revalidatedPath ? [`- Yeniden doğrulanan kanıt: ${revalidatedPath}`] : []),
+			...(verifyProposalPath ? [`- Doğrulama önerisi: ${verifyProposalPath}`] : []),
+		];
+		if (rendered.lint.warnings.length > 0) {
+			lines.push(`- Linter notları (${rendered.lint.warnings.length}): ${rendered.lint.warnings.map((w) => w.message).join("; ")}`);
+		}
+		return {
+			ok: true,
+			text: lines.join("\n"),
+			details: {
+				slug,
+				outputPath: target.relative,
+				outputUri,
+				provenancePath: provenanceTarget.relative,
+				proposalPath,
+				revalidatedPath,
+				verifyProposalPath,
+				digest: rendered.digest,
+				lint: rendered.lint,
+				hasBundle: Boolean(bundle),
+			},
+		};
+	} catch (error) {
+		const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : String(error);
+		return { ok: false, text: message, details: { error: message } };
+	}
+}
+
+/**
+ * İnceleme JSON'unu doğrular, `outputs/.drafts/<slug>-verification.md` ile
+ * `outputs/.drafts/<slug>-review-a<attempt>.proposed.json` dosyalarını atomik yazar.
+ */
+export function handleSaveReview(input: {
+	workspaceRoot: string;
+	slug: string;
+	review: unknown;
+	attempt?: number;
+}): ReportToolOutcome {
+	try {
+		const slug = foldSlugText(input.slug);
+		if (!slug) {
+			return { ok: false, text: "Geçerli bir slug zorunlu.", details: { error: "E_SLUG_INVALID" } };
+		}
+		const state = readRun(input.workspaceRoot, slug);
+		const attempt = typeof input.attempt === "number" && Number.isInteger(input.attempt) && input.attempt >= 1
+			? input.attempt
+			: state.activeAttempt;
+		const draftStep = stepFor(state, "draft", attempt) ?? lastStepFor(state, "draft");
+
+		const validated = validateReviewReport(input.review, {
+			expectedCandidateDigest: draftStep?.commitHash,
+		});
+		if (!validated.ok) {
+			return {
+				ok: false,
+				text: appendSchemaHint(validated.feedback, "inceleme_kaydet"),
+				details: { error: "E_REVIEW_INVALID", errors: validated.errors },
+			};
+		}
+
+		const markdown = renderReviewMarkdown(validated.value);
+		const verificationTarget = resolveWorkspacePath({
+			workspaceRoot: input.workspaceRoot,
+			target: join("outputs", ".drafts", `${slug}-verification.md`),
+			label: "inceleme raporu",
+		});
+		writeFileAtomicSync(verificationTarget.absolute, markdown);
+
+		const proposalTarget = resolveWorkspacePath({
+			workspaceRoot: input.workspaceRoot,
+			target: join("outputs", ".drafts", `${slug}-review-a${attempt}.proposed.json`),
+			label: "inceleme commit önerisi",
+		});
+		const candidateDigest = validated.value.candidateDigest ?? draftStep?.commitHash ?? null;
+		writeFileAtomicSync(
+			proposalTarget.absolute,
+			`${JSON.stringify(
+				{
+					schemaVersion: 1,
+					stage: "review",
+					attempt,
+					...(candidateDigest ? { candidateDigest } : {}),
+					findings: validated.value.findings,
+					review: validated.value,
+				},
+				null,
+				2,
+			)}\n`,
+		);
+
+		const fatalCount = validated.value.findings.filter((f) => f.severity === "FATAL").length;
+		const majorCount = validated.value.findings.filter((f) => f.severity === "MAJOR").length;
+		const minorCount = validated.value.findings.filter((f) => f.severity === "MINOR").length;
+		return {
+			ok: true,
+			text: [
+				`İnceleme kaydedildi (attempt ${attempt}): FATAL ${fatalCount} · MAJOR ${majorCount} · MINOR ${minorCount}`,
+				`- Rapor: ${verificationTarget.relative}`,
+				`- Commit önerisi: ${proposalTarget.relative}`,
+			].join("\n"),
+			details: {
+				slug,
+				attempt,
+				candidateDigest,
+				verificationPath: verificationTarget.relative,
+				proposalPath: proposalTarget.relative,
+				fatalCount,
+				majorCount,
+				minorCount,
+			},
+		};
+	} catch (error) {
+		const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : String(error);
+		return { ok: false, text: message, details: { error: message } };
+	}
+}

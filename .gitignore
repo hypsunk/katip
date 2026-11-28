@@ -1,0 +1,44 @@
+# Bağımlılıklar, derleme ve paket çıktıları
+node_modules
+dist
+coverage/
+*.tgz
+npm-debug.log*
+
+# Ortam dosyaları ve yerel gizli anahtarlar
+.env
+.env.local
+.env.*.local
+
+# KATIP çalışma zamanı durumu
+.katip/git
+.katip/sessions
+.katip/cache
+.katip/schedule-prompts.json
+
+# Üretilen araştırma çıktıları
+outputs/*
+!outputs/.gitkeep
+papers/*
+!papers/.gitkeep
+notes/*
+!notes/.gitkeep
+experiments/*
+!experiments/.gitkeep
+
+# Yerel ajan çalışma defteri (bkz. AGENTS.md); sürüm kontrolüne alınmaz
+/CHANGELOG.md
+
+# Yerel DOCX deneme dizini ve ajan araç durumları
+docxdeneme/
+.omc/
+.omo/
+.senpi/
+
+# Python önbellek dosyaları
+__pycache__/
+*.pyc
+
+# İşletim sistemi dosyaları
+.DS_Store
+Thumbs.db

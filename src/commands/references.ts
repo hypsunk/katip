@@ -1,0 +1,260 @@
+// `katip kaynak` — model çağırmayan yerel referans kütüphanesi komutları.
+import { resolve } from "node:path";
+
+import {
+	formatIntegrityReportTurkish,
+	verifyReferencesIntegrity,
+	type ReferenceIntegrityInput,
+	type ReferenceIntegrityReport,
+	type VerifyReferencesIntegrityOptions,
+} from "../../scripts/lib/research/doi-integrity.mjs";
+import {
+	DEFAULT_REFERENCE_LIBRARY_RELATIVE,
+	formatReferenceEntry,
+	importReferencesToLibrary,
+	readReferenceLibrary,
+	resolveCitekeysInMarkdown,
+} from "../../scripts/lib/research/reference-library.mjs";
+import {
+	ResearchError,
+	readTextFile,
+	resolveWorkspacePath,
+	resolveWorkspaceRoot,
+	writeFileAtomicSync,
+} from "../../scripts/lib/research/workspace.mjs";
+
+type CitationStyle = "apa" | "isnad" | "ieee" | "vancouver" | "numeric";
+
+const SUPPORTED_STYLES = new Set<string>(["apa", "isnad", "ieee", "vancouver", "numeric"]);
+const SUPPORTED_LOCALES: Record<string, "tr-TR" | "en-US"> = {
+	tr: "tr-TR",
+	"tr-tr": "tr-TR",
+	en: "en-US",
+	"en-us": "en-US",
+};
+
+export const REFERENCES_USAGE = [
+	"Kullanım: katip kaynak <alt-komut>",
+	"",
+	"  ice-aktar <dosya.bib|.json> [--kutuphane <yol>]",
+	"                                    BibTeX veya CSL-JSON kaynaklarını yerel kütüphaneye aktarır.",
+	"  liste [--kutuphane <yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]",
+	"                                    Kütüphanedeki kayıtlı kaynakları listeler.",
+	"  coz <belge.md> [--cikti <yol>] [--kutuphane <yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]",
+	"                                    Markdown içindeki [@citekey] atıflarını seçilen stilde çözer.",
+	"  dogrula [--kutuphane <yol>] [--cevrimdisi] [--kati]",
+	"                                    Kütüphane DOI kayıtlarını Crossref ve Retraction Watch ile doğrular.",
+	"  yardim                            Bu yardımı gösterir.",
+	"",
+	`Varsayılan kütüphane: ${DEFAULT_REFERENCE_LIBRARY_RELATIVE}`,
+].join("\n");
+
+export interface ReferencesCommandInput {
+	subcommand?: string;
+	args: string[];
+	cwd: string;
+	integrityOptions?: VerifyReferencesIntegrityOptions;
+	verifyIntegrityFn?: (
+		entries: readonly ReferenceIntegrityInput[],
+		options?: VerifyReferencesIntegrityOptions,
+	) => Promise<ReferenceIntegrityReport>;
+}
+
+interface ParsedRefArgs {
+	positional?: string;
+	libraryPath?: string;
+	outputPath?: string;
+	style?: CitationStyle;
+	locale?: "tr-TR" | "en-US";
+	offlineOnly: boolean;
+	strict: boolean;
+}
+
+function writeLine(text: string): void {
+	process.stdout.write(`${text}\n`);
+}
+
+function writeError(text: string): void {
+	process.stderr.write(`${text}\n`);
+}
+
+function parseStyleValue(raw: string | undefined): CitationStyle {
+	const key = raw?.trim().toLowerCase();
+	if (!key || !SUPPORTED_STYLES.has(key)) {
+		throw new Error(`Geçersiz --stil değeri: ${raw ?? "(boş)"}. Desteklenenler: apa, isnad, ieee, vancouver, numeric.`);
+	}
+	return key as CitationStyle;
+}
+
+function parseLocaleValue(raw: string | undefined): "tr-TR" | "en-US" {
+	const mapped = raw ? SUPPORTED_LOCALES[raw.trim().toLowerCase()] : undefined;
+	if (!mapped) {
+		throw new Error(`Geçersiz --dil değeri: ${raw ?? "(boş)"}. Desteklenenler: tr-TR, en-US.`);
+	}
+	return mapped;
+}
+
+function readFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
+	const token = args[index];
+	const eqIdx = token.indexOf("=");
+	if (eqIdx !== -1) {
+		const val = token.slice(eqIdx + 1);
+		if (!val) throw new Error(`${flag} için değer gerekli.`);
+		return { value: val, nextIndex: index };
+	}
+	const val = args[index + 1];
+	if (!val || val.startsWith("--")) throw new Error(`${flag} için değer gerekli.`);
+	return { value: val, nextIndex: index + 1 };
+}
+
+function parseOptionArgs(
+	args: string[],
+	options: { allowPositional: boolean; allowOutput: boolean; allowStyle: boolean; allowVerifyFlags: boolean },
+): ParsedRefArgs {
+	const out: ParsedRefArgs = { offlineOnly: false, strict: false };
+	for (let i = 0; i < args.length; i += 1) {
+		const token = args[i];
+		const flag = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+		if (flag === "--kutuphane") {
+			const res = readFlagValue(args, i, "--kutuphane");
+			out.libraryPath = res.value;
+			i = res.nextIndex;
+		} else if (options.allowOutput && (flag === "--cikti" || flag === "-o")) {
+			const res = readFlagValue(args, i, flag);
+			out.outputPath = res.value;
+			i = res.nextIndex;
+		} else if (options.allowStyle && flag === "--stil") {
+			const res = readFlagValue(args, i, "--stil");
+			out.style = parseStyleValue(res.value);
+			i = res.nextIndex;
+		} else if (options.allowStyle && flag === "--dil") {
+			const res = readFlagValue(args, i, "--dil");
+			out.locale = parseLocaleValue(res.value);
+			i = res.nextIndex;
+		} else if (options.allowVerifyFlags && token === "--cevrimdisi") {
+			out.offlineOnly = true;
+		} else if (options.allowVerifyFlags && (token === "--kati" || token === "--strict")) {
+			out.strict = true;
+		} else if (options.allowPositional && !out.positional && !token.startsWith("-")) {
+			out.positional = token;
+		} else {
+			throw new Error(`Bilinmeyen argüman: ${token}`);
+		}
+	}
+	return out;
+}
+
+function formatError(error: unknown): string {
+	if (error instanceof ResearchError) return `${error.code}: ${error.message}`;
+	return error instanceof Error ? error.message : String(error);
+}
+
+export async function handleReferencesCommand(input: ReferencesCommandInput): Promise<number> {
+	const workspace = resolve(input.cwd);
+	const subcommand = input.subcommand;
+
+	if (!subcommand || subcommand === "yardim" || subcommand === "--help" || subcommand === "-h") {
+		writeLine(REFERENCES_USAGE);
+		return 0;
+	}
+
+	try {
+		if (subcommand === "ice-aktar") {
+			const parsed = parseOptionArgs(input.args, {
+				allowPositional: true, allowOutput: false, allowStyle: false, allowVerifyFlags: false,
+			});
+			if (!parsed.positional) {
+				writeError("Kullanım: katip kaynak ice-aktar <dosya.bib|.json> [--kutuphane <yol>]");
+				return 1;
+			}
+			const result = importReferencesToLibrary({
+				workspace,
+				inputPath: parsed.positional,
+				libraryPath: parsed.libraryPath,
+			});
+			writeLine(
+				`İçe aktarıldı (${result.format}): ${result.parsed} okundu, ${result.added} eklendi, ${result.updated} güncellendi, toplam ${result.total} kaynak.`,
+			);
+			writeLine(`Kütüphane: ${result.libraryPath}`);
+			return 0;
+		}
+
+		if (subcommand === "liste") {
+			const parsed = parseOptionArgs(input.args, {
+				allowPositional: false, allowOutput: false, allowStyle: true, allowVerifyFlags: false,
+			});
+			const library = readReferenceLibrary(workspace, parsed.libraryPath);
+			const target = parsed.libraryPath ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE;
+			if (library.entries.length === 0) {
+				writeLine(`Kaynak kütüphanesi boş (${target}).`);
+				return 0;
+			}
+			writeLine(`Toplam ${library.entries.length} kaynak (${target}):`);
+			const fmtOptions = parsed.style || parsed.locale ? { style: parsed.style, locale: parsed.locale } : undefined;
+			for (const entry of library.entries) {
+				writeLine(`- [@${entry.citekey}] ${formatReferenceEntry(entry, fmtOptions)}`);
+			}
+			return 0;
+		}
+
+		if (subcommand === "coz") {
+			const parsed = parseOptionArgs(input.args, {
+				allowPositional: true, allowOutput: true, allowStyle: true, allowVerifyFlags: false,
+			});
+			if (!parsed.positional) {
+				writeError("Kullanım: katip kaynak coz <belge.md> [--cikti <yol>] [--kutuphane <yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]");
+				return 1;
+			}
+			const workspaceRoot = resolveWorkspaceRoot(workspace);
+			const resolvedIn = resolveWorkspacePath({ workspaceRoot, target: parsed.positional, label: "belge", mustExist: true });
+			const resolvedOut = resolveWorkspacePath({ workspaceRoot, target: parsed.outputPath ?? parsed.positional, label: "çıktı belgesi", mustExist: false });
+			const library = readReferenceLibrary(workspaceRoot, parsed.libraryPath);
+			const markdown = readTextFile(resolvedIn.absolute);
+			const resolved = resolveCitekeysInMarkdown(markdown, library.entries, {
+				...(parsed.style ? { style: parsed.style } : {}),
+				...(parsed.locale ? { locale: parsed.locale } : {}),
+			});
+			writeFileAtomicSync(resolvedOut.absolute, resolved.markdown);
+			writeLine(`Çözülen kaynak: ${resolved.resolvedSources.length} · Stil: ${resolved.style} · Çıktı: ${resolvedOut.relative}`);
+			if (resolved.unresolvedCitekeys.length > 0) {
+				writeError(
+					`Uyarı: Kütüphanede bulunamayan citekey'ler: ${resolved.unresolvedCitekeys.map((k) => `@${k}`).join(", ")}`,
+				);
+			}
+			return 0;
+		}
+
+		if (subcommand === "dogrula") {
+			const parsed = parseOptionArgs(input.args, {
+				allowPositional: false, allowOutput: false, allowStyle: false, allowVerifyFlags: true,
+			});
+			const library = readReferenceLibrary(workspace, parsed.libraryPath);
+			const verifyFn = input.verifyIntegrityFn ?? verifyReferencesIntegrity;
+			const integrityEntries: ReferenceIntegrityInput[] = library.entries.map((entry) => ({
+				citekey: entry.citekey,
+				title: entry.title,
+				doi: entry.doi,
+				url: entry.url,
+			}));
+			const report = await verifyFn(integrityEntries, {
+				...input.integrityOptions,
+				...(parsed.offlineOnly ? { offlineOnly: true } : {}),
+			});
+			writeLine(formatIntegrityReportTurkish(report));
+			const hasCritical = report.summary.retracted > 0 || report.summary.notFound > 0;
+			if (hasCritical) {
+				writeError(
+					`Uyarı: Kaynak bütünlük denetiminde ${report.summary.retracted} geri çekilmiş ve ${report.summary.notFound} Crossref'te bulunamayan (olası uydurma) DOI saptandı.`,
+				);
+				return parsed.strict ? 1 : 0;
+			}
+			return 0;
+		}
+	} catch (error) {
+		writeError(formatError(error));
+		return 1;
+	}
+
+	writeError(`Bilinmeyen kaynak alt komutu: ${subcommand}\n${REFERENCES_USAGE}`);
+	return 1;
+}

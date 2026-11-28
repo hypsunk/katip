@@ -1,0 +1,497 @@
+// Crossref + Retraction Watch + Europe PMC DOI bütünlük ve kaynak doğrulama çekirdeği.
+// Hem Pi uzantısı hem derlenen CLI doğrudan kullanabilir; src/ veya extensions/ bağımlılığı yoktur.
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, resolve } from "node:path";
+
+export const CROSSREF_BASE = "https://api.crossref.org";
+export const CROSSREF_USER_AGENT = "katip/1.0";
+export const EUROPE_PMC_REST_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest";
+export const RETRACTION_WATCH_URL = "https://gitlab.com/crossref/retraction-watch-data/-/raw/main/retraction_watch.csv";
+export const RETRACTION_WATCH_ENV = "KATIP_RETRACTION_WATCH";
+export const RETRACTION_WATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const RETRACTION_WATCH_TIMEOUT_MS = 120_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
+
+const DOI_PATTERN = /^10\.\d{4,9}\/\S+$/i;
+const STATUS_RANK = { unknown: 0, clean: 0, reinstated: 1, corrected: 2, expression_of_concern: 3, retracted: 4 };
+const STATUS_NOTICE_TYPE = {
+	unknown: "unknown", clean: "clean", reinstated: "reinstatement",
+	corrected: "correction", expression_of_concern: "expression_of_concern", retracted: "retraction",
+};
+const TURKISH_STATUS_LABELS = {
+	verified: "Doğrulandı (temiz)", retracted: "GERİ ÇEKİLMİŞ", concern: "Endişe bildirimi",
+	corrected: "Düzeltme / Erratum", not_found: "BULUNAMADI (olası uydurma DOI)", unverified: "Doğrulanamadı",
+};
+
+export class IntegrityRequestError extends Error {
+	constructor(message, status) { super(message); this.name = "IntegrityRequestError"; this.status = status; }
+}
+
+const recordValue = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+const arrayValue = (v) => (Array.isArray(v) ? v : []);
+const listValue = (v) => (Array.isArray(v) ? v : v && typeof v === "object" ? [v] : []);
+const stringValue = (v) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const isHttpStatus = (err, status) => Boolean(err && typeof err === "object" && "status" in err && err.status === status);
+const errMsg = (err) => (err instanceof Error ? err.message : String(err));
+const crossrefHeaders = (mailto) => ({ "user-agent": mailto ? `${CROSSREF_USER_AGENT} (mailto:${mailto})` : CROSSREF_USER_AGENT });
+const runPaced = (pacer, minGapMs, fn) => (pacer ? pacer(minGapMs, fn) : fn());
+
+/** Tek bir DOI adayını normalize eder; geçersizse undefined döner. */
+export function normalizeIntegrityDoi(value) {
+	const raw = stringValue(value);
+	if (!raw) return undefined;
+	const cleaned = raw
+		.replace(/^[<"']+/, "").replace(/[>"';]+$/, "")
+		.replace(/^doi:\s*/i, "").replace(/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i, "").replace(/\/+$/, "").trim();
+	return DOI_PATTERN.test(cleaned) ? cleaned.toLowerCase() : undefined;
+}
+
+/** Virgül/boşluk/satır sonu ile ayrılmış DOI listesini doğrular, küçük harfe indirger ve tekilleştirir. */
+export function parseDois(input) {
+	const seen = new Set();
+	const dois = [];
+	for (const raw of String(input ?? "").split(/[\s,]+/)) {
+		const doi = normalizeIntegrityDoi(raw);
+		if (!doi || seen.has(doi)) continue;
+		seen.add(doi);
+		dois.push(doi);
+	}
+	if (!dois.length) throw new Error("Bütünlük denetimi için en az bir geçerli DOI gerekir (örn. 10.1016/S0140-6736(97)11096-0).");
+	return dois;
+}
+
+async function fetchJson(url, options = {}) {
+	const fetchFn = options.fetchFn ?? globalThis.fetch;
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+	try {
+		const response = await fetchFn(url, {
+			method: options.method ?? "GET",
+			headers: { accept: "application/json", ...(options.headers ?? {}) },
+			...(options.body !== undefined ? { body: options.body } : {}),
+			signal: controller.signal,
+		});
+		if (!response.ok) throw new IntegrityRequestError(`${url.hostname} isteği başarısız: ${response.status} ${response.statusText}`, response.status);
+		return await response.json();
+	} finally { clearTimeout(timeout); }
+}
+
+/** Crossref `/works/<doi>` tekil DOI kaydını getirir; 404 için undefined döner. */
+export async function fetchCrossrefMessage(doi, options = {}) {
+	const url = new URL(`${CROSSREF_BASE}/works/${doi.split("/").map(encodeURIComponent).join("/")}`);
+	const mailto = stringValue(options.mailto);
+	options.endpoints?.push(url.toString());
+	try {
+		const payload = await runPaced(options.pacer, mailto ? 400 : 1200, () =>
+			fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, headers: crossrefHeaders(mailto) }),
+		);
+		const message = recordValue(payload).message;
+		return message ? recordValue(message) : undefined;
+	} catch (error) {
+		if (isHttpStatus(error, 404)) return undefined;
+		throw new Error(`Crossref kaydı alınamadı (${doi}). ${errMsg(error)}`);
+	}
+}
+
+/** Crossref `/works?filter=doi:...` toplu DOI sorgusu; 400 veya virgüllü DOI'lerde tekile düşer. */
+export async function fetchCrossrefBatch(dois, options = {}) {
+	const map = new Map();
+	const batchDois = [];
+	for (const d of dois) {
+		if (d.includes(",")) { const msg = await fetchCrossrefMessage(d, options); if (msg) map.set(d.toLowerCase(), msg); }
+		else batchDois.push(d);
+	}
+	if (!batchDois.length) return map;
+	const mailto = stringValue(options.mailto);
+	const url = new URL(`${CROSSREF_BASE}/works`);
+	url.search = new URLSearchParams({ filter: batchDois.map((d) => `doi:${d}`).join(","), rows: String(batchDois.length), select: "DOI,updated-by,update-to" }).toString();
+	options.endpoints?.push(url.toString());
+	try {
+		const payload = await runPaced(options.pacer, mailto ? 400 : 1200, () =>
+			fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, headers: crossrefHeaders(mailto) }),
+		);
+		for (const item of arrayValue(recordValue(recordValue(payload).message).items)) {
+			const record = recordValue(item);
+			const key = stringValue(record.DOI)?.toLowerCase();
+			if (key) map.set(key, record);
+		}
+		return map;
+	} catch (error) {
+		if (isHttpStatus(error, 400)) {
+			for (const d of batchDois) { const msg = await fetchCrossrefMessage(d, options); if (msg) map.set(d.toLowerCase(), msg); }
+			return map;
+		}
+		throw new Error(`Crossref toplu kaydı alınamadı (${batchDois.length} DOI). ${errMsg(error)}`);
+	}
+}
+
+function assertNoEuropePmcErrorEnvelope(payload) {
+	const code = stringValue(recordValue(payload).errCode);
+	if (!code) return;
+	const message = stringValue(payload.errMsg) ?? stringValue(payload.errMessage) ?? "ayrıntı verilmedi";
+	throw new IntegrityRequestError(`Europe PMC isteği reddedildi (errCode: ${code}): ${message}`, 400);
+}
+
+/** Europe PMC `resultType=core` tekil DOI bütünlük kaydı. */
+export async function fetchEuropePmcResult(doi, options = {}) {
+	const url = new URL(`${EUROPE_PMC_REST_BASE}/search`);
+	url.search = new URLSearchParams({ query: `DOI:"${doi}"`, format: "json", resultType: "core" }).toString();
+	options.endpoints?.push(url.toString());
+	try {
+		const payload = options.fetchJsonFn
+			? await options.fetchJsonFn(url)
+			: await fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, headers: { "user-agent": CROSSREF_USER_AGENT } });
+		if (!options.fetchJsonFn) assertNoEuropePmcErrorEnvelope(payload);
+		const first = arrayValue(recordValue(recordValue(payload).resultList).result)[0];
+		return first && typeof first === "object" ? recordValue(first) : undefined;
+	} catch (error) {
+		if (isHttpStatus(error, 404)) return undefined;
+		throw new Error(`Europe PMC kaydı alınamadı (${doi}). ${errMsg(error)}`);
+	}
+}
+
+/** Europe PMC `searchPOST` toplu DOI bütünlük sorgusu. */
+export async function fetchEuropePmcBatch(dois, options = {}) {
+	const map = new Map();
+	if (!dois.length) return map;
+	const query = dois.map((d) => `DOI:"${d.replace(/"/g, '\\"')}"`).join(" OR ");
+	const url = new URL(`${EUROPE_PMC_REST_BASE}/searchPOST`);
+	options.endpoints?.push(`${EUROPE_PMC_REST_BASE}/searchPOST?query=${encodeURIComponent(query)}&resultType=core`);
+	const formParams = { query, format: "json", resultType: "core", pageSize: String(Math.max(dois.length + 5, 25)) };
+	try {
+		const payload = options.fetchPostJsonFn
+			? await options.fetchPostJsonFn(url, formParams)
+			: await fetchJson(url, {
+				method: "POST", fetchFn: options.fetchFn, timeoutMs: options.timeoutMs,
+				headers: { "user-agent": CROSSREF_USER_AGENT, "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams(formParams).toString(),
+			});
+		if (!options.fetchPostJsonFn) assertNoEuropePmcErrorEnvelope(payload);
+		for (const item of arrayValue(recordValue(recordValue(payload).resultList).result)) {
+			const record = recordValue(item);
+			const key = stringValue(record.doi)?.toLowerCase();
+			if (!key) continue;
+			const existing = map.get(key);
+			if (!existing || (record.commentCorrectionList && !existing.commentCorrectionList) || (record.pmid && !existing.pmid)) map.set(key, record);
+		}
+		return map;
+	} catch (error) {
+		if (isHttpStatus(error, 404)) return map;
+		throw new Error(`Europe PMC kaydı alınamadı (toplu ${dois.length} DOI). ${errMsg(error)}`);
+	}
+}
+
+export function noticeStatus(type) {
+	const normalized = String(type ?? "").toLowerCase().replace(/[\s_-]+/g, " ");
+	if (normalized.includes("expression of concern") || normalized.includes("concern")) return "expression_of_concern";
+	if (normalized.includes("retract")) return normalized.includes("reinstat") ? "reinstated" : "retracted";
+	if (normalized.includes("reinstat")) return "reinstated";
+	if (normalized.includes("correct") || normalized.includes("erratum") || normalized.includes("corrigendum")) return "corrected";
+	return undefined;
+}
+
+export const noticeTypeForStatus = (status) => STATUS_NOTICE_TYPE[status] ?? "unknown";
+
+function crossrefNoticeDate(value) {
+	const parts = arrayValue(recordValue(value)["date-parts"])[0];
+	if (!Array.isArray(parts) || !parts.length || parts[0] === undefined || parts[0] === null) return undefined;
+	return parts.filter((p) => p !== undefined && p !== null).map((p, i) => (i === 0 ? String(p) : String(p).padStart(2, "0"))).join("-");
+}
+
+export function crossrefNotices(message) {
+	const updatedBy = listValue(message["updated-by"]);
+	const entries = updatedBy.length ? updatedBy : listValue(message["update-to"]);
+	const notices = [], seen = new Set();
+	for (const entry of entries) {
+		const record = recordValue(entry);
+		const rawType = stringValue(record.type);
+		const status = rawType ? noticeStatus(rawType) : undefined;
+		if (!status || status === "clean" || status === "unknown") continue;
+		const noticeDoi = stringValue(record.DOI), date = crossrefNoticeDate(record.updated);
+		const key = `${status}|${noticeDoi ?? ""}|${date ?? ""}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		notices.push({
+			type: noticeTypeForStatus(status), label: stringValue(record.label) ?? rawType,
+			...(date ? { date } : {}), ...(noticeDoi ? { noticeDoi } : {}), source: stringValue(record.source) ?? "crossref",
+		});
+	}
+	return notices;
+}
+
+export function europePmcNotices(result) {
+	const notices = [];
+	let comments = 0;
+	for (const entry of listValue(recordValue(result.commentCorrectionList).commentCorrection)) {
+		const record = recordValue(entry);
+		const rawType = stringValue(record.type);
+		const status = rawType && /retract|expression of concern/i.test(rawType) ? noticeStatus(rawType) : undefined;
+		if (!status) { comments += 1; continue; }
+		const reference = stringValue(record.reference);
+		const noticeDoi = reference && DOI_PATTERN.test(reference) ? reference.toLowerCase() : undefined;
+		notices.push({ type: noticeTypeForStatus(status), label: rawType, ...(noticeDoi ? { noticeDoi } : {}), source: "europepmc" });
+	}
+	return { comments, notices };
+}
+
+export const defaultRetractionWatchCachePath = () => resolve(process.env.KATIP_HOME ?? homedir(), ".katip", "cache", "retraction-watch.csv");
+
+export function retractionWatchCacheFresh(cachePath, ttlMs = RETRACTION_WATCH_TTL_MS) {
+	try { return Date.now() - statSync(cachePath).mtimeMs < ttlMs; } catch { return false; }
+}
+
+export async function downloadRetractionWatch(cachePath, options = {}) {
+	const fetchFn = options.fetchFn ?? globalThis.fetch;
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? RETRACTION_WATCH_TIMEOUT_MS);
+	try {
+		const response = await fetchFn(RETRACTION_WATCH_URL, { headers: { accept: "text/csv", "user-agent": CROSSREF_USER_AGENT }, signal: controller.signal });
+		if (!response.ok) throw new IntegrityRequestError(`Retraction Watch CSV isteği başarısız: ${response.status} ${response.statusText}`, response.status);
+		const text = await response.text();
+		mkdirSync(dirname(cachePath), { recursive: true });
+		writeFileSync(cachePath, text, "utf8");
+		return text;
+	} finally { clearTimeout(timeout); }
+}
+
+function parseCsv(text) {
+	const rows = [];
+	let row = [], field = "", quoted = false;
+	for (let i = 0; i < text.length; i += 1) {
+		const ch = text[i];
+		if (quoted) {
+			if (ch === '"' && text[i + 1] === '"') { field += '"'; i += 1; }
+			else if (ch === '"') quoted = false;
+			else field += ch;
+		} else if (ch === '"') quoted = true;
+		else if (ch === ",") { row.push(field); field = ""; }
+		else if (ch === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
+		else if (ch !== "\r") field += ch;
+	}
+	if (field || row.length) { row.push(field); rows.push(row); }
+	return rows;
+}
+
+function retractionWatchDate(value) {
+	if (!value) return undefined;
+	const m = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/.exec(value.trim());
+	return m ? `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}` : value.trim() || undefined;
+}
+
+export function retractionWatchIndexFromCsv(text) {
+	const rows = parseCsv(text);
+	const header = (rows.shift() ?? []).map((cell) => cell.replace(/^\uFEFF/, "").trim().toLowerCase());
+	const col = (...names) => header.findIndex((c) => names.includes(c));
+	const doiCol = col("originalpaperdoi");
+	const index = new Map();
+	if (doiCol === -1) return index;
+	const [reasonCol, natureCol, noticeDoiCol, dateCol] = [col("reason"), col("retractionnature"), col("retractiondoi"), col("retractiondate", "date")];
+	const cell = (row, pos) => (pos < 0 ? undefined : stringValue(row[pos]));
+	for (const row of rows) {
+		const rawDoi = cell(row, doiCol);
+		const doi = rawDoi ? (normalizeIntegrityDoi(rawDoi) ?? rawDoi.toLowerCase()) : undefined;
+		if (!doi) continue;
+		const reason = cell(row, reasonCol), nature = cell(row, natureCol);
+		const noticeDoi = cell(row, noticeDoiCol)?.toLowerCase(), date = retractionWatchDate(cell(row, dateCol));
+		index.set(doi, { ...(reason ? { reason } : {}), ...(nature ? { nature } : {}), ...(noticeDoi ? { noticeDoi } : {}), ...(date ? { date } : {}) });
+	}
+	return index;
+}
+
+let retractionWatchMemo;
+const rwOutcome = (index, cachePath, fromCache, note) => ({ index, loaded: Boolean(index), count: index?.size ?? 0, cachePath, fromCache, ...(note ? { note } : {}) });
+
+function readCachedIndex(cachePath) {
+	const stat = statSync(cachePath);
+	if (retractionWatchMemo && retractionWatchMemo.path === cachePath && retractionWatchMemo.mtimeMs === stat.mtimeMs && retractionWatchMemo.size === stat.size) {
+		return retractionWatchMemo.index;
+	}
+	const index = retractionWatchIndexFromCsv(readFileSync(cachePath, "utf8"));
+	retractionWatchMemo = { index, path: cachePath, mtimeMs: stat.mtimeMs, size: stat.size };
+	return index;
+}
+
+/** Retraction Watch CSV önbelleğini yükler; seçeneklere göre çevrimdışı okur veya indirir. */
+export async function loadRetractionWatch(options = {}) {
+	const cachePath = options.cachePath ? resolve(options.cachePath) : defaultRetractionWatchCachePath();
+	if (options.requireOptIn && process.env[RETRACTION_WATCH_ENV] !== "1") return rwOutcome(undefined, cachePath, false);
+	const hasLocal = existsSync(cachePath);
+	if (options.offlineOnly) {
+		return hasLocal ? rwOutcome(readCachedIndex(cachePath), cachePath, true) : rwOutcome(undefined, cachePath, false, `Retraction Watch önbellek dosyası bulunamadı (${cachePath}).`);
+	}
+	const allowDownload = options.allowDownload ?? (process.env[RETRACTION_WATCH_ENV] === "1");
+	if (hasLocal && (!allowDownload || retractionWatchCacheFresh(cachePath))) {
+		try { return rwOutcome(readCachedIndex(cachePath), cachePath, true); } catch { /* yeniden indirmeyi dene */ }
+	}
+	if (!allowDownload) return rwOutcome(undefined, cachePath, false);
+	try {
+		const text = await downloadRetractionWatch(cachePath, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs });
+		const index = retractionWatchIndexFromCsv(text);
+		try { const stat = statSync(cachePath); retractionWatchMemo = { index, path: cachePath, mtimeMs: stat.mtimeMs, size: stat.size }; } catch { retractionWatchMemo = undefined; }
+		return rwOutcome(index, cachePath, false);
+	} catch (error) {
+		const reason = errMsg(error);
+		if (existsSync(cachePath)) {
+			try { return rwOutcome(readCachedIndex(cachePath), cachePath, true, `Retraction Watch CSV indirilemedi; önbellekteki dosya kullanıldı. ${reason}`); } catch { /* ignore */ }
+		}
+		return rwOutcome(undefined, cachePath, false, `Retraction Watch CSV indirilemedi; isteğe bağlı denetim atlandı. ${reason}`);
+	}
+}
+
+export function buildDoiIntegrityResult(doi, message, europePmcResult, retractionWatch) {
+	const notices = message ? crossrefNotices(message) : [];
+	const europePmc = europePmcResult ? europePmcNotices(europePmcResult) : undefined;
+	notices.push(...(europePmc?.notices ?? []));
+	const rwEntry = retractionWatch?.get(doi);
+	let status = "clean";
+	for (const notice of notices) { const s = noticeStatus(notice.type); if (s && STATUS_RANK[s] > STATUS_RANK[status]) status = s; }
+	const watchStatus = rwEntry?.nature ? noticeStatus(rwEntry.nature) : undefined;
+	if (watchStatus && STATUS_RANK[watchStatus] > STATUS_RANK[status]) status = watchStatus;
+	if (watchStatus && watchStatus !== "unknown" && watchStatus !== "clean" && !notices.some((n) => noticeStatus(n.type) === watchStatus)) {
+		notices.push({
+			type: noticeTypeForStatus(watchStatus), label: rwEntry?.nature ?? watchStatus,
+			...(rwEntry?.date ? { date: rwEntry.date } : {}), ...(rwEntry?.noticeDoi ? { noticeDoi: rwEntry.noticeDoi } : {}), source: "retraction-watch",
+		});
+	}
+	const found = Boolean(message) || Boolean(europePmcResult) || Boolean(rwEntry);
+	const pmid = europePmcResult ? stringValue(europePmcResult.pmid) : undefined;
+	return {
+		found,
+		result: {
+			doi, status: found ? status : "unknown", isRetracted: found && status === "retracted", notices,
+			...(europePmc ? { europePmc: { ...(pmid ? { pmid } : {}), ...(europePmc.comments ? { comments: europePmc.comments } : {}) } } : {}),
+			...(rwEntry ? { retractionWatch: { ...(rwEntry.reason ? { reason: rwEntry.reason } : {}), ...(rwEntry.nature ? { nature: rwEntry.nature } : {}) } } : {}),
+			url: `https://doi.org/${doi}`,
+		},
+	};
+}
+
+function extractEntryRawDoi(entry) {
+	const rec = recordValue(entry);
+	const direct = stringValue(rec.doi) ?? stringValue(rec.doiUrl) ?? stringValue(rec.DOI);
+	if (direct) return direct;
+	const url = stringValue(rec.url);
+	return url && /(?:dx\.)?doi\.org\//i.test(url) ? url : undefined;
+}
+
+function mapToLibraryStatus(builtStatus, offlineOnly, crossrefState) {
+	if (builtStatus === "retracted") return "retracted";
+	if (builtStatus === "expression_of_concern") return "concern";
+	if (builtStatus === "corrected") return "corrected";
+	if (offlineOnly) return "unverified";
+	return crossrefState === "found" ? "verified" : crossrefState === "not_found" ? "not_found" : "unverified";
+}
+
+function buildReferenceReason(status, offlineOnly, crossrefState, rwLoaded) {
+	if (status === "not_found") return "DOI Crossref kayıtlarında bulunamadı (olası uydurma veya hatalı DOI).";
+	if (crossrefState === "error") {
+		if (status === "retracted" || status === "concern" || status === "corrected") return "Crossref erişilemedi; yerel Retraction Watch önbelleği ile eşleşti.";
+		return rwLoaded ? "Crossref erişilemedi; yerel Retraction Watch önbelleğinde eşleşme yok." : "Crossref erişilemedi ve Retraction Watch önbelleği yüklü değil.";
+	}
+	if (offlineOnly && status === "unverified") {
+		return rwLoaded ? "Çevrimdışı kipte Retraction Watch eşleşmesi yok; Crossref doğrulanmadı." : "Çevrimdışı kipte doğrulama yapılamadı (Retraction Watch önbelleği yok).";
+	}
+	return undefined;
+}
+
+/** Kaynak listesini/kütüphanesini Crossref + Retraction Watch (+ isteğe bağlı Europe PMC) ile doğrular. */
+export async function verifyReferencesIntegrity(entries, options = {}) {
+	const list = Array.isArray(entries) ? entries : [];
+	const offlineOnly = Boolean(options.offlineOnly), checkEuropePmc = Boolean(options.checkEuropePmc);
+	const fetchFn = options.fetchFn ?? globalThis.fetch;
+	const mailto = stringValue(options.mailto) ?? stringValue(process.env.CROSSREF_MAILTO) ?? stringValue(process.env.NCBI_EMAIL);
+	const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+	const allowDownload = !offlineOnly && (options.allowRetractionWatchDownload ?? (process.env[RETRACTION_WATCH_ENV] === "1"));
+	const notes = [];
+	const rw = await loadRetractionWatch({ cachePath: options.cachePath, offlineOnly, allowDownload, requireOptIn: false, fetchFn, timeoutMs });
+	if (rw.note) notes.push(rw.note);
+
+	const prepared = list.map((entry) => {
+		const rec = recordValue(entry), rawDoi = extractEntryRawDoi(rec);
+		return { citekey: stringValue(rec.citekey), title: stringValue(rec.title), rawDoi, doi: rawDoi ? normalizeIntegrityDoi(rawDoi) : undefined };
+	});
+	const crossrefMap = new Map(), europePmcMap = new Map();
+	let crossrefErrors = 0;
+	if (!offlineOnly) {
+		for (const doi of [...new Set(prepared.map((i) => i.doi).filter(Boolean))]) {
+			try {
+				const message = await fetchCrossrefMessage(doi, { fetchFn, mailto, timeoutMs });
+				crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" });
+			} catch (error) { crossrefErrors += 1; crossrefMap.set(doi, { state: "error", error: errMsg(error) }); }
+			if (checkEuropePmc) {
+				try { europePmcMap.set(doi, { state: "ok", result: await fetchEuropePmcResult(doi, { fetchFn, timeoutMs }) }); }
+				catch (error) { europePmcMap.set(doi, { state: "error", error: errMsg(error) }); }
+			}
+		}
+		if (crossrefErrors > 0) {
+			notes.push(rw.loaded
+				? `Crossref erişim hatası nedeniyle ${crossrefErrors} DOI için yerel Retraction Watch önbelleğine düşüldü.`
+				: `Crossref erişim hatası nedeniyle ${crossrefErrors} DOI doğrulanamadı.`);
+		}
+	}
+
+	const summary = { total: prepared.length, verified: 0, retracted: 0, concern: 0, corrected: 0, notFound: 0, unverified: 0 };
+	const summaryKey = { verified: "verified", retracted: "retracted", concern: "concern", corrected: "corrected", not_found: "notFound", unverified: "unverified" };
+	const results = [];
+	for (const item of prepared) {
+		if (!item.doi) {
+			summary.unverified += 1;
+			results.push({
+				...(item.citekey ? { citekey: item.citekey } : {}), ...(item.title ? { title: item.title } : {}), ...(item.rawDoi ? { rawDoi: item.rawDoi } : {}),
+				status: "unverified", isRetracted: false, notices: [], sourcesChecked: [], reason: item.rawDoi ? "Geçersiz DOI biçimi." : "DOI eksik.",
+			});
+			continue;
+		}
+		const cr = crossrefMap.get(item.doi), epmc = europePmcMap.get(item.doi);
+		const built = buildDoiIntegrityResult(item.doi, cr?.message, epmc?.result, rw.index);
+		const status = mapToLibraryStatus(built.result.status, offlineOnly, cr?.state);
+		summary[summaryKey[status]] += 1;
+		const sourcesChecked = [
+			...(!offlineOnly && cr && cr.state !== "error" ? ["crossref"] : []),
+			...(rw.loaded ? ["retraction-watch"] : []),
+			...(!offlineOnly && checkEuropePmc && epmc?.state === "ok" ? ["europepmc"] : []),
+		];
+		const reason = buildReferenceReason(status, offlineOnly, cr?.state, rw.loaded);
+		const crossrefTitle = stringValue(arrayValue(recordValue(cr?.message).title)[0]);
+		results.push({
+			...(item.citekey ? { citekey: item.citekey } : {}), ...(item.title ? { title: item.title } : {}),
+			doi: item.doi, status, isRetracted: status === "retracted", notices: built.result.notices, sourcesChecked, url: built.result.url,
+			...(crossrefTitle ? { crossrefTitle } : {}), ...(built.result.retractionWatch ? { retractionWatch: built.result.retractionWatch } : {}),
+			...(built.result.europePmc ? { europePmc: built.result.europePmc } : {}), ...(reason ? { reason } : {}), ...(cr?.error ? { error: cr.error } : {}),
+		});
+	}
+	return { summary, results, notes, retractionWatchLoaded: rw.loaded, retractionWatchCount: rw.count };
+}
+
+/** `verifyReferencesIntegrity` çıktısından CLI/rapor için temiz Türkçe özet metni üretir. */
+export function formatIntegrityReportTurkish(report) {
+	const s = report?.summary ?? { total: 0, verified: 0, retracted: 0, concern: 0, corrected: 0, notFound: 0, unverified: 0 };
+	const lines = [
+		"## Kaynak Bütünlük ve DOI Doğrulama Raporu", "",
+		`- Toplam kaynak: ${s.total}`, `- Doğrulandı (temiz): ${s.verified}`, `- Geri çekilmiş (retracted): ${s.retracted}`,
+		`- Endişe bildirimi (concern): ${s.concern}`, `- Düzeltme (corrected): ${s.corrected}`,
+		`- Bulunamadı / olası uydurma (not_found): ${s.notFound}`, `- Doğrulanamadı (unverified): ${s.unverified}`,
+		`- Retraction Watch önbelleği: ${report?.retractionWatchLoaded ? `yüklü (${report.retractionWatchCount} kayıt)` : "yüklü değil"}`,
+	];
+	const labelOf = (item) => (item.citekey ? `@${item.citekey}` : (item.doi ?? item.title ?? "(isimsiz)"));
+	const flagged = arrayValue(report?.results).filter((r) => ["retracted", "concern", "not_found", "corrected"].includes(r.status));
+	if (flagged.length) {
+		lines.push("", "### Kritik Bulgular");
+		for (const item of flagged) {
+			const detail = item.retractionWatch?.reason ?? item.reason ?? item.notices?.[0]?.label;
+			lines.push(`- **${TURKISH_STATUS_LABELS[item.status] ?? item.status}** — ${labelOf(item)}${item.doi ? ` [${item.doi}]` : ""}${detail ? `: ${detail}` : ""}`);
+		}
+	}
+	const unverifiedItems = arrayValue(report?.results).filter((r) => r.status === "unverified");
+	if (unverifiedItems.length) {
+		lines.push("", "### Doğrulanamayan Kaynaklar");
+		for (const item of unverifiedItems) lines.push(`- ${labelOf(item)}${item.reason ? `: ${item.reason}` : ""}`);
+	}
+	const reportNotes = arrayValue(report?.notes);
+	if (reportNotes.length) {
+		lines.push("", "### Notlar");
+		for (const note of reportNotes) lines.push(`- ${note}`);
+	}
+	return lines.join("\n");
+}

@@ -1,0 +1,53 @@
+id: hacettepe
+name: Hacettepe Üniversitesi Tez Yazım Yönergesi
+institution: Hacettepe Üniversitesi
+subtitle: Hacettepe Üniversitesi Tez Yazım Yönergesi Düzeni
+description: Hacettepe Üniversitesi tez biçimi (Times New Roman 12 pt, 1.5 satır, sol 35 mm, üst 30 mm, 12.5 mm ilk satır girintisi, APA atıf).
+citationStyle: apa
+
+pageSize:
+  widthMm: 210
+  heightMm: 297
+
+marginsMm:
+  portrait:
+    top: 30
+    bottom: 25
+    left: 35
+    right: 25
+  landscape:
+    top: 35
+    bottom: 25
+    left: 30
+    right: 25
+
+font:
+  body: Times New Roman
+  mono: Consolas
+  bodySizePt: 12
+  heading1SizePt: 14
+  heading2SizePt: 12
+  heading3SizePt: 11
+
+paragraph:
+  lineSpacing: 1.5
+  firstLineIndentMm: 12.5
+  spacingBeforeTwip: 0
+  spacingAfterTwip: 120
+  alignment: justified
+
+colors:
+  primary: "1B365D"
+  text: "111827"
+  muted: "4B5563"
+  accentLight: "EBF0F7"
+  border: "CBD5E1"
+  link: "1D4ED8"
+
+frontMatterOrder:
+  - cover
+  - abstract_tr
+  - abstract_en
+  - toc
+  - list_of_tables
+  - list_of_figures

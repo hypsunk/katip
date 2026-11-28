@@ -1,0 +1,263 @@
+// `fetch_content` PubMed düzeltmesi — PubMed HTML sayfası kısa, boş veya tarayıcı
+// doğrulama kabuğu olarak döndüğünde kaydın gerçek başlık/özet/üstverisini
+// NCBI E-utilities üzerinden getirir. Pi'nin belgelenmiş `tool_result`
+// dönüşümü kullanılır; web paketi yamalanmaz ve ikinci bir araç kaydedilmez.
+import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
+
+import { searchPubMed } from "./science-database-pubmed.js";
+
+const PUBMED_HOST = "pubmed.ncbi.nlm.nih.gov";
+const PUBMED_PATH = /^\/(\d+)\/?$/;
+// Bu eşiğin altındaki gövde gerçek bir PubMed sayfası olamaz; sayfa iskeleti ya da hata metnidir.
+const MIN_HEALTHY_CONTENT_CHARS = 200;
+const BOT_SHELL_MARKERS = ["Checking your browser", "reCAPTCHA", "DDoS-Guard", "cf-browser-verification"];
+// NCBI efetch tek istekte en fazla 100 kimlik kabul eder.
+const PMID_BATCH_SIZE = 100;
+// Tek hook çağrısında onarılacak en fazla PMID; fazlası açık hatayla işaretlenir.
+export const MAX_REPAIR_PMIDS = 200;
+const ABSTRACT_HEADING = "PubMed kaydı — özet ve üstveri; tam metin değil";
+const API_NOTE = "PubMed HTML sayfası kullanılabilir içerik vermedi; kayıt NCBI E-utilities üstveri/özet API'sinden alındı. Bu bir özet ve üstveri kaydıdır, açılmış tam metin değildir.";
+
+type FetchEntry = Record<string, unknown>;
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function stringField(record: Record<string, unknown> | undefined, key: string): string | undefined {
+	const value = record?.[key];
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/** İstenen URL listesi: `urls` dizisi ve tekil `url` alanı, sıra korunarak tekilleştirilir. */
+function collectInputUrls(input: Record<string, unknown>): string[] {
+	const urls: string[] = [];
+	const push = (value: unknown): void => {
+		if (typeof value !== "string") return;
+		const clean = value.trim();
+		if (clean && !urls.includes(clean)) urls.push(clean);
+	};
+	if (Array.isArray(input.urls)) for (const item of input.urls) push(item);
+	push(input.url);
+	return urls;
+}
+
+/** Yalnız tam host `pubmed.ncbi.nlm.nih.gov` ve `/<pmid>` yolu PubMed kaydıdır. */
+function pubmedPmid(url: string): string | undefined {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return undefined;
+	}
+	if (parsed.hostname.toLowerCase() !== PUBMED_HOST) return undefined;
+	return PUBMED_PATH.exec(parsed.pathname)?.[1];
+}
+
+function looksLikeBotShell(content: string): boolean {
+	const lower = content.toLowerCase();
+	return BOT_SHELL_MARKERS.some((marker) => lower.includes(marker.toLowerCase()));
+}
+
+/** Kayıt yoksa, hata taşıyorsa, gövde boş/kısaysa ya da tarayıcı doğrulama kabuğuysa onarım gerekir. */
+function needsRepair(entry: FetchEntry | undefined): boolean {
+	if (!entry) return true;
+	if (stringField(entry, "error")) return true;
+	const content = typeof entry.content === "string" ? entry.content : "";
+	if (content.length < MIN_HEALTHY_CONTENT_CHARS) return true;
+	return looksLikeBotShell(content);
+}
+
+function authorLine(value: unknown): string | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const names = value
+		.map((item) => {
+			const author = asRecord(item);
+			if (!author) return undefined;
+			const collective = stringField(author, "collectiveName");
+			if (collective) return collective;
+			const last = stringField(author, "lastName");
+			const fore = stringField(author, "foreName") ?? stringField(author, "initials");
+			if (last && fore) return `${last} ${fore}`;
+			return last ?? fore;
+		})
+		.filter((name): name is string => Boolean(name));
+	return names.length ? names.join(", ") : undefined;
+}
+
+function journalLine(record: Record<string, unknown>): string | undefined {
+	const journal = asRecord(record.journal);
+	const title = stringField(journal, "title") ?? stringField(journal, "isoAbbreviation");
+	const date = asRecord(record.publicationDate);
+	const stamp = date
+		? [stringField(date, "year"), stringField(date, "month"), stringField(date, "day")].filter(Boolean).join("-")
+		: undefined;
+	if (title && stamp) return `${title} (${stamp})`;
+	return title ?? stamp;
+}
+
+/** Gerçek PubMed kaydından modelin okuyacağı özet/üstveri metni. */
+function recordContent(record: Record<string, unknown>): string {
+	const lines: string[] = [ABSTRACT_HEADING, ""];
+	lines.push(`Başlık: ${stringField(record, "title") ?? "sağlanmadı"}`);
+	lines.push(`Yazarlar: ${authorLine(record.authors) ?? "sağlanmadı"}`);
+	lines.push(`Dergi/tarih: ${journalLine(record) ?? "sağlanmadı"}`);
+	lines.push(`PMID: ${stringField(record, "pmid") ?? "sağlanmadı"}`);
+	lines.push(`DOI: ${stringField(record, "doi") ?? "sağlanmadı"}`);
+	const pmcid = stringField(record, "pmcid");
+	if (pmcid) lines.push(`PMCID: ${pmcid}`);
+	lines.push("");
+	const abstract = stringField(record, "abstract");
+	lines.push(abstract ? `Özet:\n${abstract}` : "Özet: sağlanmadı (PubMed kaydında özet metni yok).");
+	return lines.join("\n");
+}
+
+/** Onarım gereken PMID'ler için tek toplu efetch; kayıtlar dönen `pmid` ile eşlenir. */
+async function fetchRecords(pmids: string[], signal?: AbortSignal): Promise<{ records: Map<string, Record<string, unknown>>; endpoints: string[]; error?: string }> {
+	const records = new Map<string, Record<string, unknown>>();
+	const endpoints: string[] = [];
+	const errors: string[] = [];
+	for (let index = 0; index < pmids.length; index += PMID_BATCH_SIZE) {
+		const batch = pmids.slice(index, index + PMID_BATCH_SIZE);
+		try {
+			const payload = await searchPubMed({ query: `pmid:${batch.join(",")}`, limit: batch.length, signal });
+			const results = Array.isArray(payload.results) ? payload.results : [];
+			for (const item of results) {
+				const record = asRecord(item);
+				const pmid = stringField(record, "pmid");
+				if (record && pmid) records.set(pmid, record);
+			}
+			const provenance = asRecord(payload.provenance);
+			for (const endpoint of Array.isArray(provenance?.endpoints) ? provenance.endpoints : []) {
+				if (typeof endpoint === "string" && !endpoints.includes(endpoint)) endpoints.push(endpoint);
+			}
+		} catch (error) {
+			errors.push(error instanceof Error ? error.message : String(error));
+			if (signal?.aborted) break;
+		}
+	}
+	return errors.length ? { records, endpoints, error: errors.join("; ") } : { records, endpoints };
+}
+
+/** Modelin gördüğü metin: her URL için tek satır, ardından başarılı her gövdenin tamamı. */
+function rebuildText(entries: FetchEntry[]): string {
+	const lines: string[] = ["## Fetched URLs", ""];
+	for (const entry of entries) {
+		const url = stringField(entry, "url") ?? "";
+		const error = stringField(entry, "error");
+		if (error) {
+			lines.push(`- ${url}: Error - ${error}`);
+			continue;
+		}
+		const content = typeof entry.content === "string" ? entry.content : "";
+		lines.push(`- ${stringField(entry, "title") ?? url} (${content.length} chars)`);
+	}
+	lines.push("", "---", "");
+	for (const entry of entries) {
+		if (stringField(entry, "error")) continue;
+		lines.push(`## ${stringField(entry, "title") ?? stringField(entry, "url") ?? "İçerik"}`, "", typeof entry.content === "string" ? entry.content : "", "");
+	}
+	return lines.join("\n");
+}
+
+export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
+	pi.on("tool_result", async (event, ctx) => {
+		if (event.toolName !== "fetch_content") return undefined;
+		const input = asRecord(event.input) ?? {};
+		const mode = typeof input.mode === "string" ? input.mode : undefined;
+		if (mode !== undefined && mode !== "readable") return undefined;
+
+		const inputUrls = collectInputUrls(input);
+		const structured = asRecord(event.structuredContent);
+		const rawEntries = Array.isArray(structured?.urls) ? structured.urls : [];
+		const entries: FetchEntry[] = rawEntries.map((raw) => ({ ...(asRecord(raw) ?? {}) }));
+
+		// Girdi listesinde olup yanıtta hiç görünmeyen PubMed URL'leri de onarılır.
+		const knownUrls = new Set(entries.map((entry) => stringField(entry, "url")).filter((url): url is string => Boolean(url)));
+		for (const url of inputUrls) {
+			if (knownUrls.has(url) || !pubmedPmid(url)) continue;
+			entries.push({ url, title: "", content: "", error: null });
+			knownUrls.add(url);
+		}
+
+		const pubmedIndexes: { index: number; pmid: string }[] = [];
+		entries.forEach((entry, index) => {
+			const pmid = pubmedPmid(stringField(entry, "url") ?? "");
+			if (pmid) pubmedIndexes.push({ index, pmid });
+		});
+		if (pubmedIndexes.length === 0) return undefined;
+
+		const repairIndexes = pubmedIndexes.filter((item) => needsRepair(entries[item.index])).map((item) => item.index);
+		if (repairIndexes.length === 0) {
+			// Sağlıklı uzun sayfa: API çağrısı yok, yalnız kapsam işaretlenir.
+			if (pubmedIndexes.every((item) => stringField(entries[item.index], "contentScope") === "abstract")) return undefined;
+			for (const item of pubmedIndexes) entries[item.index] = { ...entries[item.index]!, contentScope: "abstract" };
+			return { structuredContent: { ...(structured ?? {}), urls: entries } as ToolResultEventResult["structuredContent"] };
+		}
+
+		const pmids: string[] = [];
+		for (const index of repairIndexes) {
+			const pmid = pubmedPmid(stringField(entries[index], "url") ?? "");
+			if (pmid && !pmids.includes(pmid)) pmids.push(pmid);
+		}
+		const requested = pmids.slice(0, MAX_REPAIR_PMIDS);
+		const overLimit = new Set(pmids.slice(MAX_REPAIR_PMIDS));
+		const signal = (ctx as { signal?: AbortSignal } | undefined)?.signal;
+		const { records, endpoints, error: batchError } = await fetchRecords(requested, signal);
+
+		for (const index of repairIndexes) {
+			const entry = entries[index]!;
+			const url = stringField(entry, "url") ?? "";
+			const pmid = pubmedPmid(url);
+			const record = pmid ? records.get(pmid) : undefined;
+			if (!record) {
+				const reason = pmid && overLimit.has(pmid)
+					? `PubMed onarım sınırı (${MAX_REPAIR_PMIDS} PMID) aşıldı; PMID ${pmid} getirilmedi.`
+					: batchError
+					? `PubMed API isteği başarısız: ${batchError}`
+					: `PubMed API'si ${pmid ? `PMID ${pmid}` : "bu URL"} için kayıt döndürmedi.`;
+				const previous = stringField(entry, "error");
+				entries[index] = { ...entry, url, title: stringField(entry, "title") ?? "", content: "", error: previous ? `${reason} Önceki hata: ${previous}` : reason };
+				continue;
+			}
+			entries[index] = {
+				...entry,
+				url,
+				title: stringField(record, "title") ?? stringField(entry, "title") ?? url,
+				content: recordContent(record),
+				error: null,
+				contentScope: "abstract",
+				provenance: { endpoints, note: API_NOTE },
+			};
+		}
+
+		const successful = entries.filter((entry) => !stringField(entry, "error")).length;
+		const totalChars = entries.reduce((sum, entry) => sum + (typeof entry.content === "string" ? entry.content.length : 0), 0);
+		const details: Record<string, unknown> = { ...(asRecord(event.details) ?? {}) };
+		// Saklanan içerik artık modelin gördüğü metinle aynı değil; eski responseId ve dilim ölçüleri düşer.
+		delete details.responseId;
+		delete details.truncated;
+		delete details.totalBytes;
+		delete details.totalLines;
+		delete details.shownBytes;
+		delete details.shownLines;
+		details.urls = entries.map((entry) => stringField(entry, "url") ?? "");
+		details.urlCount = entries.length;
+		details.successful = successful;
+		details.totalChars = totalChars;
+		if (entries.length === 1) {
+			const only = entries[0]!;
+			details.title = stringField(only, "title") ?? "";
+			if (stringField(only, "error")) details.error = stringField(only, "error");
+			else delete details.error;
+		}
+
+		const media = event.content.filter((part) => part.type !== "text");
+		return {
+			content: [{ type: "text" as const, text: rebuildText(entries) }, ...media],
+			structuredContent: { ...(structured ?? {}), responseId: null, urls: entries } as ToolResultEventResult["structuredContent"],
+			details,
+			isError: successful === 0,
+		};
+	});
+}

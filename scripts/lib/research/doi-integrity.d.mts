@@ -1,0 +1,190 @@
+export declare const CROSSREF_BASE: string;
+export declare const CROSSREF_USER_AGENT: string;
+export declare const EUROPE_PMC_REST_BASE: string;
+export declare const RETRACTION_WATCH_URL: string;
+export declare const RETRACTION_WATCH_ENV: string;
+export declare const RETRACTION_WATCH_TTL_MS: number;
+export declare const RETRACTION_WATCH_TIMEOUT_MS: number;
+export declare const DEFAULT_REQUEST_TIMEOUT_MS: number;
+
+export type IntegrityStatus =
+	| "corrected"
+	| "clean"
+	| "expression_of_concern"
+	| "reinstated"
+	| "retracted"
+	| "unknown";
+
+export type ReferenceIntegrityStatus =
+	| "verified"
+	| "retracted"
+	| "concern"
+	| "corrected"
+	| "not_found"
+	| "unverified";
+
+export interface IntegrityNotice {
+	date?: string;
+	label?: string;
+	noticeDoi?: string;
+	source: string;
+	type: string;
+}
+
+export interface RetractionWatchEntry {
+	date?: string;
+	nature?: string;
+	noticeDoi?: string;
+	reason?: string;
+}
+
+export interface RetractionWatchLoadOptions {
+	cachePath?: string;
+	offlineOnly?: boolean;
+	allowDownload?: boolean;
+	requireOptIn?: boolean;
+	fetchFn?: typeof fetch;
+	timeoutMs?: number;
+}
+
+export interface RetractionWatchLoadResult {
+	index: Map<string, RetractionWatchEntry> | undefined;
+	loaded: boolean;
+	count: number;
+	cachePath: string;
+	fromCache: boolean;
+	note?: string;
+}
+
+export interface RequestPacer {
+	<T>(minGapMs: number, run: () => Promise<T>): Promise<T>;
+}
+
+export interface CrossrefFetchOptions {
+	endpoints?: string[];
+	fetchFn?: typeof fetch;
+	mailto?: string;
+	timeoutMs?: number;
+	pacer?: RequestPacer;
+}
+
+export interface EuropePmcFetchOptions {
+	endpoints?: string[];
+	fetchFn?: typeof fetch;
+	timeoutMs?: number;
+	fetchJsonFn?: (url: URL) => Promise<Record<string, unknown>>;
+	fetchPostJsonFn?: (url: URL, formParams: Record<string, string>) => Promise<Record<string, unknown>>;
+}
+
+export interface DoiIntegrityRecord {
+	doi: string;
+	status: IntegrityStatus;
+	isRetracted: boolean;
+	notices: IntegrityNotice[];
+	europePmc?: { pmid?: string; comments?: number };
+	retractionWatch?: { reason?: string; nature?: string };
+	url: string;
+	[key: string]: unknown;
+}
+
+export interface ReferenceIntegrityInput {
+	citekey?: string | null;
+	title?: string | null;
+	doi?: string | null;
+	doiUrl?: string | null;
+	DOI?: string | null;
+	url?: string | null;
+	[key: string]: unknown;
+}
+
+export interface VerifyReferencesIntegrityOptions {
+	offlineOnly?: boolean;
+	cachePath?: string;
+	fetchFn?: typeof fetch;
+	mailto?: string;
+	timeoutMs?: number;
+	checkEuropePmc?: boolean;
+	allowRetractionWatchDownload?: boolean;
+}
+
+export interface ReferenceIntegrityItem {
+	citekey?: string;
+	title?: string;
+	doi?: string;
+	rawDoi?: string;
+	status: ReferenceIntegrityStatus;
+	isRetracted: boolean;
+	notices: IntegrityNotice[];
+	sourcesChecked: string[];
+	url?: string;
+	crossrefTitle?: string;
+	retractionWatch?: { reason?: string; nature?: string };
+	europePmc?: { pmid?: string; comments?: number };
+	reason?: string;
+	error?: string;
+}
+
+export interface ReferenceIntegritySummary {
+	total: number;
+	verified: number;
+	retracted: number;
+	concern: number;
+	corrected: number;
+	notFound: number;
+	unverified: number;
+}
+
+export interface ReferenceIntegrityReport {
+	summary: ReferenceIntegritySummary;
+	results: ReferenceIntegrityItem[];
+	notes: string[];
+	retractionWatchLoaded: boolean;
+	retractionWatchCount: number;
+}
+
+export declare class IntegrityRequestError extends Error {
+	readonly status: number;
+	constructor(message: string, status: number);
+}
+
+export declare function normalizeIntegrityDoi(value: unknown): string | undefined;
+export declare function parseDois(input: string): string[];
+export declare function noticeStatus(type: string): IntegrityStatus | undefined;
+export declare function noticeTypeForStatus(status: IntegrityStatus): string;
+export declare function crossrefNotices(message: Record<string, unknown>): IntegrityNotice[];
+export declare function europePmcNotices(result: Record<string, unknown>): { comments: number; notices: IntegrityNotice[] };
+export declare function defaultRetractionWatchCachePath(): string;
+export declare function retractionWatchCacheFresh(cachePath: string, ttlMs?: number): boolean;
+export declare function downloadRetractionWatch(
+	cachePath: string,
+	options?: { fetchFn?: typeof fetch; timeoutMs?: number },
+): Promise<string>;
+export declare function retractionWatchIndexFromCsv(text: string): Map<string, RetractionWatchEntry>;
+export declare function loadRetractionWatch(options?: RetractionWatchLoadOptions): Promise<RetractionWatchLoadResult>;
+export declare function fetchCrossrefMessage(
+	doi: string,
+	options?: CrossrefFetchOptions,
+): Promise<Record<string, unknown> | undefined>;
+export declare function fetchCrossrefBatch(
+	dois: readonly string[],
+	options?: CrossrefFetchOptions,
+): Promise<Map<string, Record<string, unknown>>>;
+export declare function fetchEuropePmcResult(
+	doi: string,
+	options?: EuropePmcFetchOptions,
+): Promise<Record<string, unknown> | undefined>;
+export declare function fetchEuropePmcBatch(
+	dois: readonly string[],
+	options?: EuropePmcFetchOptions,
+): Promise<Map<string, Record<string, unknown>>>;
+export declare function buildDoiIntegrityResult(
+	doi: string,
+	message: Record<string, unknown> | undefined,
+	europePmcResult: Record<string, unknown> | undefined,
+	retractionWatch: Map<string, RetractionWatchEntry> | undefined,
+): { found: boolean; result: DoiIntegrityRecord };
+export declare function verifyReferencesIntegrity(
+	entries: readonly ReferenceIntegrityInput[],
+	options?: VerifyReferencesIntegrityOptions,
+): Promise<ReferenceIntegrityReport>;
+export declare function formatIntegrityReportTurkish(report: ReferenceIntegrityReport): string;

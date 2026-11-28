@@ -1,0 +1,16 @@
+{
+  "theme": "katip-latte/katip",
+  "quietStartup": true,
+  "collapseChangelog": true,
+  "hideThinkingBlock": true,
+  "editorPaddingX": 1,
+  "showHardwareCursor": true,
+  "terminal": {
+    "showTerminalProgress": true
+  },
+  "docxExport": {
+    "format": "both",
+    "autoOnDeliver": true,
+    "profile": "kaeu"
+  }
+}

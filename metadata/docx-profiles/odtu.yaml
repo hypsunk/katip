@@ -1,0 +1,53 @@
+id: odtu
+name: ODTÜ Tez Yazım Kılavuzu
+institution: Orta Doğu Teknik Üniversitesi (ODTÜ)
+subtitle: ODTÜ Enstitü Tez Yazım Kılavuzu Düzeni
+description: ODTÜ tez yazım kılavuzu biçimi (Times New Roman 12 pt, 1.5 satır, sol 40 mm, APA atıf, İngilizce özet Türkçe özetten önce).
+citationStyle: apa
+
+pageSize:
+  widthMm: 210
+  heightMm: 297
+
+marginsMm:
+  portrait:
+    top: 25
+    bottom: 25
+    left: 40
+    right: 25
+  landscape:
+    top: 40
+    bottom: 25
+    left: 25
+    right: 25
+
+font:
+  body: Times New Roman
+  mono: Consolas
+  bodySizePt: 12
+  heading1SizePt: 14
+  heading2SizePt: 12
+  heading3SizePt: 11
+
+paragraph:
+  lineSpacing: 1.5
+  firstLineIndentMm: 0
+  spacingBeforeTwip: 0
+  spacingAfterTwip: 120
+  alignment: justified
+
+colors:
+  primary: "1B365D"
+  text: "111827"
+  muted: "4B5563"
+  accentLight: "EBF0F7"
+  border: "CBD5E1"
+  link: "1D4ED8"
+
+frontMatterOrder:
+  - cover
+  - abstract_en
+  - abstract_tr
+  - toc
+  - list_of_tables
+  - list_of_figures

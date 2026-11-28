@@ -1,0 +1,102 @@
+id: kaeu
+name: Kırşehir Ahi Evran Üniversitesi Tez Yazım Kılavuzu
+institution: T.C. Kırşehir Ahi Evran Üniversitesi
+subtitle: Kırşehir Ahi Evran Üniversitesi Yüksek Lisans ve Doktora Tez Yazım Kılavuzu Düzeni
+description: T.C. Kırşehir Ahi Evran Üniversitesi Yüksek Lisans ve Doktora Tez Yazım Kılavuzu profili (Times New Roman 12 pt, 1.5 satır aralığı, sol 30 mm, 0 mm girinti, üç çizgili tablo, Vancouver atıf).
+citationStyle: vancouver
+templateMode: kaeu
+
+pageSize:
+  widthMm: 210
+  heightMm: 297
+
+marginsMm:
+  portrait:
+    top: 25
+    bottom: 25
+    left: 30
+    right: 25
+  landscape:
+    top: 30
+    bottom: 25
+    left: 25
+    right: 25
+
+font:
+  body: Times New Roman
+  mono: Consolas
+  bodySizePt: 12
+  heading1SizePt: 14
+  heading2SizePt: 12
+  heading3SizePt: 12
+
+paragraph:
+  lineSpacing: 1.5
+  firstLineIndentMm: 0
+  spacingBeforeTwip: 200
+  spacingAfterTwip: 40
+  alignment: justified
+
+colors:
+  primary: "000000"
+  text: "000000"
+  muted: "333333"
+  accentLight: "F5F5F5"
+  border: "000000"
+  link: "000000"
+
+headings:
+  h1Uppercase: true
+  h1Alignment: left
+  h1PageBreakBefore: true
+  h1BeforeTwip: 1200
+  h1AfterTwip: 480
+  h2Alignment: justified
+  h2BeforeTwip: 480
+  h2AfterTwip: 120
+  h3Alignment: justified
+  h3BeforeTwip: 240
+  h3AfterTwip: 120
+
+pageNumbering:
+  fontSizePt: 10
+  bold: true
+  frontMatterStart: 4
+  frontMatterAlignment: center
+  bodyAlignment: center
+
+tables:
+  style: three-line
+  fontSizePt: 10
+  captionSizePt: 11
+  captionBeforeTwip: 240
+  captionAfterTwip: 120
+  footnoteSizePt: 8
+  chapterNumbering: true
+  captionSeparator: ":"
+
+figures:
+  captionSizePt: 11
+  captionBeforeTwip: 120
+  captionAfterTwip: 240
+  chapterNumbering: true
+  captionSeparator: ":"
+
+frontMatterOrder:
+  - outer_cover
+  - inner_cover
+  - approval
+  - ethics_declaration
+  - preface
+  - toc
+  - list_of_tables
+  - list_of_figures
+  - abbreviations
+  - abstract_tr
+  - abstract_en
+
+backMatter:
+  bibliographyTitle: KAYNAKLAR
+  includeAppendices: true
+  includeCv: true
+  appendixPrefix: "EK-"

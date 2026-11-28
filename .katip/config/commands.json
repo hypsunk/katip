@@ -1,0 +1,44 @@
+{
+  "$comment": "Yalnızca KATIP oturumunda `/` listesinden ve /yardim çıktısından gizlenen komutlar. Komutlar silinmez; araçları ve altyapıları çalışmaya devam eder. Bu dosya KATIP'in kendi yapılandırmasıdır: ~/.pi, ~/.agents veya başka bir Pi/OMP kurulumunu etkilemez.",
+  "hidden": {
+    "pi-subagents (cekirdek)": [
+      "subagents",
+      "run",
+      "subagents-fleet",
+      "subagents-guide",
+      "prompt-workflow",
+      "council",
+      "parallel-research",
+      "parallel-review",
+      "parallel-cleanup",
+      "review-loop",
+      "gather-context-and-clarify"
+    ],
+    "pi-subagents (yonetim)": [
+      "subagents-watchdog",
+      "subagent-cost",
+      "subagents-doctor",
+      "subagents-inspect-rpc",
+      "subagents-refine",
+      "subagents-detach",
+      "subagents-stop",
+      "subagents-steer",
+      "subagents-models",
+      "subagents-profiles",
+      "subagents-load-profile",
+      "subagents-refresh-provider-models",
+      "subagents-generate-profiles",
+      "subagents-check-profile"
+    ],
+    "pi-web-access": [
+      "websearch",
+      "curator",
+      "google-account",
+      "search"
+    ],
+    "pi yerlesik (llama.cpp, mcp)": [
+      "llama",
+      "mcp"
+    ]
+  }
+}

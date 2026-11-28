@@ -1,0 +1,452 @@
+import { createRequestPacer } from "./request-pacer.js";
+
+// YÖK Ulusal Tez Merkezi holds Turkish theses, which no international index
+// covers. It has no API: a search is a form POST that sets server-side state and
+// redirects to a result page, and each record's abstract is a JSON fragment.
+//
+// Node's fetch used to be answered with HTTP 418 here, which is why this module
+// shelled out to curl. That no longer holds: on 2026-10-30 the full flow (form,
+// POST, result page, abstracts) ran on plain fetch with a single JSESSIONID in a
+// jar. The cookie is the whole difference — it carries no bot signature, and curl
+// is only a fallback for a network that blocks Node's TLS client.
+export type YokTezScienceDatabaseSource = "yoktez";
+
+type YokTezSearchParams = {
+	limit?: number;
+	offset?: number;
+	query: string;
+	withAbstracts?: boolean;
+};
+
+const YOKTEZ_BASE = "https://tez.yok.gov.tr/UlusalTezMerkezi";
+const YOKTEZ_SEARCH_FORM = `${YOKTEZ_BASE}/tarama.jsp`;
+const YOKTEZ_SEARCH_POST = `${YOKTEZ_BASE}/SearchTez`;
+const YOKTEZ_RESULTS = `${YOKTEZ_BASE}/tezSorguSonucYeni.jsp`;
+const YOKTEZ_DETAIL = `${YOKTEZ_BASE}/tezBilgiDetay.jsp`;
+// Geniş bir sorgunun sonuç sayfası sunucuda ~15 s üretiliyor ve sıkıştırmasız
+// 5 MB iniyor; 30 s bu isteği yavaş bağlantıda kesiyordu.
+const REQUEST_TIMEOUT_MS = 45_000;
+const DEFAULT_LIMIT = 5;
+// Dispatcher sayfalama penceresi en fazla 100 satır ister, dilimlemeyi kendisi yapar; bu yalnızca güvenlik tavanıdır.
+const MAX_LIMIT = 100;
+const ABSTRACT_CHARS = 900;
+
+const USER_AGENT =
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+// Bir arama tek form GET'i, tek POST ve her özet için bir GET ister: POST kendi
+// sonuç sayfasını döndürüyor, ayrıca sonuç sayfası istemek aynı 5 MB'ı ikinci kez
+// ürettiriyordu. İstekler arası boşluk, sitenin kendi hızına göre ölçüldü.
+const yokTezPacer = createRequestPacer();
+const YOKTEZ_MIN_GAP_MS = 400;
+
+const YOKTEZ_FIELD_ALL = "7";
+const YOKTEZ_MATCH_SUBSTRING = "2";
+
+export class YokTezBlockedError extends Error {}
+
+// The session cookie is the only state the site keeps between the form and the
+// results, so a jar of name → value covers the whole flow.
+class CookieJar {
+	private readonly cookies = new Map<string, string>();
+
+	absorb(headers: Headers): void {
+		const values = typeof headers.getSetCookie === "function" ? headers.getSetCookie() : [headers.get("set-cookie") ?? ""].filter(Boolean);
+		for (const value of values) {
+			const pair = value.split(";")[0] ?? "";
+			const index = pair.indexOf("=");
+			if (index <= 0) continue;
+			const name = pair.slice(0, index).trim();
+			const cookieValue = pair.slice(index + 1).trim();
+			if (name && cookieValue) this.cookies.set(name, cookieValue);
+		}
+	}
+
+	header(): string | undefined {
+		return this.cookies.size ? [...this.cookies].map(([name, value]) => `${name}=${value}`).join("; ") : undefined;
+	}
+}
+
+type FetchedPage = { body: string; status: number; url: string };
+
+async function fetchYokTezPage(jar: CookieJar, url: string, body?: string): Promise<FetchedPage> {
+	return yokTezPacer(YOKTEZ_MIN_GAP_MS, async () => {
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+		try {
+			const cookie = jar.header();
+			const response = await fetch(url, {
+				...(body === undefined ? {} : { body, method: "POST" }),
+				headers: {
+					accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+					referer: YOKTEZ_SEARCH_FORM,
+					"user-agent": USER_AGENT,
+					...(body === undefined ? {} : { "content-type": "application/x-www-form-urlencoded", origin: "https://tez.yok.gov.tr" }),
+					...(cookie ? { cookie } : {}),
+				},
+				redirect: "follow",
+				signal: controller.signal,
+			});
+			jar.absorb(response.headers);
+			return { body: await response.text(), status: response.status, url: response.url || url };
+		} finally {
+			clearTimeout(timeout);
+		}
+	});
+}
+
+function decodeEntities(text: string): string {
+	return text
+		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+		.replace(/&#(\d+);/g, (_match, dec: string) => String.fromCodePoint(Number(dec)))
+		.replace(/&nbsp;/gi, " ")
+		.replace(/&quot;/gi, "\"")
+		.replace(/&#39;|&apos;/gi, "'")
+		.replace(/&lt;/gi, "<")
+		.replace(/&gt;/gi, ">")
+		.replace(/&amp;/gi, "&");
+}
+
+// Detail fragments arrive as JSON whose values still carry HTML tags and the
+// table's own "|" separators.
+function cleanFragment(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const text = decodeEntities(value.replace(/<[^>]*>/g, " ").replace(/[|]+/g, " ")).replace(/\s+/g, " ").trim();
+	return text || undefined;
+}
+
+function truncate(text: string | undefined, max: number): string | undefined {
+	if (!text) return text;
+	if (text.length <= max) return text;
+	const cut = text.slice(0, max);
+	const space = cut.lastIndexOf(" ");
+	return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+function htmlText(html: string): string {
+	return decodeEntities(html.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+}
+
+export type YokTezCard = {
+	kayitNo: string;
+	tezNoKey: string;
+	tezNo?: string;
+	title?: string;
+	titleTr?: string;
+	author?: string;
+	year?: number;
+	type?: string;
+	subject?: string;
+	language?: string;
+	institution?: string;
+};
+
+// referenceData is the page's own metadata object; the cards carry the ids and the
+// public thesis number.
+export function parseReferenceData(html: string): Record<string, Record<string, unknown>> {
+	// The name appears in filter code before its own declaration, so anchor on the
+	// assignment rather than the first mention.
+	const start = html.search(/(?:const|let|var)\s+referenceData\s*=|referenceData\s*=\s*\{/);
+	if (start < 0) return {};
+	const open = html.indexOf("{", html.indexOf("=", start));
+	if (open < 0) return {};
+	// A plain brace counter stops early when a thesis title or abstract contains a
+	// brace inside a string, so track string state as well.
+	let depth = 0;
+	let end = -1;
+	let inString = false;
+	let escaped = false;
+	for (let index = open; index < html.length; index += 1) {
+		const char = html[index];
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === "\"") inString = false;
+			continue;
+		}
+		if (char === "\"") { inString = true; continue; }
+		if (char === "{") depth += 1;
+		else if (char === "}") {
+			depth -= 1;
+			if (depth === 0) { end = index + 1; break; }
+		}
+	}
+	if (end < 0) return {};
+	try {
+		const parsed = JSON.parse(stripTrailingCommas(html.slice(open, end))) as Record<string, Record<string, unknown>>;
+		const records: Record<string, Record<string, unknown>> = {};
+		for (const [index, entry] of Object.entries(parsed)) {
+			const meta = entry && typeof entry === "object" ? (entry as Record<string, unknown>).meta : undefined;
+			records[index] = meta && typeof meta === "object" ? meta as Record<string, unknown> : {};
+		}
+		return records;
+	} catch {
+		return {};
+	}
+}
+
+// The page writes its object with a comma after the last entry, which strict JSON
+// rejects. Only commas outside strings followed by a closing bracket are dropped.
+function stripTrailingCommas(json: string): string {
+	let out = "";
+	let inString = false;
+	let escaped = false;
+	for (let index = 0; index < json.length; index += 1) {
+		const char = json[index]!;
+		if (inString) {
+			out += char;
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === "\"") inString = false;
+			continue;
+		}
+		if (char === "\"") { inString = true; out += char; continue; }
+		if (char === ",") {
+			let next = index + 1;
+			while (next < json.length && /\s/.test(json[next]!)) next += 1;
+			if (json[next] === "}" || json[next] === "]") continue;
+		}
+		out += char;
+	}
+	return out;
+}
+
+export function parseCards(html: string): YokTezCard[] {
+	const meta = parseReferenceData(html);
+	const cards: YokTezCard[] = [];
+	const segments = html.split(/<div class="result-card"/).slice(1);
+	for (const segment of segments) {
+		const index = segment.match(/data-index="(\d+)"/)?.[1];
+		const kayitNo = segment.match(/data-kayitno="([^"]+)"/)?.[1];
+		const tezNoKey = segment.match(/data-tezno="([^"]+)"/)?.[1];
+		if (!index || !kayitNo || !tezNoKey) continue;
+		const tezNo = segment.match(/Tez No:<\/strong>\s*([0-9]+)/)?.[1];
+		const title = htmlText(segment.match(/class="card-title"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? "");
+		const titleTr = htmlText(segment.match(/class="card-info"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? "");
+		const entry = meta[index] ?? {};
+		const year = cleanFragment(entry.year);
+		cards.push({
+			kayitNo,
+			tezNoKey,
+			...(tezNo ? { tezNo } : {}),
+			...(title ? { title } : {}),
+			...(titleTr && titleTr !== title ? { titleTr } : {}),
+			...(cleanFragment(entry.author) ? { author: cleanFragment(entry.author) } : {}),
+			...(year && Number.isFinite(Number(year)) ? { year: Number(year) } : {}),
+			...(cleanFragment(entry.type) ? { type: cleanFragment(entry.type) } : {}),
+			...(cleanFragment(entry.subject) ? { subject: cleanFragment(entry.subject) } : {}),
+			...(cleanFragment(entry.lang) ? { language: cleanFragment(entry.lang) } : {}),
+			...(cleanFragment(entry.yer) ? { institution: cleanFragment(entry.yer) } : {}),
+		});
+	}
+	return cards;
+}
+
+export function parseTotal(html: string): number | undefined {
+	const match = html.match(/Arama sonucunda\s+([\d.]+)\s+kayıt bulundu/i);
+	return match?.[1] ? Number(match[1].replace(/\./g, "")) : undefined;
+}
+
+export function parseDetail(body: string): Record<string, unknown> {
+	const trimmed = body.trim();
+	if (!trimmed.startsWith("{")) return {};
+	try {
+		const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+		const advisor = cleanFragment(parsed.danisman);
+		const place = cleanFragment(parsed.yer);
+		const trAbstract = cleanFragment(parsed.trOzet);
+		const enAbstract = cleanFragment(parsed.enOzet);
+		return {
+			...(advisor ? { advisor: advisor.replace(/^Danışman:\s*/i, "") } : {}),
+			...(place ? { institutionDetail: place } : {}),
+			...(trAbstract ? { abstractTr: truncate(trAbstract, ABSTRACT_CHARS) } : {}),
+			...(enAbstract ? { abstractEn: truncate(enAbstract, ABSTRACT_CHARS) } : {}),
+		};
+	} catch {
+		return {};
+	}
+}
+
+export function isYokTezScienceDatabaseSource(source: string): source is YokTezScienceDatabaseSource {
+	return source === "yoktez";
+}
+
+// YÖK has no relevance order and no server-side sort: the result page ships two
+// thousand cards in whatever order the query matched and sorts them in the
+// browser by author, year, title, type or subject only. Searching "makine
+// öğrenmesi" therefore put a breast-cancer thesis first. Scoring the cards here
+// is the only way the top of the list answers the question.
+//
+// Turkish is agglutinative, so a word is matched by prefix ("öğrenme" finds
+// "öğrenmesi"); `toLocaleLowerCase("tr")` keeps İ and I apart, which plain
+// toLowerCase does not.
+const SCORE_TITLE = 3;
+const SCORE_SUBJECT = 1;
+const MIN_PREFIX = 4;
+
+export function rankYokTezCards(cards: YokTezCard[], query: string): YokTezCard[] {
+	const terms = query.toLocaleLowerCase("tr").split(/\s+/).map((term) => term.replace(/[^\p{L}\p{N}]/gu, "")).filter((term) => term.length > 1);
+	if (!terms.length) return cards;
+	const score = (text: string | undefined, weight: number): number => {
+		if (!text) return 0;
+		const words = text.toLocaleLowerCase("tr").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+		let total = 0;
+		for (const term of terms) {
+			const hit = words.some((word) => word.startsWith(term) || (term.length >= MIN_PREFIX && term.startsWith(word) && word.length >= MIN_PREFIX));
+			if (hit) total += weight;
+		}
+		return total;
+	};
+	// Array.prototype.sort is stable, so equally relevant cards keep the site's order.
+	return [...cards].sort((a, b) => {
+		const scoreOf = (card: YokTezCard): number =>
+			score(card.title, SCORE_TITLE) + score(card.titleTr, SCORE_TITLE) + score(card.subject, SCORE_SUBJECT);
+		return scoreOf(b) - scoreOf(a);
+	});
+}
+
+const YOKTEZ_STOPWORDS = new Set([
+	"ve", "ile", "için", "veya", "ya", "da", "de", "bir", "olarak", "üzerine", "hakkında",
+	"the", "and", "or", "of", "in", "for", "with", "on", "to", "a", "an",
+]);
+
+function parseYokTezQuery(raw: string): { query: string; yearFrom?: number; yearTo?: number } {
+	let query = raw.trim();
+	let yearFrom: number | undefined;
+	let yearTo: number | undefined;
+	query = query.replace(/\byear_(from|to)=(\d{4})\b/gi, (_match, kind: string, year: string) => {
+		const parsed = Number.parseInt(year, 10);
+		if (kind.toLowerCase() === "from") yearFrom = parsed;
+		else yearTo = parsed;
+		return " ";
+	});
+	query = query.replace(/\bopen_access_only=(true|false)\b/gi, " ");
+	return {
+		query: query.replace(/\s+/g, " ").trim(),
+		...(yearFrom !== undefined ? { yearFrom } : {}),
+		...(yearTo !== undefined ? { yearTo } : {}),
+	};
+}
+
+// YÖK Tez's `tip=2` (substring) matches `keyword` as one contiguous phrase, so
+// "somon yağı" misses "somon balığı yağı". Splitting across the three form
+// fields (`keyword`, `keyword1`, `keyword2` with AND) matches all terms anywhere.
+export function splitYokTezKeywords(query: string): [string, string, string] {
+	const rawTokens = query.trim().split(/\s+/).filter(Boolean);
+	if (rawTokens.length <= 1) return [rawTokens[0] ?? "", "", ""];
+	const content = rawTokens.filter((token) => !YOKTEZ_STOPWORDS.has(token.toLocaleLowerCase("tr")));
+	const tokens = content.length >= 2 ? content : rawTokens;
+	if (tokens.length <= 3) return [tokens[0] ?? "", tokens[1] ?? "", tokens[2] ?? ""];
+	const top3Indices = tokens
+		.map((token, index) => ({ index, len: token.length }))
+		.sort((a, b) => b.len - a.len || a.index - b.index)
+		.slice(0, 3)
+		.map((entry) => entry.index)
+		.sort((a, b) => a - b);
+	return [tokens[top3Indices[0]!] ?? "", tokens[top3Indices[1]!] ?? "", tokens[top3Indices[2]!] ?? ""];
+}
+
+export async function searchYokTez(params: YokTezSearchParams): Promise<Record<string, unknown>> {
+	const raw = params.query.trim();
+	if (!raw) throw new Error("YÖK Tez araması için boş olmayan bir konu, başlık veya yazar adı gerekir.");
+	const parsed = parseYokTezQuery(raw);
+	const query = parsed.query;
+	if (!query) throw new Error("YÖK Tez için aranacak bir konu, başlık veya yazar adı girin.");
+	const limit = Math.max(1, Math.min(Math.floor(params.limit ?? DEFAULT_LIMIT) || DEFAULT_LIMIT, MAX_LIMIT));
+	const jar = new CookieJar();
+	const endpoints: string[] = [];
+	const form = await fetchYokTezPage(jar, YOKTEZ_SEARCH_FORM);
+	endpoints.push(YOKTEZ_SEARCH_FORM);
+	if (form.status >= 400) throw new YokTezBlockedError(`YÖK Tez arama sayfası açılamadı: HTTP ${form.status}.`);
+
+	const [keyword, keyword1, keyword2] = splitYokTezKeywords(query);
+	const body = new URLSearchParams({
+		keyword,
+		keyword1,
+		keyword2,
+		ops_field: "and",
+		ops_field1: "and",
+		nevi: YOKTEZ_FIELD_ALL,
+		tip: YOKTEZ_MATCH_SUBSTRING,
+		islem: "4",
+	}).toString();
+	const submitted = await fetchYokTezPage(jar, YOKTEZ_SEARCH_POST, body);
+	endpoints.push(YOKTEZ_SEARCH_POST);
+	if (submitted.status === 418) {
+		throw new YokTezBlockedError("YÖK Tez bu isteği bot korumasıyla reddetti (HTTP 418). Birkaç dakika sonra yeniden deneyin.");
+	}
+	if (submitted.status >= 400) {
+		throw new YokTezBlockedError(`YÖK Tez araması reddedildi: HTTP ${submitted.status}. Sorguyu sadeleştirip yeniden deneyin.`);
+	}
+
+	// SearchTez yönlendirmeyi izleyip sonuç sayfasının kendisini döndürüyor. Onu
+	// yeniden istemek sunucuya aynı 2000 kartı bir kez daha ürettiriyordu (ölçüldü:
+	// iki kez ~13-16 s ve iki kez 5 MB). Yönlendirme gelmezse sayfa ayrıca istenir.
+	let resultsBody = submitted.body;
+	if (!/(?:<div class="result-card"|Arama sonucunda|Geçersiz sorgulama|Hata Oluştu)/.test(resultsBody)) {
+		const results = await fetchYokTezPage(jar, YOKTEZ_RESULTS);
+		endpoints.push(YOKTEZ_RESULTS);
+		resultsBody = results.body;
+	}
+	if (/Geçersiz sorgulama/i.test(resultsBody)) {
+		throw new Error("YÖK Tez bu sorguyu geçersiz saydı. Tek bir konu sözcüğü veya kısa bir başlıkla yeniden deneyin.");
+	}
+	if (/Hata Oluştu/i.test(resultsBody)) {
+		throw new Error("YÖK Tez arama sırasında hata döndürdü. Birkaç dakika sonra yeniden deneyin veya tez.yok.gov.tr adresinde elle arayın.");
+	}
+
+	let parsedCards = parseCards(resultsBody);
+	const hasYearFilter = parsed.yearFrom !== undefined || parsed.yearTo !== undefined;
+	if (hasYearFilter) {
+		parsedCards = parsedCards.filter((card) => {
+			if (card.year === undefined) return false;
+			if (parsed.yearFrom !== undefined && card.year < parsed.yearFrom) return false;
+			if (parsed.yearTo !== undefined && card.year > parsed.yearTo) return false;
+			return true;
+		});
+	}
+	const cards = rankYokTezCards(parsedCards, query).slice(0, limit);
+	const total = parseTotal(resultsBody);
+	const totalCount = hasYearFilter ? parsedCards.length : (total ?? cards.length);
+	const withAbstracts = params.withAbstracts !== false;
+	// Özet isteği pahalı: yalnızca okuyucunun göreceği sayfayı (offset'ten sonrası) zenginleştir.
+	const offset = Math.max(0, Math.floor(params.offset ?? 0) || 0);
+	const rows: Record<string, unknown>[] = [];
+	for (const [index, card] of cards.entries()) {
+		let detail: Record<string, unknown> = {};
+		if (withAbstracts && index >= offset) {
+			const detailUrl = new URL(YOKTEZ_DETAIL);
+			detailUrl.searchParams.set("kayitNo", card.kayitNo);
+			detailUrl.searchParams.set("tezNo", card.tezNoKey);
+			endpoints.push(detailUrl.toString());
+			detail = parseDetail((await fetchYokTezPage(jar, detailUrl.toString())).body);
+		}
+		rows.push({
+			...card,
+			...(detail.advisor ? { advisor: detail.advisor } : {}),
+			...(detail.institutionDetail ? { institutionDetail: detail.institutionDetail } : {}),
+			...(detail.abstractTr ? { abstractTr: detail.abstractTr } : {}),
+			...(detail.abstractEn ? { abstractEn: detail.abstractEn } : {}),
+			// YÖK has no per-thesis URL: tezBilgiDetay.jsp answers 500 without the
+			// session's opaque ids, and tezSorguSonucYeni.jsp?tezNo= reopens an
+			// unrelated search page. Emitting one would show a "Kayıt" link that
+			// opens the wrong thing; the thesis number is the identifier instead.
+		});
+	}
+
+	return {
+		schema: "katip.scienceDatabaseSearch.v1",
+		source: "yoktez",
+		mode: "search",
+		query,
+		totalCount,
+		returned: rows.length,
+		results: rows,
+		...(rows.length ? {} : { not_found: [query], note: "YÖK Tez bu sorgu için kayıt döndürmedi; tek sözcüklü veya daha genel bir sorgu deneyin." }),
+		provenance: {
+			docs: "https://tez.yok.gov.tr/UlusalTezMerkezi/tarama.jsp",
+			endpoints,
+			note: "YÖK Ulusal Tez Merkezi'nin herkese açık arama formu kullanıldı; tezlerin tam metni çoğu zaman kurum içinden veya yazar izniyle erişilebilir. Site tez başına kalıcı bir adres vermediği için kayıtlar `tezNo` ile bulunur.",
+		},
+	};
+}

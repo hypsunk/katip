@@ -1,0 +1,422 @@
+// SciDB and Sci-Hub both sit behind bot checks that a plain HTTP client cannot
+// pass: DDoS-Guard fingerprints the TLS/HTTP2 stack, and the cookie it hands out
+// expires within minutes. A real browser passes those checks by itself, so the
+// page is fetched from inside the user's own Chrome/Edge through the DevTools
+// protocol instead of asking anyone to copy cookies by hand.
+//
+// One browser instance is reused for the whole process and keeps its profile in
+// `~/.katip/.state/scidb-browser`, so the check is paid once and later reads cost
+// a single in-page `fetch`.
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+
+import { readDatabaseEnv } from "./database-env.js";
+
+export type ScidbBrowserPage = { body: string; status: number; url: string };
+
+export class ScidbBrowserError extends Error {}
+
+const READY_BUDGET_MS = 60_000;
+const CALL_TIMEOUT_MS = 120_000;
+const LAUNCH_BUDGET_MS = 20_000;
+const POLL_MS = 400;
+
+// KATIP_SCIDB_BROWSER_DEBUG=1 prints stage timings on stderr; the site changes its
+// challenge duration, and a silent 40-second wait is impossible to diagnose.
+const debug = (...parts: unknown[]): void => {
+	if (readDatabaseEnv("KATIP_SCIDB_BROWSER_DEBUG") === "1") console.error("[scidb-browser]", ...parts);
+};
+const CHALLENGE = /DDoS-Guard|Checking your browser|are you are robot|altcha/i;
+
+const CHROME_CANDIDATES: Partial<Record<NodeJS.Platform, string[]>> = {
+	win32: [
+		"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+		"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+		"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+		"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+	],
+	darwin: [
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+	],
+	linux: ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge"],
+};
+
+const PATH_COMMANDS: Partial<Record<NodeJS.Platform, string[]>> = {
+	win32: ["chrome.exe", "msedge.exe"],
+	darwin: [],
+	linux: ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"],
+};
+
+const sleep = async (ms: number): Promise<void> => {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setTimeout(resolve, ms);
+	await promise;
+};
+
+// `KATIP_SOURCE_BROWSER=0` keeps the browser off for hosts that cannot open a
+// window, such as a headless server or CI runner.
+export function scidbBrowserEnabled(): boolean {
+	if (readDatabaseEnv("KATIP_SCIDB_BROWSER") === "0") return false;
+	// The node:test runner marks its children; a test that mocks a challenge must
+	// not start a real browser (it would stall the suite for a minute).
+	return !process.env.NODE_TEST_CONTEXT;
+}
+
+export function resolveChromePath(env: NodeJS.ProcessEnv = process.env, exists = existsSync): string | undefined {
+	for (const key of ["KATIP_CHROME_PATH", "PUPPETEER_EXECUTABLE_PATH"]) {
+		const configured = env[key]?.trim();
+		if (configured && exists(configured)) return configured;
+	}
+	const candidates = CHROME_CANDIDATES[process.platform] ?? [];
+	const known = candidates.find((candidate) => exists(candidate));
+	if (known) return known;
+	const dirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean);
+	for (const name of PATH_COMMANDS[process.platform] ?? []) {
+		const match = dirs.map((dir) => join(dir, name)).find((candidate) => exists(candidate));
+		if (match) return match;
+	}
+	return undefined;
+}
+
+function browserStateDir(): string {
+	const home = process.env.KATIP_HOME?.trim() || join(homedir(), ".katip");
+	return join(home, ".state", "scidb-browser");
+}
+
+type CdpSocket = {
+	close: () => void;
+	send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+};
+
+async function openSocket(port: number, expectHost: string): Promise<CdpSocket> {
+	const deadline = Date.now() + LAUNCH_BUDGET_MS;
+	while (Date.now() < deadline) {
+		try {
+			const targets = (await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) })).json()) as Array<{
+				type?: string;
+				url?: string;
+				webSocketDebuggerUrl?: string;
+			}>;
+			const pages = targets.filter((target) => target.type === "page" && target.webSocketDebuggerUrl);
+			const page = pages.find((target) => (target.url ?? "").includes(expectHost)) ?? pages[0];
+			if (page?.webSocketDebuggerUrl) {
+				const socket = await connect(page.webSocketDebuggerUrl);
+				await socket.send("Page.enable");
+				await socket.send("Runtime.enable");
+				return socket;
+			}
+		} catch {
+			// Browser still starting up.
+		}
+		await sleep(POLL_MS);
+	}
+	throw new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı kurulamadı.");
+}
+
+function connect(webSocketDebuggerUrl: string): Promise<CdpSocket> {
+	const { promise, resolve, reject } = Promise.withResolvers<CdpSocket>();
+	const socket = new WebSocket(webSocketDebuggerUrl);
+	const pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
+	let nextId = 0;
+	const timer = setTimeout(() => reject(new ScidbBrowserError("Tarayıcı bağlantısı zaman aşımına uğradı.")), 10_000);
+	socket.onopen = () => {
+		clearTimeout(timer);
+		resolve({
+			close: () => socket.close(),
+			send: (method: string, params: Record<string, unknown> = {}) => {
+				const { promise, resolve: sendResolve, reject: sendReject } = Promise.withResolvers<Record<string, unknown>>();
+				nextId += 1;
+				const id = nextId;
+				pending.set(id, { resolve: sendResolve, reject: sendReject });
+				socket.send(JSON.stringify({ id, method, params }));
+				return promise;
+			},
+		});
+	};
+	socket.onerror = () => {
+		clearTimeout(timer);
+		reject(new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı açılamadı."));
+	};
+	socket.onmessage = (event: MessageEvent) => {
+		const data = JSON.parse(String(event.data)) as { error?: { message?: string }; id?: number; result?: Record<string, unknown> };
+		if (typeof data.id !== "number") return;
+		const entry = pending.get(data.id);
+		if (!entry) return;
+		pending.delete(data.id);
+		if (data.error) entry.reject(new ScidbBrowserError(data.error.message ?? "CDP hatası"));
+		else entry.resolve(data.result ?? {});
+	};
+	return promise;
+}
+
+type Session = { child?: ChildProcess; port: number };
+
+let session: Promise<Session> | undefined;
+let ready = false;
+
+function readPort(portFile: string): number {
+	if (!existsSync(portFile)) return 0;
+	const port = Number.parseInt(readFileSync(portFile, "utf8").split("\n")[0] ?? "", 10);
+	return Number.isInteger(port) && port > 0 ? port : 0;
+}
+
+// A fixed port is required: with --remote-debugging-port=0 the DDoS-Guard check
+// never completes, while the same browser on a fixed port passes it in seconds.
+async function freePort(): Promise<number> {
+	const { promise, resolve, reject } = Promise.withResolvers<number>();
+	const server = createServer();
+	server.once("error", reject);
+	server.listen(0, "127.0.0.1", () => {
+		const address = server.address();
+		const port = typeof address === "object" && address ? address.port : 0;
+		server.close(() => (port ? resolve(port) : reject(new ScidbBrowserError("Boş port bulunamadı."))));
+	});
+	return promise;
+}
+
+async function portAlive(port: number): Promise<boolean> {
+	try {
+		const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
+		return response.ok;
+	} catch {
+		return false;
+	}
+}
+
+async function launch(): Promise<Session> {
+	const chrome = resolveChromePath();
+	if (!chrome) {
+		throw new ScidbBrowserError(
+			"SciDB için Chrome veya Edge bulunamadı. Tarayıcı yolu KATIP_CHROME_PATH ile verilebilir veya ANNAS_ARCHIVE_COOKIE ayarlanabilir.",
+		);
+	}
+	const dir = browserStateDir();
+	mkdirSync(dir, { recursive: true });
+	const profile = join(dir, "profile");
+	mkdirSync(profile, { recursive: true });
+	const portFile = join(profile, "DevToolsActivePort");
+
+	// A browser left over from an earlier run already holds the profile; Chrome
+	// would hand the new launch to it and exit, so reuse it when it still answers.
+	const existing = readPort(portFile);
+	if (existing && (await portAlive(existing))) return { port: existing };
+
+	const headless = readDatabaseEnv("KATIP_SCIDB_BROWSER_HEADLESS") === "1";
+	const port = await freePort();
+	// The first load happens through the command line, not through DevTools: a
+	// CDP-initiated navigation is what DDoS-Guard answers with "Sorry, we could
+	// not verify". From then on only in-page fetches are used.
+	const child = spawn(
+		chrome,
+		[
+			...(headless ? ["--headless=new"] : ["--window-position=-32000,-32000", "--window-size=1280,900"]),
+			`--remote-debugging-port=${port}`,
+			`--user-data-dir=${profile}`,
+			"--no-first-run",
+			"--no-default-browser-check",
+			"--disable-extensions",
+			"--disable-backgrounding-occluded-windows",
+			"--disable-renderer-backgrounding",
+			"about:blank",
+		],
+		{ stdio: "ignore" },
+	);
+	child.on("error", () => {
+		// Surfaced through the launch timeout instead of an unhandled event.
+	});
+	// Detached and unreferenced so a one-shot `katip -p` run can exit; the exit
+	// hook still closes the browser on the normal path.
+	child.unref();
+	process.once("exit", () => {
+		try {
+			child.kill();
+		} catch {
+			// Already gone.
+		}
+	});
+
+	const deadline = Date.now() + LAUNCH_BUDGET_MS;
+	while (Date.now() < deadline) {
+		await sleep(POLL_MS);
+		if (await portAlive(port)) return { child, port };
+	}
+	try {
+		child.kill();
+	} catch {
+		// Already gone.
+	}
+	throw new ScidbBrowserError(`Tarayıcı ${LAUNCH_BUDGET_MS / 1000} saniye içinde açılmadı.`);
+}
+
+async function evaluate<T>(socket: CdpSocket, expression: string): Promise<T> {
+	const result = (await socket.send("Runtime.evaluate", {
+		awaitPromise: true,
+		expression,
+		returnByValue: true,
+	})) as { result?: { value?: T } };
+	return result.result?.value as T;
+}
+
+async function currentPage(socket: CdpSocket): Promise<string> {
+	try {
+		// innerText forces layout on every poll and upsets the challenge script, so the
+		// page is judged by title, URL and a single record marker instead.
+		const expression =
+			"String(document.title) + '|' + String(location.href) + '|' + String(document.readyState) + '|' + String(document.documentElement.outerHTML.length)";
+		return (await evaluate<string>(socket, expression)) ?? "";
+	} catch {
+		return "";
+	}
+}
+
+// A CDP navigation that failed at the network layer never reaches the challenge
+// page, so waiting out the budget would report "verification timed out" for a
+// host that is simply unreachable.
+export function scidbNavigationFailure(errorText: string | undefined): string | undefined {
+	if (typeof errorText !== "string") return undefined;
+	const trimmed = errorText.trim();
+	return /^net::ERR_/i.test(trimmed) ? trimmed : undefined;
+}
+
+const TRANSIENT_NAVIGATION_FAILURES = new Set([
+	"NET::ERR_CONNECTION_RESET",
+	"NET::ERR_CONNECTION_CLOSED",
+	"NET::ERR_CONNECTION_ABORTED",
+	"NET::ERR_CONNECTION_TIMED_OUT",
+	"NET::ERR_EMPTY_RESPONSE",
+	"NET::ERR_NETWORK_CHANGED",
+	"NET::ERR_TIMED_OUT",
+	"NET::ERR_HTTP2_PROTOCOL_ERROR",
+]);
+
+// Chrome often resets the first navigation to SciDB and serves the challenge on
+// the next load, exactly like the F5 a user performs. Only transport failures
+// are retried; DNS, certificate and refusal errors keep their original report.
+export function scidbNavigationRetryable(errorText: string | undefined): boolean {
+	const failure = scidbNavigationFailure(errorText);
+	return failure !== undefined && TRANSIENT_NAVIGATION_FAILURES.has(failure.toUpperCase());
+}
+
+const ERROR_PAGE_GRACE_MS = 30_000;
+const ERROR_PAGE_RELOAD_MS = 8_000;
+const MAX_ERROR_PAGE_RELOADS = 3;
+
+// The bot check resolves itself after a few seconds; nothing is spoofed, the
+// browser just has to be allowed to finish it. Reloading keeps the same URL, so
+// the check never sees a DevTools-driven navigation.
+async function waitForChallenge(socket: CdpSocket, expectHost: string, url: string): Promise<void> {
+	const navigation = await socket.send("Page.navigate", { url });
+	let failure = scidbNavigationFailure(typeof navigation.errorText === "string" ? navigation.errorText : undefined);
+	const initialFailure = failure;
+	let errorPageReloads = 0;
+	if (failure && scidbNavigationRetryable(failure)) {
+		debug(`ilk yükleme ${failure}; F5 benzeri yenileme`);
+		await sleep(1_500);
+		await socket.send("Page.reload", { ignoreCache: false });
+		errorPageReloads = 1;
+		failure = undefined;
+	}
+	if (failure) throw new ScidbBrowserError(`Tarayıcı ${url} adresini açamadı: ${failure}`);
+	const deadline = Date.now() + READY_BUDGET_MS;
+	let ticks = 0;
+	let lastLength = -1;
+	let errorPageSince: number | undefined;
+	while (Date.now() < deadline) {
+		await sleep(POLL_MS);
+		const page = await currentPage(socket);
+		if (ticks++ % 10 === 0) debug(`bekliyor: ${JSON.stringify(page.slice(0, 90))}`);
+		const [title = "", href = "", , size = "0"] = page.split("|");
+		if (href.startsWith("chrome-error://")) {
+			errorPageSince ??= Date.now();
+			if (errorPageReloads < MAX_ERROR_PAGE_RELOADS && Date.now() - errorPageSince >= ERROR_PAGE_RELOAD_MS) {
+				errorPageReloads += 1;
+				debug(`hata sayfası sürüyor; yeniden yenileme (${errorPageReloads}/${MAX_ERROR_PAGE_RELOADS})`);
+				await socket.send("Page.reload", { ignoreCache: false });
+				errorPageSince = undefined;
+				lastLength = -1;
+			} else if (errorPageReloads >= MAX_ERROR_PAGE_RELOADS && Date.now() - errorPageSince >= ERROR_PAGE_GRACE_MS) {
+				throw new ScidbBrowserError(`Tarayıcı ${url} adresini açamadı: yenileme sonrası da hata sayfasında kaldı.`);
+			}
+		} else {
+			errorPageSince = undefined;
+		}
+		// The record page keeps a PDF viewport open, so readyState never settles; the
+		// page is ready once it is past the small challenge document and stops growing.
+		const length = Number(size);
+		const settled = href.includes(expectHost) && length > 4000 && length === lastLength && !CHALLENGE.test(title);
+		lastLength = length;
+		if (settled) return;
+	}
+	throw new ScidbBrowserError(`Tarayıcı doğrulaması zamanında tamamlanmadı.${initialFailure ? ` İlk yükleme: ${initialFailure}.` : ""}`);
+}
+
+async function ensureSession(): Promise<Session> {
+	if (!session) {
+		session = launch().catch((error: unknown) => {
+			session = undefined;
+			throw error;
+		});
+	}
+	const current = await session;
+	if (!(await portAlive(current.port))) {
+		// The browser was closed between calls; start a fresh one.
+		session = undefined;
+		ready = false;
+		return ensureSession();
+	}
+	return current;
+}
+
+// One page target serves every read, so calls are serialized instead of racing.
+let queue: Promise<unknown> = Promise.resolve();
+
+async function readPage(url: string): Promise<ScidbBrowserPage> {
+	const started = Date.now();
+	const { port } = await ensureSession();
+	debug(`oturum hazır (${Date.now() - started}ms), port ${port}`);
+	const socket = await openSocket(port, new URL(url).host);
+	try {
+		if (!ready) {
+			await waitForChallenge(socket, new URL(url).host, url);
+			debug(`doğrulama geçildi (${Date.now() - started}ms)`);
+			ready = true;
+		}
+		const expression = `(async () => {
+			try {
+				const response = await fetch(${JSON.stringify(url)}, { credentials: "include" });
+				return { body: await response.text(), status: response.status, url: response.url };
+			} catch (error) {
+				return { body: String(error), status: 0, url: ${JSON.stringify(url)} };
+			}
+		})()`;
+		let page = await evaluate<ScidbBrowserPage>(socket, expression);
+		if (page.status === 403 || CHALLENGE.test(page.body.slice(0, 400))) {
+			ready = false;
+			await socket.send("Page.reload", { ignoreCache: false });
+			await waitForChallenge(socket, new URL(url).host, url);
+			ready = true;
+			page = await evaluate<ScidbBrowserPage>(socket, expression);
+		}
+		if (page.status === 0) throw new ScidbBrowserError(`Tarayıcı isteği başarısız: ${page.body.slice(0, 120)}`);
+		return page;
+	} finally {
+		socket.close();
+	}
+}
+
+export async function fetchScidbViaBrowser(url: string): Promise<ScidbBrowserPage> {
+	const timeout = Promise.withResolvers<never>();
+	const timer = setTimeout(() => timeout.reject(new ScidbBrowserError("Tarayıcı isteği zaman aşımına uğradı.")), CALL_TIMEOUT_MS);
+	const task = queue.then(() => readPage(url));
+	queue = task.catch(() => undefined);
+	try {
+		return await Promise.race([task, timeout.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}

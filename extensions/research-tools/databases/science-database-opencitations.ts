@@ -1,0 +1,353 @@
+import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { readDatabaseEnv } from "./database-env.js";
+import { createRequestPacer } from "./request-pacer.js";
+import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
+
+// OpenCitations (Index v2 + Meta v1): DOI tabanlı açık atıf grafiği ve künye
+// üstverisi. Serbest metin araması desteklenmez; yalnız geçerli DOI sorguları
+// kabul edilir. Metadata uç noktası `/meta/v1/metadata/` altındadır (`/index/v2/metadata` 404 döner).
+export type OpenCitationsScienceDatabaseSource = "opencitations";
+
+export type OpenCitationsSearchParams = {
+	abstractChars?: number;
+	limit?: number;
+	offset?: number;
+	query: string;
+	sort?: "pub_date" | "relevance";
+};
+
+export const OPENCITATIONS_INDEX_BASE = "https://api.opencitations.net/index/v2";
+export const OPENCITATIONS_META_BASE = "https://api.opencitations.net/meta/v1";
+export const OPENCITATIONS_DOCS = "https://api.opencitations.net/index/v2";
+export const OPENCITATIONS_MIN_GAP_MS = 350;
+
+const DEFAULT_LIMIT = 10;
+const MAX_LIMIT = 100;
+const DEFAULT_RETRY_MS = 1_500;
+const MAX_RETRY_MS = 5_000;
+const OC_DOI_REGEX = /\bdoi:([^\s]+)/i;
+
+const openCitationsPacer = createRequestPacer();
+
+function sleep(ms: number): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setTimeout(resolve, ms);
+	return promise;
+}
+
+function recordValue(value: unknown): Record<string, unknown> {
+	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function stringValue(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function safeLimit(value: number | undefined): number {
+	if (!Number.isFinite(value) || value === undefined) return DEFAULT_LIMIT;
+	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
+}
+
+function extractOcDoi(value: unknown): string | undefined {
+	const text = stringValue(value);
+	if (!text) return undefined;
+	const match = text.match(OC_DOI_REGEX);
+	if (match?.[1]) {
+		const normalized = normalizeDoi(match[1]);
+		if (normalized) return normalized;
+	}
+	return normalizeDoi(text);
+}
+
+function yearFromPubDate(value: string | undefined): number | undefined {
+	const match = value?.match(/^(\d{4})\b/);
+	if (!match) return undefined;
+	const year = Number.parseInt(match[1]!, 10);
+	return year >= 1500 && year <= 2100 ? year : undefined;
+}
+
+function cleanBracketedIds(text: string): string {
+	return text.replace(/\s*\[[^\]]*\]/g, "").replace(/\s+/g, " ").trim();
+}
+
+function parseMetaAuthors(raw: unknown): string[] {
+	const text = stringValue(raw);
+	if (!text) return [];
+	return text
+		.split(";")
+		.map((entry) => cleanBracketedIds(entry))
+		.filter(Boolean);
+}
+
+type ParsedOpenCitationsQuery =
+	| { mode: "citations" | "references" | "count"; doi: string }
+	| { mode: "metadata"; dois: string[] };
+
+function parseOpenCitationsQuery(raw: string): ParsedOpenCitationsQuery {
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		throw new Error("OpenCitations araması için geçerli bir DOI gerekir.");
+	}
+	const prefixMatch = trimmed.match(/^(citations?|references?|counts?|meta(?:data)?)\s*:\s*(.+)$/i);
+	const prefix = prefixMatch?.[1]?.toLowerCase();
+	const body = (prefixMatch?.[2] ?? trimmed).trim();
+
+	if (prefix === "metadata" || prefix === "meta") {
+		const tokens = body.split(/[\s,]+|__/).map((token) => token.trim()).filter(Boolean);
+		const dois: string[] = [];
+		for (const token of tokens) {
+			const doi = normalizeDoi(token);
+			if (!doi) {
+				throw new Error(`OpenCitations metadata araması yalnızca geçerli DOI kimliklerini kabul eder (geçersiz: "${token}").`);
+			}
+			if (!dois.includes(doi)) dois.push(doi);
+		}
+		if (!dois.length) {
+			throw new Error("OpenCitations metadata araması için en az bir geçerli DOI gerekir.");
+		}
+		return { mode: "metadata", dois };
+	}
+
+	const doi = normalizeDoi(body);
+	if (!doi) {
+		throw new Error("OpenCitations yalnızca geçerli DOI sorgularını kabul eder; serbest metin araması desteklenmez. Örnek: 10.1108/jd-12-2013-0166");
+	}
+	if (prefix === "references" || prefix === "reference") return { mode: "references", doi };
+	if (prefix === "count" || prefix === "counts") return { mode: "count", doi };
+	return { mode: "citations", doi };
+}
+
+function normalizeEdgeRow(item: unknown, mode: "citations" | "references"): Record<string, unknown> {
+	const row = recordValue(item);
+	const oci = stringValue(row.oci);
+	const citingDoi = extractOcDoi(row.citing);
+	const citedDoi = extractOcDoi(row.cited);
+	const peerDoi = mode === "citations" ? citingDoi : citedDoi;
+	const creation = stringValue(row.creation);
+	const year = yearFromPubDate(creation);
+	const timespan = stringValue(row.timespan);
+	const journalSc = stringValue(row.journal_sc)?.toLowerCase();
+	const authorSc = stringValue(row.author_sc)?.toLowerCase();
+	if (!oci && !citingDoi && !citedDoi) return {};
+
+	return {
+		...(oci ? { id: oci, oci } : {}),
+		authors: [],
+		type: mode === "citations" ? "citation" : "reference",
+		...(peerDoi ? { doi: peerDoi, doiUrl: `https://doi.org/${peerDoi}`, url: `https://doi.org/${peerDoi}` } : {}),
+		...(citingDoi ? { citingDoi } : {}),
+		...(citedDoi ? { citedDoi } : {}),
+		...(creation ? { creation, publicationDate: creation } : {}),
+		...(year !== undefined ? { year } : {}),
+		...(timespan ? { timespan } : {}),
+		...(journalSc === "yes" || journalSc === "no" ? { journalSelfCitation: journalSc === "yes" } : {}),
+		...(authorSc === "yes" || authorSc === "no" ? { authorSelfCitation: authorSc === "yes" } : {}),
+	};
+}
+
+function normalizeMetaRow(item: unknown): Record<string, unknown> {
+	const row = recordValue(item);
+	const doi = extractOcDoi(row.id);
+	const title = stringValue(row.title);
+	const rawVenue = stringValue(row.venue);
+	const venue = rawVenue ? cleanBracketedIds(rawVenue) || undefined : undefined;
+	const pubDate = stringValue(row.pub_date);
+	const year = yearFromPubDate(pubDate);
+	const volume = stringValue(row.volume);
+	const issue = stringValue(row.issue);
+	const pages = stringValue(row.page);
+	const type = stringValue(row.type);
+	const publisher = stringValue(row.publisher);
+	const authors = parseMetaAuthors(row.author);
+	if (!doi && !title) return {};
+
+	return {
+		...(doi ? { id: `doi:${doi}`, doi, doiUrl: `https://doi.org/${doi}`, url: `https://doi.org/${doi}` } : {}),
+		...(title ? { title } : {}),
+		authors,
+		...(year !== undefined ? { year } : {}),
+		...(pubDate ? { publicationDate: pubDate } : {}),
+		...(venue ? { venue } : {}),
+		...(volume ? { volume } : {}),
+		...(issue ? { issue } : {}),
+		...(pages ? { pages } : {}),
+		...(type ? { type } : {}),
+		...(publisher ? { publisher } : {}),
+		...(rawVenue && rawVenue !== venue ? { extra: { rawVenue } } : {}),
+	};
+}
+
+function sortByPubDateDesc(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+	return [...rows].sort((a, b) => {
+		const dateA = typeof a.publicationDate === "string" ? a.publicationDate : "";
+		const dateB = typeof b.publicationDate === "string" ? b.publicationDate : "";
+		if (dateA || dateB) return dateB.localeCompare(dateA);
+		const yearA = typeof a.year === "number" ? a.year : -1;
+		const yearB = typeof b.year === "number" ? b.year : -1;
+		return yearB - yearA;
+	});
+}
+
+async function fetchOpenCitationsArray(url: URL): Promise<unknown[]> {
+	const token = readDatabaseEnv("OPENCITATIONS_TOKEN");
+	const headers: Record<string, string> = { accept: "application/json" };
+	if (token) headers.authorization = token;
+
+	for (let attempt = 0; ; attempt += 1) {
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+		let retryMs: number | undefined;
+		try {
+			const response = await openCitationsPacer(OPENCITATIONS_MIN_GAP_MS, () => fetch(url, {
+				headers,
+				signal: controller.signal,
+			}));
+			if (!response.ok) {
+				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+				await response.body?.cancel();
+				if (response.status === 429 && attempt === 0) {
+					const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
+					if (wait <= MAX_RETRY_MS) {
+						retryMs = wait;
+					} else {
+						throw new ScienceDatabaseRequestError(
+							`OpenCitations hız sınırı aşıldı (HTTP 429); yaklaşık ${Math.ceil(wait / 1000)} saniye sonra yeniden deneyin.`,
+							429,
+							wait,
+						);
+					}
+				} else {
+					throw new ScienceDatabaseRequestError(
+						`OpenCitations isteği başarısız: ${response.status} ${response.statusText}`,
+						response.status,
+						retryAfterMs,
+					);
+				}
+			} else {
+				const text = await response.text();
+				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+				const trimmed = text.trimStart();
+				if (contentType.includes("html") || trimmed.startsWith("<")) {
+					throw new ScienceDatabaseRequestError(
+						`OpenCitations JSON yerine HTML yanıtı döndürdü (HTTP ${response.status}).`,
+						response.status,
+					);
+				}
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(text);
+				} catch {
+					throw new ScienceDatabaseRequestError("OpenCitations geçerli JSON döndürmedi.", response.status);
+				}
+				if (!Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError("OpenCitations yanıtı beklenen JSON dizisi değil.", response.status);
+				}
+				return parsed;
+			}
+		} finally {
+			clearTimeout(timeout);
+		}
+		if (retryMs !== undefined) await sleep(retryMs);
+	}
+}
+
+export function isOpenCitationsScienceDatabaseSource(source: string): source is OpenCitationsScienceDatabaseSource {
+	return source === "opencitations";
+}
+
+export async function searchOpenCitations(params: OpenCitationsSearchParams): Promise<Record<string, unknown>> {
+	const parsed = parseOpenCitationsQuery(params.query);
+	const limit = safeLimit(params.limit);
+	const sort = params.sort ?? "relevance";
+
+	if (parsed.mode === "count") {
+		const citUrl = new URL(`${OPENCITATIONS_INDEX_BASE}/citation-count/doi:${encodeURI(parsed.doi)}`);
+		const refUrl = new URL(`${OPENCITATIONS_INDEX_BASE}/reference-count/doi:${encodeURI(parsed.doi)}`);
+		const citRows = await fetchOpenCitationsArray(citUrl);
+		const refRows = await fetchOpenCitationsArray(refUrl);
+		const citRaw = stringValue(recordValue(citRows[0]).count);
+		const refRaw = stringValue(recordValue(refRows[0]).count);
+		if (!citRows.length && !refRows.length) {
+			return {
+				schema: "katip.scienceDatabaseSearch.v1",
+				source: "opencitations",
+				mode: "count",
+				query: parsed.doi,
+				doi: parsed.doi,
+				totalCount: 0,
+				returned: 0,
+				results: [],
+				not_found: [parsed.doi],
+				note: "OpenCitations bu DOI için atıf veya kaynakça sayısı döndürmedi.",
+				provenance: { docs: OPENCITATIONS_DOCS, endpoints: [citUrl.toString(), refUrl.toString()] },
+			};
+		}
+		const citationCount = citRaw !== undefined && Number.isFinite(Number(citRaw)) ? Number(citRaw) : 0;
+		const referenceCount = refRaw !== undefined && Number.isFinite(Number(refRaw)) ? Number(refRaw) : 0;
+		const row = {
+			id: `doi:${parsed.doi}`,
+			doi: parsed.doi,
+			doiUrl: `https://doi.org/${parsed.doi}`,
+			url: `https://doi.org/${parsed.doi}`,
+			authors: [],
+			type: "citation-count",
+			citationCount,
+			referenceCount,
+		};
+		return {
+			schema: "katip.scienceDatabaseSearch.v1",
+			source: "opencitations",
+			mode: "count",
+			query: parsed.doi,
+			doi: parsed.doi,
+			totalCount: 1,
+			returned: 1,
+			results: [row],
+			provenance: { docs: OPENCITATIONS_DOCS, endpoints: [citUrl.toString(), refUrl.toString()] },
+		};
+	}
+
+	if (parsed.mode === "metadata") {
+		const joinedIds = parsed.dois.map((doi) => `doi:${encodeURI(doi)}`).join("__");
+		const url = new URL(`${OPENCITATIONS_META_BASE}/metadata/${joinedIds}`);
+		const rows = await fetchOpenCitationsArray(url);
+		let results = rows.map(normalizeMetaRow).filter((row) => Object.keys(row).length > 0);
+		if (sort === "pub_date") results = sortByPubDateDesc(results);
+		const totalCount = results.length;
+		const sliced = results.slice(0, limit);
+		return {
+			schema: "katip.scienceDatabaseSearch.v1",
+			source: "opencitations",
+			mode: "metadata",
+			query: parsed.dois.join(", "),
+			sort,
+			totalCount,
+			returned: sliced.length,
+			results: sliced,
+			...(sliced.length ? {} : { not_found: parsed.dois, note: "OpenCitations Meta bu DOI için kayıt döndürmedi." }),
+			provenance: { docs: OPENCITATIONS_DOCS, endpoints: [url.toString()] },
+		};
+	}
+
+	const mode: "citations" | "references" = parsed.mode;
+	const url = new URL(`${OPENCITATIONS_INDEX_BASE}/${mode}/doi:${encodeURI(parsed.doi)}`);
+	const rows = await fetchOpenCitationsArray(url);
+	let results = rows.map((item) => normalizeEdgeRow(item, mode)).filter((row) => Object.keys(row).length > 0);
+	if (sort === "pub_date") results = sortByPubDateDesc(results);
+	const totalCount = results.length;
+	const sliced = results.slice(0, limit);
+
+	return {
+		schema: "katip.scienceDatabaseSearch.v1",
+		source: "opencitations",
+		mode,
+		query: parsed.doi,
+		doi: parsed.doi,
+		sort,
+		totalCount,
+		returned: sliced.length,
+		results: sliced,
+		...(sliced.length ? {} : { not_found: [parsed.doi], note: "OpenCitations bu DOI için atıf veya kaynakça kaydı döndürmedi." }),
+		provenance: { docs: OPENCITATIONS_DOCS, endpoints: [url.toString()] },
+	};
+}

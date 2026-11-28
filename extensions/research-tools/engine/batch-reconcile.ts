@@ -1,0 +1,688 @@
+// `katip_kimlik_uzlastir` — tüm tekil kayıtlar için deterministik kimlik,
+// DOI çözümleme, arXiv/SciDB/Unpaywall erişim ve integrity (bütünlük) uzlaştırması.
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+import {
+	INVENTORY_SCHEMA_VERSION,
+	activeResearchRun,
+	dedupeCanonicalRecords,
+	extractCanonicalRow,
+	normalizeResearchSlug,
+	normalizeTitle,
+	parseTolerantJson,
+	readChannelReceipts,
+	readJsonFile,
+	recordChannelReceipt,
+	resolveWorkspacePath,
+	resolveWorkspaceRoot,
+	writeFileAtomicSync,
+	type CanonicalRecord,
+	type CanonicalStudyDesign,
+	type ChannelStat,
+	type QueryLogEntry,
+	type RecordIntegrity,
+	type ResearchInventory,
+} from "../../../scripts/lib/research/index.mjs";
+import { rankDiscoveryRecords } from "./batch-discovery-ranker.js";
+import { resolvePmcFullTextLinks, type PmcFullTextLinks } from "./batch-doi-enrich.js";
+import { reconcileDoiAccessAndIntegrity } from "./batch-reconcile-access.js";
+import { enrichRecordsByDoiBatch, fillMissingPubmedAbstracts, updateReconcileChannelStats, type OpenAlexBatchLookupFn } from "./batch-reconcile-abstracts.js";
+import { isCitationLookupCandidate, resolveArxivIdsFromRecords, resolveMissingDoisByCitation } from "./batch-reconcile-citation.js";
+import { resolveArxivDoisBatch, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
+import { scienceDatabaseSearch, type ScienceDatabaseSearchParams } from "../databases/science-databases.js";
+import { getSessionResearchBinding, setSessionResearchBinding } from "./research-session-state.js";
+import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
+
+const DEFAULT_MAX_SEQUENTIAL_CANDIDATES = 60;
+
+export type ReconcileSearchFn = (params: ScienceDatabaseSearchParams) => Promise<Record<string, unknown>>;
+
+export interface ExtraAcademicRecord {
+	title: string;
+	authors?: string[];
+	year?: number;
+	venue?: string;
+	doi?: string;
+	arxivId?: string;
+	pmid?: string;
+	url?: string;
+	abstract?: string;
+	source?: "web_search" | "alpha_search";
+}
+
+export interface BatchReconcileInput {
+	workspace: string;
+	slug: string;
+	extraRecords?: ExtraAcademicRecord[];
+	recordIds?: string[];
+	maxSequentialCandidates?: number;
+	runId?: string;
+	skipSciDb?: boolean;
+}
+
+export type FullTextSource = "open_access_pdf" | "pmc" | "arxiv_html" | "scidb";
+
+export interface BatchReconcileResult {
+	inventoryPath: string;
+	inventory: ResearchInventory;
+	summaryText: string;
+	compactRecords: Array<{
+		recordId: string;
+		title: string;
+		authors: string[];
+		year: number | null;
+		venue: string | null;
+		doi: string | null;
+		arxivId: string | null;
+		pmid: string | null;
+		pmcid: string | null;
+		url: string | null;
+		openAccessPdf: string | null;
+		oaLandingUrl: string | null;
+		scidbPdf: string | null;
+		citationCount: number | null;
+		referencedWorksCount: number | null;
+		studyDesign: CanonicalStudyDesign | null;
+		isPreprint: boolean;
+		oaStatus: string | null;
+		fullTextUrl: string | null;
+		fullTextSource: FullTextSource | null;
+		pmcLinks: PmcFullTextLinks | null;
+		sources: string[];
+		integrity: RecordIntegrity;
+		abstractSnippet: string | null;
+	}>;
+}
+
+function normalizeSlug(raw: string): string {
+	const folded = normalizeResearchSlug(raw, 5);
+	if (!folded || !/^[a-z0-9][a-z0-9-]{0,79}$/u.test(folded)) {
+		throw new Error(`Geçersiz araştırma slug'ı: "${raw}".`);
+	}
+	return folded;
+}
+
+function shortAbstract(text: string | null): string | null {
+	if (!text) return null;
+	return text.length <= 900 ? text : `${text.slice(0, 900).trimEnd()}…`;
+}
+
+function recordIdentityKeys(record: CanonicalRecord): string[] {
+	const keys: string[] = [];
+	if (record.doi) keys.push(`doi:${record.doi.toLowerCase()}`);
+	if (record.arxivId) keys.push(`arxiv:${record.arxivId.toLowerCase()}`);
+	if (record.pmid) keys.push(`pmid:${record.pmid}`);
+	if (record.pmcid) keys.push(`pmcid:${record.pmcid.toUpperCase()}`);
+	const normTitle = normalizeTitle(record.title);
+	if (normTitle) keys.push(`title:${normTitle}`);
+	return keys;
+}
+
+function resolveFullTextAccess(record: CanonicalRecord): {
+	fullTextUrl: string | null;
+	fullTextSource: FullTextSource | null;
+} {
+	if (record.openAccessPdf) return { fullTextUrl: record.openAccessPdf, fullTextSource: "open_access_pdf" };
+	if (record.pmcid) return { fullTextUrl: `https://pmc.ncbi.nlm.nih.gov/articles/${record.pmcid}/`, fullTextSource: "pmc" };
+	if (record.arxivId) return { fullTextUrl: `https://arxiv.org/html/${record.arxivId}`, fullTextSource: "arxiv_html" };
+	if (record.scidbPdf) return { fullTextUrl: record.scidbPdf, fullTextSource: "scidb" };
+	return { fullTextUrl: null, fullTextSource: null };
+}
+
+function matchesKeySet(record: CanonicalRecord, keySet: Set<string>): boolean {
+	if (keySet.size === 0) return false;
+	const strong: string[] = [];
+	if (record.doi) strong.push(`doi:${record.doi.toLowerCase()}`);
+	if (record.arxivId) strong.push(`arxiv:${record.arxivId.toLowerCase()}`);
+	if (record.pmid) strong.push(`pmid:${record.pmid}`);
+	if (record.pmcid) strong.push(`pmcid:${record.pmcid.toUpperCase()}`);
+	if (strong.some((key) => keySet.has(key))) return true;
+	const normTitle = normalizeTitle(record.title);
+	return normTitle ? keySet.has(`title:${normTitle}`) : false;
+}
+
+/**
+ * Envanterdeki bütün tekil çalışmalar için arXiv, Crossref, OpenAlex, SciDB,
+ * Unpaywall ve Integrity kontrollerini deterministik olarak çalıştırır.
+ */
+export async function runBatchReconcile(
+	input: BatchReconcileInput,
+	deps: {
+		searchFn?: ReconcileSearchFn;
+		batchArxivLookupFn?: (dois: string[]) => Promise<Map<string, ArxivBatchLookupEntry>>;
+		batchOpenAlexLookupFn?: OpenAlexBatchLookupFn;
+		unpaywallEmail?: string | null;
+		progress?: ToolProgressReporter;
+		signal?: AbortSignal;
+	} = {},
+): Promise<BatchReconcileResult> {
+	if (deps.signal?.aborted) {
+		throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+	}
+	const searchFn = deps.searchFn ?? scienceDatabaseSearch;
+	const workspaceRoot = resolveWorkspaceRoot(input.workspace);
+	const slug = normalizeSlug(input.slug);
+	const hasExtras = Array.isArray(input.extraRecords) && input.extraRecords.length > 0;
+	const invPath = resolveWorkspacePath({
+		workspaceRoot,
+		target: join("outputs", ".drafts", `${slug}-inventory.json`),
+		label: "envanter dosyası",
+		mustExist: !hasExtras,
+	});
+	const nowIso = new Date().toISOString();
+	const inventory: ResearchInventory = existsSync(invPath.absolute)
+		? (readJsonFile(invPath.absolute, { label: "envanter dosyası" }) as ResearchInventory)
+		: {
+				schemaVersion: INVENTORY_SCHEMA_VERSION,
+				slug,
+				topic: slug,
+				createdAt: nowIso,
+				updatedAt: nowIso,
+				queries: { englishQuery: "", turkishDirect: "", turkishSynonym: null, extraEnglishQueries: [] },
+				channelStats: [],
+				queryLog: [],
+				rawCount: 0,
+				duplicates: 0,
+				records: [],
+			};
+	const activeRun = activeResearchRun(workspaceRoot);
+	const matchingActiveRun = activeRun && activeRun.slug === slug ? activeRun : null;
+	const sessionBinding = getSessionResearchBinding(workspaceRoot);
+	const runSlug = slug;
+	const runId =
+		input.runId ??
+		inventory.runId ??
+		matchingActiveRun?.runId ??
+		(sessionBinding && (sessionBinding.workflow === "arastir" || sessionBinding.slug === slug) ? sessionBinding.runId : undefined) ??
+		randomUUID();
+	setSessionResearchBinding(workspaceRoot, {
+		slug,
+		runId,
+		workflow: matchingActiveRun ? (sessionBinding?.workflow === "literatur" ? "literatur" : "derinarastir") : "arastir",
+	});
+
+	const requestedIdSet = new Set((input.recordIds ?? []).map((id) => id.trim()).filter(Boolean));
+	const requestedKeys = new Set<string>();
+	const baseRecords: CanonicalRecord[] = Array.isArray(inventory.records) ? [...inventory.records] : [];
+	if (requestedIdSet.size > 0) {
+		for (const rec of baseRecords) {
+			if (!requestedIdSet.has(rec.recordId)) continue;
+			for (const key of recordIdentityKeys(rec)) requestedKeys.add(key);
+		}
+	}
+	const extraKeys = new Set<string>();
+	if (Array.isArray(input.extraRecords) && input.extraRecords.length > 0) {
+		for (const item of input.extraRecords) {
+			if (!item || typeof item.title !== "string" || !item.title.trim()) continue;
+			const extraSource = item.source === "alpha_search" ? "alpha_search" : "web_search";
+			const row = extractCanonicalRow(item, extraSource, extraSource);
+			baseRecords.push(row);
+			for (const key of recordIdentityKeys(row)) extraKeys.add(key);
+		}
+	}
+
+	const initialDeduped = dedupeCanonicalRecords(baseRecords);
+	let records = initialDeduped.records;
+	let totalDuplicates = (inventory.duplicates ?? 0) + initialDeduped.duplicates;
+	const queryLog: QueryLogEntry[] = Array.isArray(inventory.queryLog) ? [...inventory.queryLog] : [];
+	const channelStats: ChannelStat[] = Array.isArray(inventory.channelStats) ? [...inventory.channelStats] : [];
+
+	const newlyAddedRecords = new Set(records.filter((r) => matchesKeySet(r, extraKeys)));
+	const maxSeq =
+		typeof input.maxSequentialCandidates === "number" && Number.isFinite(input.maxSequentialCandidates) && input.maxSequentialCandidates >= 1
+			? Math.floor(input.maxSequentialCandidates)
+			: DEFAULT_MAX_SEQUENTIAL_CANDIDATES;
+	const queryCtx = { topic: inventory.topic, ...(inventory.queries ?? {}) };
+	const batchTargets = requestedIdSet.size > 0
+		? records.filter((r) => requestedIdSet.has(r.recordId) || matchesKeySet(r, requestedKeys))
+		: records;
+	let sequentialTargets = batchTargets;
+	if (requestedIdSet.size === 0) {
+		const preRanked = rankDiscoveryRecords(records, queryCtx, { maxTopCandidates: maxSeq });
+		const limit = records.length <= maxSeq ? records.length : preRanked.topCandidateCount;
+		const topSlice = preRanked.ranked.slice(0, limit);
+		const topSet = new Set(topSlice);
+		const extraOutside = [...newlyAddedRecords].filter((r) => !topSet.has(r));
+		sequentialTargets = [...topSlice, ...extraOutside];
+	}
+
+	const logReceipt = (entry: {
+		source: string;
+		query: string;
+		status: "ok" | "empty" | "error";
+		results: number;
+		channels?: string[];
+		error?: string;
+	}) => {
+		recordChannelReceipt({
+			workspace: workspaceRoot,
+			run: runSlug,
+			...(runId ? { runId } : {}),
+			tool: "katip_science_database_search",
+			source: entry.source,
+			query: entry.query,
+			results: entry.results,
+			status: entry.status,
+			channels: entry.channels ?? [entry.source],
+			...(entry.error ? { error: entry.error } : {}),
+		});
+	};
+
+	const arxivCandidates = sequentialTargets.filter(
+		(r) => Boolean(r.arxivId && !r.doi && (!r.arxivDoiStatus || r.arxivDoiStatus === "n/a")),
+	);
+	const missingDoiCountInitial = sequentialTargets.filter(isCitationLookupCandidate).length;
+
+	deps.progress?.update(
+		{
+			phase: "Kimlik ve erişim uzlaştırması başlatılıyor",
+			detail: `${records.length} tekil çalışma (${sequentialTargets.length} öncelikli) · ${missingDoiCountInitial} DOI eksik`,
+			completed: 0,
+			total: Math.max(1, arxivCandidates.length + missingDoiCountInitial),
+			stages: [
+				{ id: "arxiv_id", label: "arXiv kimlik", status: arxivCandidates.length > 0 ? "running" : "skipped", completed: 0, total: arxivCandidates.length },
+				{ id: "citation_doi", label: "Künye→DOI", status: "pending", total: missingDoiCountInitial },
+				{ id: "doi_access", label: "DOI erişim", status: "pending" },
+				{ id: "integrity", label: "Bütünlük", status: "pending" },
+			],
+			stats: [`${records.length} çalışma`],
+		},
+		{ force: true },
+	);
+
+	// Adım 1: Bilinen arXiv kimliği olan ama DOI'si olmayan kayıtları arXiv'den tamamla.
+	const attemptedArxivIds = await resolveArxivIdsFromRecords({
+		candidates: arxivCandidates,
+		totalWork: arxivCandidates.length + missingDoiCountInitial,
+		queryLog,
+		searchFn,
+		logReceipt,
+		progress: deps.progress,
+		signal: deps.signal,
+	});
+
+	// Adım 2: DOI eksik kalan öncelikli kayıtlar için Crossref (limit 3) → OpenAlex (limit 3) künye araması.
+	const missingDoiRecords = sequentialTargets.filter(isCitationLookupCandidate);
+	if (missingDoiRecords.length === 0) {
+		deps.progress?.setStage("citation_doi", { status: "skipped" }, { force: true });
+	} else {
+		deps.progress?.setStage("citation_doi", { status: "running", completed: 0, total: missingDoiRecords.length });
+		deps.progress?.update(
+			{
+				phase: "Eksik DOI'ler künye ile aranıyor",
+				detail: `${missingDoiRecords.length} çalışma Crossref → OpenAlex ile eşleştirilecek`,
+				completed: 0,
+				total: missingDoiRecords.length,
+			},
+			{ force: true },
+		);
+	}
+	const { crossrefTried, crossrefSolved, crossrefErrors, openalexFallbackSolved } = await resolveMissingDoisByCitation({
+		records: sequentialTargets,
+		totalMissing: missingDoiRecords.length,
+		queryLog,
+		searchFn,
+		logReceipt,
+		progress: deps.progress,
+		signal: deps.signal,
+	});
+
+	if (missingDoiRecords.length > 0) {
+		deps.progress?.setStage("citation_doi", { status: "done", completed: missingDoiRecords.length, total: missingDoiRecords.length }, { force: true });
+	}
+
+	// Adım 3 & 4: DOI erişimi (arXiv/SciDB/Unpaywall), Integrity (tüm envanter) ve OpenAlex/PubMed toplu zenginleştirme.
+	const existingDoisCount = new Set(batchTargets.map((r) => r.doi).filter(Boolean)).size;
+	deps.progress?.setStage("doi_access", { status: existingDoisCount > 0 ? "running" : "skipped", completed: 0, total: existingDoisCount });
+	deps.progress?.setStage("integrity", { status: existingDoisCount > 0 ? "running" : "skipped", completed: 0, total: existingDoisCount });
+	deps.progress?.update(
+		{
+			phase: existingDoisCount > 0 ? "DOI erişimi ve bütünlük denetleniyor" : "DOI erişim adımı atlanıyor (DOI yok)",
+			detail: existingDoisCount > 0 ? `${existingDoisCount} tekil DOI için arXiv, SciDB, Unpaywall ve Integrity çalıştırılıyor` : undefined,
+			completed: 0,
+			total: Math.max(1, existingDoisCount),
+		},
+		{ force: true },
+	);
+
+	const [{ uniqueDois, unpaywallEmail, integrityErrors }] = await Promise.all([
+		reconcileDoiAccessAndIntegrity({
+			records: batchTargets,
+			sequentialRecords: requestedIdSet.size > 0 ? undefined : sequentialTargets,
+			attemptedArxivIds,
+			skipSciDb: input.skipSciDb,
+			unpaywallEmail: deps.unpaywallEmail,
+			queryLog,
+			searchFn,
+			batchArxivLookupFn: deps.batchArxivLookupFn ?? (deps.searchFn ? undefined : resolveArxivDoisBatch),
+			logReceipt,
+			signal: deps.signal,
+			onProgressTick: (info) => {
+				const accessTotal = info.arxivTotal + info.scidbTotal + info.unpaywallTotal;
+				const accessDone = info.arxivDone + info.scidbDone + info.unpaywallDone;
+				const grandTotal = Math.max(1, accessTotal + info.integrityTotal);
+				const grandDone = accessDone + info.integrityDone;
+				const parts = [
+					info.arxivTotal > 0 ? `arXiv ${info.arxivDone}/${info.arxivTotal}` : "",
+					info.scidbTotal > 0 ? `SciDB ${info.scidbDone}/${info.scidbTotal}` : "",
+					info.unpaywallTotal > 0 ? `Unpaywall ${info.unpaywallDone}/${info.unpaywallTotal}` : "",
+				].filter(Boolean);
+				deps.progress?.setStage("doi_access", {
+					status: accessTotal > 0 && accessDone >= accessTotal ? "done" : "running",
+					completed: accessDone,
+					total: accessTotal,
+				});
+				deps.progress?.setStage("integrity", {
+					status: info.integrityTotal > 0 && info.integrityDone >= info.integrityTotal ? "done" : "running",
+					completed: info.integrityDone,
+					total: info.integrityTotal,
+				});
+				deps.progress?.update({
+					completed: grandDone,
+					total: grandTotal,
+					detail: parts.length > 0 ? `${parts.join(" · ")}${info.lastDetail ? ` (${info.lastDetail})` : ""}` : info.lastDetail,
+					stats: [
+						`SciDB: ${info.scidbFound}`,
+						`OA: ${info.unpaywallOa}`,
+						...(info.errors > 0 ? [`hata: ${info.errors}`] : []),
+					],
+				});
+			},
+		}),
+		(deps.batchOpenAlexLookupFn || !deps.searchFn
+			? enrichRecordsByDoiBatch({
+					records: batchTargets,
+					newlyAddedRecords,
+					batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
+					logReceipt,
+					queryLog,
+					signal: deps.signal,
+				})
+			: Promise.resolve({ requested: 0, enriched: 0, errors: 0 })
+		).then(() =>
+			fillMissingPubmedAbstracts({
+				records: batchTargets,
+				newlyAddedRecords,
+				searchFn,
+				logReceipt,
+				queryLog,
+				signal: deps.signal,
+			}),
+		),
+	]);
+
+	deps.progress?.setStage("doi_access", { status: uniqueDois.length > 0 ? "done" : "skipped" });
+	deps.progress?.setStage("integrity", { status: uniqueDois.length > 0 ? "done" : "skipped" });
+	deps.progress?.update(
+		{
+			phase: "Envanter yeniden tekilleştirilip kaydediliyor",
+			detail: `${records.length} çalışma birleştiriliyor`,
+			completed: 1,
+			total: 1,
+		},
+		{ force: true },
+	);
+
+	// Adım 5: Zenginleşen envanteri yeniden tekilleştir ve tüm kayıtlar üzerinden kanal özetini güncelle.
+	const selectedFinalKeys = new Set<string>();
+	if (requestedIdSet.size > 0) {
+		for (const rec of batchTargets) {
+			for (const key of recordIdentityKeys(rec)) selectedFinalKeys.add(key);
+		}
+	}
+	const extraFinalKeys = new Set<string>();
+	for (const rec of newlyAddedRecords) {
+		for (const key of recordIdentityKeys(rec)) extraFinalKeys.add(key);
+	}
+
+	const rededuped = dedupeCanonicalRecords(records);
+	records = rededuped.records;
+	totalDuplicates += rededuped.duplicates;
+
+	const runScopedReceipts = readChannelReceipts({ workspace: workspaceRoot, slug: runSlug, runId });
+	const fallbackSinceReceipts =
+		runScopedReceipts.length === 0
+			? readChannelReceipts({ workspace: workspaceRoot, slug: runSlug, since: inventory.createdAt }).filter(
+					(entry) => entry.run === runSlug || entry.run === null,
+				)
+			: [];
+	const receipts = runScopedReceipts.length > 0 ? runScopedReceipts : fallbackSinceReceipts;
+	const aggStats = updateReconcileChannelStats({
+		channelStats,
+		records,
+		receipts,
+		extraRecords: input.extraRecords,
+		crossrefTried,
+		crossrefSolved,
+		crossrefErrors,
+		openalexFallbackSolved,
+		unpaywallEmail,
+		skipSciDb: Boolean(input.skipSciDb),
+		integrityErrors,
+	});
+
+	const updatedInventory: ResearchInventory = {
+		...inventory,
+		runId,
+		updatedAt: new Date().toISOString(),
+		channelStats,
+		queryLog,
+		rawCount: (inventory.rawCount ?? 0) + (input.extraRecords?.length ?? 0),
+		duplicates: totalDuplicates,
+		records,
+	};
+	writeFileAtomicSync(invPath.absolute, `${JSON.stringify(updatedInventory, null, 2)}\n`);
+
+	let displayRecords: CanonicalRecord[];
+	if (requestedIdSet.size > 0) {
+		displayRecords = records.filter((r) => matchesKeySet(r, selectedFinalKeys));
+	} else {
+		const finalRanked = rankDiscoveryRecords(records, queryCtx, { maxTopCandidates: maxSeq });
+		const limit = records.length <= maxSeq ? records.length : finalRanked.topCandidateCount;
+		const topFinal = finalRanked.ranked.slice(0, limit);
+		const topFinalSet = new Set(topFinal);
+		const extraFinal = records.filter((r) => !topFinalSet.has(r) && matchesKeySet(r, extraFinalKeys));
+		displayRecords = [...topFinal, ...extraFinal];
+	}
+
+	const compactRecords = displayRecords.map((record) => {
+		const access = resolveFullTextAccess(record);
+		return {
+			recordId: record.recordId,
+			title: record.title,
+			authors: record.authors.slice(0, 4),
+			year: record.year,
+			venue: record.venue,
+			doi: record.doi,
+			arxivId: record.arxivId,
+			pmid: record.pmid,
+			pmcid: record.pmcid,
+			url: record.url,
+			openAccessPdf: record.openAccessPdf,
+			oaLandingUrl: record.oaLandingUrl ?? null,
+			scidbPdf: record.scidbPdf,
+			citationCount: record.citationCount,
+			referencedWorksCount: record.referencedWorksCount ?? null,
+			studyDesign: record.studyDesign ?? null,
+			isPreprint: Boolean(record.isPreprint || record.studyDesign === "preprint" || record.publishedVersionDoi),
+			oaStatus: record.oaStatus ?? null,
+			fullTextUrl: access.fullTextUrl,
+			fullTextSource: access.fullTextSource,
+			pmcLinks: resolvePmcFullTextLinks(record.pmcid),
+			sources: record.sources,
+			integrity: record.integrity,
+			abstractSnippet: shortAbstract(record.abstract),
+		};
+	});
+
+	const toNdjsonLine = (record: (typeof compactRecords)[number]) => {
+		const pruned: Record<string, unknown> = { recordId: record.recordId, title: record.title };
+		if (record.authors.length > 0) pruned.authors = record.authors;
+		if (record.year !== null) pruned.year = record.year;
+		if (record.venue) pruned.venue = record.venue;
+		if (record.doi) pruned.doi = record.doi;
+		if (record.arxivId) pruned.arxivId = record.arxivId;
+		if (record.pmid) pruned.pmid = record.pmid;
+		if (record.pmcid) pruned.pmcid = record.pmcid;
+		if (record.url) pruned.url = record.url;
+		if (record.openAccessPdf) pruned.openAccessPdf = record.openAccessPdf;
+		if (record.oaLandingUrl) pruned.oaLandingUrl = record.oaLandingUrl;
+		if (record.scidbPdf) pruned.scidbPdf = record.scidbPdf;
+		if (record.citationCount !== null) pruned.citationCount = record.citationCount;
+		if (record.referencedWorksCount !== null) pruned.referencedWorksCount = record.referencedWorksCount;
+		if (record.studyDesign) pruned.studyDesign = record.studyDesign;
+		if (record.isPreprint) pruned.isPreprint = true;
+		if (record.oaStatus) pruned.oaStatus = record.oaStatus;
+		if (record.fullTextUrl) pruned.fullTextUrl = record.fullTextUrl;
+		if (record.fullTextSource) pruned.fullTextSource = record.fullTextSource;
+		if (record.pmcLinks) pruned.pmcLinks = record.pmcLinks;
+		if (record.sources.length > 0) pruned.sources = record.sources;
+		pruned.integrity = record.integrity;
+		if (record.abstractSnippet) pruned.abstractSnippet = record.abstractSnippet;
+		return JSON.stringify(pruned);
+	};
+
+	const fullTextReadyCount = compactRecords.filter((r) => r.fullTextUrl !== null).length;
+	const scidbLine = aggStats.scidb.blocked > 0
+		? `SciDB: ${aggStats.scidb.found} çözüm (${aggStats.scidb.detail})`
+		: `SciDB: ${aggStats.scidb.found} çözüm`;
+	const lines = [
+		`Kimlik ve erişim uzlaştırması tamamlandı: ${invPath.relative}`,
+		`Tekil çalışma: ${records.length} (gösterilen: ${compactRecords.length}) · DOI mevcut: ${aggStats.totalUniqueDois} · Integrity denetlenen: ${aggStats.integrity.checked} (retracted: ${aggStats.integrity.retracted})`,
+		`arXiv: ${aggStats.arxiv.found} eşleşme / ${aggStats.arxiv.notFound} not_found · ${scidbLine} · Unpaywall: ${aggStats.unpaywall.status === "blocked" ? "blocked (UNPAYWALL_EMAIL yok)" : `${aggStats.unpaywall.oa} OA / ${aggStats.unpaywall.closed} kapalı`}`,
+		`Tam metin erişilebilir aday: ${fullTextReadyCount}/${compactRecords.length}`,
+		"",
+		"Puanlanacak tekil kayıtlar (NDJSON):",
+		...compactRecords.map(toNdjsonLine),
+	];
+
+	return {
+		inventoryPath: invPath.relative,
+		inventory: updatedInventory,
+		summaryText: lines.join("\n"),
+		compactRecords,
+	};
+}
+
+export function registerBatchReconcileTool(pi: ExtensionAPI): void {
+	pi.registerTool({
+		name: "katip_kimlik_uzlastir",
+		label: "KATIP Kimlik ve Erişim Uzlaştırıcı",
+		description:
+			"`katip_kesif_yurut` sonrası envanterdeki çalışmalar için künye çözümlemesini (arXiv → Crossref → OpenAlex), DOI arXiv/SciDB/Unpaywall erişim sorgularını ve 20'lik integrity (geri çekme) denetimini deterministik olarak tamamlar; öncelikli puanlanacak kayıtları döndürür.",
+		promptSnippet:
+			"Keşif sonrasında kayıtların DOI, arXiv, SciDB, Unpaywall ve integrity durumlarını tamamlamak için `katip_kimlik_uzlastir` çağırın.",
+		promptGuidelines: [
+			"`katip_kimlik_uzlastir` döndürdüğü öncelikli `R1..Rn` kayıtlarını 0–100 alaka ölçütleriyle puanlayın. `hizli_yayinla` çağırmadan ÖNCE en alakalı, `retracted` olmayan ilk 3–6 makalenin tam metnini okuyun: PDF URL'leri için `fetch_content` + `read` (uzun çıkarılan dosyalar için `belge_parcala`), YALNIZCA yerel dosyalar için `document_parse`, arXiv için `alpha_get_paper({ fullText: true })`, PMC için `katip_science_database_search` (`europepmc` `fulltext:` veya `bioc`) kullanın.",
+			"Yalnızca ≥85 (veya yeterli birincil kanıt yoksa 70–84 destekleyici bağlam) ve `retracted` olmayanları `unscoredPolicy: \"exclude_below_threshold\"` ile özetleyip `katip_arastirma` aracının `hizli_yayinla` işlemine verin; tam metni okunan kayıtları `readFullTextIds` içinde belirtin.",
+		],
+		prepareArguments: (args) => {
+			if (!args || typeof args !== "object" || Array.isArray(args)) return args as never;
+			const input = { ...(args as Record<string, unknown>) };
+			for (const key of ["extraRecords", "skipSciDb", "recordIds", "maxSequentialCandidates"]) {
+				if (input[key] === null || input[key] === "" || input[key] === "null") delete input[key];
+			}
+			for (const key of ["extraRecords", "recordIds"]) {
+				if (typeof input[key] === "string") {
+					const parsed = parseTolerantJson(input[key]);
+					if (parsed.ok && Array.isArray(parsed.value)) input[key] = parsed.value;
+				}
+			}
+			if (typeof input.maxSequentialCandidates === "string" && /^\d+$/.test(input.maxSequentialCandidates.trim())) {
+				input.maxSequentialCandidates = Number.parseInt(input.maxSequentialCandidates.trim(), 10);
+			}
+			return input as never;
+		},
+		parameters: Type.Object(
+			{
+				slug: Type.String({ description: "`katip_kesif_yurut` çağrısında kullanılan slug." }),
+				extraRecords: Type.Optional(
+					Type.Unsafe<ExtraAcademicRecord[]>({
+						type: "array",
+						maxItems: 50,
+						description: "Varsa `web_search` veya `alpha_search` sonuçlarından envantere eklenecek akademik kayıtlar.",
+						items: Type.Object(
+							{
+								title: Type.String(),
+								authors: Type.Optional(Type.Unsafe<string[]>({ type: "array", items: Type.String() })),
+								year: Type.Optional(Type.Number()),
+								venue: Type.Optional(Type.String()),
+								doi: Type.Optional(Type.String()),
+								arxivId: Type.Optional(Type.String()),
+								pmid: Type.Optional(Type.String()),
+								url: Type.Optional(Type.String()),
+								abstract: Type.Optional(Type.String()),
+								source: Type.Optional(
+									Type.Unsafe<"web_search" | "alpha_search">({
+										type: "string",
+										enum: ["web_search", "alpha_search"],
+										description: "Ek kaydın kaynağı (`web_search` veya `alpha_search`).",
+									}),
+								),
+							},
+							{ additionalProperties: false },
+						),
+					}),
+				),
+				recordIds: Type.Optional(
+					Type.Unsafe<string[]>({
+						type: "array",
+						items: Type.String(),
+						description: "Yalnızca belirtilen `recordId` kayıtlarını hedefler.",
+					}),
+				),
+				maxSequentialCandidates: Type.Optional(
+					Type.Number({
+						minimum: 1,
+						maximum: 200,
+						description: "Sıralı Unpaywall/SciDB/künye ve NDJSON çıktısı için öncelikli aday sınırı (varsayılan 60).",
+					}),
+				),
+				skipSciDb: Type.Optional(Type.Boolean({ description: "Yalnızca test/tarayıcısız ortamlar için SciDB adımını atlar." })),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			const progress = createToolProgressReporter(onUpdate, {
+				initialPhase: "Envanter yükleniyor",
+				detail: params.slug,
+			});
+			try {
+				const result = await runBatchReconcile(
+					{
+						workspace: ctx.cwd,
+						slug: params.slug,
+						extraRecords: params.extraRecords,
+						recordIds: params.recordIds,
+						maxSequentialCandidates: params.maxSequentialCandidates,
+						skipSciDb: params.skipSciDb,
+					},
+					{ progress, signal },
+				);
+				return {
+					content: [{ type: "text", text: result.summaryText }],
+					details: {
+						inventoryPath: result.inventoryPath,
+						uniqueCount: result.inventory.records.length,
+						channelStats: result.inventory.channelStats,
+						records: result.compactRecords,
+					},
+				};
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				return {
+					isError: true,
+					content: [{ type: "text", text: message }],
+					details: { error: message },
+				};
+			} finally {
+				progress.stop();
+			}
+		},
+	});
+}

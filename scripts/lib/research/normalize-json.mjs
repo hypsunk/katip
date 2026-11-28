@@ -1,0 +1,196 @@
+// Model-bağımsız JSON ayrıştırma, enum normalizasyonu ve şema onarım geri bildirimi.
+//
+// Farklı modeller (Claude, GPT, Gemini, GLM, DeepSeek, yerel modeller) yapısal
+// JSON'u zaman zaman markdown çitine sarabilir, sondaki virgül bırakabilir veya
+// enum büyük/küçük harfini bozabilir. Bu modül şema doğrulaması öncesi mekanik
+// temizliği yapar ve kalan hataları kısa onarım yönergesine dönüştürür.
+import { Value } from "typebox/value";
+
+import { stripBom } from "./workspace.mjs";
+
+/** String içindeki karakterlere dokunmadan sondaki virgülleri temizler. */
+function stripTrailingCommas(json) {
+	let out = "";
+	let inString = false;
+	let escaped = false;
+	for (let index = 0; index < json.length; index += 1) {
+		const char = json[index];
+		if (inString) {
+			out += char;
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === '"') inString = false;
+			continue;
+		}
+		if (char === '"') {
+			inString = true;
+			out += char;
+			continue;
+		}
+		if (char === ",") {
+			let next = index + 1;
+			while (next < json.length && /\s/u.test(json[next])) next += 1;
+			if (json[next] === "}" || json[next] === "]") continue;
+		}
+		out += char;
+	}
+	return out;
+}
+
+/** Markdown kod çitini (varsa) ayıklar. */
+function unwrapCodeFence(text) {
+	const match = text.match(/```(?:json|JSON)?\s*\r?\n([\s\S]*?)\r?\n```/u);
+	return match?.[1] ? match[1].trim() : text;
+}
+
+/** Metin içindeki ilk dengeli `{...}` veya `[...]` JSON bloğunu çıkarır. */
+function extractBalancedJson(text) {
+	const startObj = text.indexOf("{");
+	const startArr = text.indexOf("[");
+	let start = -1;
+	if (startObj >= 0 && startArr >= 0) start = Math.min(startObj, startArr);
+	else start = Math.max(startObj, startArr);
+	if (start < 0) return text;
+	const openChar = text[start];
+	const closeChar = openChar === "{" ? "}" : "]";
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let index = start; index < text.length; index += 1) {
+		const char = text[index];
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === '"') inString = false;
+			continue;
+		}
+		if (char === '"') {
+			inString = true;
+			continue;
+		}
+		if (char === openChar) depth += 1;
+		else if (char === closeChar) {
+			depth -= 1;
+			if (depth === 0) return text.slice(start, index + 1);
+		}
+	}
+	return text.slice(start);
+}
+
+/**
+ * Ham model çıktısını (nesne veya gevşek JSON metni) güvenli biçimde ayrıştırır.
+ */
+export function parseTolerantJson(raw) {
+	if (raw !== null && typeof raw === "object") {
+		return { ok: true, value: raw };
+	}
+	if (typeof raw !== "string") {
+		return { ok: false, error: "JSON verisi nesne, dizi veya metin olmalıdır." };
+	}
+	const trimmed = stripBom(raw).trim();
+	if (!trimmed) {
+		return { ok: false, error: "JSON metni boş." };
+	}
+	try {
+		return { ok: true, value: JSON.parse(trimmed) };
+	} catch {
+		// Esnek temizleme ile yeniden dene.
+	}
+	const unfenced = unwrapCodeFence(trimmed);
+	const extracted = extractBalancedJson(unfenced);
+	const cleaned = stripTrailingCommas(extracted);
+	try {
+		return { ok: true, value: JSON.parse(cleaned) };
+	} catch (error) {
+		return {
+			ok: false,
+			error: `Geçersiz JSON: ${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+}
+
+/**
+ * Nesne ağacında enum alanlarını kanonik değerlere dönüştürür ve "null"/"" dize
+ * olarak gönderilen opsiyonel alanları temizler.
+ */
+export function normalizeEnumFields(value, enumRules = {}, options = {}) {
+	const stripNullStrings = options.stripNullStrings !== false;
+	const stripEmptyStrings = options.stripEmptyStrings === true;
+	const walk = (node, fieldName) => {
+		if (Array.isArray(node)) {
+			return node.map((item) => walk(item, undefined));
+		}
+		if (node !== null && typeof node === "object") {
+			const out = {};
+			for (const [key, entry] of Object.entries(node)) {
+				if (entry === undefined) continue;
+				if (stripNullStrings && entry === "null") continue;
+				if (stripEmptyStrings && entry === "") continue;
+				const normalized = walk(entry, key);
+				if (normalized !== undefined) out[key] = normalized;
+			}
+			return out;
+		}
+		if (typeof node === "string" && fieldName && enumRules[fieldName]) {
+			const key = node.trim().toLowerCase().replace(/i\u0307/gu, "i");
+			if (key in enumRules[fieldName]) {
+				return enumRules[fieldName][key];
+			}
+		}
+		return node;
+	};
+	return walk(value, undefined);
+}
+
+/**
+ * TypeBox doğrulama hatalarını onarım turu için kısa, eyleme dönük bir geri
+ * bildirime dönüştürür.
+ */
+export function formatRepairFeedback(schema, value, maxErrors = 12) {
+	const allErrors = [...Value.Errors(schema, value)];
+	if (allErrors.length === 0) {
+		return { ok: true, errors: [], feedback: "" };
+	}
+	const raw = allErrors.map((error) => ({
+		path: error.instancePath || error.path || "/",
+		message: error.message,
+	}));
+	const additionalPropParents = new Set(
+		raw.filter((item) => item.message.includes("additional properties")).map((item) => item.path),
+	);
+	const disallowedByParent = new Map();
+	for (const item of raw) {
+		if (item.message !== "schema is false") continue;
+		const slash = item.path.lastIndexOf("/");
+		const parent = slash > 0 ? item.path.slice(0, slash) : "/";
+		const prop = slash >= 0 ? item.path.slice(slash + 1) : item.path;
+		if (additionalPropParents.has(parent) && prop) {
+			const set = disallowedByParent.get(parent) ?? new Set();
+			set.add(prop);
+			disallowedByParent.set(parent, set);
+		}
+	}
+	const filtered = raw
+		.filter((item) => {
+			if (item.message !== "schema is false") return true;
+			const slash = item.path.lastIndexOf("/");
+			const parent = slash > 0 ? item.path.slice(0, slash) : "/";
+			return !additionalPropParents.has(parent);
+		})
+		.map((item) => {
+			const extra = disallowedByParent.get(item.path);
+			if (extra && extra.size > 0 && item.message.includes("additional properties")) {
+				return { path: item.path, message: `${item.message} (izin verilmeyen alan: ${[...extra].join(", ")})` };
+			}
+			return item;
+		});
+	const bounded = filtered.slice(0, maxErrors);
+	const lines = [
+		`Şema doğrulamasında ${filtered.length} hata bulundu; yalnızca hatalı alanları düzeltip yeniden gönderin:`,
+		...bounded.map((item) => `- ${item.path}: ${item.message}`),
+	];
+	if (filtered.length > bounded.length) {
+		lines.push(`- ... ve ${filtered.length - bounded.length} ek hata.`);
+	}
+	return { ok: false, errors: bounded, feedback: lines.join("\n") };
+}

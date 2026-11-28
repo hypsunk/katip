@@ -1,0 +1,320 @@
+// `/ozetle` için deterministik belge parçalayıcı (`belge_parcala`) ve `/deney`
+// için doğrulanmış deney defteri kaydedici (`deney_kaydet`).
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+
+import {
+	ResearchError,
+	foldSlugText,
+	isInside,
+	parseTolerantJson,
+	resolveWorkspacePath,
+	sha256,
+	writeFileAtomicSync,
+	type ResolvedWorkspacePath,
+} from "../../../scripts/lib/research/index.mjs";
+import type { ReportToolOutcome } from "./research-report-tool.js";
+
+const DEFAULT_MAX_CHUNK_CHARS = 16_000;
+const DEFAULT_OVERLAP_CHARS = 400;
+const ALLOWED_TEMP_PDF_DIR = "pi-web-pdf";
+const ALLOWED_TEMP_DOCPARSER_PREFIX = "pi-document-parse-";
+
+function isAllowedTempToolDirName(name: string): boolean {
+	return name === ALLOWED_TEMP_PDF_DIR || name.startsWith(ALLOWED_TEMP_DOCPARSER_PREFIX);
+}
+
+function realpathExistingAncestor(target: string, label: string): { existing: string; real: string } {
+	let current = target;
+	while (!existsSync(current)) {
+		const parent = dirname(current);
+		if (parent === current) {
+			throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} için var olan bir üst dizin bulunamadı: ${target}`);
+		}
+		current = parent;
+	}
+	return { existing: current, real: realpathSync.native(current) };
+}
+
+function extractAllowedTempRoot(tmpRootReal: string, canonicalPath: string): string | null {
+	if (!isInside(tmpRootReal, canonicalPath) || canonicalPath === tmpRootReal) {
+		return null;
+	}
+	const rel = relative(tmpRootReal, canonicalPath);
+	const segments = rel.split(sep).filter(Boolean);
+	if (segments.length < 2 || !isAllowedTempToolDirName(segments[0]!)) {
+		return null;
+	}
+	return join(tmpRootReal, segments[0]!);
+}
+
+/**
+ * Geçici araç çıktılarının (`pi-web-pdf` veya `pi-document-parse-*`) kanonik
+ * `realpathSync(tmpdir())` altında kaldığını doğrular; kaçışları `E_WORKSPACE_ESCAPE` ile reddeder.
+ */
+function resolveAllowedTempToolSource(target: string, label: string): ResolvedWorkspacePath {
+	// Göreli yollar ve `..` segmentleri çalışma alanı dışına geçici dizin üzerinden kaçışı engellemek için reddedilir.
+	if (!isAbsolute(target) || target.split(/[\\/]/u).includes("..")) {
+		throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} çalışma alanının dışına çıkıyor: ${target}`);
+	}
+	const rawTmpRoot = tmpdir();
+	if (!existsSync(rawTmpRoot)) {
+		throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} çalışma alanının dışına çıkıyor: ${target}`);
+	}
+	const tmpRootReal = realpathSync.native(rawTmpRoot);
+	const candidate = resolve(target);
+
+	let candidateLstat: ReturnType<typeof lstatSync> | null = null;
+	try {
+		candidateLstat = lstatSync(candidate);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+			throw error;
+		}
+	}
+
+	if (!existsSync(candidate)) {
+		if (candidateLstat?.isSymbolicLink()) {
+			throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} sembolik bağlantıyla geçici araç dizininin dışına çıkıyor: ${target}`);
+		}
+		const ancestor = realpathExistingAncestor(dirname(candidate), label);
+		const canonicalMissing = resolve(ancestor.real, relative(ancestor.existing, candidate));
+		if (!extractAllowedTempRoot(tmpRootReal, canonicalMissing)) {
+			throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} çalışma alanının dışına çıkıyor: ${target}`);
+		}
+		throw new ResearchError("E_PATH_MISSING", `${label} bulunamadı: ${target}`);
+	}
+
+	const real = realpathSync.native(candidate);
+	const allowedRoot = extractAllowedTempRoot(tmpRootReal, real);
+	if (!allowedRoot) {
+		throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} çalışma alanının dışına çıkıyor: ${target}`);
+	}
+	const rootStat = lstatSync(allowedRoot);
+	if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+		throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} geçici araç dizini geçersiz: ${target}`);
+	}
+	const allowedRootReal = realpathSync.native(allowedRoot);
+	if (!isInside(allowedRootReal, real) || real === allowedRootReal) {
+		throw new ResearchError("E_WORKSPACE_ESCAPE", `${label} sembolik bağlantıyla geçici araç dizininin dışına çıkıyor: ${target}`);
+	}
+	if (candidateLstat?.isSymbolicLink()) {
+		throw new ResearchError("E_PATH_NOT_REGULAR", `${label} sembolik bağlantı olamaz: ${target}`);
+	}
+	if (!candidateLstat?.isFile()) {
+		throw new ResearchError("E_PATH_NOT_REGULAR", `${label} düzenli bir dosya değil: ${target}`);
+	}
+	return { absolute: real, relative: real };
+}
+
+function resolveChunkSourcePath(workspaceRoot: string, target: string): ResolvedWorkspacePath {
+	try {
+		return resolveWorkspacePath({ workspaceRoot, target, label: "kaynak belge", mustExist: true });
+	} catch (error) {
+		if (!(error instanceof ResearchError) || error.code !== "E_WORKSPACE_ESCAPE") {
+			throw error;
+		}
+		return resolveAllowedTempToolSource(target, "kaynak belge");
+	}
+}
+
+function readDocumentUnits(absolutePath: string): Array<{ label: string; text: string }> {
+	const raw = readFileSync(absolutePath, "utf8").replace(/^\uFEFF/u, "");
+	if (absolutePath.toLowerCase().endsWith(".json")) {
+		try {
+			const parsed = JSON.parse(raw) as { pages?: Array<{ pageNum?: number; page?: number; text?: string }> };
+			if (Array.isArray(parsed?.pages)) {
+				return parsed.pages
+					.filter((p) => typeof p?.text === "string" && p.text.trim().length > 0)
+					.map((p, idx) => ({ label: `Sayfa ${p.pageNum ?? p.page ?? idx + 1}`, text: p.text!.trim() }));
+			}
+		} catch {
+			// Düz metin olarak devam et.
+		}
+	}
+	const sections: Array<{ label: string; text: string }> = [];
+	let currentLabel = "Giriş";
+	let buf: string[] = [];
+	for (const line of raw.split(/\r?\n/u)) {
+		const heading = /^#{1,3}\s+(.+)$/u.exec(line);
+		if (heading && buf.length > 0) {
+			sections.push({ label: currentLabel, text: buf.join("\n").trim() });
+			currentLabel = heading[1]!.trim();
+			buf = [line];
+		} else {
+			if (heading && buf.length === 0) currentLabel = heading[1]!.trim();
+			buf.push(line);
+		}
+	}
+	if (buf.length > 0) sections.push({ label: currentLabel, text: buf.join("\n").trim() });
+	return sections.filter((s) => s.text.length > 0);
+}
+
+export function handleChunkDocument(input: {
+	workspaceRoot: string;
+	slug?: string;
+	sourcePath?: string;
+	maxChunkChars?: number;
+	overlapChars?: number;
+}): ReportToolOutcome {
+	const slug = input.slug ? foldSlugText(input.slug).split("-").filter(Boolean).slice(0, 8).join("-") : "";
+	if (!slug || !input.sourcePath) {
+		return { ok: false, text: "belge_parcala için slug ve sourcePath zorunlu.", details: { error: "E_ARGUMENT_MISSING" } };
+	}
+	try {
+		const source = resolveChunkSourcePath(input.workspaceRoot, input.sourcePath);
+		const maxChars = typeof input.maxChunkChars === "number" && input.maxChunkChars >= 1000 ? Math.floor(input.maxChunkChars) : DEFAULT_MAX_CHUNK_CHARS;
+		const overlap = typeof input.overlapChars === "number" && input.overlapChars >= 0 ? Math.min(Math.floor(input.overlapChars), Math.floor(maxChars / 4)) : DEFAULT_OVERLAP_CHARS;
+		const units = readDocumentUnits(source.absolute);
+
+		const chunks: Array<{ index: number; path: string; labels: string[]; chars: number; sha256: string }> = [];
+		let currentText = "";
+		let currentLabels: string[] = [];
+
+		const flushChunk = () => {
+			if (!currentText.trim()) return;
+			const idx = chunks.length + 1;
+			const rel = join("outputs", ".drafts", `${slug}-chunks`, `chunk-${String(idx).padStart(3, "0")}.txt`).replace(/\\/gu, "/");
+			const target = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: rel, label: "parça dosyası" });
+			writeFileAtomicSync(target.absolute, `${currentText.trim()}\n`);
+			chunks.push({
+				index: idx,
+				path: target.relative,
+				labels: [...new Set(currentLabels)],
+				chars: currentText.trim().length,
+				sha256: sha256(currentText.trim()),
+			});
+			const tail = overlap > 0 && currentText.length > overlap ? currentText.slice(-overlap) : "";
+			currentText = tail;
+			currentLabels = [];
+		};
+
+		for (const unit of units) {
+			const block = `[${unit.label}]\n${unit.text}`;
+			if (block.length > maxChars) {
+				flushChunk();
+				let offset = 0;
+				while (offset < block.length) {
+					const slice = block.slice(offset, offset + maxChars);
+					currentText = slice;
+					currentLabels = [unit.label];
+					flushChunk();
+					offset += Math.max(1, maxChars - overlap);
+				}
+				currentText = "";
+				currentLabels = [];
+				continue;
+			}
+			if (currentText.length > 0 && currentText.length + block.length + 2 > maxChars) {
+				flushChunk();
+			}
+			currentText = currentText ? `${currentText}\n\n${block}` : block;
+			currentLabels.push(unit.label);
+		}
+		flushChunk();
+
+		const manifestRel = join("outputs", ".drafts", `${slug}-chunks`, "manifest.json").replace(/\\/gu, "/");
+		const manifestTarget = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: manifestRel, label: "parça manifesti" });
+		const manifest = { schemaVersion: 1, slug, sourcePath: source.relative, totalChunks: chunks.length, maxChars, chunks };
+		writeFileAtomicSync(manifestTarget.absolute, `${JSON.stringify(manifest, null, 2)}\n`);
+
+		return {
+			ok: true,
+			text: `Belge ${chunks.length} parçaya bölündü: ${manifestTarget.relative}`,
+			details: manifest,
+		};
+	} catch (error) {
+		const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : String(error);
+		return { ok: false, text: message, details: { error: message } };
+	}
+}
+
+export function handleRecordExperiment(input: {
+	workspaceRoot: string;
+	experiment: unknown;
+	ledgerPath?: string;
+}): ReportToolOutcome {
+	const parsed = parseTolerantJson(input.experiment);
+	if (!parsed.ok || !parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+		return { ok: false, text: "deney_kaydet için geçerli bir experiment JSON nesnesi zorunlu.", details: { error: "E_EXPERIMENT_INVALID" } };
+	}
+	const exp = parsed.value as Record<string, unknown>;
+	const iteration = Number(exp.iteration);
+	const metricValue = Number(exp.metricValue);
+	const hypothesis = typeof exp.hypothesis === "string" ? exp.hypothesis.trim() : "";
+	const metricName = typeof exp.metricName === "string" ? exp.metricName.trim() : "";
+	const direction = exp.direction === "lower" ? "lower" : exp.direction === "higher" ? "higher" : null;
+	const decision = exp.decision === "keep" || exp.decision === "discard" || exp.decision === "crash" ? exp.decision : null;
+	const command = typeof exp.command === "string" ? exp.command.trim() : "";
+	if (!Number.isInteger(iteration) || iteration < 0 || !Number.isFinite(metricValue) || !hypothesis || !metricName || !direction || !decision || !command) {
+		return {
+			ok: false,
+			text: "experiment nesnesi şu zorunlu alanları taşımalı: iteration (int>=0), hypothesis, metricName, metricValue (sayı), direction (higher|lower), decision (keep|discard|crash), command.",
+			details: { error: "E_EXPERIMENT_INVALID" },
+		};
+	}
+
+	try {
+		const target = resolveWorkspacePath({
+			workspaceRoot: input.workspaceRoot,
+			target: input.ledgerPath?.trim() || "autoresearch.jsonl",
+			label: "deney defteri",
+		});
+		const existingEntries: Array<Record<string, unknown>> = [];
+		if (existsSync(target.absolute)) {
+			for (const line of readFileSync(target.absolute, "utf8").split("\n")) {
+				if (!line.trim()) continue;
+				try {
+					existingEntries.push(JSON.parse(line) as Record<string, unknown>);
+				} catch {
+					// Bozuk satırı yoksay.
+				}
+			}
+		}
+
+		const baselineVal = typeof exp.baselineValue === "number" && Number.isFinite(exp.baselineValue)
+			? exp.baselineValue
+			: existingEntries.find((e) => typeof e.metricValue === "number")?.metricValue as number | undefined
+				?? metricValue;
+		const deltaFromBaseline = Number((metricValue - baselineVal).toFixed(6));
+
+		const entry = {
+			schemaVersion: 1,
+			ts: new Date().toISOString(),
+			iteration,
+			hypothesis,
+			metricName,
+			metricValue,
+			...(baselineVal !== undefined ? { baselineValue: baselineVal } : {}),
+			deltaFromBaseline,
+			direction,
+			decision,
+			command,
+			...(typeof exp.rawLogPath === "string" && exp.rawLogPath.trim() ? { rawLogPath: exp.rawLogPath.trim() } : {}),
+			...(Array.isArray(exp.changedFiles) ? { changedFiles: exp.changedFiles.map(String) } : {}),
+			...(typeof exp.notes === "string" && exp.notes.trim() ? { notes: exp.notes.trim() } : {}),
+		};
+
+		mkdirSync(dirname(target.absolute), { recursive: true });
+		appendFileSync(target.absolute, `${JSON.stringify(entry)}\n`, "utf8");
+
+		const allEntries = [...existingEntries, entry];
+		const tableLines = [
+			"| Yineleme | Hipotez | Ölçüt | Değer | Baz Delta | Karar |",
+			"| --- | --- | --- | --- | --- | --- |",
+			...allEntries.map((e) => {
+				const d = typeof e.deltaFromBaseline === "number" ? (e.deltaFromBaseline >= 0 ? `+${e.deltaFromBaseline}` : String(e.deltaFromBaseline)) : "—";
+				return `| ${String(e.iteration)} | ${String(e.hypothesis).replace(/\|/gu, "\\|")} | ${String(e.metricName)} | ${String(e.metricValue)} | ${d} | ${String(e.decision)} |`;
+			}),
+		];
+		return {
+			ok: true,
+			text: `Deney #${iteration} kaydedildi (${target.relative}).\n\n${tableLines.join("\n")}`,
+			details: { ledgerPath: target.relative, entry, totalExperiments: allEntries.length },
+		};
+	} catch (error) {
+		const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : String(error);
+		return { ok: false, text: message, details: { error: message } };
+	}
+}

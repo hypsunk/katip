@@ -1,0 +1,409 @@
+import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { readDatabaseEnv } from "./database-env.js";
+import { createRequestPacer } from "./request-pacer.js";
+import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
+import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
+
+// Zenodo REST API: açık veri kümeleri, araştırma yazılımları, teknik raporlar,
+// ön baskılar ve makaleler. Anonim çağrılarda `size` tavanı 25, token ile 100'dür.
+export type ZenodoScienceDatabaseSource = "zenodo";
+
+export type ZenodoSearchParams = {
+	abstractChars?: number;
+	limit?: number;
+	offset?: number;
+	query: string;
+	sort?: "pub_date" | "relevance";
+};
+
+export const ZENODO_RECORDS_URL = "https://zenodo.org/api/records";
+export const ZENODO_DOCS = "https://developers.zenodo.org/";
+export const ZENODO_MIN_GAP_MS = 2_100;
+
+const DEFAULT_LIMIT = 5;
+const MAX_LIMIT = 100;
+const MAX_ANON_PAGE_SIZE = 25;
+const MAX_AUTH_PAGE_SIZE = 100;
+const ABSTRACT_CHARS = 700;
+const MAX_AUTHORS = 12;
+const DEFAULT_RETRY_MS = 1_500;
+const MAX_RETRY_MS = 5_000;
+
+const zenodoPacer = createRequestPacer();
+
+function sleep(ms: number): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setTimeout(resolve, ms);
+	return promise;
+}
+
+function recordValue(value: unknown): Record<string, unknown> {
+	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function arrayValue(value: unknown): unknown[] {
+	return Array.isArray(value) ? value : [];
+}
+
+function stringValue(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function numberValue(value: unknown): number | undefined {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
+	return undefined;
+}
+
+function safeLimit(value: number | undefined): number {
+	if (!Number.isFinite(value) || value === undefined) return DEFAULT_LIMIT;
+	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
+}
+
+function safeAbstractChars(value: number | undefined): number {
+	if (!Number.isFinite(value) || value === undefined) return ABSTRACT_CHARS;
+	return Math.max(0, Math.floor(value));
+}
+
+function decodeNumericEntities(text: string): string {
+	return text
+		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => {
+			const code = Number.parseInt(hex, 16);
+			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
+		})
+		.replace(/&#(\d+);/g, (_match, dec: string) => {
+			const code = Number(dec);
+			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
+		});
+}
+
+function cleanHtml(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const stripped = decodeNumericEntities(stripXmlTagsPreservingInequalities(raw)).replace(/\s+/g, " ").trim();
+	return stripped || undefined;
+}
+
+function truncate(text: string | undefined, max: number): string | undefined {
+	if (!text) return text;
+	if (max <= 0) return "";
+	if (text.length <= max) return text;
+	const cut = text.slice(0, max);
+	const space = cut.lastIndexOf(" ");
+	return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+function yearFromDate(value: string | undefined): number | undefined {
+	const match = value?.match(/^(\d{4})\b/);
+	if (!match) return undefined;
+	const year = Number.parseInt(match[1]!, 10);
+	return year >= 1500 && year <= 2100 ? year : undefined;
+}
+
+export function zenodoRecordId(input: string): string | undefined {
+	const trimmed = input.trim();
+	if (!trimmed) return undefined;
+	const prefixed = trimmed.match(/^zenodo:\s*(\d+)$/i);
+	if (prefixed?.[1]) return prefixed[1];
+	const urlMatch = trimmed.match(/^(?:https?:\/\/)?(?:www\.)?zenodo\.org\/records?\/(\d+)\/?$/i);
+	if (urlMatch?.[1]) return urlMatch[1];
+	return undefined;
+}
+
+function parseZenodoQuery(raw: string): {
+	query: string;
+	resourceType?: string;
+	yearFrom?: string;
+	yearTo?: string;
+} {
+	let query = raw.trim();
+	let resourceType: string | undefined;
+	let yearFrom: string | undefined;
+	let yearTo: string | undefined;
+	query = query.replace(/\btype=([a-z_-]+)\b/gi, (_match, value: string) => {
+		resourceType = value.toLowerCase();
+		return " ";
+	});
+	query = query.replace(/\byear_(from|to)=(\d{4})\b/gi, (_match, kind: string, year: string) => {
+		if (kind.toLowerCase() === "from") yearFrom = year;
+		else yearTo = year;
+		return " ";
+	});
+	return {
+		query: query.replace(/\s+/g, " ").trim(),
+		...(resourceType ? { resourceType } : {}),
+		...(yearFrom ? { yearFrom } : {}),
+		...(yearTo ? { yearTo } : {}),
+	};
+}
+
+function isPdfFile(key: string | undefined, selfUrl: string): boolean {
+	if (key && key.toLowerCase().endsWith(".pdf")) return true;
+	try {
+		const path = new URL(selfUrl).pathname.toLowerCase();
+		return path.endsWith(".pdf") || /\.pdf\/content$/i.test(path);
+	} catch {
+		return /\.pdf(?:$|\?|\/content)/i.test(selfUrl);
+	}
+}
+
+function normalizeZenodoRecord(item: unknown, abstractChars: number): Record<string, unknown> {
+	const rec = recordValue(item);
+	const meta = recordValue(rec.metadata);
+	const links = recordValue(rec.links);
+	const id = stringValue(rec.id) ?? (typeof rec.id === "number" && Number.isFinite(rec.id) ? String(rec.id) : undefined);
+	const title = stringValue(meta.title);
+	if (!id && !title) return {};
+
+	const doi = normalizeDoi(rec.doi) ?? normalizeDoi(rec.doi_url) ?? normalizeDoi(meta.doi);
+	const conceptDoi = normalizeDoi(rec.conceptdoi);
+	const doiUrl = doi ? `https://doi.org/${doi}` : undefined;
+
+	const authors = arrayValue(meta.creators)
+		.map((entry) => stringValue(recordValue(entry).name))
+		.filter((name): name is string => name !== undefined)
+		.slice(0, MAX_AUTHORS);
+
+	const publicationDate = stringValue(meta.publication_date) ?? stringValue(rec.created);
+	const year = yearFromDate(publicationDate);
+	const abstract = truncate(cleanHtml(stringValue(meta.description)), abstractChars);
+	const url = stringValue(links.self_html)
+		?? stringValue(links.html)
+		?? stringValue(rec.doi_url)
+		?? (id ? `https://zenodo.org/records/${id}` : undefined);
+
+	const fileUrls: string[] = [];
+	const pdfUrls: string[] = [];
+	for (const entry of arrayValue(rec.files)) {
+		const file = recordValue(entry);
+		const fileLinks = recordValue(file.links);
+		const selfUrl = stringValue(fileLinks.self) ?? stringValue(fileLinks.download);
+		if (!selfUrl || !/^https?:\/\//i.test(selfUrl)) continue;
+		if (!fileUrls.includes(selfUrl)) fileUrls.push(selfUrl);
+		if (isPdfFile(stringValue(file.key), selfUrl) && !pdfUrls.includes(selfUrl)) {
+			pdfUrls.push(selfUrl);
+		}
+	}
+	const pdfUrl = pdfUrls[0];
+
+	const resourceType = recordValue(meta.resource_type);
+	const type = stringValue(resourceType.type) ?? stringValue(resourceType.title);
+	const venue = stringValue(recordValue(meta.journal).title) ?? "Zenodo";
+	const accessRight = stringValue(meta.access_right)?.toLowerCase();
+	const licenseId = stringValue(recordValue(meta.license).id);
+
+	return {
+		...(id ? { id: `zenodo:${id}`, zenodoId: id } : {}),
+		...(title ? { title } : {}),
+		authors,
+		...(year !== undefined ? { year } : {}),
+		...(publicationDate ? { publicationDate } : {}),
+		venue,
+		...(type ? { type } : {}),
+		...(doi ? { doi, doiUrl } : {}),
+		...(url ? { url } : {}),
+		...(pdfUrl ? { pdfUrl, pdfUrls } : {}),
+		...(abstract ? { abstract } : {}),
+		...(accessRight ? { oaStatus: accessRight, isOpenAccess: accessRight === "open" } : {}),
+		...(licenseId ? { license: licenseId } : {}),
+		...(conceptDoi || fileUrls.length || id
+			? {
+				extra: {
+					...(id ? { zenodoId: id } : {}),
+					...(conceptDoi ? { conceptdoi: conceptDoi, conceptDoi } : {}),
+					...(fileUrls.length ? { fileUrls } : {}),
+				},
+			}
+			: {}),
+	};
+}
+
+async function fetchZenodoJson(url: URL, allowNotFound: boolean): Promise<{ status: number; payload?: Record<string, unknown> }> {
+	const token = readDatabaseEnv("ZENODO_TOKEN");
+	const headers: Record<string, string> = {
+		accept: "application/json",
+		"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
+	};
+	if (token) headers.authorization = `Bearer ${token}`;
+
+	for (let attempt = 0; ; attempt += 1) {
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+		let retryMs: number | undefined;
+		try {
+			const response = await zenodoPacer(ZENODO_MIN_GAP_MS, () => fetch(url, {
+				headers,
+				signal: controller.signal,
+			}));
+			if (allowNotFound && response.status === 404) {
+				await response.body?.cancel();
+				return { status: 404 };
+			}
+			if (!response.ok) {
+				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+				await response.body?.cancel();
+				if (response.status === 429 && attempt === 0) {
+					const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
+					if (wait <= MAX_RETRY_MS) {
+						retryMs = wait;
+					} else {
+						throw new ScienceDatabaseRequestError(
+							`Zenodo hız sınırı aşıldı (HTTP 429); yaklaşık ${Math.ceil(wait / 1000)} saniye sonra yeniden deneyin.`,
+							429,
+							wait,
+						);
+					}
+				} else {
+					throw new ScienceDatabaseRequestError(
+						`Zenodo isteği başarısız: ${response.status} ${response.statusText}`,
+						response.status,
+						retryAfterMs,
+					);
+				}
+			} else {
+				const text = await response.text();
+				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+				const trimmed = text.trimStart();
+				if (contentType.includes("html") || trimmed.startsWith("<")) {
+					throw new ScienceDatabaseRequestError(
+						`Zenodo JSON yerine HTML yanıtı döndürdü (HTTP ${response.status}).`,
+						response.status,
+					);
+				}
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(text);
+				} catch {
+					throw new ScienceDatabaseRequestError("Zenodo geçerli JSON döndürmedi.", response.status);
+				}
+				return { status: response.status, payload: recordValue(parsed) };
+			}
+		} finally {
+			clearTimeout(timeout);
+		}
+		if (retryMs !== undefined) await sleep(retryMs);
+	}
+}
+
+export function isZenodoScienceDatabaseSource(source: string): source is ZenodoScienceDatabaseSource {
+	return source === "zenodo";
+}
+
+export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<string, unknown>> {
+	const raw = params.query.trim();
+	if (!raw) throw new Error("Zenodo araması için boş olmayan bir sorgu, DOI veya kayıt kimliği gerekir.");
+	const limit = safeLimit(params.limit);
+	const abstractChars = safeAbstractChars(params.abstractChars);
+	const sort = params.sort ?? "relevance";
+
+	const recordId = zenodoRecordId(raw);
+	if (recordId) {
+		const url = new URL(`${ZENODO_RECORDS_URL}/${encodeURIComponent(recordId)}`);
+		const fetched = await fetchZenodoJson(url, true);
+		if (fetched.status === 404) {
+			return {
+				schema: "katip.scienceDatabaseSearch.v1",
+				source: "zenodo",
+				mode: "record",
+				query: raw,
+				totalCount: 0,
+				returned: 0,
+				results: [],
+				not_found: [raw],
+				note: "Bu Zenodo kayıt kimliği bulunamadı.",
+				provenance: { docs: ZENODO_DOCS, endpoints: [url.toString()] },
+			};
+		}
+		const row = normalizeZenodoRecord(fetched.payload, abstractChars);
+		const results = Object.keys(row).length ? [row] : [];
+		return {
+			schema: "katip.scienceDatabaseSearch.v1",
+			source: "zenodo",
+			mode: "record",
+			query: raw,
+			totalCount: results.length,
+			returned: results.length,
+			results,
+			...(results.length ? {} : { not_found: [raw], note: "Bu Zenodo kaydı çözümlenemedi." }),
+			provenance: { docs: ZENODO_DOCS, endpoints: [url.toString()] },
+		};
+	}
+
+	const doi = normalizeDoi(raw);
+	if (doi) {
+		const url = new URL(ZENODO_RECORDS_URL);
+		url.searchParams.set("q", `doi:"${doi}"`);
+		url.searchParams.set("size", String(Math.min(limit, 10)));
+		const fetched = await fetchZenodoJson(url, false);
+		const hits = recordValue(fetched.payload?.hits);
+		const results = arrayValue(hits.hits)
+			.map((item) => normalizeZenodoRecord(item, abstractChars))
+			.filter((row) => {
+				if (!Object.keys(row).length) return false;
+				const extra = recordValue(row.extra);
+				return row.doi === doi || extra.conceptDoi === doi;
+			})
+			.slice(0, limit);
+		return {
+			schema: "katip.scienceDatabaseSearch.v1",
+			source: "zenodo",
+			mode: "doi",
+			query: doi,
+			doi,
+			totalCount: results.length,
+			returned: results.length,
+			results,
+			...(results.length ? {} : { not_found: [doi], note: "Bu DOI Zenodo kayıtlarında bulunamadı." }),
+			provenance: { docs: ZENODO_DOCS, endpoints: [url.toString()] },
+		};
+	}
+
+	const parsed = parseZenodoQuery(raw);
+	if (!parsed.query) throw new Error("Zenodo araması için aranacak bir konu, başlık veya anahtar sözcük girin.");
+	const hasToken = Boolean(readDatabaseEnv("ZENODO_TOKEN"));
+	const pageSize = Math.min(limit, hasToken ? MAX_AUTH_PAGE_SIZE : MAX_ANON_PAGE_SIZE);
+	const maxPages = Math.min(4, Math.ceil(limit / pageSize));
+	const dateFilter = parsed.yearFrom || parsed.yearTo
+		? ` publication_date:[${parsed.yearFrom ?? "1900"}-01-01 TO ${parsed.yearTo ?? "2100"}-12-31]`
+		: "";
+	const upstreamQuery = `${parsed.query}${dateFilter}`;
+	const upstreamSort = sort === "pub_date" ? "newest" : "bestmatch";
+
+	const endpoints: string[] = [];
+	const results: Record<string, unknown>[] = [];
+	let totalCount: number | undefined;
+
+	for (let page = 1; page <= maxPages && results.length < limit; page += 1) {
+		const url = new URL(ZENODO_RECORDS_URL);
+		url.searchParams.set("q", upstreamQuery);
+		url.searchParams.set("sort", upstreamSort);
+		url.searchParams.set("size", String(pageSize));
+		url.searchParams.set("page", String(page));
+		if (parsed.resourceType) url.searchParams.set("type", parsed.resourceType);
+
+		const fetched = await fetchZenodoJson(url, false);
+		endpoints.push(url.toString());
+		const hits = recordValue(fetched.payload?.hits);
+		totalCount ??= numberValue(hits.total) ?? numberValue(recordValue(hits.total).value);
+		const pageHits = arrayValue(hits.hits);
+		for (const item of pageHits) {
+			const normalized = normalizeZenodoRecord(item, abstractChars);
+			if (Object.keys(normalized).length > 0) results.push(normalized);
+			if (results.length >= limit) break;
+		}
+		if (pageHits.length < pageSize) break;
+	}
+
+	const finalResults = results.slice(0, limit);
+	return {
+		schema: "katip.scienceDatabaseSearch.v1",
+		source: "zenodo",
+		mode: "search",
+		query: parsed.query,
+		sort,
+		totalCount: totalCount ?? finalResults.length,
+		returned: finalResults.length,
+		results: finalResults,
+		...(finalResults.length ? {} : { not_found: [parsed.query], note: "Zenodo bu sorgu için kayıt döndürmedi." }),
+		provenance: { docs: ZENODO_DOCS, endpoints },
+	};
+}

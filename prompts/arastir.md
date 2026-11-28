@@ -1,0 +1,68 @@
+---
+description: Tüm kaynaklarda hızlı tarama yapar, en alakalı 3–6 makalenin tam metnini okuyup soruyu akıcı Türkçe ile sentezler ve açıklar.
+args: <konu>
+section: Araştırma İş Akışları
+topLevelCli: true
+---
+Şu konu için hızlı kaynak taraması, tam metin okuma ve açıklayıcı sentez yap: $@
+
+KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe ara düşünceler dışındaki tüm yanıtları, başlıkları, özetleri ve çıkarımları ilk turdan itibaren doğal, akıcı Türkçe ile yaz. Kaynak/yayın başlıklarını, yazar adlarını ve yerleşik teknik terimleri özgün biçimiyle koru.
+
+Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hızlı araştırma sürümüdür. Plan dosyası, onay kapısı, alt ajan ve taslak/atıf/inceleme turu yoktur. Mekanik keşif, Türkçe 3'lü sorgu, DOI/arXiv/SciDB/Unpaywall/Integrity uzlaştırması, kapsam/sorgu tabloları ve `outputs/<slug>-hizli.md` + `outputs/<slug>-hizli.provenance.md` dosyalarının yazımı motor tarafından yapılır; bu dosyaları kendin oluşturma.
+
+## 5 Adımlı Akış
+
+1. **Slug ve sorgu varyantları üret:**
+   - Konudan kısa bir `slug` türet: ASCII küçük harf (`ğ→g, ü→u, ş→s, ı/İ→i, ö→o, ç→c`), yalnızca kısa çizgi (`-`), Türkçe/İngilizce dolgu sözcükleri (`ve, ile, için, hakkında, üzerine, the, of, for, in, on, and, a` vb.) yok, 2–5 somut çekirdek terim; aynı çalıştırmadaki tüm dosya ve araç çağrılarında birebir aynı `slug` kullanılır.
+   - Her sorguyu **2–4 çekirdek kavram sözcüğü** ile kur; 6+ sözcüğü tek bir katı `AND` sorgusuna yığmaktan kaçın (yüksek `0/0` boş dönüş riski yaratır). Kısaltmaları ve özel adları koru.
+   - Günlük/özgül terimleri daha geniş bilimsel/klinik terimlerden ayır (ör. su ürünleri/yem tuzağına düşmemek için `"salmon oil"` ile `"fish oil omega-3 feline"` veya `"omega-3 cats skin coat"` varyantlarını ayrı sorgular hâlinde ver).
+   - Şu alanları üret:
+     - `englishQuery`: ana İngilizce kavram sorgusu (2–4 çekirdek terim).
+     - `extraEnglishQueries`: birbirini tamamlayan 1–2 ek İngilizce sorgu varyantı (ör. eş anlamlı, klinik/bilimsel terim veya alt odak; `katip_kesif_yurut` şemasında en fazla 2 öğe).
+     - `turkishDirect`: doğrudan Türkçe karşılık (2–4 somut sözcük; `"ve"`, `"sağlığı"`, `"kullanımı"`, `"etkisi"` gibi dolgu sözcükleri ekleme).
+     - `turkishSynonym`: literatürde yerleşik farklı akademik/teknik Türkçe eş anlamlı (2–4 somut sözcük, dolgusuz).
+
+2. **Toplu keşif ve paralel web aramasını çalıştır (`katip_kesif_yurut` + `web_search`):**
+   - İlk keşif turunda `katip_kesif_yurut` (`{ slug, topic, englishQuery, extraEnglishQueries, turkishDirect, turkishSynonym, domainHint? }`) ile 2–3 sorguluk `web_search` çağrısını **koşulsuz olarak aynı anda (paralel)** çalıştır; bilgisayar bilimleri, yapay zekâ veya makine öğrenmesi (`CS/AI/ML`) konularında oturumda `alpha_search` varsa onu da aynı turda paralel çalıştır. Web aramasından çıkan önemli sayfaları `fetch_content` ile aç.
+   - `domainHint` isteğe bağlıdır: varsayılan `"auto"` dar uzmanlık silolarını (`dblp`, `eric`, `clinicaltrials`, `osf`) konuya göre otomatik seçer; konu açıkça belirli bir alana aitse `"biomed"`, `"cs"`, `"education"` veya `"social"` geçebilir, tüm 20 kanalı zorlamak gerektiğinde `"general"` kullanabilirsin.
+   - `yearFrom` / `yearTo` alanlarını **yalnızca** kullanıcı açıkça tarih aralığı istediyse veya konunun doğası gereği güncellik merkeziyse geçir; öncü eski çalışmaları gereksiz yere kesme. Araç konu kanallarını (global dizinler, açık erişim, ön baskılar, alan depoları ve 4 Türkçe kanal: `trdizin`, `yoktez`, `dergipark`, `harman` için EN + 2 TR sorgusu) paralel tarayıp alaka sırasına göre tekilleştirir.
+
+3. **Kimlik, erişim ve bütünlüğü uzlaştır (`katip_kimlik_uzlastir`):**
+   - `katip_kimlik_uzlastir` aracını `{ slug, extraRecords? }` ile çağır (`web_search` veya `alpha_search` sonuçlarından akademik çalışma çıktıysa `extraRecords` içinde ekle).
+   - Araç alaka sırasıyla düzenlenmiş tekil kayıtlar için Crossref/OpenAlex künye çözümünü, DOI için arXiv/SciDB/Unpaywall sorgusunu ve 20'lik `integrity` denetimini tamamlayıp sana `R1..Rn` kayıtlarını (varsa `studyDesign`, `isPreprint`, `oaStatus`, `oaLandingUrl`) ve `fullTextUrl`, `pmcid`, `openAccessPdf`, `scidbPdf` erişim bağlantılarını döndürür.
+
+4. **En alakalı makaleleri gerçekten oku:**
+   - İlk elemenin ardından konuya en doğrudan yanıt veren, `integrity !== "retracted"` (`retracted` olmayan) ve `fullTextUrl` / `pmcid` / `openAccessPdf` / `scidbPdf` üzerinden erişilebilen **en iyi 3–6 çalışmayı** seç.
+   - Seçilen bu çalışmaları paralel araç çağrılarıyla **gerçekten oku**:
+     - `fetch_content` + `read`: PDF URL'leri (`openAccessPdf`, `scidbPdf` vb.), arXiv HTML, açık erişim web sayfası veya PMC sayfası için (`fetch_content` PDF bağlantısını geçici bir `.md` dosyasına çıkarıp yolunu döndürdüğünde o dosyayı `read` ile oku).
+     - `document_parse`: **yalnızca yerel disk üzerindeki PDF dosyaları** için kullan; uzak URL'lere `document_parse` verme.
+     - `alpha_get_paper({ paper: "<arxivId>", fullText: true })`: arXiv makalelerinin tam metni için (oturumda `alpha_get_paper` varsa).
+     - `katip_science_database_search`: PMC tam metni için `{ source: "europepmc", query: "fulltext:PMC..." }` veya `{ source: "bioc", query: "PMC..." }`.
+     - `katip_arastirma` (`{ islem: "belge_parcala", sourcePath: "<yol>" }`): çıkarılmış PDF `.md` veya `document_parse` çıktısı tek `read` sınırını aştığında metni bölümlere ayırıp ilgili parçaları oku.
+   - Okuduğun her çalışmadan yöntem, örneklem/bağlam, temel nicel ve nitel bulgular, etki yönü, geçerlilik koşulları ve yazarların belirttiği sınırlılıkları çıkar; tam metnini gerçekten okuduğun kayıt kimliklerini `readFullTextIds` içine ekle.
+   - Tam metnine erişilemeyen kayıtlarda dürüstçe yalnız özet ve üstveriye dayan (`"readingDepth": "abstract_only"`); kesinlikle sayı, p-değeri, örneklem veya bulgu uydurma.
+
+5. **Puanla, derin sentezle ve yayınla (`katip_arastirma` → `hizli_yayinla`):**
+   - Dönen aday `R1..Rn` kayıtlarına başlık, özet, okunan tam metin ve üstveri üzerinden 0–100 alaka puanı ver: Konu örtüşmesi (0–30) + Yöntem/veri (0–25) + Doğrudan katkı (0–30) + Bağlam/güncellik (0–15). Büyük envanterlerde alakasız kuyruk kayıtlarını tek tek puanlamak yerine üst adayları puanlayıp `unscoredPolicy: "exclude_below_threshold"` geçebilirsin.
+   - Birincil eşik **85**'tir: puanı `>= 85` olan ve `integrity !== "retracted"` kayıtları senteze dâhil et. Eşik üstü (`>= 85`) geçerli çalışma sayısı **3'ten az** kalırsa, puanlanmış ve `integrity !== "retracted"` olan **70–84** aralığındaki çalışmalar **Destekleyici Bağlam (70–84)** katmanı olarak raporda sunulur.
+   - Üslup kuralı: Çeviri kokan edilgen İngilizce kalıplarından, `"Lite tarama"` gibi yarı-İngilizce ifadelerden ve şablon dilden kesinlikle kaçın; anlaşılır, öğretici ve bilimsel Türkçe kullan.
+   - `katip_arastirma` aracını `{ "islem": "hizli_yayinla", "slug": "<slug>", "judgment": { ... }, "saveToLibrary"?: true, "exportFormats"?: ["bib", "json"] }` ile çağır (`saveToLibrary` varsayılan olarak açıktır — eşik üstü kabul edilen kaynakları `outputs/.library/references.json` kitaplığına otomatik kaydeder; kapatmak için `saveToLibrary: false` geçilir. `exportFormats` ise isteğe bağlı `.bib` / CSL-JSON üretir; `judgment` içinde `schemaVersion: 1`, `title`, `question`, `scores`, `unscoredPolicy` ile birlikte şu zengin sentez alanlarını doldur):
+     - `directAnswer`: Soruyu doğrudan yanıtlayan, okunan kanıtları birleştiren 2–4 paragraflık akıcı Türkçe yanıt ve sentez.
+     - `themes`: 2–5 ana tema (`heading`, `explanation`, `recordIds`, `evidenceStrength`: `"güçlü" | "orta" | "sınırlı" | "çelişkili"`).
+     - `summaries`: Her eşik üstü kayıt için 4–6 cümlelik açıklayıcı Türkçe özet + `readingDepth`, isteğe bağlı `studyDesign` / `effectDirection`, `methodology`, `sampleOrSetting`, `keyFindings` (dizi), `caveat` (`claims` alanı yoktur).
+     - `takeaways`: En fazla 8 çıkarım (`text`, `recordIds`, `singleSource?`, `weakEvidence?`, `evidenceLevel`: `"güçlü" | "orta" | "sınırlı" | "çelişkili"`).
+     - `practicalGuidance`: Uygulamaya veya karar almaya yönelik somut çıkarımlar.
+     - `openQuestions`: Literatürdeki açık kalan sorular ve araştırma boşlukları.
+     - `limitations`: `R1..Rn` iç kodları yerine yazar-yıl adıyla yazılmış yöntemsel ve kapsamsal sınırlılıklar.
+     - `webNotes`: Varsa web aramasından elde edilen güncel/tamamlayıcı notlar.
+     - `readFullTextIds`: Adım 4'te tam metnini gerçekten okuduğun kayıt kimlikleri.
+   - Mevcut çıktı varsa motor otomatik `-2` sonekiyle korur. Araç şema veya envanter doğrulama hatası dönerse yalnızca bildirilen alanları düzeltip yeniden çağır.
+
+## Son Yanıt (Sohbet Çıktısı)
+
+Kullanıcıya yalnızca başlık listesi vermek **YASAKTIR**. Yayın başarılı olduğunda 4 parçalı açıklayıcı Türkçe yanıt ver:
+
+1. **Soruya Doğrudan Yanıt:** Okunan makalelere dayalı 2–3 akıcı paragrafla konuyu ve kanıtların ne gösterdiğini açıkla.
+2. **Okunan Çalışmalardan Öne Çıkan Bulgular ve Çıkarımlar:** Tematik veya maddeli biçimde somut bulgular, koşullar ve yazar-yıl dayanakları (hangi bulguların tam metinden, hangilerinin yalnızca özetten geldiğini dürüstçe ayırarak).
+3. **Dikkat Edilmesi Gerekenler ve Sınırlılıklar:** Kanıt gücü, çalışmalar arası çelişkiler ve kapsam kısıtları.
+4. **Rapor, Kaynak Kökeni ve Sonraki Adımlar:** Aracın döndürdüğü `outputs/<slug>-hizli.md` ve `outputs/<slug>-hizli.provenance.md` dosyalarının mutlak `file:///...` bağlantıları (ham kapsam veya günlük tablolarını sohbete kopyalama) ile birlikte isteğe bağlı DOCX üretimi için `/docx <slug>` ve mevcut envanteri koruyarak derinleştirmek için aynı slug ile `/derinarastir` veya `/literatur` seçeneklerini tek satırda belirt.

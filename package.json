@@ -1,0 +1,139 @@
+{
+  "name": "@hypsunk/katip",
+  "version": "0.6.4",
+  "private": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "Türkçe arayüzlü açık kaynak yapay zekâ araştırma ajanı.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "bin": {
+    "katip": "bin/katip.js"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "metadata/",
+    ".katip/agents/",
+    ".katip/config/",
+    ".katip/settings.json",
+    ".katip/SYSTEM.md",
+    ".katip/themes/",
+    "extensions/",
+    "prompts/",
+    "logo.mjs",
+    "logo.d.mts",
+    "scripts/check-node-version.mjs",
+    "scripts/check-pi-rpc.mjs",
+    "scripts/lib/research/",
+    "scripts/install/",
+    "skills/",
+    ".nvmrc",
+    "AGENTS.md",
+    "REHBER-TR.md",
+    "RELEASES.md",
+    ".env.example",
+    "docs/docx-disa-aktarma.md",
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "!*/**/AGENTS.md",
+    "!.omc/**",
+    "!.omo/**",
+    "!.senpi/**",
+    "!docxdeneme/**"
+  ],
+  "scripts": {
+    "preinstall": "node ./scripts/check-node-version.mjs",
+    "build": "tsc -p tsconfig.build.json",
+    "build:native-bundle": "node ./scripts/build-native-bundle.mjs",
+    "dev": "tsx src/index.ts",
+    "prepack": "node ./scripts/clean-publish-artifacts.mjs && npm run build",
+    "start": "node ./bin/katip.js",
+    "start:dist": "node ./bin/katip.js",
+    "scidb:cookie": "node ./scripts/scidb-cookie.mjs",
+    "test": "node --import tsx --import ./tests/isolate-tmpdir.ts --test --test-concurrency=1 tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "architecture:check": "node ./scripts/check-architecture.mjs"
+  },
+  "keywords": [
+    "pi-package",
+    "research-agent",
+    "literature-review",
+    "experiments",
+    "turkish",
+    "academic-research",
+    "docx",
+    "citation",
+    "cli"
+  ],
+  "katipReleaseBudget": {
+    "maxTarballBytes": 2097152,
+    "maxUnpackedBytes": 8388608,
+    "maxFileCount": 1000
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/research-tools.ts",
+      "./extensions/docx-export.ts"
+    ],
+    "prompts": [
+      "./prompts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "themes": [
+      "./.katip/themes"
+    ],
+    "subagents": {
+      "agents": [
+        "./.katip/agents"
+      ]
+    }
+  },
+  "dependencies": {
+    "@citation-js/core": "^0.9.0",
+    "@citation-js/plugin-csl": "^0.9.0",
+    "@clack/prompts": "^1.8.1",
+    "@companion-ai/alpha-hub": "0.1.7",
+    "docx": "^9.5.0",
+    "fast-xml-parser": "5.11.2",
+    "jszip": "^3.10.1",
+    "pi-docparser": "4.0.0",
+    "pi-subagents": "0.83.0",
+    "pi-web-access": "0.45.0",
+    "proper-lockfile": "4.1.2",
+    "undici": "^8.12.3",
+    "yaml": "2.9.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "1.4.0",
+    "@earendil-works/pi-ai": "1.4.0",
+    "@earendil-works/pi-coding-agent": "1.4.0",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.2",
+    "@types/proper-lockfile": "4.1.4",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hypsunk/katip.git"
+  },
+  "homepage": "https://github.com/hypsunk/katip#readme",
+  "bugs": {
+    "url": "https://github.com/hypsunk/katip/issues"
+  },
+  "main": "dist/index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "author": "hypsunk"
+}

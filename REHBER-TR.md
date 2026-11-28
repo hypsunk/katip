@@ -1,0 +1,193 @@
+# KATIP — Kullanım ve Yapılandırma Rehberi
+
+Hızlı kurulum ve komut özeti için [README.md](README.md) dosyasına bakın. Bu rehber; kurulum sihirbazı, sağlayıcılar, araştırma iş akışları, kaynaklar, SciDB sorun giderme ve `~/.katip` yapılandırmasını kapsar.
+
+---
+
+## 1. Kurulum ve Sağlayıcı Ayarları
+
+### Kurulum Seçenekleri (Node.js `>=22.22`)
+
+KATIP (`@hypsunk/katip`), doğrudan npm üzerinden küresel olarak ya da kaynak depodan (`https://github.com/hypsunk/katip`) kurulabilir:
+
+```bash
+# 1) npm üzerinden küresel kurulum (önerilen)
+npm install -g @hypsunk/katip
+katip kurulum
+```
+
+```bash
+# 2) Kaynak depodan kurulum (geliştirme ve yerel derleme)
+git clone https://github.com/hypsunk/katip.git
+cd katip
+npm install && npm run build && npm link
+```
+
+- **Otomatik kurulum betikleri:** Kaynak depo kökünden Windows PowerShell için `powershell -ExecutionPolicy Bypass -File scripts/install/install.ps1`, macOS/Linux için `sh scripts/install/install.sh` çalıştırılabilir (`-Prefix` / `--prefix` ile özel bağlantı dizini verilebilir).
+- **Windows başlatıcısı (`baslat.bat`):** Kaynak depo içinden ayrı konsol penceresinde açmak için `baslat.bat` (yeni oturum), `baslat.bat devam` (son oturuma devam) veya `baslat.bat yeni` kullanılabilir.
+
+### Kurulum Sihirbazı (`katip kurulum` / `/kurulum`)
+
+`katip kurulum` altı bölümlü tek bir sihirbaz açar: **Model sağlayıcıları**, **Araştırma erişimi**, **alphaXiv**, **İsteğe bağlı paketler**, **Önizleme/dışa aktarma** ve **DOCX dışa aktarma (Tez / DergiPark)**.
+
+- İlk etkileşimli açılışta `~/.katip/.state/setup.json` yoksa sihirbaz bir kez çalışır; sonraki açılışlarda yalnızca model erişimi bozulduğunda onarım istenir.
+- Projeye özel araştırma anahtarları çalışma dizinindeki `.env` dosyasına yazılır; `.env` Git tarafından izleniyorsa yazım reddedilir.
+- Ortam değişkenleri **`kabuk ortamı (shell) > çalışma dizini .env (cwd/.env) > genel ~/.katip/.env`** önceliğiyle okunur. Böylece `UNPAYWALL_EMAIL`, `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY` ve isteğe bağlı açık erişim anahtarları (`OPENAIRE_API_TOKEN`, `DATACITE_MAILTO`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN`) `~/.katip/.env` içinde tek kez tanımlandığında tüm çalışma dizinlerinde geçerli olur.
+- Model kimlikleri Pi kimlik deposunda (`~/.katip/agent/auth.json`) saklanır.
+
+### Sağlayıcılar (`Evren`, `Magpie`, API Anahtarlı Sağlayıcılar)
+
+- **Evren (`katip model giris evren`)**: API anahtarını güvenli biçimde alır, `GET https://evren-llmapi.ssyz.org.tr/v1/models` üzerinden yalnızca `chat` / `vision_chat` modellerini listeler ve seçilen modeli varsayılan kaydeder.
+- **Magpie (`katip model giris magpie`)**: `http://127.0.0.1:3425/v1` yerel ağ geçidini (`/v1/models`) Pi sağlayıcısı olarak bağlar (`MAGPIE_BASE_URL`, `MAGPIE_API_KEY`).
+- **Özel ve yerleşik sağlayıcılar**: `katip model liste`, `katip model giris [saglayici]`, `katip model sec [saglayici/model]` ile yönetilir (Perplexity, Venice, DeepSeek, OpenAI, Anthropic, Google, Cloudflare AI Gateway/Workers AI vb.).
+
+---
+
+## 2. Araştırma İş Akışları ve Literatür Kipleri
+
+KATIP **15 araştırma iş akışı** (`/arastir`, `/derinarastir`, `/literatur`, `/scrape`, `/oneri`, `/tez`, `/ozetle`, `/karsilastir`, `/denetle`, `/incele`, `/tarif`, `/taslak`, `/tekrarla`, `/deney`, `/gunluk`) ve **15 beceri** (`skills/`) ile 28 akademik kaynağa erişir.
+
+| İhtiyaç | Önerilen İş Akışı |
+| --- | --- |
+| Hızlı alaka listesi, 3–6 tam metin okuma ve ≥85 sentez | `/arastir` (`katip_kesif_yurut` `domainHint`, 15 sn/kanal zaman aşımı, akıllı gevşetme ve deterministik ön-sıralamayla 20 konu kanalını tarar; idempotent `katip_kimlik_uzlastir` ilk 60 adayı zenginleştirir; makbuzla doğrulanan 3–6 tam metin okuması sonrası `hizli_yayinla` çalışma tasarımı rozetleri, Kanıt Karşılaştırma Matrisi, <3 birincil kayıtta 70–84 Destekleyici Bağlam ve varsayılan opt-out ortak kütüphane kaydıyla `outputs/<slug>-hizli.md` ile `-hizli.provenance.md` üretir) |
+| Derin çok turlu araştırma, tam metin ve kanıt doğrulama | `/derinarastir` (paralel `researcher` alt-ajanları, `verifier` + `reviewer`, motor commit'leri; aynı slug'lı `/arastir`/`/scrape` tohum envanterini devralır, teslimde ortak kütüphaneye kaydeder ve `autoOnDeliver` açıksa otomatik `.docx` üretir) |
+| Yalnızca künye, DOI/tam metin bağlantısı, APA 7 ve `.bib`/`.json`/`.csv` | `/scrape` (varsayılan 20 keşif kanalı, toplu DOI matrisi, dil-duyarlı yönlendirme, varsayılan opt-out ortak kütüphane kaydı, bilimsel çıkarım yok) |
+| Yapılandırılmış literatür taraması | `/literatur` (varsayılan `konu`, yazar/kurum girdisinde `kulliyat`; önceki tohum envanterini devralır; `kip:sistemli` gerçek PRISMA, RoB2, GRADE, `PRISMA2020`, tutarlılık ve çevrimdışı bütünlük kapılarını zorunlu kılar; teslimde kütüphaneyi besler ve otomatik `.docx` üretir) |
+| Tez ve araştırma önerisi paketi | `/oneri` (`belge_uret(docKind: "oneri")` ile 11 bölümlü Tez Önerisi Paketi ve Etik Kurul/KVKK kontrol listesi → `outputs/<slug>-oneri.md`; `/tez` başlatırken `--oneri` tohumu olarak aktarılabilir) |
+| Çok bölümlü tez ve kaynak kütüphanesi | `/tez`, birinci sınıf Pi araçları `katip_tez` / `katip_kaynak` ve terminalde `katip tez <baslat\|birlestir\|durum>` (`--oneri <slug>`, `--literatur <slug>`, `--stil`, `--dil`, `--profil`, tutarlılık denetimi ve `--dogrula [--cevrimdisi] [--kati]`), `katip kaynak <ice-aktar\|liste\|coz\|dogrula>` (BibTeX/CSL-JSON kütüphanesi, 5 CSL stili `apa`/`isnad`/`ieee`/`vancouver`/`numeric` ve Crossref + Retraction Watch DOI doğrulaması) |
+
+### Komut Zincirleri ve Ortak Kütüphane
+
+- **Otomatik (opt-out) ortak kütüphane beslemesi:** `/arastir` (`hizli_yayinla`), `/scrape` (`katip_kaynak_tara`), `/literatur` ve `/derinarastir` (`teslim`) yayınlanan kaynakları varsayılan olarak `outputs/.library/references.json` içine aktarır (`saveToLibrary: false` ile devre dışı bırakılabilir). Oturum içi `/arama --kaydet` de seçilen arama sonuçlarını tek adımda kütüphaneye ekler.
+- **Tohum envanteri ve öneri/literatür → tez köprüsü:** `/derinarastir` veya `/literatur` aynı `slug` için mevcut `outputs/.drafts/<slug>-inventory.json` ya da `outputs/<slug>-scrape.json` dosyasını tespit ederek devralır. `/oneri` ve `/literatur` çıktıları `katip tez baslat <slug> --oneri <slug> --literatur <slug>` (veya `katip_tez(islem: "baslat", oneriSlug, literaturSlug)`) ile doğrudan tez manifestine ve `bolum-01-giris.md` / `bolum-02-literatur.md` / `bolum-03-yontem.md` taslaklarına aktarılır.
+- **Sadeleştirilmiş beceriler (15 beceri):** `preview` ve `session-search` becerileri kaldırılmıştır; `alpha-research`, `pdf-explore` ve `eli5` becerileri `/arastir`, `/ozetle`, `/incele`, `belge_parcala` ve 28 akademik kaynakla hizalanmıştır.
+
+### `/literatur` Kipleri (`kip:<ad>`)
+
+| Kip | İş | Asgari Çıktı |
+| --- | --- | --- |
+| `konu` | Alan haritası: uzlaşı, ayrışma ve boşluk | İzlenebilir arama + kar topu |
+| `hizli` | Karar için hızlı ama izlenebilir kanıt | Kısayol + kanıt tablosu |
+| `kapsam` | Kavram ve kanıt türü haritası | PCC + çizelge + PRISMA-ScR |
+| `sistemli` | Tek yanıtlanabilir soru için etkililik hükmü | Protokol + gerçek PRISMA 2020 + RoB2 + GRADE + `PRISMA2020` + kanıt/atıf kapıları |
+| `kulliyat` | Yazar, laboratuvar veya kurum yayın gidişatı | Kimlik + yayın günlüğü (`notes/<slug>-publications.md`) |
+| `guncelle` | Önceki taramayı tarih kesitinden tazeleme | Delta tablosu (`outputs/<slug>-guncel.md`) |
+
+### `/scrape` Parametreleri ve Çıktı Paketi
+
+`katip_kaynak_tara` şu isteğe bağlı parametreleri destekler:
+
+- `maxPages`: `1`–`5` arası sayfa sayısı (varsayılan `1`, sayfa başına `20` kayıt; sonuç `< 20` veya `hasMore: false` olduğunda erken durur).
+- `sort`: `"relevance"` (varsayılan) veya `"pub_date"` (OpenAlex, Crossref, DBLP, ERIC ve uyumlu kaynaklara iletilir).
+- `channels`: Varsayılan 20 keşif kanalı (`openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `dblp`, `eric` dâhil) içinden istenen alt küme seçilebilir.
+- `exportFormats`: Varsayılan `["bib", "json", "csv"]`; 5 dosyalı çarpışma korumasıyla `outputs/<slug>-scrape.md`, `.provenance.md`, `.bib` (BibTeX), `.json` (CSL-JSON) ve `.csv` (RFC 4180) üretir.
+
+Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türkçe/çok dilli kanallara TR + EN sorgularını yönlendirir; OpenAlex ve Europe PMC için `abstracts=true` ekler; eksik DOI çözümünü 3 işçili paralel hatla (`arXiv → Crossref → OpenAlex`) yürütür; OpenAlex, Semantic Scholar, PubMed, Europe PMC, Crossref ve DataCite üzerinde toplu (batched) DOI matrisi çalıştırır; `pmcid` taşıyan kayıtlara doğrudan Europe PMC tam metin XML ve NCBI BioC JSON bağlantılarını ekler; SciDB 3 ardışık engel sonrası devre kesicisini (ve DBLP Anubis HTTP 202 engellerini) hata yerine `blocked` durumuyla raporlar.
+
+### Çalıştırma Kapıları ve İngilizce Komutlar
+
+- `/tekrarla` kullanıcı ortam seçmeden paket kurmaz; `/deney` plan ve ölçüm komutu onaylanmadan döngüyü başlatmaz.
+- Pi'ye ait `/model`, `/login`, `/logout`, `/quit`, `/new`, `/resume` komutları ve `katip alpha ...` alt komutları İngilizce kalır.
+
+---
+
+## 3. Araştırma Kaynakları ve Araçlar
+
+| Kategori | Araç / Kaynaklar |
+| --- | --- |
+| Bilimsel veri tabanları (`katip_science_database_search` ve `/arama`, 28 kaynak) | `semanticscholar`, `openalex`, `arxiv`, `pubmed`, `europepmc`, `biorxiv`, `medrxiv`, `crossref`, `doaj`, `core`, `unpaywall`, `scidb`, `trdizin`, `yoktez`, `dergipark`, `bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric` |
+| Kanıt ve bütünlük katmanı | `citations` (`summary` + atıf bağlamı), `integrity` (geri çekme/düzeltme), `merge` (çok kaynaklı tekilleştirme); `/arama --kaydet` ile kütüphaneye kayıt ve zengin `citations`/`integrity`/`bioc` biçimlendirmesi |
+| Birinci sınıf oturum araçları | `katip_kaynak` (`ice_aktar`, `liste`, `coz`, `dogrula`), `katip_tez` (`baslat`, `durum`, `birlestir`), `katip_docx_yok_tez`, `katip_docx_dergipark` |
+| Oturum inceleme ve çıktılar | `/yardim` (dinamik bölüm listesi), `/ciktilar` (`.docx`/`.png`/`.bib`/`.jsonl` ve `outputs/.tez/`), `/arastirma` paneli (`outputs/.tez/` tez alanları dâhil) |
+| alphaXiv | `alpha_search`, `alpha_get_paper`, `alpha_ask_paper`, `alpha_read_code` |
+| Hugging Face | `hf_dataset_info`, `hf_repo_files`, `hf_repo_read_file` |
+| Web ve Belgeler | `web_search`, `fetch_content`, `get_search_content`, `document_parse`, `document_search`, `document_screenshot` |
+| Görev devri | `subagent` (`researcher`, `verifier`, `reviewer`) |
+
+### Eklenen 10 Açık Akademik Kaynak
+
+| Kaynak | Kapsam / Özellik | İsteğe Bağlı Ortam Değişkeni |
+| --- | --- | --- |
+| `bioc` | NCBI PMC BioC açık erişim tam metin XML/JSON pasajları (`PMCID`/`PMID`) | Anahtar gerekmez |
+| `openaire` | OpenAIRE Graph v3 yayın, veri kümesi, yazılım ve fon/proje bağlantıları | `OPENAIRE_API_TOKEN` |
+| `datacite` | DataCite DOI, veri kümesi, yazılım ve toplu DOI sorguları | `DATACITE_MAILTO` (`CROSSREF_MAILTO` / `NCBI_EMAIL` yedeği) |
+| `harman` | ULAKBİM Harman Türkiye üniversite kurumsal açık erişim arşivleri | Anahtar gerekmez |
+| `osf` | OSF Preprints v2 (PsyArXiv, SocArXiv, EdArXiv, MetaArXiv vb.) | `OSF_TOKEN` |
+| `zenodo` | Zenodo açık veri kümeleri, yazılımlar, raporlar ve PDF dosyaları | `ZENODO_TOKEN` (sayfa tavanı 25 → 100) |
+| `clinicaltrials` | ClinicalTrials.gov v2 klinik çalışma protokolleri, `NCT` kimlikleri ve sonuçları | Anahtar gerekmez |
+| `opencitations` | OpenCitations Index v2 / Meta v1 DOI tabanlı açık atıf grafiği ve üstveri | `OPENCITATIONS_TOKEN` |
+| `dblp` | DBLP bilgisayar bilimleri (birincil SPARQL + REST yedek; HTTP 202 Anubis `blocked` zarfı) | Anahtar gerekmez |
+| `eric` | ERIC eğitim bilimleri (`ED`/`EJ` kimlikleri, hakem durumu, `e_fulltextauth` PDF türetimi) | Anahtar gerekmez |
+
+### SciDB çerezi nasıl alınır?
+
+`katip_science_database_search` (`source: "scidb"`) Anna's Archive SciDB sayfalarını DOI ile çözer. Site DDoS-Guard kullandığı için çerez istemci TLS/HTTP2 parmak izine bağlıdır; normal kullanımda elle çerez gerekmez:
+
+1. KATIP önce düz HTTP isteği dener; bağlantı kurulamazsa resmî aynaları (`annas-archive.gl`, `.pk`, `.gd`) sırayla dener (`ANNAS_ARCHIVE_MIRROR` ile sabitlenebilir).
+2. DDoS-Guard challenge dönerse KATIP kullanıcının Chrome/Edge tarayıcısını DevTools protokolüyle açar, doğrulamayı geçer ve profili `~/.katip/.state/scidb-browser` altında tutar.
+
+Tarayıcı açılamayan ortamlarda (CI veya arayüzsüz sunucular) elle çerez yedeği kullanılabilir:
+
+1. Tarayıcıda `https://annas-archive.gl/scidb/10.1038/nature14539` adresini açıp doğrulamanın geçmesini bekleyin.
+2. `F12` → `Network` → `Doc` filtresiyle `200` dönen isteği seçin ve `Request Headers` altındaki `Cookie:` değerinin **tamamını** kopyalayın.
+3. Proje kökündeki `.env` dosyasına tek satır olarak ekleyin: `ANNAS_ARCHIVE_COOKIE="<değer>"` (farklı bir tarayıcı kullandıysanız `ANNAS_ARCHIVE_USER_AGENT` ekleyin).
+4. `npm run scidb:cookie` (veya `node scripts/scidb-cookie.mjs`) ile `TAMAM (HTTP 200)` çıktısını doğrulayın.
+
+| Değişken | Etki |
+| --- | --- |
+| `KATIP_SCIDB_BROWSER=0` | Otomatik tarayıcıyı kapatır; yalnızca `ANNAS_ARCHIVE_COOKIE` kullanır |
+| `KATIP_CHROME_PATH` | Chrome/Edge çalıştırılabilir dosyasının tam yolu |
+| `KATIP_SCIDB_BROWSER_HEADLESS=1` | Headless tarayıcı dener (DDoS-Guard çoğunlukla engeller) |
+
+---
+
+## 4. Çıktı Dizinleri ve Yapılandırma (`~/.katip`)
+
+- `outputs/`: final raporlar, `.provenance.md` yan dosyaları ve DOCX çıktıları (`outputs/<slug>-dergipark.docx`, `outputs/<slug>-prisma.png`, `outputs/<slug>-yok-tez.docx` — `/literatur` ve `/derinarastir` tesliminde varsayılan olarak üretilir ve son yanıtta listelenir; `outputs/.plans/`, `outputs/.drafts/`, `outputs/.tez/` ve `outputs/.library/` ara/tez/kütüphane dosyaları içindir)
+- `papers/`: makale biçimli taslaklar
+- `notes/`: çalışma notları ve `notes/session-logs/` altında oturum günlükleri (`/gunluk`)
+- `experiments/`: deney kodu ve ham çıktılar
+
+```text
+~/.katip/
+├── .env                      Genel ortam değişkeni yedeği (shell > cwd/.env > ~/.katip/.env)
+├── agent/settings.json       Pi varsayılanları ve paketler
+├── agent/auth.json           Sağlayıcı kimlik bilgileri
+├── agent/models.json         Özel/yerel sağlayıcı tanımları
+├── sessions/                 JSONL oturum dökümleri
+└── .state/                   Kurulum ve tarayıcı durum kayıtları
+```
+
+- `KATIP_HOME`, `.katip` dizininin üst dizinini değiştirir.
+- Üst Pi çalışma zamanı telemetrisi her zaman kapalıdır (`PI_TELEMETRY=0`); isteğe bağlı yapılandırma ve tüm API anahtarı değişkenleri için [.env.example](.env.example) dosyasına bakın.
+- **DOCX Dışa Aktarma (`docxExport`):** `~/.katip/agent/settings.json` içinde varsayılan olarak `"docxExport": { "format": "both", "autoOnDeliver": true, "profile": "kaeu" }` (`/literatur` ve `/derinarastir` teslimine otomatik uygulanır; ayrıca kalıcı `citationStyle`, `locale`, `blindReview` ve `preflight` tercihleri saklanabilir) olarak tutulur; `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE` ve `KATIP_DOCX_LOCALE` ortam değişkenleriyle geçersiz kılınabilir. `both` biçiminde önce `dergipark`, ardından `yok-tez` çalışır (`["dergipark", "yok-tez"]`); böylece PRISMA 2020 PNG'si ilk koşuda üretilip `yok-tez` belgesine gömülür. Varsayılan **`kaeu`** profili (Kırşehir Ahi Evran Üniversitesi Tez Yazım Kılavuzu; takma adlar: `kaeu-sbe`, `ahievran`, `ahi-evran`, `kirsehir`) ve diğer yerleşik profiller (`yok-varsayilan`, `itu`, `odtu`, `hacettepe`) `katip docx profiller` veya `/docx-ayar profiller` ile listelenir; `katip docx ayarla` (`--profil`, `--stil`, `--dil`), `/docx-ayar` (`durum`, `profiller`, `profil`, `stil`, `dil`) veya `katip kurulum docx` ile `loadDocxProfile` doğrulamasından geçirilerek kaydedilir. Terminalde `katip docx uret <slug>` ve oturum içinde `/docx <slug>` komutları `--bicim`, `--profil`, `--stil`, `--dil`, `--on-kontrol`, `--kor-hakem`, `--dogrula`, `--cevrimdisi`, `--kati`, `--rapor <yol>` ve `--tez` bayraklarıyla tam parite sunar; `--tez` / `thesisMode` manifestteki `profile`/`citationStyle`/`locale` değerlerini miras alır. Ayrıntılar için [docs/docx-disa-aktarma.md](docs/docx-disa-aktarma.md) dosyasına bakın.
+- **CSL Atıf Stilleri, DOI Bütünlük ve Tutarlılık Denetimi:** `@citation-js/core` + `@citation-js/plugin-csl` ile çevrimdışı `tr-TR`/`en-US` yerellerinde `apa` (APA 7 yazar-tarih), `isnad` (İSNAD 2. Baskı Metin İçi), `ieee`, `vancouver` (KAEÜ görünüm sırası, 6+ yazarda `ve ark.`/`et al.`) ve `numeric` stilleri `katip kaynak coz|liste --stil`, `katip tez baslat|birlestir --stil` ve `katip docx uret --stil` komutlarında kullanılır. `katip kaynak dogrula [--kutuphane] [--cevrimdisi] [--kati]` (ve tez/DOCX `--dogrula`) Crossref + Retraction Watch CSV önbelleğiyle geri çekilmiş/bulunamayan DOI'leri yakalar; çıktı linter'ı ve `katip tez birlestir` tanımsız/yetim atıfları, karşılıksız `Tablo X`/`Şekil X` göndermelerini ve numaralandırma atlamalarını raporlar.
+- **`fetch_content` yapılandırması (`~/.katip/agent/web-search.json`):** KATIP bu dosyayı kendiliğinden yazmaz; `pi-web-access` paketi onu `PI_CODING_AGENT_DIR` (KATIP'te `~/.katip/agent`) altından okur. Paket varsayılan User-Agent olarak `OpenAI File Downloader, XaiImageApiFetch/1.0` gönderir ve birçok site buna `403` döner. Doğrudan HTTP isteğinin `Accept` başlığı paket içinde sabittir (`text/html,application/xhtml+xml,application/xml;q=0.9,…,*/*;q=0.8`) ve yapılandırılamaz. JS ile çizilen sayfalar ile 403 yanıtlarında Jina Reader (`r.jina.ai`) gibi barındırılan yedekler varsayılan olarak **kapalıdır**: hedef URL üçüncü taraf altyapısına gider, bu yüzden paket açık onay ister. Örnek: [.katip/config/web-search.example.json](.katip/config/web-search.example.json). Elle eklenecek alanlar (mevcut anahtarları koruyun):
+
+  ```json
+  {
+    "fetchContent": {
+      "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    },
+    "fetchRouting": {
+      "providers": ["http", "jina"],
+      "allowRemoteHostedProviders": true
+    }
+  }
+  ```
+
+  `allowRemoteHostedProviders: true` gizlilik ödünüdür: yalnız yerel HTTP başarısız olduğunda URL Jina'ya iletilir; özel/kurum içi adresler SSRF korumasıyla yine engellenir. `katip ara durum` iki ayarın etkin değerini gösterir.
+
+---
+
+## 5. Tanı ve Geliştirici Kontrolleri
+
+```bash
+katip durum
+katip tani                 # Retraction Watch yerel önbelleği, YAML profiller ve CSL XML bütünlüğü dâhil
+katip arastirma liste      # Çalışma alanındaki araştırma koşularını özetler
+katip model liste
+katip ara durum
+```
+
+Kod veya istem değişikliklerinden sonra çalıştırılacak kontroller için [README.md](README.md) ve [AGENTS.md](AGENTS.md) dosyalarına bakın.
