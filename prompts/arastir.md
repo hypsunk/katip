@@ -39,7 +39,7 @@ Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hı
      - `alpha_get_paper({ paper: "<arxivId>", fullText: true })`: arXiv makalelerinin tam metni için (oturumda `alpha_get_paper` varsa).
      - `katip_science_database_search`: PMC tam metni için `{ source: "europepmc", query: "fulltext:PMC..." }` veya `{ source: "bioc", query: "PMC..." }`.
      - `katip_arastirma` (`{ islem: "belge_parcala", sourcePath: "<yol>" }`): çıkarılmış PDF `.md` (`fetch_content` PDF'leri makbuzlara otomatik aktarılır) veya `document_parse` çıktısı tek `read` sınırını aştığında metni `bash` üzerinden `grep` ile taramak yerine bölümlere ayırıp ilgili parçaları oku; `get_search_content` `findText` çağrılarını kısa tut (`limit: 2000`).
-   - Okuduğun her çalışmadan yöntem, örneklem/bağlam, temel nicel ve nitel bulgular, etki yönü, geçerlilik koşulları ve yazarların belirttiği sınırlılıkları çıkar; tam metnini gerçekten okuduğun kayıt kimliklerini `readFullTextIds` içine ekle.
+   - Okuduğun her çalışmadan yöntem, örneklem/bağlam, temel nicel ve nitel bulgular, etki yönü, geçerlilik koşulları ve yazarların belirttiği sınırlılıkları çıkar; motor oturum makbuzlarından doğrulanmış tam metin kimliklerini otomatik türettiği için `readFullTextIds` isteğe bağlıdır.
    - Tam metnine erişilemeyen kayıtlarda dürüstçe yalnız özet ve üstveriye dayan (`"readingDepth": "abstract_only"`); kesinlikle sayı, p-değeri, örneklem veya bulgu uydurma.
 
 5. **Puanla, derin sentezle ve yayınla (`katip_arastirma` → `hizli_yayinla`):**
@@ -55,8 +55,8 @@ Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hı
      - `openQuestions`: Literatürdeki açık kalan sorular ve araştırma boşlukları.
      - `limitations`: `R1..Rn` iç kodları yerine yazar-yıl adıyla yazılmış yöntemsel ve kapsamsal sınırlılıklar.
      - `webNotes`: Varsa web aramasından elde edilen güncel/tamamlayıcı notlar.
-     - `readFullTextIds`: Adım 4'te tam metnini gerçekten okuduğun kayıt kimlikleri.
-   - Mevcut çıktı varsa motor otomatik `-2` sonekiyle korur. Araç şema veya envanter doğrulama hatası dönerse yalnızca bildirilen alanları düzeltip yeniden çağır.
+     - `readFullTextIds` *(isteğe bağlı)*: Motor, oturum makbuzlarından doğrulanmış tam metin kimliklerini otomatik türetir; yalnızca ek belirtme gerekirse Adım 4'te tam metnini gerçekten okuduğun kayıt kimliklerini ver.
+   - Mevcut çıktı varsa motor otomatik `-2` sonekiyle korur. `hizli_yayinla` şema veya envanter doğrulama hatası dönerse motor gönderdiğin yükü `outputs/.drafts/<slug>-hizli_yayinla.pending.json` dosyasına kaydeder — tüm JSON'ı baştan yazmak yerine yalnızca hatalı alanı `edit` ile düzeltip aracı `judgmentPath` ile yeniden çağır.
 
 ## Son Yanıt (Sohbet Çıktısı)
 

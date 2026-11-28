@@ -4,6 +4,13 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.6.7-dev002 — 2026-11-29
+
+- **Tam metin makbuz uzlaştırma ve iç hata güvenilirliği:** `matchesReceipt` içindeki `>100` yanlış pozitif tam metin eşleşmesi giderildi; `reconcileQuickScanFullTextClaims` artık `readFullTextIds` listesini `<=100` ile sınırlar ve iç hataları açık biçimde etiketler (`prompts/arastir.md` içinde `readFullTextIds` isteğe bağlı olarak belgelendi).
+- **Kimlik uzlaştırmada esnek ek kayıt alanları:** `katip_kimlik_uzlastir` aracındaki `extraRecords` girişi artık `pmcid`, `pmid` ve `arxivId` kimlik alanlarını doğrudan kabul eder.
+- **Dosya tabanlı yük girişleri ve `.pending.json` hızlı düzeltme döngüsü:** `judgmentPath`, `synthesisPath` ve `evidenceJudgmentPath` dosya yollarıyla yük besleme desteği eklendi; `hizli_yayinla`, `rapor_uret` veya `kanit_paketi_kur` doğrulama hatası döndüğünde gönderilen yük otomatik olarak `.pending.json` dosyasına kaydedilir, böylece ~15 KB JSON'ı baştan yazmak yerine yalnızca hatalı alan tek satırlık `edit` ile düzeltilip dosya yolundan yeniden çağrılabilir (`prompts/arastir.md` ve `prompts/literatur.md` hizalandı).
+- **Postel ilkesiyle esnek girdi normalleştirme ve açıklayıcı doğrulama hataları:** Eksik `schemaVersion: 1` otomatik doldurulur, virgülle ayrılmış metin alanları diziye dönüştürülür, `null` alanlar temizlenir ve doğrulama hata iletileri alınan değer/tür ipuçlarıyla döndürülür.
+
 ## v0.6.7-dev001 — 2026-11-28
 
 - **Internet Archive Scholar (`iascholar` / Fatcat v2) 29. akademik kaynak ve CORE v3 tam arama yükseltmesi (`v0.6.7-dev001`):** `scholar.archive.org/api/fatcat/v2` anahtarsız REST API'si üzerinden DOI, PMID, PMCID, arXiv, ISBN-13, Wikidata QID, CORE ID, JSTOR, DBLP, DOAJ, HDL, ARK, Fatcat UUID, `orcid:` yazar ve `issn:` dergi yayınları ile Wayback Machine'de korunmuş açık PDF adreslerini çözen `iascholar` kaynağı (`extensions/research-tools/databases/science-database-iascholar.ts`, `/arama iascholar`) eklendi (`scholar.archive.org/search` HTML bot doğrulaması nedeniyle serbest metin kazımaz). Mevcut CORE v3 (`science-database-core.ts`) bağdaştırıcısı ise yerel `offset`/`hasMore` sayfalama, `sort=pub_date` (`yearPublished:desc`), `year_from=`/`year_to=` (`YEAR_FLAG_CHANNELS`), `language=`/`type=` süzgeçleri, doğrudan `core:<id>` (`/v3/works/{id}`) çözümü, 429/503 `Retry-After` geri çekilmesi ve zengin üstveri alanlarıyla (`citationCount`, `documentType`, `language`, `publisher`, `dataProviders`) yükseltildi.

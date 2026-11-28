@@ -13,7 +13,6 @@ import {
 	getProfile,
 	lastStepFor,
 	normalizeDoi,
-	parseTolerantJson,
 	readJsonFile,
 	readRun,
 	renderProvenance,
@@ -44,7 +43,10 @@ import {
 	pickStrongerIntegrity,
 	type CapturedReceipt,
 } from "./research-bundle-tool.js";
+import { clearPendingPayload, sanitizeEvidenceJudgment, savePendingPayload } from "./research-engine-helpers.js";
 import { appendSchemaHint } from "./research-engine-schemas.js";
+
+export { sanitizeEvidenceJudgment };
 
 export interface ReportToolOutcome {
 	ok: boolean;
@@ -69,32 +71,6 @@ export function inferSlugFromDocumentPath(documentPath: string, explicitSlug?: s
 	if (!base) return null;
 	const stripped = base.replace(/(?:-draft|-cited|-hizli|-evidence|-verification|-review|-summary|-comparison|-audit|-recipe|-reproduction|-oneri)(?:-\d+)?$/iu, "");
 	return foldSlugText(stripped || base) || null;
-}
-
-/** `evidenceJudgment` girdisindeki izin verilmeyen `integrity`/`integrityEvidenceRef` alanlarını temizler. */
-export function sanitizeEvidenceJudgment(raw: unknown): unknown {
-	let obj: Record<string, unknown> | null = null;
-	if (typeof raw === "string") {
-		const parsed = parseTolerantJson(raw);
-		if (parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)) {
-			obj = parsed.value as Record<string, unknown>;
-		} else {
-			return raw;
-		}
-	} else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-		obj = raw as Record<string, unknown>;
-	} else {
-		return raw;
-	}
-	if (!Array.isArray(obj.evidence)) return obj;
-	const cleanedEvidence = obj.evidence.map((entry) => {
-		if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
-		const copy = { ...(entry as Record<string, unknown>) };
-		delete copy.integrity;
-		delete copy.integrityEvidenceRef;
-		return copy;
-	});
-	return { ...obj, evidence: cleanedEvidence };
 }
 
 function sourceDoiKey(source: Record<string, unknown>): string | null {
@@ -125,7 +101,7 @@ function projectEvidenceSource(source: EvidenceSource & Record<string, unknown>,
  * `validateEvidenceBundleSync` + `writeEvidenceArtifacts` çalıştırır.
  */
 export function handleBuildEvidenceBundle(input: {
-	workspaceRoot: string; workspace: string; documentPath: string; slug?: string; evidenceJudgment: unknown; receipts: CapturedReceipt[];
+	workspaceRoot: string; workspace: string; documentPath: string; slug?: string; evidenceJudgment: unknown; fromPath?: boolean; receipts: CapturedReceipt[];
 }): ReportToolOutcome {
 	try {
 		const proposalResolved = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: `${input.documentPath}${EVIDENCE_BUNDLE_FILE_SUFFIX}`, label: "kanıt önerisi" });
@@ -211,8 +187,27 @@ export function handleBuildEvidenceBundle(input: {
 			judgment: sanitizeEvidenceJudgment(input.evidenceJudgment),
 			materialized: { sources, snapshots },
 		});
+		const pendingSlug = inferredSlug ?? "belge";
 		if (!built.ok) {
-			return { ok: false, text: appendSchemaHint(built.feedback, "kanit_paketi_kur"), details: { error: "E_EVIDENCE_JUDGMENT_INVALID", errors: built.errors } };
+			const saved = input.fromPath
+				? null
+				: savePendingPayload({
+						workspaceRoot: input.workspaceRoot,
+						slug: pendingSlug,
+						islem: "kanit_paketi_kur",
+						payload: input.evidenceJudgment,
+						paramName: "evidenceJudgmentPath",
+					});
+			const baseText = appendSchemaHint(built.feedback, "kanit_paketi_kur");
+			return {
+				ok: false,
+				text: saved ? `${baseText}\n\n${saved.hint}` : baseText,
+				details: {
+					error: "E_EVIDENCE_JUDGMENT_INVALID",
+					errors: built.errors,
+					...(saved ? { pendingPayloadPath: saved.path } : {}),
+				},
+			};
 		}
 
 		const result = validateEvidenceBundleSync({ workspace: input.workspace, documentPath: input.documentPath, proposalPath: built.proposalPath });
@@ -225,13 +220,29 @@ export function handleBuildEvidenceBundle(input: {
 		if (result.diagnostics.length > 0) {
 			for (const item of result.diagnostics) lines.push(`Tanı ${item.code} ${item.path}: ${item.message}`);
 			lines.push("Yapısal hata nedeniyle validated kayıt yazılmadı.");
+			const saved = input.fromPath
+				? null
+				: savePendingPayload({
+						workspaceRoot: input.workspaceRoot,
+						slug: pendingSlug,
+						islem: "kanit_paketi_kur",
+						payload: input.evidenceJudgment,
+						paramName: "evidenceJudgmentPath",
+					});
+			if (saved) lines.push("", saved.hint);
 			return {
 				ok: false, text: lines.join("\n"),
-				details: { verdict: result.verdict, documentDigest: result.documentDigest, summary: result.summary, diagnostics: result.diagnostics, warnings: result.warnings, proposalPath: built.proposalPath, ...(inventory ? { enrichedSources } : {}) },
+				details: {
+					verdict: result.verdict, documentDigest: result.documentDigest, summary: result.summary,
+					diagnostics: result.diagnostics, warnings: result.warnings, proposalPath: built.proposalPath,
+					...(saved ? { pendingPayloadPath: saved.path } : {}),
+					...(inventory ? { enrichedSources } : {}),
+				},
 			};
 		}
 
 		const written = writeEvidenceArtifacts({ workspace: input.workspace, documentPath: input.documentPath, result });
+		clearPendingPayload({ workspaceRoot: input.workspaceRoot, slug: pendingSlug, islem: "kanit_paketi_kur" });
 		lines.push(`Öneri: ${built.proposalPath}`, `Doğrulanan kayıt: ${written.validatedPath}`, `Rapor: ${written.reportPath}`);
 		return {
 			ok: true, text: lines.join("\n"),
@@ -262,6 +273,7 @@ export function handleRenderReport(input: {
 	workspace: string;
 	slug: string;
 	synthesis: unknown;
+	fromPath?: boolean;
 	outputPath?: string;
 	validatedBundlePath?: string;
 	autoRevalidate?: boolean;
@@ -300,10 +312,24 @@ export function handleRenderReport(input: {
 		const claimIds = bundle?.claims?.map((c) => c.id);
 		const validatedSynthesis = validateResearchSynthesis(input.synthesis, { claimIds });
 		if (!validatedSynthesis.ok) {
+			const saved = input.fromPath
+				? null
+				: savePendingPayload({
+						workspaceRoot: input.workspaceRoot,
+						slug,
+						islem: "rapor_uret",
+						payload: input.synthesis,
+						paramName: "synthesisPath",
+					});
+			const baseText = appendSchemaHint(validatedSynthesis.feedback, "rapor_uret");
 			return {
 				ok: false,
-				text: appendSchemaHint(validatedSynthesis.feedback, "rapor_uret"),
-				details: { error: "E_SYNTHESIS_INVALID", errors: validatedSynthesis.errors },
+				text: saved ? `${baseText}\n\n${saved.hint}` : baseText,
+				details: {
+					error: "E_SYNTHESIS_INVALID",
+					errors: validatedSynthesis.errors,
+					...(saved ? { pendingPayloadPath: saved.path } : {}),
+				},
 			};
 		}
 
@@ -488,6 +514,7 @@ export function handleRenderReport(input: {
 		if (rendered.lint.warnings.length > 0) {
 			lines.push(`- Linter notları (${rendered.lint.warnings.length}): ${rendered.lint.warnings.map((w) => w.message).join("; ")}`);
 		}
+		clearPendingPayload({ workspaceRoot: input.workspaceRoot, slug, islem: "rapor_uret" });
 		return {
 			ok: true,
 			text: lines.join("\n"),

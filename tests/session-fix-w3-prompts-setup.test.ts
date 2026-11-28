@@ -74,6 +74,17 @@ describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version 
 		assert.match(literatur, /fetch_content.*PDF.*makbuzlara otomatik/);
 		assert.match(literatur, /grep.*belge_parcala/);
 		assert.match(literatur, /get_search_content.*findText.*limit:\s*2000/);
+		assert.match(literatur, /\.pending\.json/);
+		assert.match(literatur, /synthesisPath/);
+		assert.match(literatur, /evidenceJudgmentPath/);
+	});
+
+	it("prompts/arastir.md documents optional readFullTextIds and .pending.json + judgmentPath retry flow", () => {
+		const arastir = readRoot("prompts/arastir.md");
+		assert.match(arastir, /readFullTextIds.*isteğe bağlı/);
+		assert.match(arastir, /outputs\/\.drafts\/<slug>-hizli_yayinla\.pending\.json/);
+		assert.match(arastir, /edit/);
+		assert.match(arastir, /judgmentPath/);
 	});
 
 	it("ensureKatipWebSearchConfig seeds missing web-search.json with browser UA and opt-in remote fallback without overwriting existing config", () => {

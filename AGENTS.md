@@ -3,7 +3,7 @@
 **Generated:** 2026-11-28 · **Branch:** main
 
 ## GENEL BAKIŞ
-KATIP (`@hypsunk/katip` 0.6.7-dev001), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
+KATIP (`@hypsunk/katip` 0.6.7-dev002), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
 
 ## YAPI
 ```text

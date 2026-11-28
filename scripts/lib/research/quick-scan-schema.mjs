@@ -118,11 +118,69 @@ function normalizeEvidenceStrength(value) {
 	return value.trim();
 }
 
+function coerceCommaSeparatedIds(value) {
+	if (typeof value !== "string") return value;
+	const seen = new Set();
+	const out = [];
+	for (const part of value.split(",")) {
+		const trimmed = part.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+	}
+	return out;
+}
+
+function dedupeIdArray(items) {
+	const seen = new Set();
+	const out = [];
+	for (const item of items) {
+		if (typeof item !== "string") {
+			out.push(item);
+			continue;
+		}
+		const trimmed = item.trim();
+		if (!trimmed) {
+			out.push(item);
+			continue;
+		}
+		if (seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+	}
+	return out;
+}
+
 export function coerceJudgmentNumbers(value) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return value;
 	const copy = { ...value };
-	if (typeof copy.schemaVersion === "string" && copy.schemaVersion.trim() === "1") {
+	if (
+		copy.schemaVersion === undefined ||
+		copy.schemaVersion === null ||
+		(typeof copy.schemaVersion === "string" && copy.schemaVersion.trim() === "1")
+	) {
 		copy.schemaVersion = 1;
+	}
+	if (typeof copy.readFullTextIds === "string") {
+		const ids = coerceCommaSeparatedIds(copy.readFullTextIds);
+		if (ids.length > 0) copy.readFullTextIds = ids;
+		else delete copy.readFullTextIds;
+	} else if (Array.isArray(copy.readFullTextIds)) {
+		copy.readFullTextIds = dedupeIdArray(copy.readFullTextIds);
+	}
+	if (typeof copy.limitations === "string") {
+		const trimmed = copy.limitations.trim();
+		copy.limitations = trimmed ? [trimmed] : [];
+	}
+	if (typeof copy.practicalGuidance === "string") {
+		const trimmed = copy.practicalGuidance.trim();
+		if (trimmed) copy.practicalGuidance = [trimmed];
+		else delete copy.practicalGuidance;
+	}
+	if (typeof copy.openQuestions === "string") {
+		const trimmed = copy.openQuestions.trim();
+		if (trimmed) copy.openQuestions = [trimmed];
+		else delete copy.openQuestions;
 	}
 	if (Array.isArray(copy.scores)) {
 		copy.scores = copy.scores.map((entry) => {
@@ -158,7 +216,10 @@ export function coerceJudgmentNumbers(value) {
 	if (Array.isArray(copy.takeaways)) {
 		copy.takeaways = copy.takeaways.map((entry) => {
 			if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
-			const next = { text: entry.text, recordIds: entry.recordIds };
+			const next = {
+				text: entry.text,
+				recordIds: typeof entry.recordIds === "string" ? coerceCommaSeparatedIds(entry.recordIds) : entry.recordIds,
+			};
 			if (entry.singleSource !== undefined) next.singleSource = entry.singleSource;
 			if (entry.weakEvidence !== undefined) next.weakEvidence = entry.weakEvidence;
 			if (entry.evidenceLevel !== undefined) next.evidenceLevel = normalizeEvidenceStrength(entry.evidenceLevel);
@@ -171,7 +232,7 @@ export function coerceJudgmentNumbers(value) {
 			const next = {
 				heading: entry.heading !== undefined ? entry.heading : entry.title,
 				explanation: entry.explanation !== undefined ? entry.explanation : entry.synthesis,
-				recordIds: entry.recordIds,
+				recordIds: typeof entry.recordIds === "string" ? coerceCommaSeparatedIds(entry.recordIds) : entry.recordIds,
 			};
 			if (entry.evidenceStrength !== undefined) {
 				next.evidenceStrength = normalizeEvidenceStrength(entry.evidenceStrength);
@@ -197,7 +258,9 @@ export function validateQuickScanJudgment(rawJudgment, inventory) {
 		};
 	}
 
-	const normalized = coerceJudgmentNumbers(normalizeEnumFields(parsed.value, {}, { stripNullStrings: true }));
+	const normalized = coerceJudgmentNumbers(
+		normalizeEnumFields(parsed.value, {}, { stripNullStrings: true, stripNullFields: true }),
+	);
 	const schemaCheck = formatRepairFeedback(QUICK_SCAN_JUDGMENT_SCHEMA, normalized);
 	if (!schemaCheck.ok) {
 		return {

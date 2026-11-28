@@ -54,9 +54,13 @@ export interface ExtraAcademicRecord {
 	doi?: string;
 	arxivId?: string;
 	pmid?: string;
+	pmcid?: string;
 	url?: string;
 	abstract?: string;
+	oaStatus?: string;
+	openAccessPdf?: string;
 	source?: "web_search" | "alpha_search";
+	[key: string]: unknown;
 }
 
 export interface BatchReconcileInput {
@@ -659,6 +663,16 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 					if (parsed.ok && Array.isArray(parsed.value)) input[key] = parsed.value;
 				}
 			}
+			if (Array.isArray(input.extraRecords)) {
+				input.extraRecords = input.extraRecords.map((item) => {
+					if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+					const copy = { ...(item as Record<string, unknown>) };
+					for (const optKey of ["authors", "year", "venue", "doi", "arxivId", "pmid", "pmcid", "url", "abstract", "oaStatus", "openAccessPdf", "source"]) {
+						if (copy[optKey] === null || copy[optKey] === "") delete copy[optKey];
+					}
+					return copy;
+				});
+			}
 			if (typeof input.maxSequentialCandidates === "string" && /^\d+$/.test(input.maxSequentialCandidates.trim())) {
 				input.maxSequentialCandidates = Number.parseInt(input.maxSequentialCandidates.trim(), 10);
 			}
@@ -681,8 +695,11 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 								doi: Type.Optional(Type.String()),
 								arxivId: Type.Optional(Type.String()),
 								pmid: Type.Optional(Type.String()),
+								pmcid: Type.Optional(Type.String()),
 								url: Type.Optional(Type.String()),
 								abstract: Type.Optional(Type.String()),
+								oaStatus: Type.Optional(Type.String()),
+								openAccessPdf: Type.Optional(Type.String()),
 								source: Type.Optional(
 									Type.Unsafe<"web_search" | "alpha_search">({
 										type: "string",
@@ -691,7 +708,7 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 									}),
 								),
 							},
-							{ additionalProperties: false },
+							{ additionalProperties: true },
 						),
 					}),
 				),

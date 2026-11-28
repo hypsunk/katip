@@ -131,14 +131,16 @@ function formatIntegrityBadge(record) {
 function collectFullTextIds(valid, byId) {
 	const ids = new Set();
 	if (Array.isArray(valid?.readFullTextIds)) {
-		for (const id of valid.readFullTextIds) {
-			if (byId.has(id)) ids.add(id);
+		for (const rawId of valid.readFullTextIds) {
+			const id = typeof rawId === "string" ? rawId.trim() : "";
+			if (id && byId.has(id)) ids.add(id);
 		}
 	}
 	if (Array.isArray(valid?.summaries)) {
 		for (const summary of valid.summaries) {
-			if (summary?.readingDepth === "full_text" && byId.has(summary.recordId)) {
-				ids.add(summary.recordId);
+			const id = typeof summary?.recordId === "string" ? summary.recordId.trim() : "";
+			if (summary?.readingDepth === "full_text" && id && byId.has(id)) {
+				ids.add(id);
 			}
 		}
 	}
@@ -175,10 +177,15 @@ function computeVerificationStatus(inventory, fullTextCount) {
 }
 
 function formatRecordRefs(recordIds, rowByRecordId) {
-	return recordIds
-		.map((id) => rowByRecordId.get(id))
-		.filter((num) => typeof num === "number")
-		.map((num) => `#${num}`);
+	const seen = new Set();
+	const out = [];
+	for (const id of recordIds) {
+		const num = rowByRecordId.get(id);
+		if (typeof num !== "number" || seen.has(num)) continue;
+		seen.add(num);
+		out.push(`#${num}`);
+	}
+	return out;
 }
 
 function buildDirectAnswerSection(valid, passingAll) {

@@ -175,6 +175,47 @@ const REVIEW_ENUM_RULES = {
 	},
 };
 
+function coerceCommaSeparatedIds(value) {
+	if (typeof value !== "string") return value;
+	const seen = new Set();
+	const out = [];
+	for (const part of value.split(",")) {
+		const trimmed = part.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+	}
+	return out;
+}
+
+function coerceSingleStringArray(value) {
+	if (typeof value !== "string") return value;
+	const trimmed = value.trim();
+	return trimmed ? [trimmed] : [];
+}
+
+function coerceLabeledReviewItems(value, prefix) {
+	if (value === undefined || value === null) return [];
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		return trimmed ? [{ id: `${prefix}1`, text: trimmed }] : [];
+	}
+	if (!Array.isArray(value)) return value;
+	let autoIndex = 0;
+	const out = [];
+	for (const item of value) {
+		if (typeof item === "string") {
+			const trimmed = item.trim();
+			if (!trimmed) continue;
+			autoIndex += 1;
+			out.push({ id: `${prefix}${autoIndex}`, text: trimmed });
+		} else {
+			out.push(item);
+		}
+	}
+	return out;
+}
+
 /**
  * Ajan sentezini toleranslı ayrıştırıp TypeBox + iddia bağı kurallarına göre
  * doğrular; hata durumunda alan yollu onarım geri bildirimi döndürür.
@@ -193,8 +234,42 @@ export function validateResearchSynthesis(raw, options = {}) {
 		SYNTHESIS_ENUM_RULES,
 		{ stripNullStrings: true, stripEmptyStrings: true, stripNullFields: true },
 	);
-	if (normalized.schemaVersion === undefined || normalized.schemaVersion === "1") {
+	if (
+		normalized.schemaVersion === undefined ||
+		normalized.schemaVersion === null ||
+		(typeof normalized.schemaVersion === "string" && normalized.schemaVersion.trim() === "1")
+	) {
 		normalized.schemaVersion = 1;
+	}
+	if (typeof normalized.includedRecordIds === "string") {
+		const ids = coerceCommaSeparatedIds(normalized.includedRecordIds);
+		if (ids.length > 0) normalized.includedRecordIds = ids;
+		else delete normalized.includedRecordIds;
+	}
+	if (typeof normalized.citedRecordIds === "string") {
+		const ids = coerceCommaSeparatedIds(normalized.citedRecordIds);
+		if (ids.length > 0) normalized.citedRecordIds = ids;
+		else delete normalized.citedRecordIds;
+	}
+	for (const key of ["executiveSummary", "evidenceGaps", "whatWouldChangeAnswer", "openQuestions"]) {
+		if (typeof normalized[key] === "string") {
+			const items = coerceSingleStringArray(normalized[key]);
+			if (items.length > 0) normalized[key] = items;
+			else delete normalized[key];
+		}
+	}
+	if (Array.isArray(normalized.sections)) {
+		for (const section of normalized.sections) {
+			if (!section || typeof section !== "object" || !Array.isArray(section.blocks)) continue;
+			for (const block of section.blocks) {
+				if (!block || typeof block !== "object") continue;
+				if (typeof block.claimIds === "string") {
+					const ids = coerceCommaSeparatedIds(block.claimIds);
+					if (ids.length > 0) block.claimIds = ids;
+					else delete block.claimIds;
+				}
+			}
+		}
 	}
 	const schemaCheck = formatRepairFeedback(RESEARCH_SYNTHESIS_SCHEMA, normalized);
 	if (!schemaCheck.ok) {
@@ -251,17 +326,19 @@ export function validateReviewReport(raw, options = {}) {
 		REVIEW_ENUM_RULES,
 		{ stripNullStrings: true, stripEmptyStrings: true, stripNullFields: true },
 	);
-	if (normalized.schemaVersion === undefined || normalized.schemaVersion === "1") {
+	if (
+		normalized.schemaVersion === undefined ||
+		normalized.schemaVersion === null ||
+		(typeof normalized.schemaVersion === "string" && normalized.schemaVersion.trim() === "1")
+	) {
 		normalized.schemaVersion = 1;
 	}
-	if (normalized.strengths === undefined || normalized.strengths === null) {
-		normalized.strengths = [];
-	}
-	if (normalized.questions === undefined || normalized.questions === null) {
-		normalized.questions = [];
-	}
+	normalized.strengths = coerceLabeledReviewItems(normalized.strengths, "S");
+	normalized.questions = coerceLabeledReviewItems(normalized.questions, "Q");
 	if (normalized.revisionPlan === undefined || normalized.revisionPlan === null) {
 		normalized.revisionPlan = [];
+	} else if (typeof normalized.revisionPlan === "string") {
+		normalized.revisionPlan = coerceSingleStringArray(normalized.revisionPlan);
 	}
 	if (normalized.candidateDigest === undefined && typeof options.expectedCandidateDigest === "string") {
 		normalized.candidateDigest = options.expectedCandidateDigest;

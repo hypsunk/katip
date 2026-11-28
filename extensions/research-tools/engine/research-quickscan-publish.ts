@@ -25,7 +25,10 @@ import {
 } from "../../../scripts/lib/research/index.mjs";
 import { upsertRecordsToLibrary } from "../../../scripts/lib/research/reference-library.mjs";
 import type { Artifact, CapturedReceipt } from "./research-bundle-tool.js";
+import { clearPendingPayload, savePendingPayload } from "./research-engine-helpers.js";
 import { appendSchemaHint } from "./research-engine-schemas.js";
+
+const MAX_READ_FULL_TEXT_IDS = 100;
 
 export type QuickScanExportFormat = "bib" | "json";
 export interface WebCoverageInput { status: "ok" | "empty" | "blocked" | "error" | "n/a"; returned?: number | null; detail?: string; }
@@ -117,7 +120,19 @@ function matchesReceipt(rec: CanonicalRecord, r: CapturedReceipt): boolean {
 	const slugTokens = new Set(meaningfulTokens(normalizeMatchText(slugParts.join(" "))).filter((t) => !/^\d+$/u.test(t)));
 	if (titleTokens.length >= 2 && slugTokens.size >= 2) {
 		const matched = titleTokens.filter((tok) => slugTokens.has(tok));
-		if (matched.length >= 3 || (matched.length >= 2 && matched.some((t) => t.length >= 6) && matched.length / slugTokens.size >= 0.65)) return true;
+		const titleCoverage = matched.length / titleTokens.length;
+		const slugCoverage = matched.length / slugTokens.size;
+		if (
+			(matched.length >= 4 && titleCoverage >= 0.7 && slugCoverage >= 0.65) ||
+			(titleTokens.length >= 2 &&
+				titleTokens.length <= 4 &&
+				matched.length >= 2 &&
+				matched.some((t) => t.length >= 6) &&
+				titleCoverage >= 0.75 &&
+				slugCoverage >= 0.75)
+		) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -157,6 +172,24 @@ function toExportRecord(rec: CanonicalRecord): ScrapeRecord {
 	};
 }
 
+function capReadFullTextIds(ids: readonly string[], judgment: QuickScanJudgment): string[] {
+	const unique = [...new Set(ids)];
+	if (unique.length <= MAX_READ_FULL_TEXT_IDS) return unique;
+	const allowed = new Set(unique);
+	const seen = new Set<string>();
+	const prioritized: string[] = [];
+	const pushIfAllowed = (id: string) => {
+		if (!seen.has(id) && allowed.has(id) && prioritized.length < MAX_READ_FULL_TEXT_IDS) {
+			seen.add(id);
+			prioritized.push(id);
+		}
+	};
+	for (const item of judgment.summaries) pushIfAllowed(item.recordId);
+	for (const id of judgment.readFullTextIds ?? []) pushIfAllowed(id);
+	for (const id of unique) pushIfAllowed(id);
+	return prioritized;
+}
+
 function reconcileQuickScanFullTextClaims(
 	judgment: QuickScanJudgment,
 	inventory: ResearchInventory,
@@ -166,17 +199,18 @@ function reconcileQuickScanFullTextClaims(
 	const byId = new Map((inventory.records ?? []).map((rec) => [rec.recordId, rec]));
 	const verifiedIds = detectFullTextRecordIds(inventory, receipts).filter((id) => byId.get(id)?.integrity !== "retracted");
 	if (!strictReceipts && (!Array.isArray(receipts) || receipts.length === 0)) {
-		const merged = [...new Set([...(judgment.readFullTextIds ?? []), ...verifiedIds])];
+		const merged = capReadFullTextIds([...(judgment.readFullTextIds ?? []), ...verifiedIds], judgment);
 		return { judgment: merged.length > 0 ? { ...judgment, readFullTextIds: merged } : judgment, verifiedFullTextIds: merged, downgradedIds: [] };
 	}
 	const detectedSet = new Set(verifiedIds);
+	const cappedVerifiedIds = capReadFullTextIds(verifiedIds, judgment);
 	const claimed = new Set([...(judgment.readFullTextIds ?? []), ...judgment.summaries.filter((s) => s.readingDepth === "full_text").map((s) => s.recordId)]);
 	const downgradedIds = [...claimed].filter((id) => !detectedSet.has(id));
 	const summaries = judgment.summaries.map((s) =>
 		s.readingDepth === "full_text" && !detectedSet.has(s.recordId) ? { ...s, readingDepth: "abstract_only" as const } : s,
 	);
 	const warning = downgradedIds.length > 0 ? `Doğrulanamayan tam metin beyanları özet düzeyine (abstract_only) düşürüldü: ${downgradedIds.join(", ")}.` : undefined;
-	return { judgment: { ...judgment, summaries, readFullTextIds: verifiedIds }, verifiedFullTextIds: verifiedIds, downgradedIds, warning };
+	return { judgment: { ...judgment, summaries, readFullTextIds: cappedVerifiedIds }, verifiedFullTextIds: cappedVerifiedIds, downgradedIds, warning };
 }
 
 function allocateQuickScanTargets(workspaceRoot: string, slug: string, overwrite: boolean, wantBib: boolean, wantJson: boolean) {
@@ -200,7 +234,7 @@ function allocateQuickScanTargets(workspaceRoot: string, slug: string, overwrite
 
 /** `/arastir` karar paketini doğrular, deterministik rapor/provenance ve isteğe bağlı ek çıktıları yazar. */
 export function handleQuickScanPublish(input: {
-	workspaceRoot: string; workspace: string; slug: string; judgment: unknown;
+	workspaceRoot: string; workspace: string; slug: string; judgment: unknown; fromPath?: boolean;
 	webCoverage?: WebCoverageInput; overwrite?: boolean; date?: string; receipts?: CapturedReceipt[];
 	strictReceipts?: boolean; saveToLibrary?: boolean; exportFormats?: readonly QuickScanExportFormat[];
 }): QuickScanPublishOutcome {
@@ -241,7 +275,25 @@ export function handleQuickScanPublish(input: {
 	const enrichedInventory: ResearchInventory = { ...inventory, channelStats };
 	const validated = validateQuickScanJudgment(input.judgment, enrichedInventory);
 	if (!validated.ok || !validated.value) {
-		return { ok: false, text: appendSchemaHint(validated.feedback, "hizli_yayinla"), details: { error: "E_QUICK_SCAN_INVALID", validationErrors: validated.errors } };
+		const saved = input.fromPath
+			? null
+			: savePendingPayload({
+					workspaceRoot: input.workspaceRoot,
+					slug,
+					islem: "hizli_yayinla",
+					payload: input.judgment,
+					paramName: "judgmentPath",
+				});
+		const baseText = appendSchemaHint(validated.feedback, "hizli_yayinla");
+		return {
+			ok: false,
+			text: saved ? `${baseText}\n\n${saved.hint}` : baseText,
+			details: {
+				error: "E_QUICK_SCAN_INVALID",
+				validationErrors: validated.errors,
+				...(saved ? { pendingPayloadPath: saved.path } : {}),
+			},
+		};
 	}
 
 	try {
@@ -300,6 +352,7 @@ export function handleQuickScanPublish(input: {
 		if (librarySavedCount !== undefined) lines.push(`- Kaynak kütüphanesi: ${librarySavedCount} kayıt güncellendi/eklendi${libraryPath ? ` (${libraryPath})` : ""}`);
 		if (rendered.lint.warnings.length > 0) lines.push(`- Linter notları (${rendered.lint.warnings.length}): ${rendered.lint.warnings.map((w) => w.message).join("; ")}`);
 
+		clearPendingPayload({ workspaceRoot: input.workspaceRoot, slug, islem: "hizli_yayinla" });
 		return {
 			ok: true,
 			text: lines.join("\n"),
@@ -314,7 +367,11 @@ export function handleQuickScanPublish(input: {
 			},
 		};
 	} catch (error) {
-		const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : String(error);
+		const rawMessage = error instanceof ResearchError ? `${error.code}: ${error.message}` : String(error);
+		const isInternalQuickScan =
+			(error instanceof ResearchError && error.code === "E_QUICK_SCAN_INVALID") ||
+			rawMessage.includes("E_QUICK_SCAN_INVALID");
+		const message = isInternalQuickScan ? `[motor iç adımı: hizli_yayinla] ${rawMessage}` : rawMessage;
 		return { ok: false, text: message, details: { error: message } };
 	}
 }

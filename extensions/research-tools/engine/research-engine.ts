@@ -14,7 +14,6 @@ import { Type } from "typebox";
 import {
 	EVIDENCE_BUNDLE_FILE_SUFFIX,
 	ResearchError,
-	parseTolerantJson,
 	readChannelReceipts,
 	readRun,
 	resolveWorkspacePath,
@@ -36,10 +35,16 @@ import {
 	type WebCoverageInput,
 } from "./research-bundle-tool.js";
 import {
+	normalizeEvidenceJudgmentArg,
+	normalizeQuickScanJudgmentArg,
+	normalizeSynthesisArg,
+	prepareResearchEngineArguments,
+	resolveInlineOrPathPayload,
+} from "./research-engine-helpers.js";
+import {
 	handleBuildEvidenceBundle,
 	handleRenderReport,
 	handleSaveReview,
-	sanitizeEvidenceJudgment,
 } from "./research-report-tool.js";
 import {
 	AUX_PAYLOAD_PARAM_SCHEMA,
@@ -199,73 +204,9 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 			"`asama_kaydet` satır içi `proposal` nesnesini kabul eder (`schemaVersion`, `stage`, `attempt` otomatik doldurulup `.proposed.json` yazılır); öneri JSON'u üretmek için bash kullanmayın.",
 			"`inceleme_kaydet` için `slug` ve `review` JSON nesnesi verin (`candidateDigest` isteğe bağlıdır, commit edilmiş `draft` özetinden otomatik doldurulur); motor `-verification.md` ve `review-a<attempt>.proposed.json` dosyalarını yazar.",
 			"`belge_uret` için `slug`, `docKind` (`ozet|karsilastir|denetle|incele|tarif|taslak|tekrarla|oneri`) ve `payload` JSON nesnesi verin; çıkarılmış büyük PDF metinlerini okumak için bash `grep` yerine `belge_parcala` kullanın.",
+			"Doğrulama hatasında motor satır içi `judgment`/`synthesis`/`evidenceJudgment` yükünü `outputs/.drafts/<slug>-<islem>.pending.json` olarak kaydeder; tüm JSON'u baştan yazmak yerine yalnızca hatalı satırı `edit` ile düzeltip `judgmentPath`/`synthesisPath`/`evidenceJudgmentPath` ile yeniden çağırın.",
 		],
-		prepareArguments: (args) => {
-			if (!args || typeof args !== "object" || Array.isArray(args)) return args as never;
-			const input = { ...(args as Record<string, unknown>) };
-			for (const key of [
-				"documentPath", "proposalPath", "proposal", "snapshotId", "quote", "slug", "stage",
-				"inputDigest", "reviewDigest", "reason", "planDigest", "candidateAttempt", "evidenceTasks",
-				"judgment", "webCoverage", "evidenceJudgment", "synthesis", "review", "outputPath",
-				"validatedBundlePath", "autoRevalidate", "overwrite", "saveToLibrary", "exportFormats",
-				"attempt", "docKind", "payload", "sourcePath", "maxChunkChars", "overlapChars",
-				"experiment", "ledgerPath",
-			]) {
-				if (input[key] === null || input[key] === "" || input[key] === "null") delete input[key];
-			}
-			for (const numKey of ["candidateAttempt", "attempt", "maxChunkChars", "overlapChars"]) {
-				const rawNum = input[numKey];
-				if (typeof rawNum === "string" && /^\d+$/u.test(rawNum.trim())) input[numKey] = Number(rawNum.trim());
-			}
-			for (const jsonKey of ["judgment", "evidenceJudgment", "synthesis", "review", "payload", "experiment", "proposal"]) {
-				if (typeof input[jsonKey] === "string") {
-					const parsed = parseTolerantJson(input[jsonKey]);
-					if (parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)) {
-						input[jsonKey] = parsed.value;
-					}
-				}
-			}
-			if (input.synthesis && typeof input.synthesis === "object" && !Array.isArray(input.synthesis)) {
-				const syn = input.synthesis as Record<string, unknown>;
-				if (Array.isArray(syn.sections)) {
-					input.synthesis = {
-						...syn,
-						sections: syn.sections.map((sec) => {
-							if (!sec || typeof sec !== "object" || Array.isArray(sec)) return sec;
-							const secObj = sec as Record<string, unknown>;
-							if (!Array.isArray(secObj.blocks)) return sec;
-							return {
-								...secObj,
-								blocks: secObj.blocks.map((blk) => {
-									if (!blk || typeof blk !== "object" || Array.isArray(blk)) return blk;
-									const copy = { ...(blk as Record<string, unknown>) };
-									if (copy.claimIds === null) delete copy.claimIds;
-									if (copy.text === null) delete copy.text;
-									if (copy.table === null) delete copy.table;
-									return copy;
-								}),
-							};
-						}),
-					};
-				}
-			}
-			if (input.evidenceJudgment && typeof input.evidenceJudgment === "object" && !Array.isArray(input.evidenceJudgment)) {
-				const sanitized = sanitizeEvidenceJudgment(input.evidenceJudgment) as Record<string, unknown>;
-				if (Array.isArray(sanitized.evidence)) {
-					sanitized.evidence = sanitized.evidence.map((entry) => {
-						if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
-						const row = { ...(entry as Record<string, unknown>) };
-						const assess = typeof row.assessment === "string" ? row.assessment.trim().toLowerCase() : "";
-						if (row.verdict === undefined && ["unassessable", "erişilemedi", "erisilemedi", "değerlendirilemedi", "degerlendirilemedi"].includes(assess)) {
-							row.verdict = null;
-						}
-						return row;
-					});
-				}
-				input.evidenceJudgment = sanitized;
-			}
-			return input as never;
-		},
+		prepareArguments: (args) => prepareResearchEngineArguments(args) as never,
 		parameters: Type.Object(
 			{
 				islem: Type.Union([
@@ -313,6 +254,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					}),
 				),
 				judgment: Type.Optional(QUICK_SCAN_PARAM_SCHEMA),
+				judgmentPath: Type.Optional(Type.String({ description: "hizli_yayinla için çalışma alanı içi QuickScanJudgment JSON dosya yolu (satır içi judgment yerine)." })),
 				webCoverage: Type.Optional(
 					Type.Object(
 						{
@@ -324,7 +266,9 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					),
 				),
 				evidenceJudgment: Type.Optional(EVIDENCE_JUDGMENT_PARAM_SCHEMA),
+				evidenceJudgmentPath: Type.Optional(Type.String({ description: "kanit_paketi_kur için çalışma alanı içi EvidenceJudgment JSON dosya yolu (satır içi evidenceJudgment yerine)." })),
 				synthesis: Type.Optional(SYNTHESIS_PARAM_SCHEMA),
+				synthesisPath: Type.Optional(Type.String({ description: "rapor_uret için çalışma alanı içi ResearchSynthesis JSON dosya yolu (satır içi synthesis yerine)." })),
 				review: Type.Optional(REVIEW_PARAM_SCHEMA),
 				outputPath: Type.Optional(Type.String({ description: "rapor_uret veya belge_uret için isteğe bağlı çıktı dosyası yolu." })),
 				validatedBundlePath: Type.Optional(Type.String({ description: "rapor_uret için isteğe bağlı .claims.validated.json yolu." })),
@@ -514,15 +458,24 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				if (!resolvedSlug) {
 					return { isError: true, content: [{ type: "text", text: "hizli_yayinla için slug zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
 				}
-				if (params.judgment === undefined) {
-					return { isError: true, content: [{ type: "text", text: "hizli_yayinla için judgment JSON nesnesi zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
+				const resolvedJudgment = resolveInlineOrPathPayload({
+					workspaceRoot,
+					inlineValue: params.judgment,
+					filePath: params.judgmentPath,
+					label: "judgment dosyası",
+					missingMessage: "hizli_yayinla için judgment JSON nesnesi veya judgmentPath zorunlu.",
+					normalize: normalizeQuickScanJudgmentArg,
+				});
+				if (!resolvedJudgment.ok) {
+					return { isError: true, content: [{ type: "text", text: resolvedJudgment.text }], details: { error: resolvedJudgment.error } };
 				}
 				progress.update({ phase: "Hızlı tarama raporu ve kaynak kökeni üretiliyor", detail: resolvedSlug }, { force: true });
 				const outcome = handleQuickScanPublish({
 					workspaceRoot,
 					workspace: ctx.cwd,
 					slug: resolvedSlug,
-					judgment: params.judgment,
+					judgment: resolvedJudgment.value,
+					fromPath: resolvedJudgment.fromPath,
 					webCoverage: params.webCoverage as WebCoverageInput | undefined,
 					overwrite: params.overwrite,
 					saveToLibrary: params.saveToLibrary,
@@ -542,8 +495,16 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				if (!params.documentPath) {
 					return { isError: true, content: [{ type: "text", text: "kanit_paketi_kur için documentPath zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
 				}
-				if (params.evidenceJudgment === undefined) {
-					return { isError: true, content: [{ type: "text", text: "kanit_paketi_kur için evidenceJudgment JSON nesnesi zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
+				const resolvedEvidence = resolveInlineOrPathPayload({
+					workspaceRoot,
+					inlineValue: params.evidenceJudgment,
+					filePath: params.evidenceJudgmentPath,
+					label: "evidenceJudgment dosyası",
+					missingMessage: "kanit_paketi_kur için evidenceJudgment JSON nesnesi veya evidenceJudgmentPath zorunlu.",
+					normalize: normalizeEvidenceJudgmentArg,
+				});
+				if (!resolvedEvidence.ok) {
+					return { isError: true, content: [{ type: "text", text: resolvedEvidence.text }], details: { error: resolvedEvidence.error } };
 				}
 				progress.update({ phase: "Kanıt paketi kuruluyor ve alıntılar konumlandırılıyor", detail: params.documentPath }, { force: true });
 				const receiptFilter = resolveReceiptFilter({ workspaceRoot, slug: params.slug, documentPath: params.documentPath, ctx });
@@ -552,7 +513,8 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					workspace: ctx.cwd,
 					documentPath: params.documentPath,
 					slug: params.slug,
-					evidenceJudgment: params.evidenceJudgment,
+					evidenceJudgment: resolvedEvidence.value,
+					fromPath: resolvedEvidence.fromPath,
 					receipts: receiptStore.getReceipts(workspaceRoot, receiptFilter),
 				});
 				return {
@@ -565,15 +527,24 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				if (!params.slug) {
 					return { isError: true, content: [{ type: "text", text: "rapor_uret için slug zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
 				}
-				if (params.synthesis === undefined) {
-					return { isError: true, content: [{ type: "text", text: "rapor_uret için synthesis JSON nesnesi zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
+				const resolvedSynthesis = resolveInlineOrPathPayload({
+					workspaceRoot,
+					inlineValue: params.synthesis,
+					filePath: params.synthesisPath,
+					label: "synthesis dosyası",
+					missingMessage: "rapor_uret için synthesis JSON nesnesi veya synthesisPath zorunlu.",
+					normalize: normalizeSynthesisArg,
+				});
+				if (!resolvedSynthesis.ok) {
+					return { isError: true, content: [{ type: "text", text: resolvedSynthesis.text }], details: { error: resolvedSynthesis.error } };
 				}
 				progress.update({ phase: "Atıflı araştırma raporu üretiliyor", detail: params.slug }, { force: true });
 				const outcome = handleRenderReport({
 					workspaceRoot,
 					workspace: ctx.cwd,
 					slug: params.slug,
-					synthesis: params.synthesis,
+					synthesis: resolvedSynthesis.value,
+					fromPath: resolvedSynthesis.fromPath,
 					outputPath: params.outputPath,
 					validatedBundlePath: params.validatedBundlePath,
 					autoRevalidate: params.autoRevalidate,

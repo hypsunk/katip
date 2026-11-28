@@ -145,6 +145,54 @@ export function normalizeEnumFields(value, enumRules = {}, options = {}) {
 	return walk(value, undefined);
 }
 
+/** JSON Pointer (`/a/0/b`) yolunu izleyerek `root` içindeki gerçek değeri çözer. */
+function resolveInstancePath(root, instancePath) {
+	if (!instancePath || instancePath === "/") return { found: true, value: root };
+	const segments = instancePath
+		.replace(/^\//u, "")
+		.split("/")
+		.map((part) => part.replace(/~1/gu, "/").replace(/~0/gu, "~"));
+	let current = root;
+	for (const segment of segments) {
+		if (current === null || current === undefined || typeof current !== "object") {
+			return { found: false, value: undefined };
+		}
+		if (Array.isArray(current)) {
+			const idx = Number(segment);
+			if (!Number.isInteger(idx) || idx < 0 || idx >= current.length) {
+				return { found: false, value: undefined };
+			}
+			current = current[idx];
+		} else {
+			if (!Object.prototype.hasOwnProperty.call(current, segment)) {
+				return { found: false, value: undefined };
+			}
+			current = current[segment];
+		}
+	}
+	return { found: true, value: current };
+}
+
+function describeReceivedType(val) {
+	if (val === null) return "null";
+	if (Array.isArray(val)) return "array";
+	return typeof val;
+}
+
+const EXPECTED_TYPE_PATTERN = /\bmust be (?:array|string|integer|number|boolean|object)\b/u;
+
+function annotateRepairMessage(root, instancePath, message) {
+	const resolved = resolveInstancePath(root, instancePath);
+	if (!resolved.found) return message;
+	if (/\bitems\b/u.test(message) && Array.isArray(resolved.value)) {
+		return `${message} [gelen: ${resolved.value.length} öğe]`;
+	}
+	if (EXPECTED_TYPE_PATTERN.test(message)) {
+		return `${message} [gelen tip: ${describeReceivedType(resolved.value)}]`;
+	}
+	return message;
+}
+
 /**
  * TypeBox doğrulama hatalarını onarım turu için kısa, eyleme dönük bir geri
  * bildirime dönüştürür.
@@ -185,7 +233,8 @@ export function formatRepairFeedback(schema, value, maxErrors = 12) {
 			if (extra && extra.size > 0 && item.message.includes("additional properties")) {
 				return { path: item.path, message: `${item.message} (izin verilmeyen alan: ${[...extra].join(", ")})` };
 			}
-			return item;
+			const annotated = annotateRepairMessage(value, item.path, item.message);
+			return annotated === item.message ? item : { path: item.path, message: annotated };
 		});
 	const bounded = filtered.slice(0, maxErrors);
 	const lines = [
