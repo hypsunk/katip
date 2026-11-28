@@ -59,7 +59,7 @@ export const RESEARCH_USAGE = [
 	"  kontrol <slug>                    Koşunun commit/aşama tutarlılığını denetler.",
 	"  asama <slug> <asama> <attempt> <once|kaydet> [oneri-yolu | --proposal <yol>]",
 	"                                    Workflow host kapısı; once JSON action döndürür, kaydet aşamayı commit eder.",
-	"  teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]",
+	"  teslim <slug> [--docx <off|kaeu|yok-tez|dergipark|both|all>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]",
 	"                                    Doğrulanmış belgeyi yayınlar (render snapshot + manifest) ve isteğe bağlı DOCX üretir.",
 	"  revize <slug> <review-digest> <gerekçe>",
 	"                                    İnceleme sonrası yeni bir draft/verify/review attempt'i açar.",
@@ -552,7 +552,7 @@ async function runRunCommand(input: {
 		}
 		const slug = parsedTeslim.slug;
 		if (!slug) {
-			process.stderr.write(`Kullanım: katip arastirma teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]\n`);
+			process.stderr.write(`Kullanım: katip arastirma teslim <slug> [--docx <off|kaeu|yok-tez|dergipark|both|all>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]\n`);
 			return 1;
 		}
 		const context = resumeRun({ workspace: input.workspace, slug });

@@ -1,8 +1,8 @@
-export const DOCX_PLUGIN_IDS = ["yok-tez", "dergipark"] as const;
+export const DOCX_PLUGIN_IDS = ["kaeu", "yok-tez", "dergipark"] as const;
 
 export type DocxPluginId = (typeof DOCX_PLUGIN_IDS)[number];
 
-export const DOCX_EXPORT_FORMATS = ["off", "yok-tez", "dergipark", "both"] as const;
+export const DOCX_EXPORT_FORMATS = ["off", "kaeu", "yok-tez", "dergipark", "both", "all"] as const;
 
 export type DocxExportFormat = (typeof DOCX_EXPORT_FORMATS)[number];
 

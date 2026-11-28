@@ -1,6 +1,6 @@
 # src/docx — DOCX üretimi ve eklentileri
 
-16 dosya (10 kök `.ts` + `plugins/` içinde 4 `.ts` ve 2 `README.md`); YÖK Tez (varsayılan KAEÜ şablonu dâhil) ve DergiPark çıktıları, üniversite YAML profilleri, Vancouver/APA/İSNAD/IEEE CSL stilleri, Word `SEQ`/`REF` çapraz referansları ve DergiPark ön kontrolü.
+16 dosya (10 kök `.ts` + `plugins/` içinde 4 `.ts` ve 2 `README.md`); birinci sınıf KAEÜ Tez (`kaeu`, varsayılan), YÖK Tez (`yok-tez`) ve DergiPark (`dergipark`) çıktıları, üniversite YAML profilleri, Vancouver/APA/İSNAD/IEEE CSL stilleri, Word `SEQ`/`REF` çapraz referansları ve DergiPark ön kontrolü.
 
 ## GENEL BAKIŞ
 
@@ -8,7 +8,7 @@ KATIP çalışma alanını (`outputs/<slug>.md`, `-hizli.md`, `-tez.md`, `invent
 
 ## AKIŞ
 
-`parseKatipWorkspace` (veya `quick-scan-adapter.ts`) → `profiles.ts` + `figures.ts` → `exportLiteraturDocx` (`registry.ts`) → eklenti (`yok-tez` saf Node.js `docx` — `kaeu.ts` veya genel YÖK `index.ts`; `dergipark` Python + `matplotlib`) → `preflight.ts` (isteğe bağlı `--on-kontrol`/`--kor-hakem`) → `postProcessDocx`/`validateDocx` (`ooxml.ts`, `ooxml-fields.ts`) → `outputs/<slug>-*.docx`.
+`parseKatipWorkspace` (veya `quick-scan-adapter.ts`) → `profiles.ts` + `figures.ts` → `exportLiteraturDocx` (`registry.ts`) → eklenti (`kaeu` saf Node.js `kaeu.ts`; `yok-tez` saf Node.js `docx` — `kaeu.ts` veya genel YÖK `index.ts`; `dergipark` Python + `matplotlib`) → `preflight.ts` (isteğe bağlı `--on-kontrol`/`--kor-hakem`) → `postProcessDocx`/`validateDocx` (`ooxml.ts`, `ooxml-fields.ts`) → `outputs/<slug>-*.docx`.
 
 ## NEREYE BAKILIR
 
@@ -17,21 +17,21 @@ KATIP çalışma alanını (`outputs/<slug>.md`, `-hizli.md`, `-tez.md`, `invent
 | Workspace ayrıştırma | `parser.ts` | `parseKatipWorkspace` |
 | Hızlı tarama uyarlama | `quick-scan-adapter.ts` | `-hizli.md` → `DocxIr` |
 | Dışa aktarma orkestratörü | `registry.ts` | `exportLiteraturDocx`, `detectDocxEngines` |
-| Ayar | `settings.ts` | varsayılan `both` + `autoOnDeliver:true` + `profile:"kaeu"` |
+| Ayar | `settings.ts` | varsayılan `kaeu` + `autoOnDeliver:true` + `profile:"kaeu"` |
 | YAML profilleri | `profiles.ts` | `kaeu` (varsayılan), `yok-varsayilan`, `itu`, `odtu`, `hacettepe`, özel `.yaml` |
 | Şekil/tablo numaralama | `figures.ts` | tekil TS numaralama (`katip_tablo_N`, `katip_sekil_N`) |
 | OOXML alanları/doğrulama | `ooxml.ts`, `ooxml-fields.ts` | Word `SEQ`/`REF`/bookmark, `postProcessDocx`, `validateDocx` |
 | YÖK Tez & DergiPark ön kontrol/kör hakem | `preflight.ts` | `runYokTezPreflight`, ISO 7064 ORCID, beyanlar, `core.xml`/`app.xml` temizliği |
 | Tipler | `types.ts` | `DocxExportFormat`, `DocxExportSettings`, `DocxPluginId`, `DocxIr` |
-| YÖK Tez & KAEÜ | `plugins/yok-tez/{index.ts,kaeu.ts,helpers.ts}` | saf Node.js (`docx` + `jszip`, Python yok); `templateMode === "kaeu"` → `kaeu.ts` |
+| KAEÜ & YÖK Tez | `plugins/yok-tez/{index.ts,kaeu.ts,helpers.ts}` | saf Node.js (`docx` + `jszip`, Python yok); `kaeu` eklentisi ve `templateMode === "kaeu"` → `kaeu.ts` |
 | DergiPark | `plugins/dergipark/index.ts` | Python renderer (`python-docx` + `lxml` + `matplotlib`) |
 
 ## KURALLAR
 
 - Biçim, profil, stil ve dil env ile ezilebilir: `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE`; kalıcı ayar `settings.json` `docxExport` (`{ format, autoOnDeliver, profile, citationStyle?, locale?, blindReview?, preflight? }`).
-- Her eklenti kendi dosyasını üretir; `both` iki ayrı dosya üretir.
-- `yok-tez` Python gerektirmez; DergiPark Python çalışma zamanını `checkDergiparkRuntime` ile doğrula, yoksa `off`/YÖK'e düş.
-- Kullanıcıya görünen etiketler Türkçe; dosya adları `<slug>-yok-tez.docx`, `<slug>-dergipark.docx`, `<slug>-dergipark-kor-hakem.docx`.
+- Her eklenti kendi dosyasını üretir; `both` iki, `all` üç ayrı dosya üretir.
+- `kaeu` ve `yok-tez` Python gerektirmez; DergiPark Python çalışma zamanını `checkDergiparkRuntime` ile doğrula, yoksa `off`/KAEÜ/YÖK'e düş.
+- Kullanıcıya görünen etiketler Türkçe; dosya adları `<slug>-kaeu.docx`, `<slug>-yok-tez.docx`, `<slug>-dergipark.docx`, `<slug>-dergipark-kor-hakem.docx`.
 
 ## YASAKLAR
 

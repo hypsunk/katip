@@ -43,8 +43,8 @@ export const extensionCommandSpecs = [
 	{ name: "kurulum", args: "", section: "Proje ve Oturum", description: "Model sağlayıcılarını, araştırma erişimini ve isteğe bağlı bileşenleri yapılandırır.", publicDocs: true },
 	{ name: "arama", args: "[kaynak] [--sayfa <no>] [sorgu]", section: "Kaynak Araması", description: "28 akademik kaynağı (OpenAlex, PubMed, Europe PMC, TR Dizin, Harman, BioC, OpenAIRE, DataCite, OSF, Zenodo, ClinicalTrials, OpenCitations, DBLP, ERIC vb.) listeler veya seçilen kaynakta sayfalı arama yapar.", publicDocs: true },
 	{ name: "arastirma", args: "[panel] | <liste|durum|kontrol|kanal_durum|kanit|asama|teslim|revize> ...", section: "Araştırma Motoru", description: "Argümansız veya [panel] ile etkileşimli araştırma koşusu/kanıt denetçisini açar; alt komutlarla koşuları listeler, kanal makbuzlarını ve commit tutarlılığını denetler, doğrulanmış belgeyi yayınlar. Model çağırmaz.", publicDocs: true },
-	{ name: "docx", args: "<slug> [yok-tez|dergipark|both] [--profil <id|yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--rapor <yol> | --tez]", section: "DOCX Dışa Aktarma", description: "Yayınlanmış literatür veya tez çıktısını YÖK Tez ya da DergiPark / TR Dizin biçimli Word (.docx) belgesine dönüştürür.", publicDocs: true },
-	{ name: "docx-ayar", args: "[off|yok-tez|dergipark|both|otomatik ac|otomatik kapat|profil <id|yol>|stil <stil>|dil <dil>|profiller]", section: "DOCX Dışa Aktarma", description: "Varsayılan DOCX biçimini, tez profilini, atıf stilini, dilini ve teslimde otomatik üretimi yapılandırır.", publicDocs: true },
+	{ name: "docx", args: "<slug> [kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--rapor <yol> | --tez]", section: "DOCX Dışa Aktarma", description: "Yayınlanmış literatür veya tez çıktısını KAEÜ Tez, YÖK Tez ya da DergiPark / TR Dizin biçimli Word (.docx) belgesine dönüştürür.", publicDocs: true },
+	{ name: "docx-ayar", args: "[off|kaeu|yok-tez|dergipark|both|all|otomatik ac|otomatik kapat|profil <id|yol>|stil <stil>|dil <dil>|profiller]", section: "DOCX Dışa Aktarma", description: "Varsayılan DOCX biçimini, tez profilini, atıf stilini, dilini ve teslimde otomatik üretimi yapılandırır.", publicDocs: true },
 ];
 
 // Everything KATIP loads from pi-subagents, pi-web-access and pi-docparser.
@@ -176,7 +176,7 @@ export const cliCommandSections = [
 			{ usage: "katip arastirma kanal_durum <slug>", description: "Koşunun gerçek veri tabanı ve web_search makbuzlarını özetler." },
 			{ usage: "katip arastirma asama <slug> <asama> <attempt> <once|kaydet> [oneri-yolu | --proposal <yol>]", description: "Workflow host kapısı; aşamanın atlanacağını/çalışacağını söyler veya aşama önerisini commit eder." },
 			{ usage: "katip arastirma revize <slug> <review-digest> <gerekce>", description: "FATAL inceleme bulgusu sonrası yeni taslak denemesi (attempt) açar." },
-			{ usage: "katip arastirma teslim <slug> [--docx <off|yok-tez|dergipark|both>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]", description: "Doğrulanmış belgeyi render snapshot'ı ve yayın manifestiyle outputs/ altına yazar; kaynakları varsayılan olarak kütüphaneye kaydeder (--no-library ile kapatılabilir) ve isteğe bağlı DOI doğrulaması ile DOCX dışa aktarma yapar." },
+			{ usage: "katip arastirma teslim <slug> [--docx <off|kaeu|yok-tez|dergipark|both|all>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]", description: "Doğrulanmış belgeyi render snapshot'ı ve yayın manifestiyle outputs/ altına yazar; kaynakları varsayılan olarak kütüphaneye kaydeder (--no-library ile kapatılabilir) ve isteğe bağlı DOI doğrulaması ile DOCX dışa aktarma yapar." },
 		],
 	},
 	{
@@ -194,10 +194,10 @@ export const cliCommandSections = [
 	{
 		title: "DOCX Dışa Aktarma",
 		commands: [
-			{ usage: "katip docx durum", description: "Etkin DOCX biçimini, profilini, stilini ve YÖK Tez / DergiPark motor durumlarını gösterir." },
+			{ usage: "katip docx durum", description: "Etkin DOCX biçimini, profilini, stilini ve KAEÜ Tez / YÖK Tez / DergiPark motor durumlarını gösterir." },
 			{ usage: "katip docx profiller", description: "Yerleşik YÖK ve üniversite DOCX YAML profillerini (kaeu, yok-varsayilan, itu, odtu, hacettepe) listeler." },
-			{ usage: "katip docx ayarla <off|yok-tez|dergipark|both> [--otomatik|--elle] [--profil <id|yol>] [--stil <stil>] [--dil <dil>]", description: "Varsayılan DOCX biçimini, profilini, atıf stilini, dilini ve teslimde otomatik üretimi kaydeder." },
-			{ usage: "katip docx uret <slug> [--bicim yok-tez|dergipark|both] [--profil <id|yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez]", description: "Yayınlanmış literatür veya birleştirilmiş tez çıktısını seçilen profil, atıf stili ve kontrollerle DOCX olarak dışa aktarır." },
+			{ usage: "katip docx ayarla <off|kaeu|yok-tez|dergipark|both|all> [--otomatik|--elle] [--profil <id|yol>] [--stil <stil>] [--dil <dil>]", description: "Varsayılan DOCX biçimini, profilini, atıf stilini, dilini ve teslimde otomatik üretimi kaydeder." },
+			{ usage: "katip docx uret <slug> [--bicim kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez]", description: "Yayınlanmış literatür veya birleştirilmiş tez çıktısını seçilen profil, atıf stili ve kontrollerle DOCX olarak dışa aktarır." },
 			{ usage: "katip kurulum docx", description: "DOCX dışa aktarma biçimini ve otomatik üretimi etkileşimli olarak yapılandırır." },
 		],
 	},

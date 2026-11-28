@@ -38,10 +38,10 @@ export const DOCX_USAGE = [
 	"",
 	"  durum                                      Etkin DOCX biçimini, profilini, stilini ve motor durumlarını gösterir.",
 	"  profiller                                  Yerleşik YÖK ve üniversite DOCX YAML profillerini listeler.",
-	"  ayarla <off|yok-tez|dergipark|both> [--otomatik|--elle] [--profil <id|yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]",
+	"  ayarla <off|kaeu|yok-tez|dergipark|both|all> [--otomatik|--elle] [--profil <id|yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]",
 	"  ayarla profil <id|yol> | ayarla stil <stil> | ayarla dil <tr-TR|en-US>",
 	"                                             Varsayılan DOCX biçimini, profilini, atıf stilini, dilini ve otomatik üretimi kaydeder.",
-	"  uret <slug> [--bicim yok-tez|dergipark|both] [--profil <id|yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]",
+	"  uret <slug> [--bicim kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]",
 	"              [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez]",
 	"                                             Yayınlanmış literatür veya tez çıktısını DOCX olarak dışa aktarır.",
 	"  yardim                                     Bu yardımı gösterir.",
@@ -205,6 +205,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 		if (active.citationStyle) writeLine(`Atıf stili: ${active.citationStyle}`);
 		if (active.locale) writeLine(`Dil: ${active.locale}`);
 		writeLine(`Teslimde otomatik üretim: ${active.autoOnDeliver ? "açık" : "kapalı"}`);
+		writeLine(`KAEÜ Tez (Node docx): ${engines.kaeu.docxJsAvailable ? "hazır (yerleşik)" : "eksik"}`);
 		writeLine(`YÖK Tez (Node docx): ${engines.yokTez.docxJsAvailable ? "hazır (yerleşik)" : "eksik"}`);
 		writeLine(
 			`DergiPark (Python + matplotlib): ${
@@ -232,7 +233,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 
 	if (subcommand === "ayarla") {
 		const usageMsg =
-			"Kullanım: katip docx ayarla <off|yok-tez|dergipark|both> [--otomatik|--elle] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] veya katip docx ayarla <profil|stil|dil> <değer>";
+			"Kullanım: katip docx ayarla <off|kaeu|yok-tez|dergipark|both|all> [--otomatik|--elle] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] veya katip docx ayarla <profil|stil|dil> <değer>";
 		if (input.args.length === 0) {
 			writeError(usageMsg);
 			return 1;
@@ -336,12 +337,13 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 			return 1;
 		}
 		if (profile && !validateProfile(profile)) return 1;
+		const effectiveSavedProfile = profile ?? (format === "kaeu" ? "kaeu" : undefined);
 
 		emitSaved(
 			setConfiguredDocxExport(input.settingsPath, {
 				...(format !== undefined ? { format } : {}),
 				...(autoOnDeliver !== undefined ? { autoOnDeliver } : {}),
-				...(profile ? { profile } : {}),
+				...(effectiveSavedProfile ? { profile: effectiveSavedProfile } : {}),
 				...(citationStyle ? { citationStyle } : {}),
 				...(locale ? { locale } : {}),
 			}),
@@ -357,11 +359,11 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 				return 1;
 			}
 			if (parsed.thesisMode && !parsed.slug) {
-				writeError("Kullanım: katip docx uret <slug> --tez [--bicim yok-tez|dergipark|both] [--profil <id|yol>] [--stil <stil>] [--cikti <dizin>]");
+				writeError("Kullanım: katip docx uret <slug> --tez [--bicim kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <stil>] [--cikti <dizin>]");
 				return 1;
 			}
 			if (!parsed.slug && !parsed.reportPath) {
-				writeError("Kullanım: katip docx uret <slug> [--bicim yok-tez|dergipark|both] [--profil <id|yol>] [--stil <stil>] [--cikti <dizin>] [--rapor <yol> | --tez]");
+				writeError("Kullanım: katip docx uret <slug> [--bicim kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <stil>] [--cikti <dizin>] [--rapor <yol> | --tez]");
 				return 1;
 			}
 
@@ -370,7 +372,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 			const plugins = expandFormatToPlugins(targetFormat);
 			if (plugins.length === 0) {
 				writeError(
-					"DOCX dışa aktarma kapalı (off). `--bicim yok-tez|dergipark|both` verin veya `katip docx ayarla` ile biçim seçin.",
+					"DOCX dışa aktarma kapalı (off). `--bicim kaeu|yok-tez|dergipark|both|all` verin veya `katip docx ayarla` ile biçim seçin.",
 				);
 				return 1;
 			}

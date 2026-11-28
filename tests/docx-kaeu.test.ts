@@ -204,6 +204,8 @@ async function readDocxXmlParts(docxPath: string): Promise<{ documentXml: string
 }
 
 test("loadDocxProfile loads kaeu and aliases with exact university-wide KAEÜ rules", () => {
+	assert.equal(DEFAULT_DOCX_EXPORT_SETTINGS.format, "kaeu");
+	assert.equal(DEFAULT_DOCX_EXPORT_SETTINGS.autoOnDeliver, true);
 	assert.equal(DEFAULT_DOCX_EXPORT_SETTINGS.profile, "kaeu");
 	const kaeu = loadDocxProfile({ profile: "kaeu", appRoot: APP_ROOT });
 	for (const alias of ["kaeu-sbe", "ahievran", "ahi-evran", "kirsehir"]) {
@@ -243,16 +245,19 @@ test("loadDocxProfile loads kaeu and aliases with exact university-wide KAEÜ ru
 	assert.equal(twips.firstLineIndentTwip, 0);
 });
 
-test("exportLiteraturDocx with profile kaeu satisfies all KAEÜ OOXML, university-wide, and content rules", async (t) => {
+test("exportLiteraturDocx with first-class format kaeu creates outputs/<slug>-kaeu.docx and satisfies all KAEÜ OOXML rules", async (t) => {
 	const { workspace, slug } = await createKaeuLiteraturFixture(true);
 	t.after(() => rmSync(workspace, { recursive: true, force: true }));
 
-	const runRes = await exportLiteraturDocx({ workspace, slug, formats: ["yok-tez"], profile: "kaeu", appRoot: APP_ROOT });
+	const runRes = await exportLiteraturDocx({ workspace, slug, formats: ["kaeu"], appRoot: APP_ROOT });
 	assert.equal(runRes.ok, true, JSON.stringify(runRes.errors));
+	assert.equal(runRes.format, "kaeu");
 	assert.equal(runRes.results.length, 1);
 
 	const outPath = runRes.results[0]!.outputPath;
+	assert.equal(outPath, join(workspace, "outputs", `${slug}-kaeu.docx`));
 	assert.equal(existsSync(outPath), true);
+	assert.equal(runRes.results[0]!.pluginId, "kaeu");
 	assert.equal(runRes.results[0]!.profileId, "kaeu");
 	assert.equal(runRes.results[0]!.citationStyle, "vancouver");
 
@@ -315,7 +320,7 @@ test("exportLiteraturDocx with profile kaeu satisfies all KAEÜ OOXML, universit
 	assert.ok(bibSection.includes("ve ark."), "6+ yazarlı Türkçe kaynakta 've ark.' yer almalı");
 });
 
-test("default /literatur teslim (handlePublishRun and CLI) auto-generates kaeu DOCX and honors KATIP_DOCX_PROFILE", async (t) => {
+test("default /literatur teslim (handlePublishRun and CLI) auto-generates outputs/<slug>-kaeu.docx and honors env overrides", async (t) => {
 	const prevProfile = process.env.KATIP_DOCX_PROFILE;
 	const prevFormat = process.env.KATIP_DOCX_FORMAT;
 	delete process.env.KATIP_DOCX_PROFILE;
@@ -327,29 +332,32 @@ test("default /literatur teslim (handlePublishRun and CLI) auto-generates kaeu D
 		else process.env.KATIP_DOCX_FORMAT = prevFormat;
 	});
 
-	// 1. handlePublishRun default settings -> kaeu
+	// 1. handlePublishRun default settings -> outputs/<slug>-kaeu.docx
 	const chatFix = await createKaeuLiteraturFixture(false);
 	t.after(() => rmSync(chatFix.workspace, { recursive: true, force: true }));
 	const pubOutcome = await handlePublishRun({ workspace: chatFix.workspace, slug: chatFix.slug, settingsPath: chatFix.settingsPath, appRoot: APP_ROOT });
 	assert.equal(pubOutcome.ok, true);
-	const chatDocx = join(chatFix.workspace, `outputs/${chatFix.slug}-yok-tez.docx`);
+	assert.deepEqual(pubOutcome.details.docxWritten, [`outputs/${chatFix.slug}-kaeu.docx`]);
+	const chatDocx = join(chatFix.workspace, `outputs/${chatFix.slug}-kaeu.docx`);
 	assert.equal(existsSync(chatDocx), true);
 	const chatParts = await readDocxXmlParts(chatDocx);
 	assert.ok(chatParts.plainText.includes("KIRŞEHİR AHİ EVRAN ÜNİVERSİTESİ"));
 	assert.match(chatParts.documentXml, /<w:pgNumType\b(?=[^>]*w:fmt="lowerRoman")(?=[^>]*w:start="4")[^>]*\/?>/u);
 
-	// 2. CLI teslim default settings -> kaeu
+	// 2. CLI teslim default settings -> outputs/<slug>-kaeu.docx
 	const cliFix = await createKaeuLiteraturFixture(false);
 	t.after(() => rmSync(cliFix.workspace, { recursive: true, force: true }));
 	assert.equal(await runResearchCommand({ subcommand: "teslim", args: [cliFix.slug], cwd: cliFix.workspace, settingsPath: cliFix.settingsPath, appRoot: APP_ROOT }), 0);
-	const cliDocx = join(cliFix.workspace, `outputs/${cliFix.slug}-yok-tez.docx`);
+	const cliDocx = join(cliFix.workspace, `outputs/${cliFix.slug}-kaeu.docx`);
 	assert.equal(existsSync(cliDocx), true);
 	assert.ok((await readDocxXmlParts(cliDocx)).plainText.includes("KIRŞEHİR AHİ EVRAN ÜNİVERSİTESİ"));
 
-	// 3. KATIP_DOCX_PROFILE env override (itu -> 40mm left margin = 2268 twip)
+	// 3. KATIP_DOCX_FORMAT + KATIP_DOCX_PROFILE env overrides (yok-tez + itu -> 40mm left margin = 2268 twip)
 	const envFix = await createKaeuLiteraturFixture(false);
 	t.after(() => rmSync(envFix.workspace, { recursive: true, force: true }));
+	process.env.KATIP_DOCX_FORMAT = "yok-tez";
 	process.env.KATIP_DOCX_PROFILE = "itu";
+	assert.equal(resolveActiveDocxExport(envFix.settingsPath).format, "yok-tez");
 	assert.equal(resolveActiveDocxExport(envFix.settingsPath).profile, "itu");
 	assert.equal(await runResearchCommand({ subcommand: "teslim", args: [envFix.slug], cwd: envFix.workspace, settingsPath: envFix.settingsPath, appRoot: APP_ROOT }), 0);
 	const envParts = await readDocxXmlParts(join(envFix.workspace, `outputs/${envFix.slug}-yok-tez.docx`));

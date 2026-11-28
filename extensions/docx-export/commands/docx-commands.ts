@@ -164,12 +164,14 @@ function collectSourcesForVerification(
 function formatSettingsStatus(settingsPath: string): string {
 	const active = resolveActiveDocxExport(settingsPath);
 	const engines = detectDocxEngines(APP_ROOT);
+	const kaeuReady = engines.kaeu ? engines.kaeu.docxJsAvailable : engines.yokTez.docxJsAvailable;
 	return [
 		`Biçim: ${formatDocxExportLabel(active.format)}`,
 		`Profil: ${active.profile}`,
 		...(active.citationStyle ? [`Atıf stili: ${active.citationStyle}`] : []),
 		...(active.locale ? [`Dil: ${active.locale}`] : []),
 		`Teslimde otomatik üretim: ${active.autoOnDeliver ? "açık" : "kapalı"}`,
+		`KAEÜ Tez (Node docx): ${kaeuReady ? "hazır (yerleşik)" : "eksik"}`,
 		`YÖK Tez (Node docx): ${engines.yokTez.docxJsAvailable ? "hazır (yerleşik)" : "eksik"}`,
 		`DergiPark (Python + matplotlib): ${
 			engines.dergipark.ok
@@ -188,9 +190,10 @@ function buildBuiltinProfileChoices(): SelectOption<string>[] {
 
 const DOCX_CITATION_STYLES = ["apa", "isnad", "ieee", "numeric", "vancouver"] as const;
 const DOCX_LOCALES = ["tr-TR", "en-US"] as const;
+const MENU_FORMAT_ORDER: readonly DocxExportFormat[] = ["kaeu", "yok-tez", "dergipark", "both", "all", "off"];
 
 const DOCX_FLAGS: ReadonlyArray<{ flag: string; description: string }> = [
-	{ flag: "--bicim", description: "Çıktı biçimi (off, yok-tez, dergipark, both)" },
+	{ flag: "--bicim", description: "Çıktı biçimi (kaeu, yok-tez, dergipark, both, all, off)" },
 	{ flag: "--profil", description: "YÖK / Enstitü tez profili kimliği veya yolu" },
 	{ flag: "--stil", description: "Atıf stili (apa, isnad, ieee, numeric, vancouver)" },
 	{ flag: "--dil", description: "Belge dili (tr-TR, en-US)" },
@@ -205,12 +208,14 @@ const DOCX_FLAGS: ReadonlyArray<{ flag: string; description: string }> = [
 ];
 
 const DOCX_SETTING_SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> = [
-	{ value: "durum", description: "Etkin DOCX ayarlarını ve motor durumunu göster" },
-	{ value: "profiller", description: "Yerleşik YÖK / Enstitü tez profillerini listele" },
-	{ value: "off", description: "Otomatik/varsayılan DOCX üretimini kapat" },
+	{ value: "kaeu", description: "KAEÜ Tez DOCX biçimini seç (varsayılan)" },
 	{ value: "yok-tez", description: "YÖK Tez DOCX biçimini seç" },
 	{ value: "dergipark", description: "DergiPark / TR Dizin DOCX biçimini seç" },
 	{ value: "both", description: "Hem YÖK Tez hem DergiPark biçimini seç" },
+	{ value: "all", description: "Tümü: KAEÜ + YÖK Tez + DergiPark biçimlerini seç" },
+	{ value: "off", description: "Otomatik/varsayılan DOCX üretimini kapat" },
+	{ value: "durum", description: "Etkin DOCX ayarlarını ve motor durumunu göster" },
+	{ value: "profiller", description: "Yerleşik YÖK / Enstitü tez profillerini listele" },
 	{ value: "profil", description: "Varsayılan tez profilini ayarla" },
 	{ value: "stil", description: "Varsayılan atıf stilini ayarla" },
 	{ value: "dil", description: "Varsayılan belge dilini ayarla" },
@@ -304,19 +309,49 @@ function getDocxArgumentCompletions(prefix: string) {
 		return filterAndMap(DOCX_LOCALES.map((loc) => ({ value: loc, description: loc === "tr-TR" ? "Türkçe" : "İngilizce" })));
 	}
 	if (valueFlag === "--bicim" || valueFlag === "-b") {
-		return filterAndMap(DOCX_EXPORT_FORMATS.map((fmt) => ({ value: fmt, description: formatDocxExportLabel(fmt) })));
+		const orderedFormats = [
+			...MENU_FORMAT_ORDER.filter((fmt) => DOCX_EXPORT_FORMATS.includes(fmt)),
+			...DOCX_EXPORT_FORMATS.filter((fmt) => !MENU_FORMAT_ORDER.includes(fmt)),
+		];
+		return filterAndMap(orderedFormats.map((fmt) => ({ value: fmt, description: formatDocxExportLabel(fmt) })));
 	}
+
+	const completedTokens = hasTrailingSpace ? rawTokens : rawTokens.slice(0, -1);
+	const hasPositionalSlug = completedTokens.some((tok, idx) => {
+		if (tok.startsWith("-")) return false;
+		const prev = completedTokens[idx - 1];
+		if (prev && ["--bicim", "-b", "--profil", "--stil", "--dil", "--cikti", "-o", "--rapor", "-r"].includes(prev)) {
+			return false;
+		}
+		return true;
+	});
 
 	const query = currentToken.toLowerCase();
 	const items: Array<{ value: string; label: string; description?: string }> = [];
 	if (!currentToken.startsWith("-")) {
-		for (const entry of listWorkspaceDocxSlugs(process.cwd(), false)) {
-			if (!query || entry.slug.toLowerCase().startsWith(query)) {
-				items.push({
-					value: `${basePrefix}${entry.slug}`,
-					label: entry.slug,
-					description: formatSlugKindLabel(entry),
-				});
+		if (hasPositionalSlug) {
+			const orderedFormats = [
+				...MENU_FORMAT_ORDER.filter((fmt) => DOCX_EXPORT_FORMATS.includes(fmt)),
+				...DOCX_EXPORT_FORMATS.filter((fmt) => !MENU_FORMAT_ORDER.includes(fmt)),
+			];
+			for (const fmt of orderedFormats) {
+				if (!query || fmt.toLowerCase().startsWith(query)) {
+					items.push({
+						value: `${basePrefix}${fmt}`,
+						label: fmt,
+						description: formatDocxExportLabel(fmt),
+					});
+				}
+			}
+		} else {
+			for (const entry of listWorkspaceDocxSlugs(process.cwd(), false)) {
+				if (!query || entry.slug.toLowerCase().startsWith(query)) {
+					items.push({
+						value: `${basePrefix}${entry.slug}`,
+						label: entry.slug,
+						description: formatSlugKindLabel(entry),
+					});
+				}
 			}
 		}
 	}
@@ -376,7 +411,7 @@ function getDocxSettingsArgumentCompletions(prefix: string) {
 
 export function registerDocxCommands(pi: ExtensionAPI): void {
 	pi.registerCommand("docx", {
-		description: "Yayınlanmış literatür veya tez çıktısını YÖK Tez ve/veya DergiPark DOCX biçiminde dışa aktarır.",
+		description: "Yayınlanmış literatür veya tez çıktısını KAEÜ Tez, YÖK Tez ve/veya DergiPark DOCX biçiminde dışa aktarır.",
 		getArgumentCompletions: getDocxArgumentCompletions,
 		handler: async (args, ctx) => {
 			const settingsPath = resolveKatipSettingsPath();
@@ -414,11 +449,11 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 					if (!selectedSlug) return;
 					parsed.slug = selectedSlug;
 				} else if (parsed.thesisMode) {
-					ctx.ui.notify("Kullanım: /docx <slug> --tez [yok-tez|dergipark|both] [--profil <id|yol>] [--stil <stil>] [--dil <tr-TR|en-US>]", "error");
+					ctx.ui.notify("Kullanım: /docx <slug> --tez [kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <stil>] [--dil <tr-TR|en-US>]", "error");
 					return;
 				} else {
 					ctx.ui.notify(
-						`Kullanım: /docx <slug> [yok-tez|dergipark|both] [--profil <id|yol>] [--stil <apa|isnad|ieee|numeric|vancouver>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez] — Etkin ayar: ${formatDocxExportLabel(active.format)} · Profil: ${active.profile} (teslimde otomatik: ${active.autoOnDeliver ? "açık" : "kapalı"})`,
+						`Kullanım: /docx <slug> [kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <apa|isnad|ieee|numeric|vancouver>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez] — Etkin ayar: ${formatDocxExportLabel(active.format)} · Profil: ${active.profile} (teslimde otomatik: ${active.autoOnDeliver ? "açık" : "kapalı"})`,
 						"info",
 					);
 					return;
@@ -428,7 +463,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 			const targetFormat = parsed.format ?? active.format;
 			const plugins = expandFormatToPlugins(targetFormat);
 			if (plugins.length === 0) {
-				ctx.ui.notify("DOCX dışa aktarma kapalı (off). Biçim seçmek için `/docx-ayar` kullanın veya `/docx <slug> yok-tez|dergipark|both` yazın.", "info");
+				ctx.ui.notify("DOCX dışa aktarma kapalı (off). Biçim seçmek için `/docx-ayar` kullanın veya `/docx <slug> kaeu|yok-tez|dergipark|both|all` yazın.", "info");
 				return;
 			}
 
@@ -520,10 +555,14 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 					return;
 				}
 
+				const orderedMenuFormats = [
+					...MENU_FORMAT_ORDER.filter((fmt) => DOCX_EXPORT_FORMATS.includes(fmt)),
+					...DOCX_EXPORT_FORMATS.filter((fmt) => !MENU_FORMAT_ORDER.includes(fmt)),
+				];
 				const selectedFormat = await selectOption<DocxExportFormat>(
 					ctx,
 					"DOCX dışa aktarma biçimi seçin",
-					DOCX_EXPORT_FORMATS.map((fmt) => ({
+					orderedMenuFormats.map((fmt) => ({
 						label: fmt === current.format ? `${formatDocxExportLabel(fmt)} (mevcut)` : formatDocxExportLabel(fmt),
 						value: fmt,
 					})),
@@ -532,7 +571,9 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 
 				let nextProfile = current.profile;
 				let nextAuto = current.autoOnDeliver;
-				if (selectedFormat !== "off") {
+				if (selectedFormat === "kaeu") {
+					nextProfile = "kaeu";
+				} else if (selectedFormat === "yok-tez" || selectedFormat === "both" || selectedFormat === "all") {
 					const builtinChoices = buildBuiltinProfileChoices();
 					const baseProfileChoices = builtinChoices.some((opt) => opt.value === current.profile)
 						? builtinChoices
@@ -546,7 +587,8 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 						})),
 					);
 					if (profileChoice !== undefined) nextProfile = profileChoice;
-
+				}
+				if (selectedFormat !== "off") {
 					const autoChoice = await selectOption<boolean>(
 						ctx,
 						"Literatür tesliminde otomatik DOCX üretilsin mi?",
@@ -703,13 +745,16 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 			const normalized = normalizeDocxExportFormat(trimmed);
 			if (!normalized) {
 				ctx.ui.notify(
-					"Geçersiz değer. `durum`, `profiller`, `off`, `yok-tez`, `dergipark`, `both`, `profil <id|yol>`, `stil <stil>`, `dil <tr-TR|en-US>`, `otomatik ac` veya `otomatik kapat` kullanın.",
+					"Geçersiz değer. `durum`, `profiller`, `kaeu`, `yok-tez`, `dergipark`, `both`, `all`, `off`, `profil <id|yol>`, `stil <stil>`, `dil <tr-TR|en-US>`, `otomatik ac` veya `otomatik kapat` kullanın.",
 					"error",
 				);
 				return;
 			}
 
-			const saved = setConfiguredDocxExport(settingsPath, { format: normalized });
+			const saved = setConfiguredDocxExport(settingsPath, {
+				format: normalized,
+				...(normalized === "kaeu" ? { profile: "kaeu" } : {}),
+			});
 			ctx.ui.notify(`DOCX biçimi ${formatDocxExportLabel(saved.format)} olarak ayarlandı (profil: ${saved.profile}).`, "info");
 		},
 	});

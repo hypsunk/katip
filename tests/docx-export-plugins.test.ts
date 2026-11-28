@@ -348,10 +348,26 @@ test("docxExportExtension registers tools and commands that execute cleanly", as
 		},
 	} as never);
 
+	assert.equal(tools.has("katip_docx_kaeu"), true);
 	assert.equal(tools.has("katip_docx_yok_tez"), true);
 	assert.equal(tools.has("katip_docx_dergipark"), true);
 	assert.equal(commands.has("docx"), true);
 	assert.equal(commands.has("docx-ayar"), true);
+
+	const kaeuRes = (await tools.get("katip_docx_kaeu")!.execute(
+		"tc-kaeu",
+		{ slug, outputPath: `outputs/${slug}-tool-kaeu.docx` },
+		undefined,
+		undefined,
+		{ cwd: workspace },
+	)) as { structuredContent: { ok: boolean; plugin: string; pluginId: string; profileId: string; citationStyle: string; validation: { ok: boolean } } };
+	assert.equal(kaeuRes.structuredContent.ok, true);
+	assert.equal(kaeuRes.structuredContent.plugin, "kaeu");
+	assert.equal(kaeuRes.structuredContent.pluginId, "kaeu");
+	assert.equal(kaeuRes.structuredContent.profileId, "kaeu");
+	assert.equal(kaeuRes.structuredContent.citationStyle, "vancouver");
+	assert.equal(kaeuRes.structuredContent.validation.ok, true);
+	assert.equal(existsSync(join(workspace, "outputs", `${slug}-tool-kaeu.docx`)), true);
 
 	const yokRes = (await tools.get("katip_docx_yok_tez")!.execute(
 		"tc-yok",
@@ -392,6 +408,43 @@ test("docxExportExtension registers tools and commands that execute cleanly", as
 	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 	try {
 		process.env.PI_CODING_AGENT_DIR = agentDir;
+		await commands.get("docx-ayar")!.handler("durum", cmdCtx);
+		assert.equal(
+			notifications.some((n) => n.msg.includes("KAEÜ Tez (Node docx): hazır (yerleşik)")),
+			true,
+		);
+
+		await commands.get("docx-ayar")!.handler("kaeu", cmdCtx);
+		await commands.get("docx")!.handler(`${slug} kaeu`, cmdCtx);
+		assert.equal(existsSync(join(workspace, "outputs", `${slug}-kaeu.docx`)), true);
+		assert.equal(
+			notifications.some((n) => n.msg.includes(`kaeu:`) && n.msg.includes(`${slug}-kaeu.docx`)),
+			true,
+		);
+
+		// Interactive /docx-ayar with kaeu puts KAEÜ Tez first and skips redundant YÖK profile picker
+		const interactivePrompts: Array<{ title: string; items: string[] }> = [];
+		const interactiveCtx = {
+			cwd: workspace,
+			hasUI: true,
+			ui: {
+				notify(msg: string, level: string) {
+					notifications.push({ msg, level });
+				},
+				select: async (title: string, items: string[]) => {
+					interactivePrompts.push({ title, items });
+					return items[0];
+				},
+			},
+		};
+		await commands.get("docx-ayar")!.handler("", interactiveCtx);
+		assert.equal(interactivePrompts.length, 2);
+		assert.match(interactivePrompts[0]!.items[0]!, /KAEÜ Tez \(kaeu\)/u);
+		assert.equal(
+			interactivePrompts.some((p) => p.title.includes("YÖK / Enstitü")),
+			false,
+		);
+
 		await commands.get("docx-ayar")!.handler("yok-tez", cmdCtx);
 		await commands.get("docx")!.handler(slug, cmdCtx);
 		assert.equal(existsSync(join(workspace, "outputs", `${slug}-yok-tez.docx`)), true);
@@ -567,8 +620,8 @@ async function createDerinArastirFixture(): Promise<{ workspace: string; slug: s
 	return { workspace, slug, settingsPath };
 }
 
-test("default /literatur teslim (CLI and handlePublishRun) automatically generates both DOCX formats and surfaces docxWritten", async (t) => {
-	// 1. CLI runResearchCommand with missing settingsPath file (uses default { format: "both", autoOnDeliver: true })
+test("default /literatur teslim (CLI and handlePublishRun) automatically generates kaeu DOCX and surfaces docxWritten", async (t) => {
+	// 1. CLI runResearchCommand with missing settingsPath file (uses default { format: "kaeu", autoOnDeliver: true, profile: "kaeu" })
 	const cliFix = await createLiteraturFixture(false);
 	t.after(() => rmSync(cliFix.workspace, { recursive: true, force: true }));
 
@@ -592,12 +645,8 @@ test("default /literatur teslim (CLI and handlePublishRun) automatically generat
 	}
 	assert.equal(cliCode, 0);
 	const stdoutText = chunks.join("");
-	assert.match(stdoutText, new RegExp(`outputs/${cliFix.slug}-yok-tez\\.docx`));
-	assert.match(stdoutText, new RegExp(`outputs/${cliFix.slug}-dergipark\\.docx`));
-	assert.match(stdoutText, new RegExp(`outputs/${cliFix.slug}-prisma\\.png`));
-	assert.equal(existsSync(join(cliFix.workspace, `outputs/${cliFix.slug}-yok-tez.docx`)), true);
-	assert.equal(existsSync(join(cliFix.workspace, `outputs/${cliFix.slug}-dergipark.docx`)), true);
-	assert.equal(existsSync(join(cliFix.workspace, `outputs/${cliFix.slug}-prisma.png`)), true);
+	assert.match(stdoutText, new RegExp(`outputs/${cliFix.slug}-kaeu\\.docx`));
+	assert.equal(existsSync(join(cliFix.workspace, `outputs/${cliFix.slug}-kaeu.docx`)), true);
 
 	// 2. In-chat handlePublishRun
 	const chatFix = await createLiteraturFixture(false);
@@ -610,11 +659,7 @@ test("default /literatur teslim (CLI and handlePublishRun) automatically generat
 		appRoot: APP_ROOT,
 	});
 	assert.equal(outcome.ok, true);
-	const expectedDocxWritten = [
-		`outputs/${chatFix.slug}-dergipark.docx`,
-		`outputs/${chatFix.slug}-prisma.png`,
-		`outputs/${chatFix.slug}-yok-tez.docx`,
-	];
+	const expectedDocxWritten = [`outputs/${chatFix.slug}-kaeu.docx`];
 	assert.deepEqual(outcome.details.docxWritten, expectedDocxWritten);
 	const parsedText = JSON.parse(outcome.text) as { docxWritten?: string[] };
 	assert.deepEqual(parsedText.docxWritten, expectedDocxWritten);
@@ -636,10 +681,11 @@ test("handlePublishRun and CLI teslim disable auto-export when format is off or 
 	});
 	assert.equal(resOff.ok, true);
 	assert.equal(resOff.details.docxWritten, undefined);
+	assert.equal(existsSync(join(fix.workspace, `outputs/${fix.slug}-kaeu.docx`)), false);
 	assert.equal(existsSync(join(fix.workspace, `outputs/${fix.slug}-yok-tez.docx`)), false);
 	assert.equal(existsSync(join(fix.workspace, `outputs/${fix.slug}-dergipark.docx`)), false);
 
-	setConfiguredDocxExport(fix.settingsPath, { format: "both", autoOnDeliver: false });
+	setConfiguredDocxExport(fix.settingsPath, { format: "kaeu", autoOnDeliver: false });
 	const resDisabled = await handlePublishRun({
 		workspace: fix.workspace,
 		slug: fix.slug,
@@ -648,6 +694,7 @@ test("handlePublishRun and CLI teslim disable auto-export when format is off or 
 	});
 	assert.equal(resDisabled.ok, true);
 	assert.equal(resDisabled.details.docxWritten, undefined);
+	assert.equal(existsSync(join(fix.workspace, `outputs/${fix.slug}-kaeu.docx`)), false);
 	assert.equal(existsSync(join(fix.workspace, `outputs/${fix.slug}-yok-tez.docx`)), false);
 });
 
@@ -655,7 +702,7 @@ test("/derinarastir teslim auto-exports DOCX when autoOnDeliver is true and skip
 	const fixAuto = await createDerinArastirFixture();
 	t.after(() => rmSync(fixAuto.workspace, { recursive: true, force: true }));
 
-	// Seçenek A: with default { format: "both", autoOnDeliver: true }, /derinarastir handlePublishRun auto-exports DOCX
+	// With default { format: "kaeu", autoOnDeliver: true, profile: "kaeu" }, /derinarastir handlePublishRun auto-exports KAEÜ DOCX
 	const autoOutcome = await handlePublishRun({
 		workspace: fixAuto.workspace,
 		slug: fixAuto.slug,
@@ -663,18 +710,14 @@ test("/derinarastir teslim auto-exports DOCX when autoOnDeliver is true and skip
 		appRoot: APP_ROOT,
 	});
 	assert.equal(autoOutcome.ok, true);
-	assert.deepEqual(autoOutcome.details.docxWritten, [
-		`outputs/${fixAuto.slug}-dergipark.docx`,
-		`outputs/${fixAuto.slug}-yok-tez.docx`,
-	]);
-	assert.equal(existsSync(join(fixAuto.workspace, `outputs/${fixAuto.slug}-dergipark.docx`)), true);
-	assert.equal(existsSync(join(fixAuto.workspace, `outputs/${fixAuto.slug}-yok-tez.docx`)), true);
+	assert.deepEqual(autoOutcome.details.docxWritten, [`outputs/${fixAuto.slug}-kaeu.docx`]);
+	assert.equal(existsSync(join(fixAuto.workspace, `outputs/${fixAuto.slug}-kaeu.docx`)), true);
 
 	// With autoOnDeliver: false or format: "off", /derinarastir must not auto-export
 	const fixOff = await createDerinArastirFixture();
 	t.after(() => rmSync(fixOff.workspace, { recursive: true, force: true }));
 
-	setConfiguredDocxExport(fixOff.settingsPath, { format: "both", autoOnDeliver: false });
+	setConfiguredDocxExport(fixOff.settingsPath, { format: "kaeu", autoOnDeliver: false });
 	const offAutoOutcome = await handlePublishRun({
 		workspace: fixOff.workspace,
 		slug: fixOff.slug,
@@ -683,6 +726,7 @@ test("/derinarastir teslim auto-exports DOCX when autoOnDeliver is true and skip
 	});
 	assert.equal(offAutoOutcome.ok, true);
 	assert.equal(offAutoOutcome.details.docxWritten, undefined);
+	assert.equal(existsSync(join(fixOff.workspace, `outputs/${fixOff.slug}-kaeu.docx`)), false);
 	assert.equal(existsSync(join(fixOff.workspace, `outputs/${fixOff.slug}-yok-tez.docx`)), false);
 	assert.equal(existsSync(join(fixOff.workspace, `outputs/${fixOff.slug}-dergipark.docx`)), false);
 
@@ -695,6 +739,7 @@ test("/derinarastir teslim auto-exports DOCX when autoOnDeliver is true and skip
 	});
 	assert.equal(offFmtOutcome.ok, true);
 	assert.equal(offFmtOutcome.details.docxWritten, undefined);
+	assert.equal(existsSync(join(fixOff.workspace, `outputs/${fixOff.slug}-kaeu.docx`)), false);
 	assert.equal(existsSync(join(fixOff.workspace, `outputs/${fixOff.slug}-yok-tez.docx`)), false);
 
 	// Explicit --docx yok-tez works for /derinarastir CLI teslim

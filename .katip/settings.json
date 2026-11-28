@@ -9,7 +9,7 @@
     "showTerminalProgress": true
   },
   "docxExport": {
-    "format": "both",
+    "format": "kaeu",
     "autoOnDeliver": true,
     "profile": "kaeu"
   }

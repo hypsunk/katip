@@ -69,17 +69,18 @@ const result = await exportYokTezDocx({
 });
 ```
 
-### Pi Aracı (`katip_docx_yok_tez`) ve Ayarlar
+### Pi Araçları (`katip_docx_kaeu`, `katip_docx_yok_tez`) ve Ayarlar
 
-`extensions/docx-export/plugins/yok-tez.ts` üzerinden `katip_docx_yok_tez` aracı kaydedilir:
-- `slug` (isteğe bağlı): `outputs/<slug>.md` ve yan dosyalarını okur.
-- `reportPath` (isteğe bağlı): Doğrudan Markdown dosya yolunu okur.
-- `outputPath` (isteğe bağlı): Hedef `.docx` yolu (varsayılan: `outputs/<slug>-yok-tez.docx`).
-- `profile` (isteğe bağlı): Profil kimliği (`kaeu`, `yok-varsayilan`, `itu`, `odtu`, `hacettepe`) veya çalışma alanı içi `.yaml`/`.json` yolu (varsayılan: `settings.json` / `KATIP_DOCX_PROFILE` → `kaeu`).
-- `citationStyle` (isteğe bağlı): `vancouver`, `apa`, `isnad`, `ieee` veya `numeric`.
-- `locale` (isteğe bağlı): `tr-TR` veya `en-US`.
-- `preflight`, `verify`, `offlineOnly`, `strict`, `thesisMode` (isteğe bağlı): YÖK Tez ön kontrolü (`runYokTezPreflight`), Crossref/Retraction Watch DOI doğrulaması ve çok bölümlü tez birleştirme desteği.
-- Varsayılan `docxExport` ayarı `{ "format": "both", "autoOnDeliver": true, "profile": "kaeu" }` olduğundan `/literatur` ve `/derinarastir` tesliminde KAEÜ tez şablonuyla otomatik olarak `outputs/<slug>-yok-tez.docx` üretilir (`KATIP_DOCX_PROFILE`, `katip docx ayarla --profil`, `/docx-ayar profil` veya `katip kurulum docx` ile değiştirilebilir). Ayrıntılar için [docs/docx-disa-aktarma.md](../../../../docs/docx-disa-aktarma.md) dosyasına bakın.
+- `extensions/docx-export/plugins/kaeu.ts` üzerinden birinci sınıf **`katip_docx_kaeu`** aracı kaydedilir: doğrudan `formats: ["kaeu"]` ve `profile: "kaeu"` ile `outputs/<slug>-kaeu.docx` üretir (`slug`, `reportPath`, `outputPath`, `citationStyle` varsayılan `vancouver`, `locale`, `preflight`, `verify`, `offlineOnly`, `strict`, `thesisMode`).
+- `extensions/docx-export/plugins/yok-tez.ts` üzerinden **`katip_docx_yok_tez`** aracı kaydedilir:
+  - `slug` (isteğe bağlı): `outputs/<slug>.md` ve yan dosyalarını okur.
+  - `reportPath` (isteğe bağlı): Doğrudan Markdown dosya yolunu okur.
+  - `outputPath` (isteğe bağlı): Hedef `.docx` yolu (varsayılan: `outputs/<slug>-yok-tez.docx`).
+  - `profile` (isteğe bağlı): Profil kimliği (`kaeu`, `yok-varsayilan`, `itu`, `odtu`, `hacettepe`) veya çalışma alanı içi `.yaml`/`.json` yolu (varsayılan: `settings.json` / `KATIP_DOCX_PROFILE` → `kaeu`).
+  - `citationStyle` (isteğe bağlı): `vancouver`, `apa`, `isnad`, `ieee` veya `numeric`.
+  - `locale` (isteğe bağlı): `tr-TR` veya `en-US`.
+  - `preflight`, `verify`, `offlineOnly`, `strict`, `thesisMode` (isteğe bağlı): YÖK Tez ön kontrolü (`runYokTezPreflight`), Crossref/Retraction Watch DOI doğrulaması ve çok bölümlü tez birleştirme desteği.
+- Varsayılan `docxExport` ayarı `{ "format": "kaeu", "autoOnDeliver": true, "profile": "kaeu" }` olduğundan `/literatur` ve `/derinarastir` tesliminde KAEÜ tez şablonuyla otomatik olarak `outputs/<slug>-kaeu.docx` üretilir (`KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `katip docx ayarla`, `/docx-ayar` veya `katip kurulum docx` ile `yok-tez`, `dergipark`, `both`, `all` veya `off` olarak değiştirilebilir). Ayrıntılar için [docs/docx-disa-aktarma.md](../../../../docs/docx-disa-aktarma.md) dosyasına bakın.
 
 ## Harici Bağımlılık Yoktur
 

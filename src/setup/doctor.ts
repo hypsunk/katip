@@ -222,6 +222,7 @@ export async function runStatus(options: DoctorOptions): Promise<void> {
 			task: () => {
 				const parts = [
 					`Pandoc: ${snapshot.pandocReady ? "hazır" : "eksik"}`,
+					`KAEÜ Tez: ${docxEngines.kaeu.docxJsAvailable ? "hazır" : "eksik"}`,
 					`YÖK Tez: ${docxEngines.yokTez.docxJsAvailable ? "hazır" : "eksik"}`,
 					`DergiPark: ${docxEngines.dergipark.ok ? "hazır" : "eksik"}`,
 					`Tarayıcı önizlemesi: ${snapshot.browserReady ? "hazır" : "eksik"}`,
@@ -249,7 +250,7 @@ export async function runStatus(options: DoctorOptions): Promise<void> {
 			: []),
 		`DOCX dışa aktarma: ${formatDocxExportLabel(docxSettings.format)} · Profil: ${docxSettings.profile} (teslimde otomatik: ${docxSettings.autoOnDeliver ? "evet" : "hayır"})`,
 		`YAML profilleri: ${assets.profiles.validIds.length}/${assets.profiles.total} geçerli | CSL: ${assets.csl.ok ? `hazır (${assets.csl.presentStyles.join(", ")})` : `eksik (${[...assets.csl.missingStyles, ...assets.csl.missingLocales].join(", ")})`} | ${formatRetractionWatchLine(assets.retractionWatch)}`,
-		`Pandoc: ${snapshot.pandocReady ? "hazır" : "eksik"} | YÖK Tez: ${docxEngines.yokTez.docxJsAvailable ? "hazır" : "eksik"} | DergiPark: ${docxEngines.dergipark.ok ? `hazır (Python ${docxEngines.dergipark.pythonVersion ?? "?"})` : "eksik"} | Tarayıcı: ${snapshot.browserReady ? "hazır" : "eksik"}`,
+		`Pandoc: ${snapshot.pandocReady ? "hazır" : "eksik"} | KAEÜ Tez: ${docxEngines.kaeu.docxJsAvailable ? "hazır" : "eksik"} | YÖK Tez: ${docxEngines.yokTez.docxJsAvailable ? "hazır" : "eksik"} | DergiPark: ${docxEngines.dergipark.ok ? `hazır (Python ${docxEngines.dergipark.pythonVersion ?? "?"})` : "eksik"} | Tarayıcı: ${snapshot.browserReady ? "hazır" : "eksik"}`,
 		`Oturumlar: ${snapshot.sessionDir}`,
 	];
 
@@ -340,6 +341,9 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 	const doctorDocxSettings = resolveActiveDocxExport(options.settingsPath);
 	const doctorDocxEngines = detectDocxEngines(options.appRoot);
 	cliLog.info(`DOCX dışa aktarma: ${formatDocxExportLabel(doctorDocxSettings.format)} · Profil: ${doctorDocxSettings.profile} (teslimde otomatik: ${doctorDocxSettings.autoOnDeliver ? "evet" : "hayır"})`);
+	(doctorDocxEngines.kaeu.docxJsAvailable ? cliLog.success : cliLog.warn)(
+		`KAEÜ Tez (Node docx): ${doctorDocxEngines.kaeu.docxJsAvailable ? "hazır (yerleşik)" : "eksik"}`,
+	);
 	(doctorDocxEngines.yokTez.docxJsAvailable ? cliLog.success : cliLog.warn)(
 		`YÖK Tez (Node docx): ${doctorDocxEngines.yokTez.docxJsAvailable ? "hazır" : "eksik"}`,
 	);

@@ -1,30 +1,30 @@
 # KATIP DOCX Dışa Aktarma Kılavuzu
 
-KATIP, ürettiği doğrulanmış araştırma raporlarını (`outputs/<slug>.md`) iki ayrı akademik biçim eklentisi üzerinden Microsoft Word (`.docx`) belgelerine dönüştürebilir: **YÖK Tez** (`yok-tez`) ve **DergiPark / TR Dizin** (`dergipark`).
+KATIP, ürettiği doğrulanmış araştırma raporlarını (`outputs/<slug>.md`) üç birinci sınıf akademik biçim eklentisi üzerinden Microsoft Word (`.docx`) belgelerine dönüştürebilir: **KAEÜ Tez** (`kaeu`, varsayılan), **YÖK Tez** (`yok-tez`) ve **DergiPark / TR Dizin** (`dergipark`).
 
 ---
 
-## 1. Neden İki Ayrı Eklenti?
+## 1. Neden Ayrı Biçim Eklentileri?
 
-YÖK Ulusal Tez Merkezi yazım kılavuzları ile DergiPark / TR Dizin dergi şablonları yapısal olarak farklıdır:
+Kırşehir Ahi Evran Üniversitesi (KAEÜ) Tez Yazım Kılavuzu, genel YÖK Ulusal Tez Merkezi profilleri ve DergiPark / TR Dizin dergi şablonları yapısal olarak farklıdır:
 
-- **Hedef ve bölüm düzeni farklıdır:** Tez çıktısı ön sayfalar (kapak, özet, içindekiler), numaralandırılmış ana bölümler ve geniş kenar boşluklarıyla kurgulanırken; dergi makalesi çıktısı çift dilli özet, anahtar kelimeler, akış şeması (PRISMA 2020) ve dergi gövde düzenine odaklanır.
-- **Birleştirilemezler:** `both` seçildiğinde iki biçim **hiçbir zaman tek dosyada birleştirilmez**; her eklenti kendi bağımsız `.docx` dosyasını üretir.
-- **Ayrı Pi araçları olarak sunulurlar:** Oturum içinde `katip_docx_yok_tez` ve `katip_docx_dergipark` araçları bağımsız çalışır. Bu sayede ajan yalnızca istenen biçimi çalıştırır, gereksiz bağımlılık veya yan çıktı üretmez.
+- **Hedef ve bölüm düzeni farklıdır:** KAEÜ ve YÖK tez çıktıları ön sayfalar (kapak, kabul/onay, etik beyan, özet, içindekiler), numaralandırılmış ana bölümler ve tez kenar boşluklarıyla kurgulanırken; dergi makalesi çıktısı çift dilli özet, anahtar kelimeler, akış şeması (PRISMA 2020) ve dergi gövde düzenine odaklanır.
+- **Birleştirilemezler:** `both` veya `all` seçildiğinde biçimler **hiçbir zaman tek dosyada birleştirilmez**; her eklenti kendi bağımsız `.docx` dosyasını üretir.
+- **Ayrı Pi araçları olarak sunulurlar:** Oturum içinde `katip_docx_kaeu`, `katip_docx_yok_tez` ve `katip_docx_dergipark` araçları bağımsız çalışır. Bu sayede ajan yalnızca istenen biçimi çalıştırır, gereksiz bağımlılık veya yan çıktı üretmez.
 
 ### Biçim Karşılaştırması
 
-| Özellik | `yok-tez` (`katip_docx_yok_tez`) | `dergipark` (`katip_docx_dergipark`) |
-| --- | --- | --- |
-| **Çıktı dosyaları** | `outputs/<slug>-yok-tez.docx` | `outputs/<slug>-dergipark.docx` + `outputs/<slug>-prisma.png` (+ `--kor-hakem` ile `-dergipark-kor-hakem.docx`) |
-| **Motor** | `docx` (saf Node.js; harici ikili veya Pandoc gerektirmez) | `python-docx` + `lxml` + `matplotlib` |
-| **Hedef ortam** | YÖK Tez ve üniversite yazım profilleri (varsayılan: `kaeu` — Kırşehir Ahi Evran Üniversitesi; ayrıca `yok-varsayilan`, `itu`, `odtu`, `hacettepe` veya özel `.yaml`) | DergiPark, TR Dizin ve hakemli dergi makalesi gönderimleri |
-| **Sayfa ve tipografi** | Profil tabanlı kenar boşlukları, ön/arka sayfa sırası, yatay geniş tablolar, gerçek Word `SEQ`/`REF` çapraz referansları ve CSL kaynakça (`vancouver`/`apa`/`isnad`/`ieee`/`numeric`) | Dergi makalesi düzeni, opsiyonel profil yazı tipi/kenar boşluğu, 5+ sütunlu `wide` tablolarda otomatik yatay sayfa, dinamik `locale` (`tr-TR`/`en-US`), çift dilli özet, Word `SEQ`/`REF`, CSL kaynakça ve TR Dizin beyan bloğu |
-| **Görsel / akış şeması** | Yerel Markdown görsellerini (`ImageRun`) ve PRISMA şemasını tekil TS numaralandırmayla gömer, `Şekiller Dizini` üretir | Yerel Markdown görselleri + PRISMA 2020 akış şemasını (`outputs/<slug>-prisma.png`) tekil TS numaralandırmayla gömer |
-| **Ön kontrol / kör hakem** | `--on-kontrol` (`runYokTezPreflight`: kapak meta verileri, TR/EN özet, anahtar kelimeler, `TODO`/yer tutucu, kaynakça) + `--dogrula` DOI kapısı (`--kor-hakem` desteklenmez, açık uyarı verir) | `--on-kontrol` (ISO 7064 ORCID, beyanlar, kimlik sızıntısı), `--kor-hakem` (anonimleştirilmiş IR + `core.xml`/`app.xml` temizliği) ve `--dogrula` DOI kapısı |
-| **Ayrı araç / tetikleme** | `katip_docx_yok_tez` (`thesisMode`, `preflight`, `verify`, `profile`, `citationStyle`, `locale`) | `katip_docx_dergipark` (`profile`, `citationStyle`, `locale`, `blindReview`, `preflight`, `verify`, `strict`) |
+| Özellik | `kaeu` (`katip_docx_kaeu`) — *Varsayılan* | `yok-tez` (`katip_docx_yok_tez`) | `dergipark` (`katip_docx_dergipark`) |
+| --- | --- | --- | --- |
+| **Çıktı dosyaları** | `outputs/<slug>-kaeu.docx` | `outputs/<slug>-yok-tez.docx` | `outputs/<slug>-dergipark.docx` + `outputs/<slug>-prisma.png` (+ `--kor-hakem` ile `-dergipark-kor-hakem.docx`) |
+| **Motor** | `docx` (saf Node.js; harici ikili veya Python gerektirmez) | `docx` (saf Node.js; harici ikili veya Pandoc gerektirmez) | `python-docx` + `lxml` + `matplotlib` |
+| **Hedef ortam** | T.C. Kırşehir Ahi Evran Üniversitesi (KAEÜ) tüm fakülte ve enstitüler | YÖK Tez ve üniversite yazım profilleri (`kaeu`, `yok-varsayilan`, `itu`, `odtu`, `hacettepe` veya özel `.yaml`) | DergiPark, TR Dizin ve hakemli dergi makalesi gönderimleri |
+| **Sayfa ve tipografi** | A4 30/25/25/25 mm, Times New Roman 12 pt siyah, 1.5 satır, 10/2 nk, 0 mm girinti, `iv` Romen / `1` Arapça, üç çizgili `Tablo X.Y:` ve Vancouver kaynakça | Profil tabanlı kenar boşlukları, ön/arka sayfa sırası, yatay geniş tablolar, gerçek Word `SEQ`/`REF` çapraz referansları ve CSL kaynakça (`vancouver`/`apa`/`isnad`/`ieee`/`numeric`) | Dergi makalesi düzeni, opsiyonel profil yazı tipi/kenar boşluğu, 5+ sütunlu `wide` tablolarda otomatik yatay sayfa, dinamik `locale` (`tr-TR`/`en-US`), çift dilli özet, Word `SEQ`/`REF`, CSL kaynakça ve TR Dizin beyan bloğu |
+| **Görsel / akış şeması** | Yerel Markdown görsellerini (`ImageRun`) ve varsa PRISMA şemasını bölüm numaralı `Şekil X.Y:` ile gömer | Yerel Markdown görsellerini (`ImageRun`) ve PRISMA şemasını tekil TS numaralandırmayla gömer, `Şekiller Dizini` üretir | Yerel Markdown görselleri + PRISMA 2020 akış şemasını (`outputs/<slug>-prisma.png`) tekil TS numaralandırmayla gömer |
+| **Ön kontrol / kör hakem** | `--on-kontrol` (`runYokTezPreflight`) + `--dogrula` DOI kapısı (`--kor-hakem` desteklenmez, açık uyarı verir) | `--on-kontrol` (`runYokTezPreflight`) + `--dogrula` DOI kapısı (`--kor-hakem` desteklenmez, açık uyarı verir) | `--on-kontrol` (ISO 7064 ORCID, beyanlar, kimlik sızıntısı), `--kor-hakem` (anonimleştirilmiş IR + `core.xml`/`app.xml` temizliği) ve `--dogrula` DOI kapısı |
+| **Ayrı araç / tetikleme** | `katip_docx_kaeu` (`thesisMode`, `preflight`, `verify`, `citationStyle`, `locale`) | `katip_docx_yok_tez` (`thesisMode`, `preflight`, `verify`, `profile`, `citationStyle`, `locale`) | `katip_docx_dergipark` (`profile`, `citationStyle`, `locale`, `blindReview`, `preflight`, `verify`, `strict`) |
 
-`both` seçildiğinde eklentiler **`["dergipark", "yok-tez"]` sırasıyla** çalıştırılır: ilk koşuda `dergipark` 300 DPI `outputs/<slug>-prisma.png` akış şemasını üretir, hemen ardından çalışan `yok-tez` aynı PNG'yi yer tutucu yerine gerçek görsel olarak belgeye gömer. İki biçim ayrı dosyalar (`outputs/<slug>-dergipark.docx` ve `outputs/<slug>-yok-tez.docx`) olarak saklanır.
+`both` (`yok-tez` + `dergipark`) ve `all` (`kaeu` + `yok-tez` + `dergipark`) seçildiğinde her eklenti kendi bağımsız dosyasını (`outputs/<slug>-kaeu.docx`, `outputs/<slug>-yok-tez.docx`, `outputs/<slug>-dergipark.docx`) üretir ve biçimler asla birleştirilmez.
 
 ---
 
@@ -48,8 +48,8 @@ metadata/docx-profiles/
 └── {kaeu,yok-varsayilan,itu,odtu,hacettepe}.yaml  # Yerleşik üniversite yazım profilleri (varsayılan: kaeu)
 
 extensions/
-├── docx-export.ts  # Pi uzantı giriş noktası (katip_docx_yok_tez, katip_docx_dergipark, /docx, /docx-ayar)
-└── docx-export/    # DergiPark Python betiği ve geliştirici belgeleri
+├── docx-export.ts  # Pi uzantı giriş noktası (katip_docx_kaeu, katip_docx_yok_tez, katip_docx_dergipark, /docx, /docx-ayar)
+└── docx-export/    # Pi araçları (plugins/{kaeu,yok-tez,dergipark}.ts), komutlar ve DergiPark Python betiği
 
 skills/
 └── docx-export/
@@ -65,18 +65,18 @@ DOCX dışa aktarma davranışı `~/.katip/agent/settings.json` içindeki `docxE
 ```json
 {
   "docxExport": {
-    "format": "both",
+    "format": "kaeu",
     "autoOnDeliver": true,
     "profile": "kaeu",
     "citationStyle": "vancouver",
     "locale": "tr-TR",
     "blindReview": false,
-    "preflight": false
+    "preflight": true
   }
 }
 ```
 
-- **`format`**: `"both"` (varsayılan; `["dergipark", "yok-tez"]` sırasıyla), `"yok-tez"`, `"dergipark"` veya `"off"` (kapalı).
+- **`format`**: `"kaeu"` (varsayılan; `outputs/<slug>-kaeu.docx`), `"yok-tez"`, `"dergipark"`, `"both"` (`yok-tez` + `dergipark`), `"all"` (`kaeu` + `yok-tez` + `dergipark`) veya `"off"` (kapalı).
 - **`autoOnDeliver`**: Varsayılan `true` değerinde `/literatur` ve `/derinarastir` teslim akışları (`katip arastirma teslim` veya oturum içi `teslim`) etkin biçim, profil ve kalıcı tercihlerle otomatik DOCX üretir; `false` olduğunda yalnızca açıkça istendiğinde (`/docx` veya `--docx`) üretilir.
 - **`profile`**: Varsayılan `"kaeu"` (T.C. Kırşehir Ahi Evran Üniversitesi Tez Yazım Kılavuzu). Yerleşik kimlikler (`kaeu`, `yok-varsayilan`, `itu`, `odtu`, `hacettepe`; takma adlar: `kaeu-sbe`, `ahievran`, `ahi-evran`, `kirsehir`) veya çalışma alanı içi özel `.yaml`/`.yml`/`.json` dosya yolu verilebilir; kaydetme öncesi `loadDocxProfile` ile doğrulanır.
 - **İsteğe bağlı kalıcı tercihler (`citationStyle`, `locale`, `blindReview`, `preflight`):** Varsayılan şablonda zorunlu değildir; ayarlandığında hem oturum içi `/docx` / araç çağrılarına hem teslim sonrası otomatik üretime (`exportDocxOnPublish`) aktarılır.
@@ -84,18 +84,18 @@ DOCX dışa aktarma davranışı `~/.katip/agent/settings.json` içindeki `docxE
 
 ### Ayar Yöntemleri
 
-1. **Kurulum sihirbazı:** Oturumda `/kurulum` veya terminalde `katip kurulum docx` komutunu çalıştırın (yerleşik profiller `listBuiltinDocxProfiles` üzerinden dinamik listelenir).
+1. **Kurulum sihirbazı:** Oturumda `/kurulum` veya terminalde `katip kurulum docx` komutunu çalıştırın (yerleşik profiller `listBuiltinDocxProfiles` üzerinden dinamik listelenir; `kaeu` seçildiğinde ayrı YÖK profil sorusu atlanır).
 2. **Oturum içi slash komutu (`/docx-ayar`):**
-   - `/docx-ayar` — etkileşimli biçim, tez profili ve otomatik teslim seçim menüsünü açar (UI yoksa etkin durum özetini gösterir).
-   - `/docx-ayar durum` — etkin biçim, profil, stil, dil ve motor (`docx-js` / Python) durumlarını gösterir.
+   - `/docx-ayar` — etkileşimli biçim (`KAEÜ Tez (kaeu)` en üstte), gerektiğinde YÖK tez profili ve otomatik teslim seçim menüsünü açar (UI yoksa etkin durum özetini gösterir).
+   - `/docx-ayar durum` — etkin biçim, profil, stil, dil ve motor (`KAEÜ Tez` / `YÖK Tez` / `DergiPark`) durumlarını gösterir.
    - `/docx-ayar profiller` — yerleşik YAML profillerini dinamik listeler.
-   - `/docx-ayar <yok-tez|dergipark|both|off>` — etkin biçimi kaydeder.
+   - `/docx-ayar <kaeu|yok-tez|dergipark|both|all|off>` — etkin biçimi kaydeder (`kaeu` profili otomatik `"kaeu"` olarak ayarlar).
    - `/docx-ayar profil <id|yol>` — profili `loadDocxProfile` ile doğrulayıp kaydeder.
    - `/docx-ayar stil <apa|isnad|ieee|numeric|vancouver>` ve `/docx-ayar dil <tr-TR|en-US>` — kalıcı atıf stili ve belge dilini kaydeder.
    - `/docx-ayar <otomatik ac|otomatik kapat>` — `autoOnDeliver` bayrağını açar veya kapatır.
 3. **Terminal (CLI) komutu:**
    - `katip docx durum` — yapılandırılmış ayarları (`format`, `profile`, `citationStyle`, `locale`), ortam geçersiz kılmalarını ve motor durumunu gösterir.
-   - `katip docx ayarla <off|yok-tez|dergipark|both> [--otomatik|--elle] [--profil <id|yol>] [--stil <stil>] [--dil <tr-TR|en-US>]` veya `katip docx ayarla profil|stil|dil <değer>` — doğrulayarak `settings.json` içine kaydeder.
+   - `katip docx ayarla <off|kaeu|yok-tez|dergipark|both|all> [--otomatik|--elle] [--profil <id|yol>] [--stil <stil>] [--dil <tr-TR|en-US>]` veya `katip docx ayarla profil|stil|dil <değer>` — doğrulayarak `settings.json` içine kaydeder.
 
 ---
 
@@ -103,8 +103,8 @@ DOCX dışa aktarma davranışı `~/.katip/agent/settings.json` içindeki `docxE
 
 ### Oturum İçi Slash Komutları
 
-- `/docx <slug> [yok-tez|dergipark|both] [--profil <id|yol>] [--stil <apa|isnad|ieee|numeric|vancouver>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez]` — Terminaldeki `katip docx uret` ile tam bayrak paritesine sahiptir; bilinmeyen bayrakları sessizce atlamaz, hata bildirir. `--tez` verildiğinde `assembleThesis` çalıştırıp manifestteki `profile`, `citationStyle` ve `locale` değerlerini otomatik miras alır.
-- `/docx-ayar [durum|profiller|yok-tez|dergipark|both|off|profil <id|yol>|stil <stil>|dil <tr-TR|en-US>|otomatik ac|otomatik kapat]` — Varsayılan DOCX ayarlarını yönetir ve motor/profil durumunu gösterir.
+- `/docx <slug> [kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <apa|isnad|ieee|numeric|vancouver>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez]` — Terminaldeki `katip docx uret` ile tam bayrak paritesine sahiptir; bilinmeyen bayrakları sessizce atlamaz, hata bildirir. `--tez` verildiğinde `assembleThesis` çalıştırıp manifestteki `profile`, `citationStyle` ve `locale` değerlerini otomatik miras alır.
+- `/docx-ayar [durum|profiller|kaeu|yok-tez|dergipark|both|all|off|profil <id|yol>|stil <stil>|dil <tr-TR|en-US>|otomatik ac|otomatik kapat]` — Varsayılan DOCX ayarlarını yönetir ve motor/profil durumunu gösterir.
 - `/kurulum` — Genel kurulum sihirbazı üzerinden DOCX biçim ve tez profili ayarlarını da günceller.
 
 ### Terminal (CLI) Komutları
@@ -115,18 +115,19 @@ katip docx durum
 katip docx profiller
 
 # Varsayılan biçimi, tez profilini ve otomatik teslimi ayarlama
-katip docx ayarla both --otomatik --profil kaeu
+katip docx ayarla kaeu --otomatik
+katip docx ayarla all --otomatik
 katip docx ayarla profil itu
 katip docx ayarla dergipark --otomatik
 katip docx ayarla both --elle
 
-# Profil, CSL atıf stili, özel rapor yolu ve DOI doğrulamasıyla DOCX üretme
+# Biçim, profil, CSL atıf stili, özel rapor yolu ve DOI doğrulamasıyla DOCX üretme
 katip docx uret <slug>
-katip docx uret <slug> --bicim yok-tez --profil kaeu --stil vancouver --dil tr-TR
-katip docx uret <slug> --rapor outputs/<slug>-hizli.md --bicim yok-tez
+katip docx uret <slug> --bicim kaeu --stil vancouver --dil tr-TR
+katip docx uret <slug> --rapor outputs/<slug>-hizli.md --bicim kaeu
 katip docx uret <slug> --bicim yok-tez --profil itu --stil ieee --dil tr-TR
 katip docx uret <slug> --tez --profil odtu --stil apa --dogrula --kati
-katip docx uret <slug> --bicim both --cikti outputs/
+katip docx uret <slug> --bicim all --cikti outputs/
 
 # DergiPark gönderim öncesi kontrol ve kör hakemlik kopyası üretme
 katip docx uret <slug> --bicim dergipark --on-kontrol --kor-hakem --dogrula --cevrimdisi
@@ -135,7 +136,7 @@ katip docx uret <slug> --bicim dergipark --on-kontrol --kor-hakem --dogrula --ce
 katip kurulum docx
 
 # Araştırma teslimi sırasında isteğe bağlı DOCX üretimi
-katip arastirma teslim <slug> --docx dergipark
+katip arastirma teslim <slug> --docx kaeu
 ```
 
 ### Varsayılan Profil: KAEÜ (`kaeu`) Yazım Kuralları
@@ -163,8 +164,9 @@ katip arastirma teslim <slug> --docx dergipark
 
 ### Ajan Araçları (`extensions/docx-export.ts`)
 
-Oturum içinde ajan, `skills/docx-export/SKILL.md` kurallarına göre iki ayrı Pi aracını (`exportLiteraturDocx` orkestratörü üzerinden) çağırabilir:
+Oturum içinde ajan, `skills/docx-export/SKILL.md` kurallarına göre üç ayrı Pi aracını (`exportLiteraturDocx` orkestratörü üzerinden) çağırabilir:
 
+- `katip_docx_kaeu`: Yalnızca `outputs/<slug>-kaeu.docx` üretir (`slug`, `reportPath`, `outputPath`, `citationStyle`, `locale`, `preflight`, `verify`, `offlineOnly`, `strict`, `thesisMode`).
 - `katip_docx_yok_tez`: Yalnızca `outputs/<slug>-yok-tez.docx` üretir (`slug`, `reportPath`, `outputPath`, `profile`, `citationStyle`, `locale`, `preflight`, `verify`, `offlineOnly`, `strict`, `thesisMode`).
 - `katip_docx_dergipark`: Yalnızca `outputs/<slug>-dergipark.docx`, (PRISMA sayıları varsa) `outputs/<slug>-prisma.png` ve (`blindReview: true` ise) `outputs/<slug>-dergipark-kor-hakem.docx` üretir (`slug`, `reportPath`, `outputPath`, `prismaImagePath`, `profile`, `citationStyle`, `locale`, `blindReview`, `preflight`, `verify`, `offlineOnly`, `strict`).
 
@@ -172,8 +174,8 @@ Oturum içinde ajan, `skills/docx-export/SKILL.md` kurallarına göre iki ayrı 
 
 ## 5. Python Önkoşulları (Yalnızca `dergipark` Eklentisi)
 
-- **`yok-tez` eklentisi** saf Node.js (`docx` + `jszip`) ile çalışır; **Python, Pandoc, LibreOffice veya LaTeX gerektirmez**.
-- **`dergipark` eklentisi** (ve PRISMA 2020 akış şeması çizimi) için **yalnızca `dergipark` veya `both` kullanıldığında** Python 3 ortamında şu paketlerin kurulu olması gerekir:
+- **`kaeu` (varsayılan) ve `yok-tez` eklentileri** saf Node.js (`docx` + `jszip`) ile çalışır; **Python, Pandoc, LibreOffice veya LaTeX gerektirmez**.
+- **`dergipark` eklentisi** (ve PRISMA 2020 akış şeması çizimi) için **yalnızca `dergipark`, `both` veya `all` kullanıldığında** Python 3 ortamında şu paketlerin kurulu olması gerekir:
 
 ```bash
 pip install python-docx lxml matplotlib
@@ -201,8 +203,8 @@ DOCX dışa aktarma katmanı yalnızca **sunum ve paketleme** aşamasıdır. `AG
 
 | Belirti | Olası Neden | Çözüm |
 | --- | --- | --- |
-| `python-docx`, `lxml` veya `matplotlib` eksik hatası | Yalnızca `dergipark` eklentisinin gerektirdiği Python paketleri kurulu değil veya farklı Python yorumlayıcısı kullanılıyor (`yok-tez` Python gerektirmez) | `pip install python-docx lxml matplotlib` çalıştırın ve `katip docx durum` ile doğrulayın (veya Python olmadan `--bicim yok-tez` kullanın) |
+| `python-docx`, `lxml` veya `matplotlib` eksik hatası | Yalnızca `dergipark` eklentisinin gerektirdiği Python paketleri kurulu değil veya farklı Python yorumlayıcısı kullanılıyor (`kaeu` ve `yok-tez` Python gerektirmez) | `pip install python-docx lxml matplotlib` çalıştırın ve `katip docx durum` ile doğrulayın (veya Python olmadan `--bicim kaeu` ya da `--bicim yok-tez` kullanın) |
 | `/docx <slug>` çalıştırıldığında dosya bulunamıyor | `outputs/<slug>.md` henüz diske yazılmamış veya slug farklı | `outputs/` altındaki tam dosya adını kontrol edin; önce `/literatur` veya `/arastir` çıktısını teslim edin |
 | `settings.json` değişmesine rağmen eski biçim, profil, stil veya dil çalışıyor | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE` veya `KATIP_DOCX_LOCALE` ortam değişkeni ayarlı | Kabukta veya `.env` içinde ilgili `KATIP_DOCX_*` değişkenlerini kaldırın ya da güncelleyin |
 | `dergipark` çıktısında `outputs/<slug>-prisma.png` oluşmadı | Raporda PRISMA 2020 sayıları bulunmuyor (ör. `konu` veya `hizli` kipi) | Bu beklenen davranıştır; PRISMA akış şeması yalnızca PRISMA sayıları mevcutsa üretilir |
-| `both` seçili ama tek araç çağrıldı | Ajan yalnızca tek eklentiyi çağırmış olabilir | Her zaman `katip_docx_yok_tez` ve `katip_docx_dergipark` ayrı ayrı çağrılmalı veya `katip docx uret <slug> --bicim both` kullanılmalıdır |
+| `both` veya `all` seçili ama tek araç çağrıldı | Ajan yalnızca tek eklentiyi çağırmış olabilir | Her biçim kendi aracıyla (`katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark`) ayrı ayrı çağrılmalı veya `katip docx uret <slug> --bicim both|all` kullanılmalıdır |

@@ -12,11 +12,13 @@ import {
 	type DergiparkRuntimeStatus,
 } from "./plugins/dergipark/index.js";
 import { exportYokTezDocx } from "./plugins/yok-tez/index.js";
+import { exportKaeuDocx } from "./plugins/yok-tez/kaeu.js";
 import { loadDocxProfile } from "./profiles.js";
 import type {
 	DocxEngineStatus,
 	DocxExportFormat,
 	DocxExportRunResult,
+	DocxIr,
 	DocxPluginExportResult,
 	DocxPluginId,
 	ExportLiteraturDocxOptions,
@@ -25,35 +27,59 @@ import type {
 export type { ExportLiteraturDocxOptions } from "./types.js";
 
 export interface DetectDocxEnginesResult {
+	kaeu: DocxEngineStatus;
 	yokTez: DocxEngineStatus;
 	dergipark: DergiparkRuntimeStatus;
 }
 
 /**
- * Her iki DOCX dışa aktarma motorunun (YÖK Tez Node `docx` ve DergiPark Python + matplotlib)
- * çalışma zamanı durumunu döndürür.
+ * Tüm DOCX dışa aktarma motorlarının (KAEÜ Tez Node `docx`, YÖK Tez Node `docx` ve
+ * DergiPark Python + matplotlib) çalışma zamanı durumunu döndürür.
  */
 export function detectDocxEngines(appRoot: string): DetectDocxEnginesResult {
+	const kaeu: DocxEngineStatus = {
+		docxJsAvailable: true,
+		activeEngine: "docx-js",
+	};
 	const yokTez: DocxEngineStatus = {
 		docxJsAvailable: true,
 		activeEngine: "docx-js",
 	};
 	const dergipark = checkDergiparkRuntime(appRoot);
-	return { yokTez, dergipark };
+	return { kaeu, yokTez, dergipark };
 }
 
 function resolveRunFormat(formats: DocxPluginId[]): DocxExportFormat {
+	const hasKaeu = formats.includes("kaeu");
 	const hasYok = formats.includes("yok-tez");
 	const hasDergi = formats.includes("dergipark");
+	if (hasKaeu && hasYok && hasDergi) return "all";
 	if (hasYok && hasDergi) return "both";
+	if (hasKaeu && (hasYok || hasDergi)) return "all";
+	if (hasKaeu) return "kaeu";
 	if (hasYok) return "yok-tez";
 	if (hasDergi) return "dergipark";
 	return "off";
 }
 
+function buildFormattedBibliography(
+	sources: DocxIr["sources"],
+	style: string,
+	locale: string,
+): DocxIr["formattedBibliography"] {
+	if (sources.length === 0) return undefined;
+	const formatted = formatBibliography(sources, { style, locale });
+	const sourceById = new Map(sources.map((s) => [s.citekey || s.id, s]));
+	return formatted.entries.map((entry) => ({
+		index: entry.index,
+		citekey: sourceById.get(entry.id)?.citekey ?? entry.id,
+		text: entry.text,
+	}));
+}
+
 /**
  * KATIP çalışma alanındaki literatür/araştırma çıktısını seçilen DOCX eklentileriyle
- * (`yok-tez` ve/veya `dergipark`) dışa aktarır. Her eklenti kendi çıktı dosyasını üretir.
+ * (`kaeu`, `yok-tez` ve/veya `dergipark`) dışa aktarır. Her eklenti kendi çıktı dosyasını üretir.
  */
 export async function exportLiteraturDocx(
 	options: ExportLiteraturDocxOptions,
@@ -89,14 +115,9 @@ export async function exportLiteraturDocx(
 
 	ir.citationStyle = citationStyle;
 	ir.locale = locale;
-	if (ir.sources.length > 0) {
-		const formatted = formatBibliography(ir.sources, { style: citationStyle, locale });
-		const sourceById = new Map(ir.sources.map((s) => [s.citekey || s.id, s]));
-		ir.formattedBibliography = formatted.entries.map((entry) => ({
-			index: entry.index,
-			citekey: sourceById.get(entry.id)?.citekey ?? entry.id,
-			text: entry.text,
-		}));
+	const defaultBib = buildFormattedBibliography(ir.sources, citationStyle, locale);
+	if (defaultBib) {
+		ir.formattedBibliography = defaultBib;
 	}
 
 	const targetOutDir = options.outDir
@@ -108,7 +129,40 @@ export async function exportLiteraturDocx(
 
 	for (const pluginId of options.formats) {
 		try {
-			if (pluginId === "yok-tez") {
+			if (pluginId === "kaeu") {
+				const kaeuProfile = loadDocxProfile({
+					profile: "kaeu",
+					appRoot: options.appRoot,
+					workspace: workspaceRoot,
+				});
+				const kaeuStyle = normalizeCitationStyle(
+					options.citationStyle ?? kaeuProfile.citationStyle ?? "vancouver",
+				);
+				const kaeuBib = buildFormattedBibliography(ir.sources, kaeuStyle, locale);
+				const kaeuIr: DocxIr = {
+					...ir,
+					citationStyle: kaeuStyle,
+					locale,
+					...(kaeuBib ? { formattedBibliography: kaeuBib } : {}),
+				};
+				const outPath = join(targetOutDir, `${ir.slug}-kaeu.docx`);
+				const res = await exportKaeuDocx({
+					ir: kaeuIr,
+					outPath,
+					profile: kaeuProfile,
+					citationStyle: kaeuStyle,
+					locale,
+					workspace: workspaceRoot,
+					preflight: options.preflight,
+					pluginId: "kaeu",
+				});
+				if (options.blindReview) {
+					const blindWarn =
+						"KAEÜ Tez biçimi kör hakemlik (--kor-hakem) çıktısını desteklemez; kör hakemlik kopyası yalnızca DergiPark biçiminde üretilir.";
+					res.warnings = [...new Set([...(res.warnings ?? []), blindWarn])];
+				}
+				results.push(res);
+			} else if (pluginId === "yok-tez") {
 				const outPath = join(targetOutDir, `${ir.slug}-yok-tez.docx`);
 				const res = await exportYokTezDocx({
 					ir,

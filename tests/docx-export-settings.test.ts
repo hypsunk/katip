@@ -21,12 +21,16 @@ const BUNDLED_SETTINGS_PATH = resolve(APP_ROOT, ".katip", "settings.json");
 
 test("normalizeDocxExportFormat accepts valid formats case-insensitively and rejects invalid ones", () => {
 	assert.equal(normalizeDocxExportFormat("off"), "off");
+	assert.equal(normalizeDocxExportFormat("kaeu"), "kaeu");
 	assert.equal(normalizeDocxExportFormat("yok-tez"), "yok-tez");
 	assert.equal(normalizeDocxExportFormat("dergipark"), "dergipark");
 	assert.equal(normalizeDocxExportFormat("both"), "both");
+	assert.equal(normalizeDocxExportFormat("all"), "all");
+	assert.equal(normalizeDocxExportFormat("  KAEU  "), "kaeu");
 	assert.equal(normalizeDocxExportFormat("  YOK-TEZ  "), "yok-tez");
 	assert.equal(normalizeDocxExportFormat("DergiPark"), "dergipark");
 	assert.equal(normalizeDocxExportFormat("BOTH"), "both");
+	assert.equal(normalizeDocxExportFormat("  ALL "), "all");
 
 	assert.equal(normalizeDocxExportFormat(undefined), undefined);
 	assert.equal(normalizeDocxExportFormat(""), undefined);
@@ -36,11 +40,19 @@ test("normalizeDocxExportFormat accepts valid formats case-insensitively and rej
 });
 
 test("expandFormatToPlugins maps each format to the expected plugin list", () => {
+	assert.equal(DEFAULT_DOCX_EXPORT_SETTINGS.format, "kaeu");
+	assert.equal(DEFAULT_DOCX_EXPORT_SETTINGS.autoOnDeliver, true);
+	assert.equal(DEFAULT_DOCX_EXPORT_SETTINGS.profile, "kaeu");
+
 	assert.deepEqual(expandFormatToPlugins("off"), []);
+	assert.deepEqual(expandFormatToPlugins("kaeu"), ["kaeu"]);
 	assert.deepEqual(expandFormatToPlugins("yok-tez"), ["yok-tez"]);
 	assert.deepEqual(expandFormatToPlugins("dergipark"), ["dergipark"]);
 	assert.deepEqual(expandFormatToPlugins("both"), ["dergipark", "yok-tez"]);
+	assert.deepEqual(expandFormatToPlugins("all"), ["kaeu", "yok-tez", "dergipark"]);
+	assert.match(formatDocxExportLabel("kaeu"), /KAEÜ Tez/u);
 	assert.match(formatDocxExportLabel("yok-tez"), /YÖK Tez/u);
+	assert.match(formatDocxExportLabel("all"), /Tümü/u);
 });
 
 test("getConfiguredDocxExport returns defaults when file is missing or malformed", (t) => {
@@ -137,7 +149,7 @@ test("ensureKatipSettings seeds docxExport without overwriting user preferences 
 
 	await ensureKatipSettings(freshSettings, BUNDLED_SETTINGS_PATH, APP_ROOT, "medium", freshAuth);
 	const seeded = JSON.parse(readFileSync(freshSettings, "utf8")) as Record<string, unknown>;
-	assert.deepEqual(seeded.docxExport, { format: "both", autoOnDeliver: true, profile: "kaeu" });
+	assert.deepEqual(seeded.docxExport, { format: "kaeu", autoOnDeliver: true, profile: "kaeu" });
 
 	// Second run must be idempotent (file unchanged)
 	const before = readFileSync(freshSettings, "utf8");

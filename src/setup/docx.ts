@@ -33,6 +33,7 @@ export async function configureDocxExport(
 	const engines = detectDocxEngines(appRoot);
 	const current = getConfiguredDocxExport(settingsPath);
 
+	printInfo(`KAEÜ Tez (Node docx): ${engines.kaeu.docxJsAvailable ? "hazır (yerleşik)" : "eksik"}`);
 	printInfo(`YÖK Tez (Node docx): ${engines.yokTez.docxJsAvailable ? "hazır (yerleşik)" : "eksik"}`);
 	if (engines.dergipark.ok) {
 		printInfo(
@@ -47,21 +48,33 @@ export async function configureDocxExport(
 	const selectedFormat = await promptSelect<DocxExportFormat>(
 		"Varsayılan DOCX dışa aktarma biçimini seçin",
 		[
-			{ value: "off", label: "Kapalı (off)", hint: "Otomatik DOCX üretilmez" },
+			{
+				value: "kaeu",
+				label: "KAEÜ Tez (kaeu) [varsayılan]",
+				hint: "Kırşehir Ahi Evran Üni. Tez Kılavuzu (Vancouver, yerleşik Node docx)",
+			},
 			{ value: "yok-tez", label: "YÖK Tez (yok-tez)", hint: "Yerleşik Node docx motoru" },
 			{
 				value: "dergipark",
 				label: "DergiPark / TR Dizin (dergipark)",
 				hint: engines.dergipark.ok ? "Python + 300 DPI PRISMA PNG" : "Python bağımlılıkları gerekli",
 			},
-			{ value: "both", label: "Her ikisi (both)", hint: "Hem YÖK Tez hem DergiPark üretir" },
+			{ value: "both", label: "YÖK Tez + DergiPark (both)", hint: "Hem YÖK Tez hem DergiPark üretir" },
+			{
+				value: "all",
+				label: "Tümü — KAEÜ + YÖK Tez + DergiPark (all)",
+				hint: "KAEÜ Tez, YÖK Tez ve DergiPark çıktılarının tümünü üretir",
+			},
+			{ value: "off", label: "Kapalı (off)", hint: "Otomatik DOCX üretilmez" },
 		],
 		current.format,
 	);
 
 	let selectedProfile = current.profile;
 	let autoOnDeliver = current.autoOnDeliver;
-	if (selectedFormat !== "off") {
+	if (selectedFormat === "kaeu") {
+		selectedProfile = "kaeu";
+	} else if (selectedFormat === "yok-tez" || selectedFormat === "both" || selectedFormat === "all") {
 		const builtinOptions = buildBuiltinProfileOptions(appRoot);
 		const profileOptions = builtinOptions.some((opt) => opt.value === current.profile)
 			? builtinOptions
@@ -78,6 +91,8 @@ export async function configureDocxExport(
 			profileOptions,
 			current.profile,
 		);
+	}
+	if (selectedFormat !== "off") {
 		autoOnDeliver = await promptConfirm(
 			"Literatür tesliminde (teslim) seçilen DOCX çıktıları otomatik üretilsin mi?",
 			current.autoOnDeliver,

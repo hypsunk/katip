@@ -325,6 +325,26 @@ test("katip docx profiller & uret: --profil itu --stil ieee, --dogrula --kati ve
 			"utf8",
 		);
 
+		const kaeuRes = await captureOutput(() =>
+			handleDocxCommand({
+				subcommand: "uret",
+				args: [slug, "--bicim", "kaeu"],
+				cwd: workspace,
+				settingsPath,
+				appRoot: APP_ROOT,
+			}),
+		);
+		assert.equal(kaeuRes.code, 0, kaeuRes.stderr);
+		assert.ok(existsSync(join(workspace, "outputs", `${slug}-kaeu.docx`)));
+		assert.match(kaeuRes.stdout, /Profil: kaeu/);
+		assert.match(kaeuRes.stdout, /Atıf stili: vancouver/);
+
+		const durumRes = await captureOutput(() =>
+			handleDocxCommand({ subcommand: "durum", args: [], cwd: workspace, settingsPath, appRoot: APP_ROOT }),
+		);
+		assert.equal(durumRes.code, 0);
+		assert.match(durumRes.stdout, /KAEÜ Tez \(Node docx\): hazır \(yerleşik\)/);
+
 		const yokRes = await captureOutput(() =>
 			handleDocxCommand({
 				subcommand: "uret",
@@ -387,5 +407,6 @@ test("metadata/commands.mjs yeni Faz 1-2 alt komutlarını ve bayraklarını iç
 	assert.ok(allUsages.some((u) => u.includes("katip kaynak coz") && u.includes("--stil")));
 	assert.ok(allUsages.some((u) => u.includes("katip tez birlestir") && u.includes("--dogrula")));
 	assert.ok(allUsages.some((u) => u.includes("katip docx profiller")));
+	assert.ok(allUsages.some((u) => u.includes("katip docx ayarla") && u.includes("kaeu") && u.includes("all")));
 	assert.ok(allUsages.some((u) => u.includes("katip docx uret") && u.includes("--profil") && u.includes("--kor-hakem")));
 });

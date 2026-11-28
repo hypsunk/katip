@@ -4,6 +4,12 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+*(Henüz yeni kayıt yok.)*
+
+## v0.6.5 — 2026-11-28
+
+- **Birinci sınıf `kaeu` DOCX biçimi, `katip_docx_kaeu` Pi aracı ve varsayılan KAEÜ teslimi (`v0.6.5-dev007`):** `kaeu` artık `yok-tez` ve `dergipark` yanında birinci sınıf DOCX eklentisi ve biçimi (`DOCX_PLUGIN_IDS`: `kaeu`, `yok-tez`, `dergipark`; `DOCX_EXPORT_FORMATS`: `off`, `kaeu`, `yok-tez`, `dergipark`, `both`, `all`) olarak sunulur ve doğrudan `outputs/<slug>-kaeu.docx` üretir. Varsayılan `docxExport` ayarı `{ "format": "kaeu", "autoOnDeliver": true, "profile": "kaeu" }` yapıldı; yeni `katip_docx_kaeu` Pi aracı eklendi; `/docx`, `/docx-ayar`, `katip docx`, `katip kurulum docx` ve `katip arastirma teslim --docx` menü/tamamlama/durum yüzeylerinde `KAEÜ Tez (kaeu)` en üstte yer alır ve `kaeu` seçildiğinde gereksiz YÖK profil seçicisi atlanır.
+
 - **Semantic Scholar süreçler arası hız sınırlayıcı zaman damgası düzeltmesi (`v0.6.5-dev005`):** `extensions/research-tools/databases/science-database-http.ts` içinde bekleme döngüsü kalan süreyi kesinleştirir ve `lastStartedAt` zaman damgası gerçek `fetch` çağrısı başladıktan hemen sonra yenilenerek yoğun CI makinelerinde atomik yazım/zamanlayıcı gecikmesinin ardışık süreç aralığını kısaltması engellendi.
 
 - **Çapraz platform CI ve paketleme düzeltmeleri + görsel README yenilemesi (`v0.6.5-dev004`):** `scripts/lib/deterministic-archive.mjs` içinde GNU `tar` için `--force-local` bayrağı eklenerek Windows Git Bash ortamındaki `tar: Cannot connect to C:` hatası giderildi; `package.json` `files` alanında kök `AGENTS.md` `"/AGENTS.md"` ve alt dizin hariç tutmalarıyla (`!extensions/**/AGENTS.md`, `!scripts/**/AGENTS.md`) npm 10+ paket uyumluluğu sağlandı; `README.md` yeni SVG görsellerle (`assets/`) yenilendi.

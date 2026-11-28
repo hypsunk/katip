@@ -11,7 +11,7 @@ import {
 } from "./types.js";
 
 export const DEFAULT_DOCX_EXPORT_SETTINGS: DocxExportSettings = {
-	format: "both",
+	format: "kaeu",
 	autoOnDeliver: true,
 	profile: "kaeu",
 	preflight: true,
@@ -21,9 +21,11 @@ const DOCX_EXPORT_FORMAT_SET = new Set<string>(DOCX_EXPORT_FORMATS);
 
 const FORMAT_LABELS: Record<DocxExportFormat, string> = {
 	off: "Kapalı (off)",
+	kaeu: "KAEÜ Tez (kaeu)",
 	"yok-tez": "YÖK Tez (yok-tez)",
 	dergipark: "DergiPark / TR Dizin (dergipark)",
-	both: "Her ikisi (both)",
+	both: "YÖK Tez + DergiPark (both)",
+	all: "Tümü — KAEÜ + YÖK Tez + DergiPark (all)",
 };
 
 function readSettings(settingsPath: string): Record<string, unknown> {
@@ -181,12 +183,16 @@ export function expandFormatToPlugins(format: DocxExportFormat): DocxPluginId[] 
 	switch (format) {
 		case "off":
 			return [];
+		case "kaeu":
+			return ["kaeu"];
 		case "yok-tez":
 			return ["yok-tez"];
 		case "dergipark":
 			return ["dergipark"];
 		case "both":
 			return ["dergipark", "yok-tez"];
+		case "all":
+			return ["kaeu", "yok-tez", "dergipark"];
 	}
 }
 

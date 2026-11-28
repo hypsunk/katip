@@ -11,6 +11,7 @@ import {
 import { formatBibliography, normalizeCitationStyle, normalizeCslLocale } from "../../../../scripts/lib/research/csl-formatter.mjs";
 import { postProcessDocx, validateDocx } from "../../ooxml.js";
 import { createSeqFieldRuns, sanitizeBookmarkId, type CrossReferenceTargets } from "../../ooxml-fields.js";
+import { runYokTezPreflight } from "../../preflight.js";
 import type { DocxProfile } from "../../profiles.js";
 import type { DocxBlock, DocxIr, DocxPluginExportResult, DocxSection, DocxSource } from "../../types.js";
 import {
@@ -58,6 +59,7 @@ export interface ExportKaeuDocxOptions extends ExportYokTezDocxOptions {
 	profile: DocxProfile;
 	citationStyle: string;
 	locale: string;
+	pluginId?: "kaeu" | "yok-tez";
 }
 
 type Align = (typeof AlignmentType)[keyof typeof AlignmentType];
@@ -678,10 +680,16 @@ export async function exportKaeuDocx(options: ExportKaeuDocxOptions): Promise<Do
 	writeFileSync(resolvedOut, await Packer.toBuffer(doc));
 	await postProcessDocx(resolvedOut, { updateFields: true, lang: activeLocale });
 	const validation = await validateDocx(resolvedOut);
+	const preflightReport = options.preflight ? runYokTezPreflight(ir, activeProfile) : undefined;
+	const baseWarnings = validation.errors.length > 0 ? validation.errors : [];
+	const mergedWarnings = preflightReport
+		? [...new Set([...baseWarnings, ...preflightReport.errors, ...preflightReport.warnings])]
+		: baseWarnings;
 
 	return {
-		pluginId: "yok-tez", outputPath: resolvedOut, engine: "docx-js",
+		pluginId: options.pluginId ?? "yok-tez", outputPath: resolvedOut, engine: "docx-js",
 		profileId: activeProfile.id, citationStyle: activeCitationStyle, validation,
-		...(validation.errors.length > 0 ? { warnings: validation.errors } : {}),
+		...(preflightReport ? { preflight: preflightReport } : {}),
+		...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
 	};
 }
