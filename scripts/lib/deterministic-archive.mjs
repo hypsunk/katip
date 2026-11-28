@@ -137,7 +137,9 @@ export async function createDeterministicTarGz(rootPath, archivePath) {
 	writeEntryList(resolvedRoot, listPath);
 
 	try {
+		const flavor = tarFlavor();
 		const common = [
+			...(flavor === "gnu" ? ["--force-local"] : []),
 			"--no-recursion",
 			"-cf",
 			tarPath,
@@ -146,7 +148,7 @@ export async function createDeterministicTarGz(rootPath, archivePath) {
 			"-T",
 			listPath,
 		];
-		const ownership = deterministicTarMetadataArgs(tarFlavor());
+		const ownership = deterministicTarMetadataArgs(flavor);
 		runArchiveCommand("tar", [...ownership, ...common], {
 			env: {
 				...process.env,

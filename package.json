@@ -1,6 +1,6 @@
 {
   "name": "@hypsunk/katip",
-  "version": "0.6.5-dev003",
+  "version": "0.6.5-dev004",
   "private": false,
   "publishConfig": {
     "access": "public"
@@ -16,6 +16,7 @@
   },
   "files": [
     "bin/",
+    "assets/",
     "dist/",
     "metadata/",
     ".katip/agents/",
@@ -33,13 +34,15 @@
     "scripts/install/",
     "skills/",
     ".nvmrc",
-    "AGENTS.md",
+    "/AGENTS.md",
     "REHBER-TR.md",
     "RELEASES.md",
     ".env.example",
     "docs/docx-disa-aktarma.md",
     "!**/__pycache__/**",
     "!**/*.pyc",
+    "!extensions/**/AGENTS.md",
+    "!scripts/**/AGENTS.md",
     "!*/**/AGENTS.md",
     "!.omc/**",
     "!.omo/**",

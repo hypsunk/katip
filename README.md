@@ -1,56 +1,90 @@
-# KATIP
+<div align="center">
 
-[![npm paketi](https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-cb3837?logo=npm)](https://www.npmjs.com/package/@hypsunk/katip)
-[![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev003-blue)](RELEASES.md)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22.22.0-339933?logo=node.js)](.nvmrc)
-[![Lisans](https://img.shields.io/badge/lisans-MIT-green)](LICENSE)
-[![Çalışma Zamanı](https://img.shields.io/badge/runtime-Pi-6c5ce7)](https://github.com/earendil-works/pi)
+<a href="https://github.com/hypsunk/katip">
+  <img src="assets/katip-hero.svg" alt="KATIP — Türkçe Yapay Zekâ Akademik Araştırma CLI'ı" width="100%" />
+</a>
 
-**KATIP** (`@hypsunk/katip`), [Pi](https://github.com/earendil-works/pi) çalışma zamanı üzerinde çalışan, tam Türkçe arayüzlü açık kaynak yapay zekâ araştırma CLI'ıdır. 28 akademik kaynaktan kanıta dayalı literatür taraması, gerçek CSL kaynakça ve DOI bütünlük doğrulaması, çok bölümlü tez yönetimi ile YÖK Tez ve DergiPark uyumlu Microsoft Word (`.docx`) dışa aktarma iş akışlarını tek bir terminal ortamında birleştirir.
+<br />
 
-> **Depo:** `https://github.com/hypsunk/katip` · **Paket:** `@hypsunk/katip` · **Sürüm:** `v0.6.5-dev003` · **Lisans:** MIT · **Node.js:** `>=22.22.0`
+<h3>Türkçe Arayüzlü Açık Kaynak Yapay Zekâ Akademik Araştırma CLI'ı</h3>
+
+<p>
+  <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-cb3837?style=flat-square&logo=npm" alt="npm paketi" /></a>
+  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.5--dev004-0ea5e9?style=flat-square" alt="Sürüm" /></a>
+  <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
+  <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-22c55e?style=flat-square&logo=node.js" alt="Node.js" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-10b981?style=flat-square" alt="MIT Lisansı" /></a>
+  <a href="https://github.com/earendil-works/pi"><img src="https://img.shields.io/badge/runtime-Pi-6366f1?style=flat-square" alt="Pi Çalışma Zamanı" /></a>
+</p>
+
+<p>
+  <strong>KATIP</strong> (<code>@hypsunk/katip</code>), <a href="https://github.com/earendil-works/pi">Pi</a> çalışma zamanı üzerinde çalışan;
+  <strong>28 akademik kaynaktan</strong> kanıta dayalı literatür taraması, <strong>gerçek CSL kaynakça &amp; DOI doğrulaması</strong>,
+  <strong>çok bölümlü tez yönetimi</strong> ve <strong>YÖK Tez / DergiPark uyumlu Microsoft Word (<code>.docx</code>)</strong>
+  üretimini tek terminal ortamında birleştiren araştırma aracıdır.
+</p>
+
+<p>
+  <a href="#60-saniyede-kurulum"><strong>Kurulum</strong></a> ·
+  <a href="#nasıl-çalışır"><strong>Nasıl Çalışır?</strong></a> ·
+  <a href="#öne-çıkan-özellikler"><strong>Özellikler</strong></a> ·
+  <a href="#hızlı-başlangıç-örnekleri"><strong>Hızlı Başlangıç</strong></a> ·
+  <a href="#komut-referansı"><strong>Komutlar</strong></a> ·
+  <a href="#belgeler-ve-lisans"><strong>Belgeler</strong></a>
+</p>
+
+</div>
 
 ---
 
-## Öne Çıkan Özellikler
+## 60 Saniyede Kurulum
 
-- **28 Akademik Kaynak ve Kanıt Katmanı:** `semanticscholar`, `openalex`, `crossref`, `pubmed`, `europepmc`, `arxiv`, `biorxiv`, `medrxiv`, `doaj`, `core`, `unpaywall`, `scidb`, `trdizin`, `yoktez`, `dergipark`, `bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric` ile atıf bağlamı (`citations`), Retraction Watch + Crossref DOI bütünlük denetimi (`integrity`) ve çok kaynaklı tekilleştirme (`merge`).
-- **15 Araştırma İş Akışı ve 3 Uzman Alt-Ajan (`researcher`, `reviewer`, `verifier`):** `/arastir`, `/derinarastir`, 6 kipli `/literatur` (PRISMA 2020, RoB2, GRADE kapılarıyla), Etik Kurul/KVKK kontrol listeli `/oneri`, `/tez`, `/scrape`, `/incele`, `/denetle`, `/tekrarla`, `/tarif`, `/karsilastir`, `/taslak`, `/deney`, `/ozetle` ve `/gunluk`.
-- **Gerçek CSL Kaynakça ve Atıf Motoru (`katip kaynak`):** BibTeX ve CSL-JSON içe aktarma, ortak `outputs/.library/references.json` kütüphanesi, Markdown içi `[@citekey]` çözümleme, çevrimdışı `apa`, `isnad`, `ieee`, `numeric`, `vancouver` stilleri (`tr-TR`/`en-US`) ve Crossref + Retraction Watch DOI doğrulaması.
-- **Çok Bölümlü Tez Çalışma Alanı (`katip tez`):** `outputs/.tez/<slug>/` altında bölüm taslakları, `--oneri` ve `--literatur` çıktılarından otomatik tohum aktarımı, tekilleştirilmiş küresel kaynakça birleştirme, atıf/şekil/tablo tutarlılık denetimi ve `--dogrula` DOI bütünlük kapısı.
-- **YÖK Tez & DergiPark DOCX Dışa Aktarma (`katip docx`):** Yerleşik üniversite YAML profilleri (`kaeu` varsayılan, `yok-varsayilan`, `itu`, `odtu`, `hacettepe` + özel `.yaml`), gerçek Word `SEQ`/`REF` çapraz referansları, `both` kipinde `dergipark` → `yok-tez` PRISMA 2020 PNG gömme sırası, `--on-kontrol`, `--kor-hakem`, `--dogrula`, `--rapor` ve `--tez` desteği.
-- **Esnek Model Sağlayıcıları ve Gizlilik:** Bulut sağlayıcıları (OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, Groq, Perplexity, Venice vb.) ile yerel/özel sağlayıcılar (Evren, Magpie, LM Studio, LiteLLM, Ollama ve özel OpenAI uyumlu uç noktalar); üst Pi telemetrisi `PI_TELEMETRY=0` ile her zaman kapalıdır.
+<div align="center">
+  <img src="assets/katip-onboarding.svg" alt="KATIP 3 Adımda Hızlı Başlangıç: Kur, Yapılandır, Araştır" width="100%" />
+</div>
 
----
+<br />
 
-## Bilgisayarınıza Kurulum
+### Yöntem 1 — npm ile Global Kurulum *(Önerilen)*
 
-### Gereksinimler
-
-| Bileşen | Durum | Açıklama |
-| --- | --- | --- |
-| **Node.js** `>=22.22.0` | Zorunlu | Önerilen sürüm `.nvmrc` ile `24.21.0` (`24.x`). |
-| **Git Bash** (Git for Windows) | Yalnızca Windows | Pi kabuk araçlarının Windows'ta çalışması için [Git for Windows](https://git-scm.com/downloads/win) gerekir. |
-| **Python 3** (`python-docx`, `lxml`, `matplotlib`) | İsteğe bağlı | Yalnızca **DergiPark** DOCX ve PRISMA 2020 şeması (`dergipark` veya `both`) için gerekir. **`yok-tez` saf Node.js ile çalışır; Python, Pandoc, LibreOffice veya LaTeX gerektirmez.** |
-
-İsteğe bağlı DergiPark Python paketlerini kurmak için:
-
-```bash
-pip install python-docx lxml matplotlib
-```
-
-### Yöntem 1 — npm ile Global Kurulum (Önerilen)
-
-Windows, macOS ve Linux üzerinde doğrudan global komut olarak kurun:
+Windows, macOS ve Linux üzerinde tek komutla kurun ve başlatın:
 
 ```bash
 npm install -g @hypsunk/katip
 katip
 ```
 
-### Yöntem 2 — GitHub Kaynağından Kurulum (Geliştirici / Yerel Bağlantı)
+### Gereksinimler
 
-Depoyu klonlayıp derleyerek `katip` komutunu sisteme bağlayın:
+<div align="center">
+
+| Bileşen | Durum | Açıklama |
+| --- | :---: | --- |
+| **Node.js `>=22.22.0`** | **Zorunlu** | Önerilen sürüm `.nvmrc` ile `24.21.0` (`24.x`). |
+| **Git Bash** *(Git for Windows)* | **Yalnızca Windows** | Pi kabuk araçları için [Git for Windows](https://git-scm.com/downloads/win) gerekir. |
+| **Python 3** (`python-docx`, `lxml`, `matplotlib`) | *İsteğe bağlı* | Yalnızca **DergiPark** DOCX ve PRISMA 2020 şeması (`dergipark` / `both`) için gerekir. |
+
+</div>
+
+> [!TIP]
+> **YÖK Tez DOCX dışa aktarma (`yok-tez`) tamamen saf Node.js ile çalışır** — Python, Pandoc, LibreOffice veya LaTeX gerektirmez. İsteğe bağlı DergiPark eklentisi için `pip install python-docx lxml matplotlib` kurmanız yeterlidir.
+
+### İlk Kurulum ve Ortam Doğrulama
+
+İlk açılışta `katip` kurulum sihirbazını otomatik başlatır; istediğiniz zaman terminalden veya oturum içinden yeniden açabilirsiniz:
+
+```bash
+katip kurulum        # 6 bölümlü sihirbaz: model, araştırma erişimi, alphaXiv, paketler, önizleme, DOCX
+katip kurulum docx   # Yalnızca DOCX biçimi, üniversite profili ve otomatik üretim ayarları
+katip durum          # Geçerli kurulum, model ve sağlayıcı özeti
+katip tani           # Ortam tanısı, Retraction Watch önbelleği, YAML profilleri ve CSL XML bütünlüğü
+katip docx durum     # Etkin DOCX profili, atıf stili ve YÖK Tez / DergiPark motor durumu
+```
+
+<details>
+<summary><strong>Yöntem 2 — GitHub Kaynağından Kurulum (Geliştirici / Yerel Bağlantı / Windows <code>baslat.bat</code>)</strong></summary>
+
+<br />
 
 ```bash
 git clone https://github.com/hypsunk/katip.git
@@ -61,46 +95,70 @@ npm link
 katip
 ```
 
-**İşletim sistemine özel kurulum betikleri ve hızlı çalıştırma:**
+- **Windows (PowerShell kurulum betiği):** `.\scripts\install\install.ps1`
+- **Windows (ayrı pencerede başlatma):** `baslat.bat` veya son oturum için `baslat.bat devam`
+- **macOS / Linux (kurulum betiği):** `sh scripts/install/install.sh`
+- **Global bağlantı olmadan doğrudan çalıştırma:** `npm run dev -- yardim` veya `node bin/katip.js yardim`
 
-- **Windows (PowerShell kurulum betiği):**
-  ```powershell
-  .\scripts\install\install.ps1
-  ```
-- **Windows (ayrı pencerede doğrudan başlatma):**
-  ```bat
-  baslat.bat
-  baslat.bat devam
-  ```
-- **macOS / Linux (kurulum betiği):**
-  ```bash
-  sh scripts/install/install.sh
-  ```
-- **Global bağlantı (`npm link`) olmadan doğrudan çalıştırma:**
-  ```bash
-  npm run dev -- yardim
-  # veya derleme sonrası
-  node bin/katip.js yardim
-  ```
+</details>
 
-### İlk Kurulum ve Ortam Doğrulama
+<details>
+<summary><strong>Ortam Değişkenleri (<code>.env</code>) Öncelik Sırası ve API Anahtarları</strong></summary>
 
-1. **Kurulum sihirbazını çalıştırın:** İlk etkileşimli açılışta (`katip`) otomatik başlar; istediğiniz zaman terminalden veya oturum içinden yeniden açabilirsiniz:
-   ```bash
-   katip kurulum        # 6 bölümlü sihirbaz: model, araştırma erişimi, alphaXiv, paketler, önizleme, DOCX
-   katip kurulum docx   # Yalnızca DOCX biçimi, üniversite profili ve otomatik üretim ayarları
-   ```
-2. **Ortamı doğrulayın:**
-   ```bash
-   katip durum          # Geçerli kurulum, model ve sağlayıcı özeti
-   katip tani           # Ortam tanısı, Retraction Watch yerel önbelleği, YAML profilleri ve CSL XML bütünlüğü
-   katip docx durum     # Etkin DOCX profili, atıf stili ve YÖK Tez / DergiPark motor durumu
-   ```
-3. **Ortam değişkenleri (`.env`) öncelik sırası:**
-   ```text
-   kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.env
-   ```
-   `UNPAYWALL_EMAIL`, `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY` ve isteğe bağlı açık erişim anahtarlarını (`OPENAIRE_API_TOKEN`, `DATACITE_MAILTO`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN`) `~/.katip/.env` içinde tek kez tanımlayarak tüm projelerde paylaşabilirsiniz. Tam liste için [.env.example](.env.example) dosyasına bakın.
+<br />
+
+```text
+kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.env
+```
+
+`UNPAYWALL_EMAIL`, `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY` ve isteğe bağlı açık erişim anahtarlarını (`OPENAIRE_API_TOKEN`, `DATACITE_MAILTO`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN`) `~/.katip/.env` içinde tek kez tanımlayarak tüm projelerde paylaşabilirsiniz. Tam şablon için [.env.example](.env.example) dosyasına bakın.
+
+</details>
+
+---
+
+## Nasıl Çalışır?
+
+<div align="center">
+  <img src="assets/katip-pipeline.svg" alt="KATIP Uçtan Uca Araştırma ve Yayın Hattı" width="100%" />
+</div>
+
+---
+
+## Öne Çıkan Özellikler
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>28 Akademik Kaynak &amp; Kanıt Katmanı</h4>
+      <code>semanticscholar</code>, <code>openalex</code>, <code>crossref</code>, <code>pubmed</code>, <code>europepmc</code>, <code>arxiv</code>, <code>biorxiv</code>, <code>medrxiv</code>, <code>doaj</code>, <code>core</code>, <code>unpaywall</code>, <code>scidb</code>, <code>trdizin</code>, <code>yoktez</code>, <code>dergipark</code>, <code>bioc</code>, <code>openaire</code>, <code>datacite</code>, <code>harman</code>, <code>osf</code>, <code>zenodo</code>, <code>clinicaltrials</code>, <code>opencitations</code>, <code>dblp</code>, <code>eric</code> ile atıf bağlamı (<code>citations</code>), Retraction Watch + Crossref DOI denetimi (<code>integrity</code>) ve tekilleştirme (<code>merge</code>).
+    </td>
+    <td width="50%" valign="top">
+      <h4>15 Araştırma İş Akışı &amp; 3 Alt-Ajan</h4>
+      <code>researcher</code>, <code>reviewer</code> ve <code>verifier</code> alt-ajanlarıyla <code>/arastir</code>, <code>/derinarastir</code>, 6 kipli <code>/literatur</code> (PRISMA 2020, RoB2, GRADE kapıları), Etik Kurul/KVKK kontrol listeli <code>/oneri</code>, <code>/tez</code>, <code>/scrape</code>, <code>/incele</code>, <code>/denetle</code>, <code>/tekrarla</code>, <code>/tarif</code>, <code>/karsilastir</code>, <code>/taslak</code>, <code>/deney</code>, <code>/ozetle</code> ve <code>/gunluk</code>.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>Gerçek CSL Kaynakça &amp; DOI Doğrulama</h4>
+      <code>katip kaynak</code> ile BibTeX/CSL-JSON içe aktarma, ortak <code>outputs/.library/references.json</code> kütüphanesi, Markdown içi <code>[@citekey]</code> çözümleme, çevrimdışı <code>apa</code>, <code>isnad</code>, <code>ieee</code>, <code>numeric</code>, <code>vancouver</code> stilleri (<code>tr-TR</code>/<code>en-US</code>) ve Crossref + Retraction Watch bütünlük doğrulaması.
+    </td>
+    <td width="50%" valign="top">
+      <h4>Çok Bölümlü Tez Çalışma Alanı</h4>
+      <code>katip tez</code> ile <code>outputs/.tez/&lt;slug&gt;/</code> altında bölüm taslakları, <code>--oneri</code> ve <code>--literatur</code> çıktılarından otomatik tohum aktarımı, tekilleştirilmiş küresel kaynakça birleştirme, atıf/şekil/tablo tutarlılık denetimi ve <code>--dogrula</code> DOI bütünlük kapısı.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>YÖK Tez &amp; DergiPark DOCX Motoru</h4>
+      <code>katip docx</code> ile yerleşik 5 üniversite YAML profili (<code>kaeu</code> varsayılan, <code>yok-varsayilan</code>, <code>itu</code>, <code>odtu</code>, <code>hacettepe</code> + özel <code>.yaml</code>), gerçek Word <code>SEQ</code>/<code>REF</code> çapraz referansları, <code>both</code> kipinde PRISMA 2020 PNG gömme, <code>--on-kontrol</code>, <code>--kor-hakem</code>, <code>--dogrula</code>, <code>--rapor</code> ve <code>--tez</code>.
+    </td>
+    <td width="50%" valign="top">
+      <h4>Esnek Sağlayıcılar, TUI Rehberi &amp; Gizlilik</h4>
+      Bulut (OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek, Groq vb.) ve yerel/özel sağlayıcılar (Evren, Magpie, LM Studio, LiteLLM, Ollama); etkileşimli <strong>Komut Rehberi</strong>, otomatik tamamlama ve katmanlı sihirbaz; <code>PI_TELEMETRY=0</code> ile telemetri her zaman kapalıdır.
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -149,9 +207,10 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 | `katip guncelle [paket]` | Kurulu isteğe bağlı Pi paketlerini günceller |
 | `katip alpha <login\|logout\|status\|search\|get\|ask\|code\|annotate>` | Birlikte gelen alphaXiv CLI'ına aktarır |
 
-### Araştırma İş Akışları (15 İş Akışı)
+<details>
+<summary><strong>15 Araştırma İş Akışı (Terminal <code>katip &lt;komut&gt;</code> veya Oturum İçi <code>/&lt;komut&gt;</code>)</strong></summary>
 
-Tüm iş akışları terminalden `katip <komut> "<girdi>"` veya oturum içinden `/<komut> <girdi>` olarak çalışır:
+<br />
 
 | İş Akışı | Amaç |
 | --- | --- |
@@ -171,17 +230,30 @@ Tüm iş akışları terminalden `katip <komut> "<girdi>"` veya oturum içinden 
 | `ozetle` | Makale, rapor veya PDF'yi sınırlı okuma pencereleriyle özetleme |
 | `gunluk` | Oturum bulgularını, açık soruları ve sonraki adımları `notes/session-logs/` altına kaydetme |
 
-### Oturum İçi Komutlar ve Birinci Sınıf Pi Araçları
+</details>
+
+<details>
+<summary><strong>Oturum İçi Komutlar, Birinci Sınıf Pi Araçları ve Sık Kullanılan Bayraklar</strong></summary>
+
+<br />
 
 - **Oturum içi yardımcı komutlar:** `/yardim`, `/arama [kaynak] [--sayfa <no>] [--kaydet] [sorgu]`, `/arastirma [panel]`, `/docx`, `/docx-ayar`, `/kurulum`, `/baslat`, `/ciktilar`, `/araclar`, `/hizmet-katmani`.
 - **Birinci sınıf Pi araçları:** `katip_science_database_search` (28 kaynak), `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `subagent` (`researcher`, `reviewer`, `verifier`).
 - **Sık kullanılan oturum bayrakları:** `--model <saglayici/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `-p` / `--prompt "<metin>"`, `-c` / `--continue`, `-r` / `--resume`.
 
+</details>
+
 ---
 
-## Proje Yapısı
+## Proje Yapısı ve Geliştirme
+
+<details>
+<summary><strong>Dizin Haritası (<code>src/</code>, <code>extensions/</code>, 15 istem, 15 beceri, 3 alt-ajan)</strong></summary>
+
+<br />
 
 ```text
+assets/                  README görselleri ve hareketli SVG diyagramları
 bin/katip.js             CLI giriş noktası (Node/Pi kontrolleri → dist/index.js)
 src/                     CLI, kurulum, model yönetimi, Pi çalışma zamanı köprüsü ve DOCX çekirdeği
 extensions/              2 Pi uzantısı: research-tools/{databases,engine,providers,commands,ui} ve docx-export
@@ -195,13 +267,9 @@ outputs/                 Üretilen araştırma raporları, .provenance.md, .docx
 papers/ notes/ experiments/  Makale taslakları, oturum günlükleri ve deney çıktıları (git dışı)
 ```
 
----
+</details>
 
-## Geliştirme, Doğrulama ve Katkı
-
-`dist/` dizini derleme çıktısıdır; elle düzenlenmez. Değişikliklerden sonra aşağıdaki doğrulama komutlarını çalıştırın.
-
-### Geliştirme Komutları
+`dist/` dizini derleme çıktısıdır; elle düzenlenmez. Değişikliklerden sonra aşağıdaki doğrulama komutlarını çalıştırın:
 
 ```bash
 npm run dev                        # TypeScript kaynağından doğrudan çalıştır
@@ -213,15 +281,25 @@ node scripts/check-pi-rpc.mjs      # Pi RPC kipinde uzantı ve komut yüklemesin
 npm pack --dry-run                 # npm paket içeriğini ve bütçesini önizle
 ```
 
-Katkıda bulunmadan önce depo kuralları, çıktı sözleşmeleri ve modül sınırları için [AGENTS.md](AGENTS.md) dosyasını inceleyin.
+Katkıda bulunmadan önce depo kuralları, çıktı sözleşmeleri ve sürümleme önergesi için [AGENTS.md](AGENTS.md) dosyasını inceleyin.
 
 ---
 
 ## Belgeler ve Lisans
 
-- [REHBER-TR.md](REHBER-TR.md) — Ayrıntılı kullanım, model sağlayıcıları, 28 akademik kaynak, SciDB sorun giderme ve `~/.katip` yapılandırması
-- [docs/docx-disa-aktarma.md](docs/docx-disa-aktarma.md) — YÖK Tez ve DergiPark DOCX dışa aktarma kılavuzu (üniversite YAML profilleri, CSL stilleri, Word `SEQ`/`REF`, `--on-kontrol`, `--kor-hakem` ve `--dogrula`)
-- [RELEASES.md](RELEASES.md) — Sürüm notları
-- [AGENTS.md](AGENTS.md) — Depo ajan sözleşmesi, kaynak kökeni ve doğrulama kuralları
-- [.env.example](.env.example) — Desteklenen ortam değişkenleri şablonu
-- [LICENSE](LICENSE) — MIT Lisansı
+<div align="center">
+
+| Belge | İçerik |
+| --- | --- |
+| [REHBER-TR.md](REHBER-TR.md) | Ayrıntılı kullanım, model sağlayıcıları, 28 akademik kaynak, SciDB sorun giderme ve `~/.katip` yapılandırması |
+| [docs/docx-disa-aktarma.md](docs/docx-disa-aktarma.md) | YÖK Tez ve DergiPark DOCX dışa aktarma kılavuzu (üniversite YAML profilleri, CSL stilleri, `SEQ`/`REF`, `--on-kontrol`, `--kor-hakem`, `--dogrula`) |
+| [RELEASES.md](RELEASES.md) | Sürüm notları ve değişiklik geçmişi |
+| [AGENTS.md](AGENTS.md) | Depo ajan sözleşmesi, kaynak kökeni, doğrulama ve dev sürümleme kuralları |
+| [.env.example](.env.example) | Desteklenen ortam değişkenleri şablonu |
+| [LICENSE](LICENSE) | MIT Lisansı |
+
+<br />
+
+<sub><strong>KATIP</strong> · <code>https://github.com/hypsunk/katip</code> · <code>@hypsunk/katip</code> · <code>v0.6.5-dev004</code> · MIT Lisansı</sub>
+
+</div>

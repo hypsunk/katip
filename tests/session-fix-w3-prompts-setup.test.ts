@@ -122,8 +122,7 @@ describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version 
 
 		const readmeMd = readRoot("README.md");
 		const badgeVersion = version.replace("-", "--");
-		assert.ok(readmeMd.includes(`s%C3%BCr%C3%BCm-${badgeVersion}-blue`), `README.md badge must mention ${badgeVersion}`);
-		assert.ok(readmeMd.includes(`\`v${version}\``), `README.md header must mention v${version}`);
+		assert.ok(readmeMd.includes(`s%C3%BCr%C3%BCm-${badgeVersion}-`), `README.md badge must mention ${badgeVersion}`);
 
 		const releasesMd = readRoot("RELEASES.md");
 		assert.ok(releasesMd.includes(`v${version}`), `RELEASES.md must document v${version}`);

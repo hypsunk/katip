@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 250" width="1200" height="250" role="img" aria-label="KATIP Uçtan Uca Araştırma ve Yayın Mimarisi">
+  <defs>
+    <linearGradient id="pipeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d16" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+    <linearGradient id="lineFlow" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="35%" stop-color="#818cf8" />
+      <stop offset="70%" stop-color="#c084fc" />
+      <stop offset="100%" stop-color="#34d399" />
+    </linearGradient>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .dash { stroke-dasharray: 7 6; animation: movePipe 1.6s linear infinite; }
+    @keyframes movePipe {
+      from { stroke-dashoffset: 26; }
+      to { stroke-dashoffset: 0; }
+    }
+  </style>
+
+  <rect x="2" y="2" width="1196" height="246" rx="16" fill="url(#pipeBg)" stroke="#1e293b" stroke-width="1.5" />
+  <text x="600" y="34" text-anchor="middle" class="sans" font-size="13" font-weight="700" letter-spacing="1.8" fill="#94a3b8">UÇTAN UCA ARAŞTIRMA VE YAYIN HATTI</text>
+
+  <!-- Stage 1 -->
+  <g transform="translate(32, 56)">
+    <rect x="0" y="0" width="256" height="162" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.3" />
+    <rect x="0" y="0" width="256" height="5" rx="2.5" fill="#38bdf8" />
+    <text x="18" y="34" class="mono" font-size="11" font-weight="700" fill="#7dd3fc">AŞAMA 1 · KEŞİF</text>
+    <text x="18" y="58" class="sans" font-size="16" font-weight="700" fill="#f8fafc">28 Akademik Kaynak</text>
+    <text x="18" y="84" class="sans" font-size="12" fill="#cbd5e1">• OpenAlex, PubMed, Europe PMC</text>
+    <text x="18" y="104" class="sans" font-size="12" fill="#cbd5e1">• TR Dizin, YÖK Tez, DergiPark</text>
+    <text x="18" y="124" class="sans" font-size="12" fill="#cbd5e1">• arXiv, Crossref, DOAJ, SciDB</text>
+    <text x="18" y="148" class="mono" font-size="10.5" fill="#38bdf8">/arastir · /literatur · /scrape</text>
+  </g>
+
+  <!-- Connector 1-2 -->
+  <line class="dash" x1="292" y1="137" x2="328" y2="137" stroke="url(#lineFlow)" stroke-width="2" />
+  <polygon points="328,132 336,137 328,142" fill="#818cf8" />
+
+  <!-- Stage 2 -->
+  <g transform="translate(336, 56)">
+    <rect x="0" y="0" width="256" height="162" rx="12" fill="#0f172a" stroke="#818cf8" stroke-opacity="0.45" stroke-width="1.3" />
+    <rect x="0" y="0" width="256" height="5" rx="2.5" fill="#818cf8" />
+    <text x="18" y="34" class="mono" font-size="11" font-weight="700" fill="#a5b4fc">AŞAMA 2 · KANIT</text>
+    <text x="18" y="58" class="sans" font-size="16" font-weight="700" fill="#f8fafc">3 Uzman Alt-Ajan</text>
+    <text x="18" y="84" class="sans" font-size="12" fill="#cbd5e1">• researcher · verifier · reviewer</text>
+    <text x="18" y="104" class="sans" font-size="12" fill="#cbd5e1">• PRISMA 2020, RoB2, GRADE</text>
+    <text x="18" y="124" class="sans" font-size="12" fill="#cbd5e1">• Makbuz &amp; kaynak kökeni denetimi</text>
+    <text x="18" y="148" class="mono" font-size="10.5" fill="#818cf8">outputs/&lt;slug&gt;.provenance.md</text>
+  </g>
+
+  <!-- Connector 2-3 -->
+  <line class="dash" x1="596" y1="137" x2="632" y2="137" stroke="url(#lineFlow)" stroke-width="2" />
+  <polygon points="632,132 640,137 632,142" fill="#c084fc" />
+
+  <!-- Stage 3 -->
+  <g transform="translate(640, 56)">
+    <rect x="0" y="0" width="256" height="162" rx="12" fill="#0f172a" stroke="#c084fc" stroke-opacity="0.45" stroke-width="1.3" />
+    <rect x="0" y="0" width="256" height="5" rx="2.5" fill="#c084fc" />
+    <text x="18" y="34" class="mono" font-size="11" font-weight="700" fill="#d8b4fe">AŞAMA 3 · SENTEZ</text>
+    <text x="18" y="58" class="sans" font-size="16" font-weight="700" fill="#f8fafc">CSL &amp; Tez Motoru</text>
+    <text x="18" y="84" class="sans" font-size="12" fill="#cbd5e1">• APA 7, İSNAD 2, IEEE, Vancouver</text>
+    <text x="18" y="104" class="sans" font-size="12" fill="#cbd5e1">• Retraction Watch + Crossref DOI</text>
+    <text x="18" y="124" class="sans" font-size="12" fill="#cbd5e1">• Çok bölümlü tez birleştirici</text>
+    <text x="18" y="148" class="mono" font-size="10.5" fill="#c084fc">katip kaynak · katip tez</text>
+  </g>
+
+  <!-- Connector 3-4 -->
+  <line class="dash" x1="900" y1="137" x2="936" y2="137" stroke="url(#lineFlow)" stroke-width="2" />
+  <polygon points="936,132 944,137 936,142" fill="#34d399" />
+
+  <!-- Stage 4 -->
+  <g transform="translate(944, 56)">
+    <rect x="0" y="0" width="224" height="162" rx="12" fill="#0f172a" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.3" />
+    <rect x="0" y="0" width="224" height="5" rx="2.5" fill="#34d399" />
+    <text x="18" y="34" class="mono" font-size="11" font-weight="700" fill="#6ee7b7">AŞAMA 4 · YAYIN</text>
+    <text x="18" y="58" class="sans" font-size="16" font-weight="700" fill="#f8fafc">DOCX Teslimi</text>
+    <text x="18" y="84" class="sans" font-size="12" fill="#cbd5e1">• YÖK Tez (5 YAML profili)</text>
+    <text x="18" y="104" class="sans" font-size="12" fill="#cbd5e1">• DergiPark + PRISMA PNG</text>
+    <text x="18" y="124" class="sans" font-size="12" fill="#cbd5e1">• --kor-hakem · --dogrula</text>
+    <text x="18" y="148" class="mono" font-size="10.5" fill="#34d399">katip docx uret</text>
+  </g>
+</svg>
