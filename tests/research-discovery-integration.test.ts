@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -9,12 +9,34 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 
 import type { ScienceDatabaseSearchParams } from "../extensions/research-tools/databases/science-databases.js";
 import { registerBatchDiscoveryTool, runBatchDiscovery } from "../extensions/research-tools/engine/batch-discovery.js";
+import { createRun, readChannelReceipts } from "../scripts/lib/research/index.mjs";
 
 function makeTempWorkspace(): string {
 	return mkdtempSync(join(tmpdir(), "katip-discovery-int-"));
 }
 
 describe("batch-discovery Wave 2 integration", () => {
+	it("keeps distinct variants and old candidates while sending each planned query once", async (t) => {
+		const workspace = makeTempWorkspace();
+		t.after(() => rmSync(workspace, { recursive: true, force: true }));
+		const run = createRun({ workspace, workflow: "literatur", mode: "hizli", topic: "İndeks Sorgusu" });
+		mkdirSync(join(workspace, "outputs"), { recursive: true });
+		writeFileSync(join(workspace, "outputs", `${run.slug}-scrape.json`), JSON.stringify([{ title: "Önceki taramadan çalışma", DOI: "10.1000/eski" }]));
+		const calls: Array<[string, string]> = [];
+		const result = await runBatchDiscovery({
+			workspace, slug: run.slug, englishQuery: "sqlite index", turkishDirect: "sqlite index",
+			turkishSynonym: "sqlite dizin", extraEnglishQueries: ["query planner", "query planner"], channels: ["trdizin", "crossref"],
+		}, { searchFn: async ({ source, query }) => {
+			calls.push([source, query]);
+			return { results: [{ title: "Güncel arama sonucu", doi: "10.1000/yeni" }] };
+		} });
+		assert.equal(calls.length, new Set(calls.map((call) => JSON.stringify(call))).size);
+		assert.ok(calls.some(([source, query]) => source === "trdizin" && query === "sqlite dizin"));
+		assert.ok(result.inventory.records.some((record) => record.doi === "10.1000/eski"));
+		assert.ok(result.inventory.records.some((record) => record.doi === "10.1000/yeni"));
+		assert.equal(readChannelReceipts({ workspace, slug: run.slug, runId: run.runId }).length, calls.length);
+	});
+
 	it("enforces per-channel timeout signal even when searchFn ignores AbortSignal, and forwards signal param", async () => {
 		const workspace = makeTempWorkspace();
 		try {

@@ -297,7 +297,8 @@ export function handleQuickScanPublish(input: {
 	}
 
 	try {
-		const reconciled = reconcileQuickScanFullTextClaims(validated.value, enrichedInventory, input.receipts, input.strictReceipts === true);
+		const strictReceipts = input.strictReceipts === true || Boolean(validated.value.directAnswerBlocks?.length);
+		const reconciled = reconcileQuickScanFullTextClaims(validated.value, enrichedInventory, input.receipts, strictReceipts);
 		const rendered = renderQuickScanReport({ inventory: enrichedInventory, judgment: reconciled.judgment, date: input.date });
 		const formatSet = new Set((input.exportFormats ?? []).map((f) => String(f).trim().toLowerCase()).filter((f): f is QuickScanExportFormat => f === "bib" || f === "json"));
 		const targets = allocateQuickScanTargets(input.workspaceRoot, slug, input.overwrite === true, formatSet.has("bib"), formatSet.has("json"));

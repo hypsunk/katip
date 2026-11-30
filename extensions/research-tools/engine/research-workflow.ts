@@ -14,8 +14,6 @@ import { isBlockedCanonicalWrite } from "./research-run.js";
 export const RESEARCH_RESOURCE_NAME = "katip.research.v1";
 export const RESEARCH_RESOURCE_VERSION = 1;
 const MAX_EVIDENCE_TASKS = 6;
-const DEEP_CHANNELS =
-	"workflow=derinarastir kanallar=semanticscholar,openalex,crossref,pubmed,europepmc,medrxiv,biorxiv,trdizin,yoktez,dergipark,doaj,core,openaire,datacite,harman,osf,zenodo,clinicaltrials,dblp,eric,unpaywall,merge,integrity,citations,arxiv,scidb,bioc,opencitations,web_search";
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/u;
 const STAGE_PATTERN = /^[a-z_]+$/u;
 
@@ -192,8 +190,8 @@ function evidenceBlock(plan: ResearchWorkflowPlan, onceCommand: string, commitCo
 	const deep = plan.workflow === "derinarastir";
 	const tasks = plan.evidenceTasks.map((task, index) => {
 		const variable = `evidenceTask${index + 1}`;
-		const deepNote = deep ? ` ${DEEP_CHANNELS}. Kanalları adıyla dene, kanal kapsamı tablosunu yaz, uygulanamayan kanalı n/a gerekçesiyle işaretle.` : "";
-		const taskText = `run=${plan.slug} aşama=evidence attempt=${plan.candidateAttempt} brief=${task.briefPath} çıktı=${task.outputPath}.${deepNote} Brief dosyasını oku ve bulguları çıktı yoluna yaz; kaynak kimlikleri ve pasaj konumlarını uydurma.`;
+		const discoveryHandoff = plan.workflow ? ` workflow=${plan.workflow} gorev=kesif envanter=outputs/.drafts/${plan.slug}-inventory.json. Envanterdeki queryLog ve görev özetindeki önceki sorguları oku. Geniş tarama ana ajana ait. Yalnız atanan alt soru için eksik sorguları ve çelişki kontrollerini yap. Başarılı kanal–sorgu–filtre–sayfa bileşimini tekrar çalıştırma. Kapsamı gerçek sorgular ve devir kayıtlarıyla belgele.` : "";
+		const taskText = `run=${plan.slug} aşama=evidence attempt=${plan.candidateAttempt} brief=${task.briefPath} çıktı=${task.outputPath}.${discoveryHandoff} Brief dosyasını oku ve bulguları çıktı yoluna yaz; kaynak kimlikleri ve pasaj konumlarını uydurma.`;
 		return {
 			key: `evidence-${task.key}`,
 			variable,

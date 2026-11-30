@@ -29,7 +29,7 @@ Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hı
 
 3. **Kimlik, erişim ve bütünlüğü uzlaştır (`katip_kimlik_uzlastir`):**
    - `katip_kimlik_uzlastir` aracını `{ slug, extraRecords? }` ile çağır (`web_search` veya `alpha_search` sonuçlarından akademik çalışma çıktıysa `extraRecords` içinde ekle).
-   - Araç alaka sırasıyla düzenlenmiş tekil kayıtlar için Crossref/OpenAlex künye çözümünü, DOI için arXiv/SciDB/Unpaywall sorgusunu ve 20'lik `integrity` denetimini tamamlayıp sana `R1..Rn` kayıtlarını (varsa `studyDesign`, `isPreprint`, `oaStatus`, `oaLandingUrl`) ve `fullTextUrl`, `pmcid`, `openAccessPdf`, `scidbPdf` erişim bağlantılarını döndürür.
+   - Araç alaka sırasıyla düzenlenmiş tekil kayıtlar için Crossref/OpenAlex künye çözümünü, DOI için arXiv/SciDB/Unpaywall sorgusunu ve toplu `integrity` denetimini tamamlayıp sana `R1..Rn` kayıtlarını (varsa `studyDesign`, `isPreprint`, `oaStatus`, `oaLandingUrl`) ve `fullTextUrl`, `pmcid`, `openAccessPdf`, `scidbPdf` erişim bağlantılarını döndürür.
 
 4. **En alakalı makaleleri gerçekten oku:**
    - İlk elemenin ardından konuya en doğrudan yanıt veren, `integrity !== "retracted"` (`retracted` olmayan) ve `fullTextUrl` / `pmcid` / `openAccessPdf` / `scidbPdf` üzerinden erişilebilen **en iyi 3–6 çalışmayı** seç.
@@ -47,7 +47,7 @@ Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hı
    - Birincil eşik **85**'tir: puanı `>= 85` olan ve `integrity !== "retracted"` kayıtları senteze dâhil et. Eşik üstü (`>= 85`) geçerli çalışma sayısı **3'ten az** kalırsa, puanlanmış ve `integrity !== "retracted"` olan **70–84** aralığındaki çalışmalar **Destekleyici Bağlam (70–84)** katmanı olarak raporda sunulur.
    - Üslup kuralı: Çeviri kokan edilgen İngilizce kalıplarından, `"Lite tarama"` gibi yarı-İngilizce ifadelerden ve şablon dilden kesinlikle kaçın; anlaşılır, öğretici ve bilimsel Türkçe kullan.
    - `katip_arastirma` aracını `{ "islem": "hizli_yayinla", "slug": "<slug>", "judgment": { ... }, "saveToLibrary"?: true, "exportFormats"?: ["bib", "json"] }` ile çağır (`saveToLibrary` varsayılan olarak açıktır — eşik üstü kabul edilen kaynakları `outputs/.library/references.json` kitaplığına otomatik kaydeder; kapatmak için `saveToLibrary: false` geçilir. `exportFormats` ise isteğe bağlı `.bib` / CSL-JSON üretir; `judgment` içinde `schemaVersion: 1`, `title`, `question`, `scores`, `unscoredPolicy` ile birlikte şu zengin sentez alanlarını doldur):
-     - `directAnswer`: Soruyu doğrudan yanıtlayan, okunan kanıtları birleştiren 2–4 paragraflık akıcı Türkçe yanıt ve sentez.
+     - `directAnswerBlocks`: Her biri `{ text, recordIds }` taşıyan 2–4 Türkçe yanıt paragrafı. Her paragrafı destekleyen, eşik üstü ve geri çekilmemiş `R1..Rn` kimliklerini ver. Dayanak yoksa bu alanı boş bırakıp sınırlamayı yaz.
      - `themes`: 2–5 ana tema (`heading`, `explanation`, `recordIds`, `evidenceStrength`: `"güçlü" | "orta" | "sınırlı" | "çelişkili"`).
      - `summaries`: Her eşik üstü kayıt için 4–6 cümlelik açıklayıcı Türkçe özet + `readingDepth`, isteğe bağlı `studyDesign` / `effectDirection`, `methodology`, `sampleOrSetting`, `keyFindings` (dizi), `caveat` (`claims` alanı yoktur).
      - `takeaways`: En fazla 8 çıkarım (`text`, `recordIds`, `singleSource?`, `weakEvidence?`, `evidenceLevel`: `"güçlü" | "orta" | "sınırlı" | "çelişkili"`).

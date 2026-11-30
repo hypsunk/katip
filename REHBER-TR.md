@@ -98,6 +98,7 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 | Bilimsel veri tabanları (`katip_science_database_search` ve `/arama`, 29 kaynak) | `semanticscholar`, `openalex`, `arxiv`, `pubmed`, `europepmc`, `biorxiv`, `medrxiv`, `crossref`, `doaj`, `core`, `unpaywall`, `scidb`, `trdizin`, `yoktez`, `dergipark`, `bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar` |
 | Kanıt ve bütünlük katmanı | `citations` (`summary` + atıf bağlamı), `integrity` (geri çekme/düzeltme), `merge` (çok kaynaklı tekilleştirme); `/arama --kaydet` ile kütüphaneye kayıt ve zengin `citations`/`integrity`/`bioc` biçimlendirmesi |
 | Birinci sınıf oturum araçları | `katip_kaynak` (`ice_aktar`, `liste`, `coz`, `dogrula`), `katip_tez` (`baslat`, `durum`, `birlestir`), `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark` |
+| Derin keşif ve kaynak devri | `/literatur` ve `/derinarastir` ilk geniş turu ana ajanda yürütür. Alt görevler envanter ve `queryLog` üzerinden eksikleri tamamlar. `/arastir` yanıt paragrafları dayanak kayıtlarını gösterir. `/tez`, literatür envanteri eksikse yayımlanmış doğrulama kaynaklarını kullanır. |
 | Oturum inceleme ve çıktılar | `/yardim` (dinamik bölüm listesi), `/ciktilar` (`.docx`/`.png`/`.bib`/`.jsonl` ve `outputs/.tez/`), `/arastirma` paneli (`outputs/.tez/` tez alanları dâhil) |
 | alphaXiv | `alpha_search`, `alpha_get_paper`, `alpha_ask_paper`, `alpha_read_code` |
 | Hugging Face | `hf_dataset_info`, `hf_repo_files`, `hf_repo_read_file` |
@@ -143,6 +144,8 @@ Tarayıcı açılamayan ortamlarda (CI veya arayüzsüz sunucular) elle çerez y
 ---
 
 ## 4. Çıktı Dizinleri ve Yapılandırma (`~/.katip`)
+
+`/literatur` ve `/derinarastir` DOCX belgelerinde kaynakça, bilimsel tablolar ve PRISMA yer alır. Teknik kapsam ve sorgu günlükleri Markdown ve çalışma kayıtlarındadır.
 
 - `outputs/`: final raporlar, `.provenance.md` yan dosyaları ve DOCX çıktıları (`outputs/<slug>-kaeu.docx` varsayılan; seçili biçime göre `outputs/<slug>-yok-tez.docx`, `outputs/<slug>-dergipark.docx` ve `outputs/<slug>-prisma.png` — `/literatur` ve `/derinarastir` tesliminde varsayılan olarak üretilir ve son yanıtta listelenir; `outputs/.plans/`, `outputs/.drafts/`, `outputs/.tez/` ve `outputs/.library/` ara/tez/kütüphane dosyaları içindir)
 - `papers/`: makale biçimli taslaklar

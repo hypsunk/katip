@@ -141,3 +141,7 @@ export declare function resolveCitekeysInMarkdown(
 	entries: readonly ReferenceLibraryEntry[],
 	options?: ResolveCitekeysOptions,
 ): ResolveCitekeysResult;
+
+export declare function collectPublishedLibraryRecords(
+	workspace: string, state: import("./types.mjs").RunState, options?: { publishedOnly?: boolean },
+): LibraryRecordInput[];

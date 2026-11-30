@@ -15,7 +15,7 @@ Kullanılan ajanlar: `researcher`, `verifier`, `reviewer`
 
 ## İki fazlı kanıt
 
-Keşif araştırmacıları alt soruları tarar ve envanteri kanıt tablosundan ayrı tutar; küresel DOI erişim taramasını başlatmazlar. Keşif bittikten sonra tek bir `researcher` görevi `gorev=kimlik-erisim-uzlastir` etiketiyle çalışır: DOI yoksa arXiv kimliği → `crossref` → `openalex` künye çözümü, her DOI için `scidb` ve `unpaywall`, envanter tekilleştirmesi ve evidence önerisinin tek yazarlığı bu görevdedir. Evidence commit'i yalnız bu görev `ready` döndürdükten sonra çalışır; taslak, doğrulama ve inceleme `artifacts.evidence` yolundaki commit edilmiş `markdown` alanını kullanır.
+Geniş keşfi ana ajan yürütür. Keşif araştırmacıları devredilen envanter ve `queryLog` üzerinden kendi alt sorularındaki eksikleri tarar ve envanteri kanıt tablosundan ayrı tutar; küresel DOI erişim taramasını başlatmazlar. Keşif bittikten sonra tek bir `researcher` görevi `gorev=kimlik-erisim-uzlastir` etiketiyle çalışır: DOI yoksa arXiv kimliği → `crossref` → `openalex` künye çözümü, her DOI için `scidb` ve `unpaywall`, envanter tekilleştirmesi ve evidence önerisinin tek yazarlığı bu görevdedir. Evidence commit'i yalnız bu görev `ready` döndürdükten sonra çalışır; taslak, doğrulama ve inceleme `artifacts.evidence` yolundaki commit edilmiş `markdown` alanını kullanır.
 
 ## Doğrulama devri
 

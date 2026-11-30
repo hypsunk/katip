@@ -31,6 +31,10 @@ export const QUICK_SCAN_JUDGMENT_SCHEMA = Type.Object(
 		title: Type.String({ minLength: 1, maxLength: 300 }),
 		question: Type.String({ minLength: 1, maxLength: 1000 }),
 		directAnswer: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
+		directAnswerBlocks: Type.Optional(Type.Array(Type.Object({
+			text: Type.String({ minLength: 1, maxLength: 2000 }),
+			recordIds: Type.Array(Type.String({ minLength: 1, maxLength: 40 }), { minItems: 1, maxItems: 40 }),
+		}, { additionalProperties: false }), { maxItems: 4 })),
 		themes: Type.Optional(
 			Type.Array(
 				Type.Object(
@@ -171,6 +175,12 @@ export function coerceJudgmentNumbers(value) {
 	if (typeof copy.limitations === "string") {
 		const trimmed = copy.limitations.trim();
 		copy.limitations = trimmed ? [trimmed] : [];
+	}
+	if (Array.isArray(copy.directAnswerBlocks)) {
+		copy.directAnswerBlocks = copy.directAnswerBlocks.map((block) => {
+			if (!block || typeof block !== "object" || Array.isArray(block) || typeof block.recordIds !== "string") return block;
+			return { ...block, recordIds: coerceCommaSeparatedIds(block.recordIds) };
+		});
 	}
 	if (typeof copy.practicalGuidance === "string") {
 		const trimmed = copy.practicalGuidance.trim();
@@ -313,6 +323,20 @@ export function validateQuickScanJudgment(rawJudgment, inventory) {
 		}
 	}
 	const minAllowed = primaryPassing.length < 3 ? QUICK_SCAN_SUPPORTING_THRESHOLD : QUICK_SCAN_RELEVANCE_THRESHOLD;
+
+	for (const [index, block] of (judgment.directAnswerBlocks ?? []).entries()) {
+		if (!block.text.trim()) {
+			domainErrors.push({ path: `/directAnswerBlocks/${index}/text`, message: "Yanıt paragrafı boş olamaz." });
+		}
+		for (const id of block.recordIds) {
+			const record = byId.get(id);
+			const message = !record ? `Bilinmeyen kayıt kimliği "${id}".`
+				: record.integrity === "retracted" ? `Geri çekilmiş kayıt "${id}" yanıta dayanak olamaz.`
+				: (scoreById.get(id)?.relevance ?? 0) < minAllowed ? `Yanıt kaydı "${id}" için en az ${minAllowed} alaka puanı gerekir.`
+				: null;
+			if (message) domainErrors.push({ path: `/directAnswerBlocks/${index}/recordIds`, message });
+		}
+	}
 
 	if (Array.isArray(judgment.readFullTextIds)) {
 		for (const [index, refId] of judgment.readFullTextIds.entries()) {

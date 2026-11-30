@@ -80,6 +80,23 @@ function applyMetadataEntry(metadata: DocxMetadata, rawKey: string, val: string)
 	else metadata[norm] = val;
 }
 
+const RESEARCH_AUDIT_TABLES = new Map<string, readonly string[]>([
+	["kapsam tablosu", ["kaynak", "durum", "kayit"]],
+	["kimlik ve erisim gunlugu", ["asama", "kaynak", "sorgu / doi", "durum", "donen", "kullanilan", "gerekce"]],
+]);
+
+function omitResearchAuditTables(sections: DocxSection[]): DocxSection[] {
+	return sections.flatMap((section) => {
+		const headers = RESEARCH_AUDIT_TABLES.get(foldTurkish(section.title.trim()));
+		if (!headers) return [section];
+		const blocks = section.blocks.filter((block) => block.type !== "table"
+			|| block.headers.length !== headers.length
+			|| !block.headers.every((header, index) => foldTurkish(header.trim()) === headers[index]));
+		if (blocks.length === section.blocks.length) return [section];
+		return blocks.length ? [{ ...section, blocks }] : [];
+	});
+}
+
 /**
  * Markdown rapor dosyasını ikili dosya uzantıları, ZIP/PDF sihirli baytları,
  * NUL baytları ve boş içerik açısından doğrulayarak UTF-8 metin olarak okur.
@@ -716,12 +733,20 @@ export function parseKatipWorkspace(options: ParseKatipWorkspaceOptions): DocxIr
 		parsed = parseMarkdownStructure(markdownRaw);
 		sources = [...sources, ...library.sources];
 	}
-	const { title, metadata, sections } = parsed;
-	if (sections.length === 0) {
+	const { title, metadata } = parsed;
+	if (parsed.sections.length === 0) {
 		throw new Error(
 			`Markdown raporu hiçbir bölüm başlığı (# veya ##) içermiyor; DOCX üretimi için en az bir bölüm gereklidir: ${paths.final}`,
 		);
 	}
+	const siblingProvenance = join(dirname(paths.final), `${basename(paths.final, extname(paths.final))}.provenance.md`);
+	const legacyWorkflow = paths.provenance === siblingProvenance
+		? /^\s*-\s+(?:İş akışı|Is akisi):\s*([^\r\n]+)/imu.exec(provenanceRaw ?? "")?.[1]
+		: undefined;
+	const workflow = (metadata.isAkisi ?? legacyWorkflow)?.trim();
+	const sections = !isQuickScan && /^(?:literatur|derinarastir)(?:\s*\([^)]*\))?$/iu.test(workflow ?? "")
+		? omitResearchAuditTables(parsed.sections)
+		: parsed.sections;
 	for (const sec of sections) if (BIBLIOGRAPHY_TITLE_RE.test(sec.title.trim())) sec.title = "Kaynakça";
 	if (isQuickScan) applyQuickScanMetadata(metadata);
 	extractDeclarationMetadata(sections, metadata);

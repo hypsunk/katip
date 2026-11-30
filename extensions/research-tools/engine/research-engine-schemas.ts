@@ -18,7 +18,11 @@ export const QUICK_SCAN_PARAM_SCHEMA = Type.Object(
 		schemaVersion: Type.Optional(NUM_OR_STR),
 		title: Type.String({ description: "Rapor başlığı (Türkçe)." }),
 		question: Type.String({ description: "Araştırma sorusu." }),
-		directAnswer: Type.Optional(Type.String({ description: "Araştırma sorusuna 2-4 paragraflık doğrudan, akıcı Türkçe yanıt ve kanıt sentezi." })),
+		directAnswer: Type.Optional(Type.String({ description: "Eski hızlı tarama girdileri için düz yanıt." })),
+		directAnswerBlocks: Type.Optional(Type.Array(Type.Object({
+			text: Type.String({ description: "Bir Türkçe yanıt paragrafı." }),
+			recordIds: CLAIM_IDS_SCHEMA,
+		}, { additionalProperties: false }), { description: "Her yanıt paragrafını dayandığı R1..Rn kayıtlarıyla ilişkilendirir." })),
 		themes: Type.Optional(
 			Type.Array(
 				Type.Object(
@@ -285,7 +289,7 @@ export const AUX_PAYLOAD_PARAM_SCHEMA = Type.Object(
 
 export const SKELETON_HINTS: Record<string, string> = {
 	hizli_yayinla:
-		'{"schemaVersion":1,"title":"...","question":"...","directAnswer":"...","themes":[{"heading":"...","explanation":"...","recordIds":["R1"],"evidenceStrength":"güçlü"}],"scores":[{"recordId":"R1","relevance":90,"reason":"..."}],"summaries":[{"recordId":"R1","summary":"...","readingDepth":"full_text","methodology":"...","sampleOrSetting":"...","keyFindings":["..."],"caveat":"..."}],"takeaways":[{"text":"...","recordIds":["R1"],"singleSource":true,"evidenceLevel":"güçlü"}],"practicalGuidance":["..."],"openQuestions":["..."],"limitations":["..."],"webNotes":[{"url":"...","title":"...","keyFinding":"..."}],"readFullTextIds":["R1"],"unscoredPolicy":"exclude_below_threshold"}',
+		'{"schemaVersion":1,"title":"...","question":"...","directAnswerBlocks":[{"text":"...","recordIds":["R1"]}],"themes":[{"heading":"...","explanation":"...","recordIds":["R1"],"evidenceStrength":"güçlü"}],"scores":[{"recordId":"R1","relevance":90,"reason":"..."}],"summaries":[{"recordId":"R1","summary":"...","readingDepth":"full_text","methodology":"...","sampleOrSetting":"...","keyFindings":["..."],"caveat":"..."}],"takeaways":[{"text":"...","recordIds":["R1"],"singleSource":true,"evidenceLevel":"güçlü"}],"practicalGuidance":["..."],"openQuestions":["..."],"limitations":["..."],"webNotes":[{"url":"...","title":"...","keyFinding":"..."}],"readFullTextIds":["R1"],"unscoredPolicy":"exclude_below_threshold"}',
 	kanit_paketi_kur:
 		'{"schemaVersion":1,"claims":[{"id":"c1","text":"...","critical":true}],"evidence":[{"claimId":"c1","snapshotId":"n-...","quotes":["birebir alıntı",{"quote":"tekrar eden alıntı","occurrence":0}],"assessment":"assessed","verdict":"supports","rationale":"..."}]}',
 	rapor_uret:

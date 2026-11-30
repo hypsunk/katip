@@ -312,6 +312,8 @@ test("workflow argümanları dar doğrulanır ve derin hedef kısıtı uygulanı
 	const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 	assert.doesNotThrow(() => new AsyncFunction("runs", "args", script.script));
 	assert.equal(script.hostCommands.length, 10);
+	assert.match(script.script, /gorev=kesif envanter=outputs\/\.drafts\/migren-glp1-inventory\.json/u);
+	assert.match(script.script, /queryLog.*Geniş tarama ana ajana ait/u);
 	assert.ok(script.hostCommands.every((grant) => grant.command.includes("/repo/bin/katip.js") || grant.command.startsWith("node")));
 });
 

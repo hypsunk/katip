@@ -243,6 +243,7 @@ export async function handleThesisCommand(input: ThesisCommandInput): Promise<nu
 			writeLine(`Tez çalışma alanı oluşturuldu: ${result.dir}`);
 			writeLine(`Manifest: ${result.manifestPath}`);
 			writeLine(`Bölümler (${result.chapters.length}): ${result.chapters.map((c) => c.file).join(", ")}`);
+			if (result.literatureImport) writeLine(`Literatür kaynak aktarımı: ${result.literatureImport.recordCount || "aktarılabilir kayıt bulunamadı"}`);
 			return 0;
 		}
 

@@ -4,8 +4,21 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { readPromptSpecs } from "../metadata/commands.mjs";
 
 const promptsDir = join(import.meta.dirname, "..", "prompts");
+
+test("15 komut şablonu katalogda kayıtlı ve iki uzun iş akışı keşfi devreder", () => {
+	const specs = readPromptSpecs(join(promptsDir, ".."));
+	assert.equal(specs.length, 15);
+	assert.equal(new Set(specs.map((spec) => spec.name)).size, specs.length);
+	for (const name of ["derinarastir", "literatur"]) {
+		const prompt = readFileSync(join(promptsDir, `${name}.md`), "utf8");
+		assert.match(prompt, /ana ajan.*katip_kesif_yurut/u);
+		assert.match(prompt, /queryLog/u);
+		assert.match(prompt, /kanal–sorgu–filtre–sayfa/u);
+	}
+});
 
 test("her KATIP istem şablonu Pi'nin frontmatter ayrıştırıcısıyla okunur", () => {
 	for (const file of readdirSync(promptsDir).filter((name) => name.endsWith(".md"))) {

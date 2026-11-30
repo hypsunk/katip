@@ -55,7 +55,7 @@ const JSON_OBJECT_KEYS = ["judgment", "evidenceJudgment", "synthesis", "review",
 const SCHEMA_VERSIONED_KEYS = ["judgment", "synthesis", "evidenceJudgment", "review"] as const;
 
 const JUDGMENT_OPTIONAL_NULLABLE_KEYS = [
-	"directAnswer", "themes", "practicalGuidance", "openQuestions", "webNotes", "readFullTextIds", "unscoredPolicy",
+	"directAnswer", "directAnswerBlocks", "themes", "practicalGuidance", "openQuestions", "webNotes", "readFullTextIds", "unscoredPolicy",
 ] as const;
 
 const SUMMARY_OPTIONAL_NULLABLE_KEYS = [
@@ -85,6 +85,12 @@ export function normalizeQuickScanJudgmentArg(raw: unknown): unknown {
 	}
 	if (typeof obj.readFullTextIds === "string") {
 		obj.readFullTextIds = splitIdListString(obj.readFullTextIds);
+	}
+	if (Array.isArray(obj.directAnswerBlocks)) {
+		obj.directAnswerBlocks = obj.directAnswerBlocks.map((block) => {
+			if (!block || typeof block !== "object" || Array.isArray(block) || typeof block.recordIds !== "string") return block;
+			return { ...block, recordIds: splitIdListString(block.recordIds) };
+		});
 	}
 	if (obj.limitations === null) {
 		obj.limitations = [];

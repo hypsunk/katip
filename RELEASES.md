@@ -4,6 +4,12 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.6.7-dev003 — 2026-11-30
+
+- `/literatur` ve `/derinarastir` Word çıktılarından teknik kapsam ile kimlik ve erişim günlükleri çıkarıldı. Kaynakça ve bilimsel tablolar Word’de, teknik günlükler Markdown’da yer alır.
+- Geniş keşif tek sorumludan devredilir. Toplu keşif yinelenen sorguları eler ve önceki adayları korur.
+- `/arastir` raporu paragraf düzeyinde kaynak gösterebilir. `/tez`, envanter eksikse yayımlanmış literatür koşusunun kaynaklarını devralır.
+
 ## v0.6.7-dev002 — 2026-11-29
 
 - **Tam metin makbuz uzlaştırma ve iç hata güvenilirliği:** `matchesReceipt` içindeki `>100` yanlış pozitif tam metin eşleşmesi giderildi; `reconcileQuickScanFullTextClaims` artık `readFullTextIds` listesini `<=100` ile sınırlar ve iç hataları açık biçimde etiketler (`prompts/arastir.md` içinde `readFullTextIds` isteğe bağlı olarak belgelendi).

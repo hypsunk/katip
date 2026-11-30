@@ -638,6 +638,14 @@ describe("research reconcile fulltext access & receipt detection", () => {
 			assert.ok(r2HeadingIdx > 0);
 			assert.match(firstReport.slice(r2HeadingIdx, r2HeadingIdx + 400), /İnceleme düzeyi: Özet ve üstveri/);
 
+			const noReceipts = handleQuickScanPublish({
+				workspaceRoot, workspace: ws, slug, overwrite: true, saveToLibrary: false,
+				judgment: { ...judgment, directAnswerBlocks: [{ text: "Kaynaklara dayalı yanıt.", recordIds: ["R1", "R2"] }] },
+			});
+			assert.equal(noReceipts.ok, true, noReceipts.text);
+			assert.deepEqual(noReceipts.details.verifiedFullTextIds, []);
+			assert.deepEqual(noReceipts.details.downgradedFullTextIds, ["R1", "R2"]);
+
 			// 2. Default saveToLibrary (on) + exportFormats: collision-protected -2 suffix alongside -hizli-2.md
 			const defaultSavedOut = handleQuickScanPublish({
 				workspaceRoot,

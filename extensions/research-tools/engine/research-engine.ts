@@ -274,7 +274,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				validatedBundlePath: Type.Optional(Type.String({ description: "rapor_uret için isteğe bağlı .claims.validated.json yolu." })),
 				autoRevalidate: Type.Optional(Type.Boolean({ description: "rapor_uret için true ise atıflı belge üzerinde kanıt paketini yeniden doğrular ve verify önerisi yazar." })),
 				overwrite: Type.Optional(Type.Boolean({ description: "hizli_yayinla ve belge_uret için mevcut dosyanın üzerine yazmaya izin verir (varsayılan false: -2 soneki üretir)." })),
-				saveToLibrary: Type.Optional(Type.Boolean({ description: "hizli_yayinla için true ise eşik üstü kabul edilen kayıtları referans kütüphanesine ekler (varsayılan false)." })),
+				saveToLibrary: Type.Optional(Type.Boolean({ description: "hizli_yayinla eşik üstü kabul edilen kayıtları varsayılan olarak kütüphaneye ekler. Kapatmak için false verin." })),
 				exportFormats: Type.Optional(Type.Array(Type.Union([Type.Literal("bib"), Type.Literal("json")]), { description: "hizli_yayinla için isteğe bağlı ek çıktı biçimleri: [\"bib\", \"json\"]." })),
 				attempt: Type.Optional(Type.Number({ description: "inceleme_kaydet, asama_once veya asama_kaydet için isteğe bağlı attempt numarası." })),
 				docKind: Type.Optional(

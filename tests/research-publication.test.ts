@@ -8,9 +8,11 @@ import {
 	checkRun,
 	computeInputDigest,
 	createRun,
+	initThesisWorkspace,
 	lastStepFor,
 	publishRun,
 	publicationStatus,
+	readReferenceLibrary,
 	readRun,
 	resumeRun,
 	reviseCandidate,
@@ -127,6 +129,25 @@ test("yayın üç dosyayı ve manifesti üretir, aynı içerikte yeniden üretme
 	assert.equal(again.written.length, 0);
 	assert.equal(checkRun({ workspace, slug }).ok, true);
 	assert.equal(resumeRun({ workspace, slug }).finished, true);
+});
+
+test("tez, envantersiz literatür yayınının doğrulama kaynaklarını devralır", async () => {
+	const workspace = createWorkspace();
+	const { slug } = createRun({ workspace, workflow: "literatur", mode: "hizli", topic: "Önceki Literatür" });
+	await commitStage(workspace, slug, "plan", 1);
+	await commitStage(workspace, slug, "evidence", 1);
+	const synthesis = { schemaVersion: 1, title: "Önceki Literatür", sections: [{ title: "Bulgular", blocks: [{ kind: "context", text: "Bulgu metni." }] }] };
+	const state = await commitStage(workspace, slug, "draft", 1, { synthesis });
+	const candidateDigest = lastStepFor(state, "draft")!.commitHash;
+	await commitStage(workspace, slug, "verify", 1, { candidateDigest, claimsValidated: writeValidatedEvidence(workspace, slug, FILES.final) });
+	await commitStage(workspace, slug, "review", 1, { candidateDigest, findings: [] });
+	const before = initThesisWorkspace({ workspace, slug: "yayin-oncesi", fromLiteratureSlug: slug });
+	assert.deepEqual(before.literatureImport, { source: "none", recordCount: 0 });
+	await publishRun({ workspace, slug, files: FILES });
+	const thesis = initThesisWorkspace({ workspace, slug: "devralinan-tez", fromLiteratureSlug: slug });
+	assert.deepEqual(thesis.literatureImport, { source: "publication", recordCount: 5 });
+	assert.equal(readReferenceLibrary(workspace).entries.length, 5);
+	assert.match(readFileSync(join(workspace, thesis.dir, "bolum-02-literatur.md"), "utf8"), /Bulgu metni/u);
 });
 
 test("FATAL review yayını engeller, MAJOR düzeltme döngüsü yeni attempt açar", async () => {

@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi" /></a>
-  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.7--dev002-18181b?style=flat-square" alt="Sürüm" /></a>
+  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.7--dev003-18181b?style=flat-square" alt="Sürüm" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js" alt="Node.js" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-18181b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -137,13 +137,13 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
 
 ---
 
-## 28 Akademik Kaynak ve Kanıt Katmanı
+## 29 Akademik Kaynak ve Kanıt Katmanı
 
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-sources-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-sources-light.svg" />
-    <img src="assets/katip-sources-dark.svg" alt="KATIP 28 Akademik Kaynak Ekosistemi ve Kanıt Katmanı" width="100%" />
+    <img src="assets/katip-sources-dark.svg" alt="KATIP 29 Akademik Kaynak Ekosistemi ve Kanıt Katmanı" width="100%" />
   </picture>
 </div>
 
@@ -285,6 +285,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 
 <br />
 
+- `/literatur` ve `/derinarastir` Word çıktıları kaynakçayı ve bilimsel tabloları içerir. Teknik kapsam ve sorgu günlükleri Markdown raporunda bulunur.
 - **Oturum içi yardımcı komutlar:** `/yardim`, `/arama [kaynak] [--sayfa <no>] [--kaydet] [sorgu]`, `/arastirma [panel]`, `/docx`, `/docx-ayar`, `/kurulum`, `/baslat`, `/ciktilar`, `/araclar`, `/hizmet-katmani`.
 - **Birinci sınıf Pi araçları:** `katip_science_database_search` (29 kaynak), `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `subagent` (`researcher`, `reviewer`, `verifier`).
 - **Sık kullanılan oturum bayrakları:** `--model <saglayici/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `-p` / `--prompt "<metin>"`, `-c` / `--continue`, `-r` / `--resume`.
@@ -348,6 +349,6 @@ Katkıda bulunmadan önce depo kuralları, çıktı sözleşmeleri ve sürümlem
 
 <br />
 
-<sub><strong>KATIP</strong> · <code>https://github.com/hypsunk/katip</code> · <code>@hypsunk/katip</code> · <code>v0.6.7-dev002</code> · MIT Lisansı</sub>
+<sub><strong>KATIP</strong> · <code>https://github.com/hypsunk/katip</code> · <code>@hypsunk/katip</code> · <code>v0.6.7-dev003</code> · MIT Lisansı</sub>
 
 </div>

@@ -12,9 +12,8 @@ import {
 	beforeStage,
 	buildPublicationFiles,
 	checkRun,
-	enrichSourcesFromInventory,
+	collectPublishedLibraryRecords,
 	formatIntegrityReportTurkish,
-	lastStepFor,
 	publishRun,
 	readChannelReceipts,
 	readJsonFile,
@@ -41,9 +40,7 @@ import {
 import type { DocxExportFormat } from "../docx/types.js";
 import type {
 	EvidenceValidationResult,
-	LibraryRecordInput,
 	ReferenceIntegrityInput,
-	ResearchInventory,
 	RunStage,
 	RunState,
 	VerifyReferencesIntegrityOptions,
@@ -341,53 +338,6 @@ function parseAsamaArgs(args: string[]): ParsedAsamaArgs | null {
 	return { slug, stage, attempt, mode, ...(proposalPath ? { proposalPath } : {}) };
 }
 
-function collectPublishedLibraryRecords(workspace: string, slug: string, state: RunState): LibraryRecordInput[] {
-	const readOpt = (rel: string): Record<string, unknown> | null => {
-		const abs = resolve(workspace, rel);
-		if (!existsSync(abs)) return null;
-		try {
-			const parsed = JSON.parse(readFileSync(abs, "utf8")) as unknown;
-			return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-		} catch {
-			return null;
-		}
-	};
-	const inventory = readOpt(join("outputs", ".drafts", `${slug}-inventory.json`)) as ResearchInventory | null;
-	const verifyStep = lastStepFor(state, "verify");
-	const verifyCommit = verifyStep ? readOpt(verifyStep.commitPath) : null;
-	const validatedJson = typeof verifyCommit?.claimsValidated === "string" ? readOpt(verifyCommit.claimsValidated) : null;
-	const bundleSources = Array.isArray((validatedJson?.bundle as { sources?: unknown[] } | undefined)?.sources)
-		? ((validatedJson!.bundle as { sources: LibraryRecordInput[] }).sources)
-		: [];
-	const evidenceStep = lastStepFor(state, "evidence");
-	const evidenceCommit = evidenceStep ? readOpt(evidenceStep.commitPath) : null;
-	const evidenceSources = Array.isArray(evidenceCommit?.sources) ? (evidenceCommit!.sources as LibraryRecordInput[]) : [];
-	const base = evidenceSources.length > 0 ? evidenceSources : bundleSources;
-	if (base.length > 0) {
-		const enriched = enrichSourcesFromInventory(base as Array<Record<string, unknown>>, inventory) as LibraryRecordInput[];
-		return enriched.filter((rec) => typeof rec?.title === "string" && rec.title.trim().length > 0 && rec.integrity !== "retracted");
-	}
-	return (Array.isArray(inventory?.records) ? inventory!.records : [])
-		.filter((rec) => typeof rec?.title === "string" && rec.title.trim().length > 0 && rec.integrity !== "retracted")
-		.map((rec) => ({
-			title: rec.title,
-			authors: rec.authors,
-			year: rec.year,
-			venue: rec.venue,
-			volume: rec.volume ?? null,
-			issue: rec.issue ?? null,
-			pages: rec.pages ?? null,
-			doi: rec.doi,
-			doiUrl: rec.doiUrl,
-			url: rec.url,
-			pmid: rec.pmid,
-			pmcid: rec.pmcid,
-			type: rec.type ?? rec.publicationTypes?.[0] ?? rec.studyDesign ?? null,
-			abstract: rec.abstract,
-			integrity: rec.integrity,
-		}));
-}
-
 function readTeslimFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
 	const token = args[index];
 	const eq = token.indexOf("=");
@@ -578,7 +528,7 @@ async function runRunCommand(input: {
 		const libraryWarnings: string[] = [];
 		if (!parsedTeslim.noLibrary) {
 			try {
-				const records = collectPublishedLibraryRecords(input.workspace, context.state.slug, context.state);
+				const records = collectPublishedLibraryRecords(input.workspace, context.state);
 				if (records.length > 0) {
 					const libResult = upsertRecordsToLibrary({ workspace: input.workspace, records });
 					librarySavedCount = libResult.added + libResult.updated;

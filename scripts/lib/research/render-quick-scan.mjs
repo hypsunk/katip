@@ -188,7 +188,12 @@ function formatRecordRefs(recordIds, rowByRecordId) {
 	return out;
 }
 
-function buildDirectAnswerSection(valid, passingAll) {
+function buildDirectAnswerSection(valid, passingAll, rowByRecordId) {
+	if (valid.directAnswerBlocks?.length) {
+		return valid.directAnswerBlocks.map(({ text, recordIds }) =>
+			`${text.trim()} (${formatRecordRefs(recordIds, rowByRecordId).join(", ")})`,
+		).join("\n\n");
+	}
 	if (valid.directAnswer && valid.directAnswer.trim()) {
 		return valid.directAnswer.trim();
 	}
@@ -234,14 +239,10 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 	let displayedAboveCount = passingAll.length;
 	let displayedBelowCount = ordered.length - passingAll.length;
 	if (ordered.length > MAX_RESULT_ROWS) {
-		const aboveThreshold = ordered.filter(
-			(record) => (scoreById.get(record.recordId)?.relevance ?? 0) >= QUICK_SCAN_RELEVANCE_THRESHOLD && record.integrity !== "retracted",
-		);
-		const belowTop = ordered
-			.filter((record) => (scoreById.get(record.recordId)?.relevance ?? 0) < QUICK_SCAN_RELEVANCE_THRESHOLD)
-			.slice(0, FALLBACK_BELOW_THRESHOLD_ROWS);
-		displayed = [...aboveThreshold, ...belowTop];
-		displayedAboveCount = aboveThreshold.length;
+		const citedInAnswer = new Set((valid.directAnswerBlocks ?? []).flatMap((block) => block.recordIds));
+		const belowThreshold = ordered.filter((record) => (scoreById.get(record.recordId)?.relevance ?? 0) < QUICK_SCAN_RELEVANCE_THRESHOLD);
+		const belowTop = belowThreshold.filter((record, index) => index < FALLBACK_BELOW_THRESHOLD_ROWS || citedInAnswer.has(record.recordId));
+		displayed = [...passingAll, ...belowTop];
 		displayedBelowCount = belowTop.length;
 		omittedCount = Math.max(0, ordered.length - displayed.length);
 	}
@@ -273,7 +274,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 		"",
 		"## Soruya Doğrudan Yanıt ve Sentez",
 		"",
-		buildDirectAnswerSection(valid, passingAll),
+		buildDirectAnswerSection(valid, passingAll, rowByRecordId),
 		"",
 	];
 

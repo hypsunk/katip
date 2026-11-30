@@ -89,6 +89,7 @@ export interface InitThesisResult {
 	dir: string;
 	manifestPath: string;
 	chapters: InitThesisChapterResult[];
+	literatureImport?: { source: "inventory" | "publication" | "none"; recordCount: number };
 }
 
 export interface AssembleThesisInput {

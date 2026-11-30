@@ -4,6 +4,7 @@
 // paralel yürütür, kayıtları alaka puanına göre sıralayıp kanonik envanterde
 // tekilleştirir ve kesin sorgu günlüğünü diske yazar.
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -12,7 +13,7 @@ import { Type } from "typebox";
 import {
 	INVENTORY_SCHEMA_VERSION, TOPIC_CHANNELS, YEAR_FLAG_CHANNELS,
 	activeResearchRun, dedupeCanonicalRecords, extractCanonicalRow, foldTurkish,
-	normalizeResearchSlug, recordChannelReceipt, resolveWorkspacePath, resolveWorkspaceRoot,
+	normalizeResearchSlug, parseCslJson, readJsonFile, recordChannelReceipt, resolveWorkspacePath, resolveWorkspaceRoot,
 	writeFileAtomicSync,
 	type CanonicalRecord, type ChannelStat, type QueryLogEntry, type ResearchInventory,
 } from "../../../scripts/lib/research/index.mjs";
@@ -123,6 +124,7 @@ interface DiscoveryRuntimeContext {
 	workspaceRoot: string;
 	runSlug: string;
 	runId: string;
+	reservedQueries: Set<string>;
 	yearFrom?: number;
 	yearTo?: number;
 }
@@ -255,7 +257,14 @@ function buildDiscoveryCalls(input: {
 			calls.push({ channel, baseQuery: input.turkishDirect, query: fmt(channel, input.turkishDirect), reason: "çok dilli dizin Türkçe sorgusu" });
 		}
 	}
-	return calls;
+	const seen = new Set<string>();
+	return calls.map((call) => {
+		if (call.skippedVariant) return call;
+		const key = JSON.stringify([call.channel, call.query]);
+		if (seen.has(key)) return { ...call, skippedVariant: true, reason: "n/a: aynı kanal ve sorgu zaten planlandı" };
+		seen.add(key);
+		return call;
+	});
 }
 
 async function runWithConcurrencyPool<T, R>(
@@ -393,6 +402,9 @@ async function runRelaxedCandidates(
 	for (const candidate of candidates) {
 		if (ctx.signal?.aborted) break;
 		const relaxedQuery = formatQueryForChannel(call.channel, candidate.base, ctx.yearFrom, ctx.yearTo, Boolean(call.isOpenAlexSemantic));
+		const key = JSON.stringify([call.channel, relaxedQuery]);
+		if (ctx.reservedQueries.has(key)) continue;
+		ctx.reservedQueries.add(key);
 		try {
 			const relRes = await invokeSearchWithTimeout(
 				ctx.searchFn,
@@ -403,6 +415,7 @@ async function runRelaxedCandidates(
 			const parsed = normalizeChannelResponse(relRes, call.channel, relaxedQuery, ctx);
 			const effExtra = parsed.effectiveSource !== call.channel ? { effectiveSource: parsed.effectiveSource } : {};
 			if (parsed.blocked) {
+				ctx.reservedQueries.delete(key);
 				relaxedLogs.push({ stage: "keşif", source: call.channel, query: relaxedQuery, status: "blocked", returned: 0, used: 0, reason: `${call.reason} (${candidate.label} — engellendi: ${(parsed.blockReason ?? "bot koruması").slice(0, 100)})` });
 				break;
 			}
@@ -412,12 +425,31 @@ async function runRelaxedCandidates(
 			}
 			relaxedLogs.push({ stage: "keşif", source: call.channel, query: relaxedQuery, status: "empty", returned: 0, used: 0, reason: `${call.reason} (${candidate.label} — 0 sonuç)`, ...effExtra });
 		} catch (error) {
+			ctx.reservedQueries.delete(key);
 			const errMsg = error instanceof Error ? error.message : String(error);
 			emitDiscoveryReceipt(ctx, call.channel, relaxedQuery, 0, "error", [call.channel], errMsg);
 			relaxedLogs.push({ stage: "keşif", source: call.channel, query: relaxedQuery, status: "error", returned: 0, used: 0, reason: `${call.reason} (${candidate.label} — hata: ${errMsg.slice(0, 120)})` });
 		}
 	}
 	return { relaxedLogs };
+}
+
+function readDiscoverySeed(workspaceRoot: string, slug: string, inventoryPath: string): CanonicalRecord[] {
+	if (existsSync(inventoryPath)) {
+		try {
+			const inventory = readJsonFile(inventoryPath) as ResearchInventory;
+			if (Array.isArray(inventory?.records) && inventory.records.length) return inventory.records;
+		} catch {
+			// Bozuk tohum dosyası yeni keşfi durdurmaz.
+		}
+	}
+	try {
+		const scrape = resolveWorkspacePath({ workspaceRoot, target: join("outputs", `${slug}-scrape.json`), mustExist: true, label: "tarama tohumu" });
+		const records = readJsonFile(scrape.absolute);
+		return Array.isArray(records) ? parseCslJson(records).map((record) => extractCanonicalRow(record, "scrape_seed")) : [];
+	} catch {
+		return [];
+	}
 }
 
 function buildDiscoveryQueryLog(settled: SettledCall[]): QueryLogEntry[] {
@@ -527,6 +559,8 @@ export async function runBatchDiscovery(
 	const activeRun = activeResearchRun(workspaceRoot);
 	const matchingActiveRun = activeRun && activeRun.slug === slug ? activeRun : null;
 	const sessionBinding = getSessionResearchBinding(workspaceRoot);
+	const boundWorkflow = sessionBinding?.slug === slug ? sessionBinding.workflow : undefined;
+	const managed = Boolean(matchingActiveRun || boundWorkflow === "derinarastir" || boundWorkflow === "literatur");
 	const runId =
 		input.runId ??
 		matchingActiveRun?.runId ??
@@ -535,9 +569,11 @@ export async function runBatchDiscovery(
 	setSessionResearchBinding(workspaceRoot, {
 		slug,
 		runId,
-		workflow: matchingActiveRun ? (sessionBinding?.workflow === "literatur" ? "literatur" : "derinarastir") : "arastir",
+		workflow: managed ? (boundWorkflow === "literatur" ? "literatur" : "derinarastir") : "arastir",
 	});
 
+	const target = resolveWorkspacePath({ workspaceRoot, target: join("outputs", ".drafts", `${slug}-inventory.json`), label: "envanter dosyası" });
+	const seed = managed ? readDiscoverySeed(workspaceRoot, slug, target.absolute) : [];
 	const plannedCalls = buildDiscoveryCalls({ channels: activeChannels, englishQuery, turkishDirect, turkishSynonym, extraEnglishQueries, yearFrom, yearTo });
 	const activeCalls = plannedCalls.filter((c) => !c.skippedVariant).length;
 	let completedCalls = 0;
@@ -563,7 +599,8 @@ export async function runBatchDiscovery(
 		{ force: true },
 	);
 
-	const sharedCtx: DiscoveryRuntimeContext = { searchFn, signal: deps.signal, timeoutMs, limitPerChannel, workspaceRoot, runSlug: slug, runId, yearFrom, yearTo };
+	const reservedQueries = new Set(plannedCalls.filter((call) => !call.skippedVariant).map((call) => JSON.stringify([call.channel, call.query])));
+	const sharedCtx: DiscoveryRuntimeContext = { searchFn, signal: deps.signal, timeoutMs, limitPerChannel, workspaceRoot, runSlug: slug, runId, reservedQueries, yearFrom, yearTo };
 	const settled: SettledCall[] = await runWithConcurrencyPool(
 		plannedCalls,
 		maxConcurrency,
@@ -600,6 +637,7 @@ export async function runBatchDiscovery(
 				const result = await invokeSearchWithTimeout(searchFn, { source: call.channel, query: call.query, limit: limitPerChannel, offset: 0, ...sortParam }, deps.signal, timeoutMs);
 				const parsed = normalizeChannelResponse(result, call.channel, call.query, sharedCtx);
 				if (parsed.blocked) {
+					reservedQueries.delete(JSON.stringify([call.channel, call.query]));
 					finishChannelCall(0, false, true);
 					return { call, channel: call.channel, status: "blocked", returned: 0, totalCount: parsed.totalCount, effectiveSource: parsed.effectiveSource, error: parsed.blockReason, rows: [] };
 				}
@@ -615,6 +653,7 @@ export async function runBatchDiscovery(
 				finishChannelCall(parsed.returned, false);
 				return { call, channel: call.channel, status: parsed.returned > 0 ? "ok" : "empty", returned: parsed.returned, rawReturned: parsed.rawReturned, totalCount: parsed.totalCount, effectiveSource: parsed.effectiveSource, filterNote: parsed.filterNote, rows: parsed.rows };
 			} catch (error) {
+				reservedQueries.delete(JSON.stringify([call.channel, call.query]));
 				const message = error instanceof Error ? error.message : String(error);
 				emitDiscoveryReceipt(sharedCtx, call.channel, call.query, 0, "error", [call.channel], message);
 				finishChannelCall(0, true);
@@ -624,7 +663,7 @@ export async function runBatchDiscovery(
 	);
 
 	if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
-	const rawRows = settled.flatMap((item) => item.rows);
+	const rawRows = [...settled.flatMap((item) => item.rows), ...seed];
 	deps.progress?.setStage("discovery", { status: "done", completed: activeCalls, total: activeCalls });
 	deps.progress?.setStage("dedupe", { status: "running" });
 	deps.progress?.update({ phase: "Kayıtlar tekilleştiriliyor", detail: `${rawRows.length} ham kayıt alaka sırasına göre birleştiriliyor`, completed: activeCalls, total: activeCalls }, { force: true });
@@ -648,7 +687,6 @@ export async function runBatchDiscovery(
 		records: rankedRecords,
 	};
 
-	const target = resolveWorkspacePath({ workspaceRoot, target: join("outputs", ".drafts", `${slug}-inventory.json`), label: "envanter dosyası" });
 	writeFileAtomicSync(target.absolute, `${JSON.stringify(inventory, null, 2)}\n`);
 
 	const okChannels = channelStats.filter((item) => item.status === "ok" || item.status === "empty").length;

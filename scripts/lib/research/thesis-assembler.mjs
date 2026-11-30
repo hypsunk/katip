@@ -6,8 +6,8 @@ import { basename, join } from "node:path";
 import { checkDocumentConsistency } from "./consistency-check.mjs";
 import { formatBibliography, formatCitationCluster, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
 import { normalizeDoi, normalizeTitle } from "./identity.mjs";
-import { formatReferenceEntry, readReferenceLibrary, resolveCitekeysInMarkdown, upsertRecordsToLibrary } from "./reference-library.mjs";
-import { normalizeResearchSlug } from "./store.mjs";
+import { collectPublishedLibraryRecords, formatReferenceEntry, readReferenceLibrary, resolveCitekeysInMarkdown, upsertRecordsToLibrary } from "./reference-library.mjs";
+import { normalizeResearchSlug, readRun } from "./store.mjs";
 import {
 	ResearchError, ensureDir, readJsonFile, readTextFile,
 	resolveWorkspacePath, resolveWorkspaceRoot, toWorkspaceRelative, writeFileAtomicSync,
@@ -373,6 +373,21 @@ function loadInventoryItems(absPath) {
 	} catch { return []; }
 }
 
+function loadLiteratureRecords(workspace, slug) {
+	const inventory = loadInventoryItems(wsPath(workspace, join("outputs", ".drafts", `${slug}-inventory.json`), "literatür envanteri").absolute);
+	if (inventory.length) return { source: "inventory", records: inventory };
+	try {
+		const state = readRun(workspace, slug);
+		if (state.workflow === "literatur" && state.published) {
+			const records = collectPublishedLibraryRecords(workspace, state, { publishedOnly: true });
+			if (records.length) return { source: "publication", records };
+		}
+	} catch (error) {
+		if (!(error instanceof ResearchError)) throw error;
+	}
+	return { source: "none", records: [] };
+}
+
 export function initThesisWorkspace(input) {
 	const root = resolveWorkspaceRoot(input.workspace);
 	const norm = requireSlug(input.slug);
@@ -396,14 +411,16 @@ export function initThesisWorkspace(input) {
 	}
 
 	const literatureSlug = cleanOpt(input.fromLiteratureSlug) ? requireSlug(input.fromLiteratureSlug) : undefined;
+	let literatureImport;
 	if (literatureSlug) {
 		const litPath = wsPath(root, join("outputs", `${literatureSlug}.md`), "literatür çıktısı").absolute;
 		if (existsSync(litPath)) {
 			const body = prepareChapterBody(readTextFile(litPath)).body;
 			if (body) chapterSeeds.set("bolum-02-literatur.md", body);
 		}
-		const litInv = loadInventoryItems(wsPath(root, join("outputs", ".drafts", `${literatureSlug}-inventory.json`), "literatür envanteri").absolute);
-		if (litInv.length) upsertRecordsToLibrary({ workspace: root, records: litInv, libraryPath: input.libraryPath });
+		const { source, records } = loadLiteratureRecords(root, literatureSlug);
+		if (records.length) upsertRecordsToLibrary({ workspace: root, records, libraryPath: input.libraryPath });
+		literatureImport = { source, recordCount: records.length };
 	}
 
 	const manifest = {
@@ -432,7 +449,7 @@ export function initThesisWorkspace(input) {
 		}
 		return { file: spec.file, title, path: target.relative };
 	});
-	return { slug: norm, dir: toWorkspaceRelative(root, dir), manifestPath: toWorkspaceRelative(root, manifestPath), chapters };
+	return { slug: norm, dir: toWorkspaceRelative(root, dir), manifestPath: toWorkspaceRelative(root, manifestPath), chapters, ...(literatureImport ? { literatureImport } : {}) };
 }
 
 function buildThesisMarkdown(manifest, chapters, registry, generatedAt, options = {}) {
@@ -476,7 +493,7 @@ export function assembleThesis({ workspace, slug, libraryPath, outPath, citation
 	const sidecarPool = [
 		...libEntries,
 		...(cleanOpt(manifest.sourceLiteratureSlug)
-			? loadInventoryItems(wsPath(root, join("outputs", ".drafts", `${requireSlug(manifest.sourceLiteratureSlug)}-inventory.json`), "literatür envanteri").absolute)
+			? loadLiteratureRecords(root, requireSlug(manifest.sourceLiteratureSlug)).records
 			: []),
 		...loadInventoryItems(wsPath(root, join("outputs", ".drafts", `${norm}-inventory.json`), "tez ön envanteri").absolute),
 		...resolveChapterSpecs(dir, manifest).flatMap((s) => loadInventoryItems(join(dir, `${basename(s.file, ".md")}-inventory.json`))),

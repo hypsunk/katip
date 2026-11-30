@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import JSZip from "jszip";
 
 import { cliCommandSections, extensionCommandSpecs } from "../metadata/commands.mjs";
 import {
@@ -70,7 +71,7 @@ async function preparePublishableRun(workspace: string, topic = "Klinik Sentez")
 	};
 	await commitStage("plan");
 	await commitStage("evidence", { channelCoverage: CHANNEL_COVERAGE });
-	const cited = `# Rapor\n\n${"Kanıt paragrafı [1].\n".repeat(80)}\n## Kaynaklar\n\n1. Yılmaz, A. (2024). Klinik Çalışma. Türk Tıp Dergisi. https://doi.org/10.1000/ok.2024\n`;
+	const cited = `# Rapor\n\n- İş akışı: derinarastir\n\n## Bulgular\n\n${"Kanıt paragrafı [1].\n".repeat(80)}\n## Kapsam Tablosu\n\n| Kaynak | Durum | Kayıt |\n| --- | --- | --- |\n| TEKNIKKAPSAM | ok | 1 |\n\n## Kaynaklar\n\n1. Yılmaz, A. (2024). Klinik Çalışma. Türk Tıp Dergisi. https://doi.org/10.1000/ok.2024\n`;
 	const draftPath = `outputs/.drafts/${slug}-draft.md`;
 	writeFileSync(join(workspace, draftPath), cited, "utf8");
 	await commitStage("draft", { markdownPath: draftPath });
@@ -172,7 +173,10 @@ test("katip arastirma teslim: --docx --profil --stil ile derinarastir autoOnDeli
 			runResearchCommand({ subcommand: "teslim", args: [slug1], cwd: workspace, settingsPath, appRoot: APP_ROOT }),
 		);
 		assert.equal(autoRes.code, 0, autoRes.stderr);
-		assert.equal(existsSync(join(workspace, "outputs", `${slug1}-yok-tez.docx`)), true);
+		const autoDocx = await JSZip.loadAsync(readFileSync(join(workspace, "outputs", `${slug1}-yok-tez.docx`)));
+		const xml = await autoDocx.file("word/document.xml")!.async("string");
+		assert.ok(!/TEKNIKKAPSAM|Kapsam Tablosu/u.test(xml));
+		assert.ok(/Klinik Çalışma/u.test(xml));
 
 		const slug2 = await preparePublishableRun(workspace, "Bayrakli Teslim");
 		const flagRes = await captureOutput(() =>

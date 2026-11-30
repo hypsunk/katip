@@ -8,6 +8,7 @@ KATIP, ürettiği doğrulanmış araştırma raporlarını (`outputs/<slug>.md`)
 
 Kırşehir Ahi Evran Üniversitesi (KAEÜ) Tez Yazım Kılavuzu, genel YÖK Ulusal Tez Merkezi profilleri ve DergiPark / TR Dizin dergi şablonları yapısal olarak farklıdır:
 
+- `/literatur` ve `/derinarastir` raporlarının teknik kapsam tablosu ile kimlik ve erişim günlüğü Markdown raporunda bulunur. DOCX kaynakçayı, metin içi atıfları, bilimsel tabloları ve varsa PRISMA akışını içerir.
 - **Hedef ve bölüm düzeni farklıdır:** KAEÜ ve YÖK tez çıktıları ön sayfalar (kapak, kabul/onay, etik beyan, özet, içindekiler), numaralandırılmış ana bölümler ve tez kenar boşluklarıyla kurgulanırken; dergi makalesi çıktısı çift dilli özet, anahtar kelimeler, akış şeması (PRISMA 2020) ve dergi gövde düzenine odaklanır.
 - **Birleştirilemezler:** `both` veya `all` seçildiğinde biçimler **hiçbir zaman tek dosyada birleştirilmez**; her eklenti kendi bağımsız `.docx` dosyasını üretir.
 - **Ayrı Pi araçları olarak sunulurlar:** Oturum içinde `katip_docx_kaeu`, `katip_docx_yok_tez` ve `katip_docx_dergipark` araçları bağımsız çalışır. Bu sayede ajan yalnızca istenen biçimi çalıştırır, gereksiz bağımlılık veya yan çıktı üretmez.

@@ -1,11 +1,13 @@
 // Referans kütüphanesi: BibTeX / CSL-JSON içe aktarma, tekilleştirme ve `[@citekey]` çözümleme.
 import { existsSync } from "node:fs";
-import { extname } from "node:path";
+import { extname, join } from "node:path";
 
 import { formatBibliography, formatCitationCluster, formatSingleReference, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
 import { allocateCitationKey } from "./export-scrape.mjs";
 import { normalizeDoi, normalizePmcid, normalizePmid, normalizeTitle } from "./identity.mjs";
+import { enrichSourcesFromInventory } from "./inventory.mjs";
 import { formatApa7Citation } from "./render-scrape.mjs";
+import { lastStepFor } from "./store.mjs";
 import { ResearchError, readJsonFile, readTextFile, resolveWorkspacePath, resolveWorkspaceRoot, writeFileAtomicSync } from "./workspace.mjs";
 
 export const DEFAULT_REFERENCE_LIBRARY_RELATIVE = "outputs/.library/references.json";
@@ -352,6 +354,45 @@ export function importReferencesToLibrary({ workspace, inputPath, libraryPath = 
 	if (parsedEntries.length === 0) throw new ResearchError("E_REF_EMPTY", `İçe aktarılacak kaynak kaydı bulunamadı: ${resolvedInput.relative}`);
 	const res = upsertEntriesIntoLibrary(workspaceRoot, libraryPath, parsedEntries);
 	return { ...res, format, parsed: parsedEntries.length };
+}
+
+function readLibraryCandidate(workspace, target) {
+	if (!target) return undefined;
+	try {
+		const path = resolveWorkspacePath({ workspaceRoot: workspace, target, label: "yayın kaynak kaydı", mustExist: true });
+		const value = readJsonFile(path.absolute);
+		return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Teslimde veya yayımlanmış literatürden kaynak devrinde kullanılacak kayıtlar. */
+export function collectPublishedLibraryRecords(workspace, state, { publishedOnly = false } = {}) {
+	const inventory = readLibraryCandidate(workspace, join("outputs", ".drafts", `${state.slug}-inventory.json`));
+	const verifyStep = publishedOnly
+		? state.steps.find((step) => step.stage === "verify" && step.commitHash === state.published?.verifyDigest)
+		: lastStepFor(state, "verify");
+	if (publishedOnly && !verifyStep) return [];
+	const evidenceStep = publishedOnly
+		? state.steps.findLast((step) => step.stage === "evidence" && step.attempt <= state.published.attempt)
+		: lastStepFor(state, "evidence");
+	const verify = readLibraryCandidate(workspace, verifyStep?.commitPath);
+	const evidence = readLibraryCandidate(workspace, evidenceStep?.commitPath);
+	const validated = typeof verify?.claimsValidated === "string" ? readLibraryCandidate(workspace, verify.claimsValidated) : undefined;
+	const eligible = (record) => typeof record?.title === "string" && record.title.trim().length > 0 && record.integrity !== "retracted";
+	const sourceLists = publishedOnly
+		? [validated?.bundle?.sources, evidence?.sources, evidence?.bundle?.sources]
+		: [evidence?.sources, validated?.bundle?.sources];
+	const sources = sourceLists.find((list) => Array.isArray(list) && list.length > 0);
+	if (sources) return enrichSourcesFromInventory(sources.filter((record) => record && typeof record === "object" && !Array.isArray(record)), inventory).filter(eligible);
+	if (publishedOnly || !Array.isArray(inventory?.records)) return [];
+	return inventory.records.filter(eligible).map((record) => ({
+		title: record.title, authors: record.authors, year: record.year, venue: record.venue,
+		volume: record.volume ?? null, issue: record.issue ?? null, pages: record.pages ?? null,
+		doi: record.doi, doiUrl: record.doiUrl, url: record.url, pmid: record.pmid, pmcid: record.pmcid,
+		type: record.type ?? record.publicationTypes?.[0] ?? record.studyDesign ?? null, abstract: record.abstract, integrity: record.integrity,
+	}));
 }
 
 /** Kanonik veya hızlı-tarama kayıtlarını tekilleştirerek kalıcı referans kütüphanesine atomik yazar. */

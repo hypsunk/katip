@@ -262,6 +262,7 @@ export function createReferenceThesisHandlers(deps: ReferenceThesisDeps = {}) {
 					`Tez çalışma alanı oluşturuldu: ${result.dir}`,
 					`Manifest: ${result.manifestPath}`,
 					`Bölümler (${result.chapters.length}): ${result.chapters.map((c) => c.file).join(", ")}`,
+					...(result.literatureImport ? [`Literatür kaynak aktarımı: ${result.literatureImport.recordCount || "aktarılabilir kayıt bulunamadı"}`] : []),
 				].join("\n");
 				return makeOutcome(text, {
 					islem: "baslat", ...result,

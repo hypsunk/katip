@@ -204,6 +204,7 @@ export {
 	parseCslJson,
 	readReferenceLibrary,
 	resolveCitekeysInMarkdown,
+	collectPublishedLibraryRecords,
 	upsertRecordsToLibrary,
 } from "./reference-library.mjs";
 export {

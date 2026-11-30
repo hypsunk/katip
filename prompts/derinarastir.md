@@ -72,30 +72,31 @@ Her alt soru ayrı bir alt-ajan görevi olacak kadar somut olmalıdır; alt soru
 
 ### Kaynak kanalı taraması (zorunlu)
 
-`/derinarastir` yalnız `web_search` veya model bilgisiyle araştırma yapamaz. Keşif için birincil deterministik seçenek olarak `katip_kesif_yurut` (20 konu kanalını paralel tarar) kullanılır; paralel `researcher` alt-ajanları da alt soruları için `katip_science_database_search` kanallarını adıyla tarar ve sonuçları kanal kapsamı tablosuna yazar.
+`/derinarastir` yalnız `web_search` veya model bilgisiyle araştırma yapamaz. İlk geniş keşfin tek sahibi ana ajandır. `katip_kesif_yurut` ile 20 varsayılan konu kanalına göre bir geniş tur çalıştır. `researcher` alt ajanları paylaşılan envanteri okur ve kendi alt sorularında yalnız eksik veya hedefli sorgular ile çelişki kontrollerini yapar.
 
 Zorunlu asgari tarama (konuya uygulanabilenler):
 - Genel/akademik: `semanticscholar`, `openalex`, `crossref`
 - Açık erişim: `doaj`, `core`
 - Biyomedikal: `pubmed`, `europepmc`, `medrxiv`, `biorxiv`
 - Türkçe: `trdizin`, `yoktez`, `dergipark`, `harman` — her birinde İngilizce kavram sorgusu, doğrudan Türkçe karşılık ve yerleşik Türkçe eş anlamlı varyant ayrı çağrılarla
-- Genişletilmiş konu/veri kaynakları (konuya uygun olanlar): `bioc`, `openaire`, `datacite`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`
+- Genişletilmiş konu/veri kaynakları (konuya uygun olanlar): `bioc`, `openaire`, `datacite`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar`
 - Tekilleştirme: `merge` (`sources` ile en az 3 dizin)
 - Kanıt katmanı: `integrity` (DOI listesi), `citations` (kritik atıf iddiası)
 - Web/resmî: `web_search` + en iyi sonuçlarda `fetch_content`; varsa `alpha_search`
+- `iascholar` kalıcı kimlikten arşiv ve korunmuş açık metin bağlantısı çözer. Uygun kimlik varsa hedefli erişim için kullanılır.
 - Kimlik/erişim: `arxiv` (arXiv kimliği veya DOI; DOI önce arXiv kimliğine çözülür), `scidb` (yalnız DOI), `unpaywall` (yalnız DOI; `UNPAYWALL_EMAIL` yoksa gerekçeli `blocked`). Bu üçü konu taraması sayılmaz; DOI/arXiv kimliği bulunan her tekil çalışma için ayrı çağrı yapılır.
 
 Kurallar:
-- Her researcher en az **5 farklı `katip_science_database_search` kanalı** artı `web_search` dener; koşu genelinde en az **8 farklı kanal** denenmiş olmalıdır.
+- Her researcher kendi sorusuyla ilgili kanal kapsamını ana turun makbuzları ve kendi hedefli sorgularıyla belgeler. Koşu genelinde en az **5 konu kanalı** ve **8 farklı kanal** denenmiş olmalıdır. Resmî belgeler ve gri literatür için `web_search` kullan.
 - Uygulanamayan kanal `n/a` ve gerekçeyle işaretlenir (ör. DOI ve arXiv kimliği yok); sessizce atlanmaz.
-- Kanal kapsamı tablosu zorunlu temel olarak 18 `katip_science_database_search` kanalının **tamamını** (semanticscholar, openalex, crossref, pubmed, europepmc, medrxiv, biorxiv, trdizin, yoktez, dergipark, doaj, core, unpaywall, merge, integrity, citations, arxiv, scidb) ve ek olarak taranan 10 genişletilmiş kaynağı (`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric` — toplam 28 kaynak / 20 konu kanalı), `web_search` ve varsa `alpha_search` kanallarını listeler. Uygulanamayan kanal `n/a` ve gerekçesiyle yazılır.
+- Kanal kapsamı tablosu zorunlu temel olarak 18 `katip_science_database_search` kanalının **tamamını** (semanticscholar, openalex, crossref, pubmed, europepmc, medrxiv, biorxiv, trdizin, yoktez, dergipark, doaj, core, unpaywall, merge, integrity, citations, arxiv, scidb) ve ek olarak taranan 11 genişletilmiş kaynağı (`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar` — 29 kayıtlı kaynak / 20 varsayılan konu kanalı), `web_search` ve varsa `alpha_search` kanallarını listeler. Uygulanamayan kanal `n/a` ve gerekçesiyle yazılır.
 - Kimlik keşfinden sonra `arxiv` için `n/a: başlangıç isteminde ID yok` gerekçesi tek başına yeterli değildir: DOI varsa önce arXiv DOI çözümü denenir ve `n/a` gerekçesi ancak gerçek deneme sonucunu yazar ("DOI→arXiv eşlemesi bulunamadı"). `arxiv` modu bir **kimlik çözücüsüdür**: arXiv deposu yalnız ön baskı barındırsa da bu mod DOI'den arXiv kimliği getirir, bu yüzden "klinik/biyomedikal alan" gerekçesiyle atlanmaz. `not_found` yalnız eşleme bulunamadığını belirtir, arXiv sürümünün yokluğunu kanıtlamaz. Aynı şekilde `unpaywall` ve `scidb` için DOI varken "erişim gerekmiyor" yazılmaz; her DOI en az bir kez denenir.
 - Her kanal için `kanal | sorgu | durum | dönen kayıt | kullanılan kayıt` satırı yazılır.
 - `merge` ile aynı makale tek kayda indirilir; `integrity` ile geri çekme denetlenir; `citations` olmadan kritik atıf iddiası kurulmaz.
 - Model belleği, önceki eğitim bilgisi veya yalnız başlık/özet tahmini kanıt sayılmaz. Her olgusal iddia bir araç çıktısına veya tam metin pasajına bağlanır.
 - Bir kanal hata verirse durma; hatayı `blocked` olarak tabloya yaz ve kalan kanallarla devam et.
 
-Görev dağıtmadan önce ana ajan `katip_science_database_search` ile en az 3 kanalda kapsam yoklaması yapar (ör. `semanticscholar`, `openalex`, `pubmed` veya `trdizin`) ve `web_search` ile resmî kılavuzları tarar; dönen kayıt sayılarını plana yazar. Bu yoklama, alt-ajan görevlerinin hangi kanalları kapsayacağını belirler.
+Görev dağıtmadan önce ana ajan geniş turun `queryLog` kayıtlarından ön tarama sayılarını alıp plana yazar ve `web_search` ile resmî kılavuzları tarar. Hangi kanal ve kavramların tamamlanacağına bu sonuçlarla karar verir.
 
 ### İki fazlı kanıt sözleşmesi
 
@@ -103,12 +104,12 @@ Kanıt toplama tek turda bitmez: keşif ile kimlik/erişim tamamlaması ayrı so
 
 **Faz 1 — Keşif (deterministik 20 kanallı tarama ve keşif araştırmacıları):**
 
-- Ana ajan kapsamlı keşif için birincil deterministik yol olarak `katip_kesif_yurut` (20 konu kanalını paralel tarar) çalıştırabilir ve plan her alt soruya keşif araştırmacısı atar. DOAJ ve CORE konu aramasında açıkça yer alır; Unpaywall konu girdisiyle çağrılmaz, yalnız DOI ile çalışır.
+- Ana ajan evidence kapısı `run` verince ve bu koşunun geniş turu henüz tamamlanmadıysa `katip_kesif_yurut` aracını bir kez çalıştırır. `--devam` sırasında önce aynı koşunun envanterini ve `queryLog` kayıtlarını kontrol eder. DOAJ ve CORE konu aramasında açıkça yer alır; Unpaywall konu girdisiyle çağrılmaz, yalnız DOI ile çalışır.
 - **Tohum envanter devri:** Aynı `slug` için daha önceki `/arastir` (`outputs/.drafts/<slug>-inventory.json`) veya `/scrape` (`outputs/<slug>-scrape.json`) çıktısı varsa sıfırdan taramak yerine bu kayıtları tohum olarak devral ve yalnızca eksik kanalları / yeni alt soruları tamamla.
 - **Uzun PDF ve PMC tam metin okuma:** `fetch_content` ile indirilen PDF metinleri makbuzlara otomatik aktarılır; uzun yerel belgeleri veya `document_parse` çıktılarını `bash` üzerinden `grep` ile taramak yerine `katip_arastirma(islem: "belge_parcala", sourcePath: "<yol>")` ile parçalayarak oku, `get_search_content` `findText` çağrılarını kısa tut (`limit: 2000`) ve biyomedikal tam metin erişiminde `katip_science_database_search` üzerinde `source: "bioc"` kullan.
 - `katip_kesif_yurut` ve `katip_science_database_search` sorgularında her sorguyu **2–4 çekirdek kavram sözcüğü** ile kur; 6+ sözcüğü tek bir katı `AND` sorgusuna yığma. Günlük/özgül terimleri daha geniş bilimsel/klinik terimlerden ayır (ör. `"salmon oil"` ile `"fish oil omega-3 feline"` ayrı tutulur). `katip_kesif_yurut` çağrısında `englishQuery` yanında `extraEnglishQueries` (1–2 tamamlayıcı İngilizce varyant) kullan; `turkishDirect` ve farklı akademik `turkishSynonym` alanlarını `"ve"`, `"sağlığı"`, `"kullanımı"` gibi dolgu sözcükleri olmadan 2–4 somut sözcükle kur. `yearFrom`/`yearTo` yalnızca kullanıcı tarih aralığı istediğinde veya güncellik merkeziyse geçilir.
 - TR Dizin, YÖK Tez, DergiPark ve ULAKBİM Harman'ın dördü de koşu genelinde taranır. Her ilgili kavram için İngilizce metin, doğrudan Türkçe karşılık ve yerleşik Türkçe eş anlamlı varyant ayrı gerçek çağrıdır; aynılaşan Türkçe varyant ikinci kez çağrılmaz. Yıl/erişim süzgeçleri ve özel ad/kısaltmalar korunur; çeviriyi model üretir. İlk sorgu boş dönse de varyantlar yapılır.
-- Aynı kaynak+kavram grubunu birden çok araştırmacıya atama. Ana ajanın kapsam yoklaması gerçek sorgu günlüğüyle çocuklara devredilir; aynı çağrı yeniden yapılmaz.
+- Aynı kanal–sorgu–filtre–sayfa bileşimini birden çok araştırmacıya atama. Başarılı ve boş dönen gerçek sorgular `queryLog` üzerinden devredilir; eşleşen çağrı tekrarlanmaz. Geçici hata ve engeller için gerekçeli yeniden deneme yapılabilir.
 - Her keşif çocuğu kendi çıktısında iki şeyi ayrı tutar: (a) bütün keşfedilen makalelerin **envanteri** (özgün başlık, bilinen yazar/yıl, DOI/URL/arXiv/PMID ve geldiği kaynak/sorgu; alıntısız adaylar da burada kalır), (b) gerçekten okunmuş pasajlardan oluşan **kanıt tablosu**. Envanterde bulunmak doğrulanmış kanıt olmak değildir.
 - Keşif çocukları erişilebilir tam metinleri okuyabilir; küresel DOI erişim taramasını kendileri başlatmaz ve ortak evidence önerisini yazmaz. Kanal kapsamı tablosunda bu kanalları "koşu düzeyinde kimlik/erişim sahibine devredildi" diye not ederler; bu bir başarılı çağrı beyanı değildir.
 
@@ -119,7 +120,7 @@ Kanıt toplama tek turda bitmez: keşif ile kimlik/erişim tamamlaması ayrı so
 - Evidence commit'ini yalnız bu görev `ready` döndürdükten sonra çalıştır. Görev `failed` dönerse veya sonucu okunamazsa commit etme; eksik kalan gerçek kapsamı mevcut kanal kapıları değerlendirir.
 
 Alt-ajanlar zorunludur:
-- Önce her researcher için `outputs/.plans/<slug>-T1.md` gibi bir görev özeti yaz.
+- Önce her researcher için `outputs/.plans/<slug>-T1.md` gibi bir görev özeti yaz. Özete ayrılan alt soruyu, `outputs/.drafts/<slug>-inventory.json` yolunu, `queryLog` devrini ve yalnız o göreve verilen yeni sorguları ekle. Adlandırılmış workflow ve dosya tabanlı workflow aynı görev özetini kullanır.
 - `subagent` araç çağrısı JSON'unu küçük ve geçerli tut.
 - Çok paragraflı talimatları `subagent` JSON'unun içine koyma.
 - Yalnızca desteklenen `subagent` anahtarlarını kullan. Araç şeması açıkça sunmadıkça `artifacts` gibi ek anahtarlar ekleme.
@@ -132,9 +133,9 @@ Alt-ajanlar zorunludur:
 
 ```js
 const discovery = await runs.all([
-  { key: "guidelines", agent: "researcher", task: "outputs/.plans/<slug>-T1.md dosyasını oku. Kanallar: web_search, pubmed, europepmc, semanticscholar, openalex, crossref, doaj, core. outputs/.drafts/<slug>-research-guidelines.md dosyasını yaz.", output: "outputs/.drafts/<slug>-research-guidelines.md" },
-  { key: "trials", agent: "researcher", task: "outputs/.plans/<slug>-T2.md dosyasını oku. Kanallar: web_search, pubmed, semanticscholar, openalex, crossref, medrxiv, biorxiv, doaj, core. outputs/.drafts/<slug>-research-trials.md dosyasını yaz.", output: "outputs/.drafts/<slug>-research-trials.md" },
-  { key: "turkiye", agent: "researcher", task: "outputs/.plans/<slug>-T3.md dosyasını oku. Kanallar: web_search, trdizin, yoktez, dergipark, harman, crossref, openalex. Her kavram için İngilizce + Türkçe karşılık + Türkçe eş anlamlı varyantı ayrı çağır. outputs/.drafts/<slug>-research-turkiye.md dosyasını yaz.", output: "outputs/.drafts/<slug>-research-turkiye.md" },
+  { key: "guidelines", agent: "researcher", task: "outputs/.plans/<slug>-T1.md dosyasını ve devredilen inventory/queryLog kayıtlarını oku. Hedefli kanallar: web_search, pubmed, europepmc, semanticscholar, openalex, crossref, doaj, core. outputs/.drafts/<slug>-research-guidelines.md dosyasını yaz.", output: "outputs/.drafts/<slug>-research-guidelines.md" },
+  { key: "trials", agent: "researcher", task: "outputs/.plans/<slug>-T2.md dosyasını ve devredilen inventory/queryLog kayıtlarını oku. Hedefli kanallar: web_search, pubmed, semanticscholar, openalex, crossref, medrxiv, biorxiv, doaj, core. outputs/.drafts/<slug>-research-trials.md dosyasını yaz.", output: "outputs/.drafts/<slug>-research-trials.md" },
+  { key: "turkiye", agent: "researcher", task: "outputs/.plans/<slug>-T3.md dosyasını ve devredilen inventory/queryLog kayıtlarını oku. Hedefli kanallar: web_search, trdizin, yoktez, dergipark, harman, crossref, openalex. Her kavram için İngilizce + Türkçe karşılık + Türkçe eş anlamlı varyantı ayrı çağır. outputs/.drafts/<slug>-research-turkiye.md dosyasını yaz.", output: "outputs/.drafts/<slug>-research-turkiye.md" },
 ]);
 if (!discovery || discovery.some((child) => !child || child.ok === false)) throw new Error("keşif alt-ajanları başarısız");
 const discoveryKeys = ["guidelines", "trials", "turkiye"];
@@ -178,7 +179,7 @@ Her researcher çıktısı için asgari derinlik kapısı:
 
 Bu eşikleri karşılamayan çıktıyı kabul etme; aynı görevi daha dar bir alt soruyla yeniden çalıştır. Erişilemeyen tam metinleri `blocked` olarak açıkça kaydet; sessizce atlama.
 
-Evidence aşaması commit'ine `channelCoverage` dizisini ekle. Her öğe `{ channel, status, query, results, used, reason }` alanlarını taşır; `status` değeri `ok`, `empty`, `error`, `blocked` veya `n/a` olur. Dizi zorunlu temel olarak 18 `katip_science_database_search` kanalının tamamını ve `web_search` kaydını içerir; ek olarak taranan genişletilmiş 10 kaynağı (`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric` — toplam 28 kaynak / 20 konu kanalı) da açıkça dahil eder. En az 5 farklı konu kanalı ve toplamda en az 8 kanal denenmiş olmalıdır; `n/a` ve `blocked` kanallar gerekçe taşır.
+Evidence aşaması commit'ine `channelCoverage` dizisini ekle. Her öğe `{ channel, status, query, results, used, reason }` alanlarını taşır; `status` değeri `ok`, `empty`, `error`, `blocked` veya `n/a` olur. Dizi zorunlu temel olarak 18 `katip_science_database_search` kanalının tamamını ve `web_search` kaydını içerir; ek olarak taranan genişletilmiş 10 kaynağı (`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar` — 29 kayıtlı kaynak / 20 varsayılan konu kanalı) da açıkça dahil eder. En az 5 farklı konu kanalı ve toplamda en az 8 kanal denenmiş olmalıdır; `n/a` ve `blocked` kanallar gerekçe taşır.
 
 Commit'ten önce `katip_arastirma` aracını `{"islem":"kanal_durum","slug":"<slug>"}` ile çağır (veya `katip arastirma kanal_durum <slug>` çalıştır) ve beyan edeceğin her `ok` kanalın makbuzda görünmesini sağla. Makbuzu olmayan kanalı kendin `katip_science_database_search` ile ara; hâlâ yoksa `n/a` veya `error` yaz. Motor `channelCoverage` ile gerçek makbuzları `teslim` öncesi eşleştirir; eksik beyan `E_CHANNEL_COVERAGE`, makbuzsuz beyan `E_CHANNEL_RECEIPTS` ile durur.
 
@@ -197,7 +198,7 @@ Sentez kaynağı `outputs/.plans/<slug>.state.json` içindeki `artifacts.evidenc
 - Soruya/temaya göre düzenlenmiş bulgular; her ana bölüm en az 3 ayrı kanıtla desteklenen iddia içerir, tek paragraflık bölüm yoktur
 - İlaç, sınıf veya cihaz bölümlerinde karşılaştırma tablosu: `sınıf/ürün | mekanizma | kanıt düzeyi | kilit çalışma | kaynakta varsa doz | Türkiye ruhsat/geri ödeme durumu`
 - Kanıta dayalı çekinceler, görüş birliği ve çelişkiler (ayrı alt bölüm)
-- Kapsam tablosu (18 temel bilim kanalı + genişletilmiş 10 kaynak [`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`] — toplam 28 kaynak / 20 konu kanalı + `web_search`, varsa `alpha_search`) ve `aşama | görev/tur | kaynak | gerçek sorgu/DOI/ID | durum | dönen | kullanılan | gerekçe` sorgu günlüğü; ikisi de commit edilmiş evidence `markdown`'ından türetilir
+- Kapsam tablosu (18 temel bilim kanalı + genişletilmiş 11 kaynak [`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar`] — 29 kayıtlı kaynak / 20 varsayılan konu kanalı + `web_search`, varsa `alpha_search`) ve `aşama | görev/tur | kaynak | gerçek sorgu/DOI/ID | durum | dönen | kullanılan | gerekçe` sorgu günlüğü; ikisi de commit edilmiş evidence `markdown`'ından türetilir
 - Kanıt boşlukları (ayrı alt bölüm; boşluğu silme, işaretle)
 - "Hangi yeni kanıt yanıtı değiştirir" alt bölümü (hangi bulgu hangi yönde değişirse)
 - Açık sorular
@@ -281,7 +282,7 @@ Ajan kaynak kökeni taslağını `outputs/.drafts/<slug>-provenance.md` dosyası
 - **Araştırma dosyaları:** [kullanılan dosyalar]
 ```
 
-Köken dosyasına iki tablo da eklenir: (a) 18 temel bilim kanalı + genişletilmiş 10 kaynak (`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`; toplam 28 kaynak / 20 konu kanalı) + `web_search` (varsa `alpha_search`) için tek satırlık kapsam; (b) `aşama (keşif/kimlik/erişim) | görev/tur | kaynak | gerçek sorgu/DOI/ID | durum | dönen | kullanılan | gerekçe` sorgu günlüğü. Bu tablolar `outputs/.plans/<slug>.state.json` içindeki `artifacts.evidence` yolundaki commit edilmiş evidence `markdown`'ından türetilir; çağrı sayısı, dönen kayıt ve tekil çalışma sayısı birbirinin yerine kullanılmaz.
+Köken dosyasına iki tablo da eklenir: (a) 18 temel bilim kanalı + genişletilmiş 11 kaynak (`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar`; 29 kayıtlı kaynak / 20 varsayılan konu kanalı) + `web_search` (varsa `alpha_search`) için tek satırlık kapsam; (b) `aşama (keşif/kimlik/erişim) | görev/tur | kaynak | gerçek sorgu/DOI/ID | durum | dönen | kullanılan | gerekçe` sorgu günlüğü. Bu tablolar `outputs/.plans/<slug>.state.json` içindeki `artifacts.evidence` yolundaki commit edilmiş evidence `markdown`'ından türetilir; çağrı sayısı, dönen kayıt ve tekil çalışma sayısı birbirinin yerine kullanılmaz.
 
 Yanıt vermeden önce tüm gerekli çıktıların diskte var olduğunu doğrula. Doğrulama tamamlanamadıysa `Verification: BLOCKED` veya `PASS WITH NOTES` ayarla ve eksik kontrolleri listele.
 

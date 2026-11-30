@@ -53,6 +53,7 @@ export interface QuickScanJudgment {
 	title: string;
 	question: string;
 	directAnswer?: string;
+	directAnswerBlocks?: Array<{ text: string; recordIds: string[] }>;
 	themes?: QuickScanTheme[];
 	practicalGuidance?: string[];
 	openQuestions?: string[];

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import { XMLValidator } from "fast-xml-parser";
@@ -21,11 +21,57 @@ import {
 	tokenizeCrossReferences,
 } from "../src/docx/ooxml-fields.js";
 import { parseKatipWorkspace } from "../src/docx/parser.js";
-import type { DocxSection } from "../src/docx/types.js";
+import { checkDergiparkRuntime } from "../src/docx/plugins/dergipark/index.js";
+import { exportLiteraturDocx } from "../src/docx/registry.js";
+import type { DocxPluginId, DocxSection } from "../src/docx/types.js";
 
 function makeTempDir(prefix = "katip-docx-ir-crossref-"): string {
 	return mkdtempSync(join(tmpdir(), prefix));
 }
+
+test("araştırma DOCX çıktısı teknik tabloları atlar, kanıt ve kaynakçayı taşır", async (t) => {
+	const workspace = makeTempDir();
+	t.after(() => rmSync(workspace, { recursive: true, force: true }));
+	mkdirSync(join(workspace, "outputs"));
+	const body = [
+		"", "## Yöntem", "", "Bilimsel bulgu için Tablo 1 ve kaynak [1] incelendi.", "",
+		"## Kapsam Tablosu", "", "| Kaynak | Durum | Kayıt |", "| --- | --- | --- |", "| TEKNIKKAPSAM | ok | 1 |", "",
+		"## Kimlik ve Erişim Günlüğü", "", "| Aşama | Kaynak | Sorgu / DOI | Durum | Dönen | Kullanılan | Gerekçe |",
+		"| --- | --- | --- | --- | --- | --- | --- |", "| keşif | OpenAlex | TEKNIKSORGU | ok | 1 | 1 | örnek |", "",
+		"## Bulgular", "", "**Tablo 1:** Bilimsel bulgu", "| Çalışma | Sonuç |", "| --- | --- |", "| Örnek | BILIMSELBULGU |", "",
+		"## PRISMA 2020 Akışı", "", "| Aşama | Sayı |", "| --- | --- |", "| Tanımlanan kayıt | 2 |", "| Dahil edilen çalışma | 1 |", "",
+		"## Kaynakça", "", "1. Yılmaz, A. (2025). Benzersiz kaynak başlığı. https://example.com/yayin", "",
+	].join("\n");
+	const appRoot = resolve(import.meta.dirname, "..");
+	const formats: DocxPluginId[] = ["kaeu", "yok-tez"];
+	if (checkDergiparkRuntime(appRoot).ok) formats.push("dergipark");
+	for (const [slug, header] of [["literatur", "- İş akışı: literatur (sistemli)\n"], ["derinarastir", ""]] as const) {
+		const reportPath = join(workspace, "outputs", `${slug}.md`);
+		const markdown = `# Araştırma\n\n${header}${body}`;
+		writeFileSync(reportPath, markdown);
+		if (!header) writeFileSync(join(workspace, "outputs", `${slug}.provenance.md`), "# Köken\n\n## Motor kaydı\n\n- İş akışı: derinarastir\n");
+		const ir = parseKatipWorkspace({ workspace, slug, reportPath });
+		assert.ok(ir.prisma);
+		assert.equal(ir.tables[0].caption, "Bilimsel bulgu");
+		assert.ok(ir.tables.every(({ sectionTitle }) => !["Kapsam Tablosu", "Kimlik ve Erişim Günlüğü"].includes(sectionTitle)));
+		const result = await exportLiteraturDocx({ workspace, slug, ...(header ? {} : { reportPath }), formats, appRoot });
+		assert.equal(result.ok, true, JSON.stringify(result.errors));
+		assert.equal(result.results.length, formats.length);
+		for (const output of result.results) {
+			const zip = await JSZip.loadAsync(readFileSync(output.outputPath));
+			const xml = await zip.file("word/document.xml")!.async("string");
+			assert.doesNotMatch(xml, /TEKNIKKAPSAM|TEKNIKSORGU|Kapsam Tablosu|Kimlik ve Erişim Günlüğü/u);
+			assert.match(xml, /BILIMSELBULGU/u);
+			assert.match(xml, /Benzersiz kaynak başlığı/u);
+			assert.ok(/REF katip_tablo_\d+(?:_\d+)?/u.test(xml), `${output.pluginId}: bilimsel çapraz referans eksik`);
+		}
+		assert.equal(readFileSync(reportPath, "utf8"), markdown);
+	}
+	const manualPath = join(workspace, "bagimsiz.md");
+	writeFileSync(manualPath, `# Bağımsız Rapor\n${body}`);
+	const manual = parseKatipWorkspace({ workspace, slug: "derinarastir", reportPath: manualPath });
+	assert.ok(manual.tables.some(({ sectionTitle }) => sectionTitle === "Kimlik ve Erişim Günlüğü"));
+});
 
 test("parseFigureLine ve parseCaptionLine Markdown görsel ve başlık biçimlerini ayrıştırır", () => {
 	const basic = parseFigureLine("![Model Mimarisi](figures/arch.png)");

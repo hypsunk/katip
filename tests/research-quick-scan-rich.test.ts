@@ -97,6 +97,23 @@ function makeRichInventory(): ResearchInventory {
 }
 
 describe("research quick-scan rich synthesis", () => {
+	it("binds each answer paragraph to its report rows and rejects invalid evidence", () => {
+		const inventory = makeRichInventory();
+		const judgment = {
+			schemaVersion: 1, title: "Uyku ve Bellek", question: "Uyku belleği nasıl etkiler?",
+			scores: [{ recordId: "R1", relevance: 95, reason: "Doğrudan kanıt" }, { recordId: "R2", relevance: 87, reason: "İlgili kanıt" }],
+			summaries: [{ recordId: "R1", summary: "İlk çalışma." }, { recordId: "R2", summary: "İkinci çalışma." }],
+			takeaways: [], limitations: [], unscoredPolicy: "exclude_below_threshold",
+		};
+		const directAnswerBlocks = [{ text: "Birinci bulgu.", recordIds: ["R1"] }, { text: "İkinci bulgu.", recordIds: ["R2", "R2"] }];
+		const result = renderQuickScanReport({ inventory, judgment: { ...judgment, directAnswerBlocks } });
+		assert.match(result.final, /Birinci bulgu\. \(#1\)\n\nİkinci bulgu\. \(#2\)/u);
+		const invalid = validateQuickScanJudgment({ ...judgment, directAnswerBlocks: [{ text: "Hatalı.", recordIds: ["R3", "R999"] }] }, inventory);
+		assert.equal(invalid.ok, false);
+		assert.match(invalid.feedback, /Geri çekilmiş kayıt "R3"/u);
+		assert.match(invalid.feedback, /Bilinmeyen kayıt kimliği "R999"/u);
+	});
+
 	it("renders rich synthesis, reader-first section order, ASCII-normalized evidence, and fluent Turkish without legacy English tags", () => {
 		const inventory = makeRichInventory();
 		const judgment = {
