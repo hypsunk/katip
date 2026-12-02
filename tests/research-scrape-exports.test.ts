@@ -521,6 +521,15 @@ describe("coverage.mjs extended channels & 18-channel baseline", () => {
 			"dblp",
 			"eric",
 			"iascholar",
+			"chemrxiv",
+			"eartharxiv",
+			"psyarxiv",
+			"socarxiv",
+			"lens",
+			"dimensions",
+			"orcid",
+			"cited_by",
+			"journal_check",
 		]);
 
 		// 18-channel baseline still passes without declaring extended channels

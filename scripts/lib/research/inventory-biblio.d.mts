@@ -30,5 +30,6 @@ export declare function linkPreprintRelation(
 	left: { doi?: string | null; preprintOfDoi?: string | null; publishedVersionDoi?: string | null },
 	right: { doi?: string | null; preprintOfDoi?: string | null; publishedVersionDoi?: string | null },
 ): void;
+export declare function mergePreprintIntoPublishedRecord(published: CanonicalRecord, preprint: CanonicalRecord): void;
 export declare function mergeRecordInto(target: CanonicalRecord, incoming: CanonicalRecord): void;
 export declare function cloneRecord(record: CanonicalRecord): CanonicalRecord;

@@ -6,11 +6,14 @@ export {
 	isGenericVenue,
 	isPreprintDoi,
 	linkPreprintRelation,
+	mergePreprintIntoPublishedRecord,
 	mergeRecordInto,
 	preferOaStatus,
 	type BiblioFields,
 	type OaMetadata,
 } from "./inventory-biblio.mjs";
+import type { AuthorProfile } from "./author-identity.mjs";
+import type { PreprintVersionEntry } from "./preprint-linker.mjs";
 
 export declare const INVENTORY_SCHEMA_VERSION: 1;
 
@@ -44,6 +47,7 @@ export interface CanonicalRecord {
 	recordId: string;
 	title: string;
 	authors: string[];
+	authorProfiles?: AuthorProfile[];
 	year: number | null;
 	venue: string | null;
 	abstract: string | null;
@@ -67,6 +71,7 @@ export interface CanonicalRecord {
 	effectiveIndexes: string[];
 	preprintOfDoi: string | null;
 	publishedVersionDoi: string | null;
+	preprintVersions?: PreprintVersionEntry[];
 	publicationTypes?: string[];
 	studyDesign?: CanonicalStudyDesign | null;
 	isPreprint?: boolean;
@@ -128,7 +133,8 @@ export declare function extractCanonicalRow(
 
 export declare function dedupeCanonicalRecords(
 	rows: CanonicalRecord[],
-): { records: CanonicalRecord[]; duplicates: number };
+	options?: { collapsePreprints?: boolean },
+): { records: CanonicalRecord[]; duplicates: number; preprintsCollapsed: number };
 
 export declare function verifyMetadataMatch(
 	candidate: {

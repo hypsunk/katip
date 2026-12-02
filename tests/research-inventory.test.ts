@@ -54,7 +54,7 @@ test("extractCanonicalRow heterojen adaptör kayıtlarını normalleştirir", ()
 	assert.equal(epmc.doiResolution, "unresolved");
 });
 
-test("dedupeCanonicalRecords çoklu kimlikleri birleştirir ama ön baskı ile yayını ayrı korur", () => {
+test("dedupeCanonicalRecords çoklu kimlikleri birleştirir ve eşleşen ön baskıları hakemli yayına indirger", () => {
 	const s2 = extractCanonicalRow(
 		{
 			title: "UC-II Clinical Trial",
@@ -106,7 +106,7 @@ test("dedupeCanonicalRecords çoklu kimlikleri birleştirir ama ön baskı ile y
 		"europepmc",
 	);
 
-	const { records, duplicates } = dedupeCanonicalRecords([
+	const { records, duplicates, preprintsCollapsed } = dedupeCanonicalRecords([
 		s2,
 		pubmedOnlyPmid,
 		preprint,
@@ -114,15 +114,33 @@ test("dedupeCanonicalRecords çoklu kimlikleri birleştirir ama ön baskı ile y
 		preprintDifferentYear,
 	]);
 
-	// s2 + pubmedOnlyPmid + publishedSameAuthorYear tek kayda birleşir;
-	// farklı DOI taşıyan preprint ve preprintDifferentYear ayrı kayıtlar olarak kalır.
-	assert.equal(duplicates, 2);
-	assert.equal(records.length, 3);
+	// Hakemli kayıt (s2 + pubmed + doaj) birincil kalır; eşleşen iki ön baskı
+	// bu hakemli kayda indirgenir ve preprintOfDoi + preprintVersions içinde korunur.
+	assert.equal(preprintsCollapsed, 2);
+	assert.equal(duplicates, 4);
+	assert.equal(records.length, 1);
 	assert.equal(records[0]!.recordId, "R1");
-	assert.deepEqual(records[0]!.sources, ["semanticscholar", "pubmed", "doaj"]);
+	assert.equal(records[0]!.doi, "10.1038/s41598-025-17505-0");
 	assert.equal(records[0]!.venue, "Scientific Reports");
+	assert.equal(records[0]!.year, 2025);
+	assert.equal(records[0]!.isPreprint, false);
+	assert.deepEqual(records[0]!.sources, ["semanticscholar", "pubmed", "doaj", "biorxiv", "medrxiv"]);
+	assert.equal(records[0]!.preprintOfDoi, "10.1101/2025.01.01.888888");
+	assert.equal(records[0]!.preprintVersions?.length, 2);
+	assert.deepEqual(
+		records[0]!.preprintVersions?.map((v) => v.doi),
+		["10.1101/2025.01.01.888888", "10.1101/2024.09.01.999999"],
+	);
 
-	const linkedPreprint = records.find((item) => item.doi === "10.1101/2025.01.01.888888");
+	// collapsePreprints: false seçeneği ön baskıları ayrı tutup ilişkilendirmeyi korur.
+	const uncollapsed = dedupeCanonicalRecords(
+		[s2, pubmedOnlyPmid, preprint, publishedSameAuthorYear, preprintDifferentYear],
+		{ collapsePreprints: false },
+	);
+	assert.equal(uncollapsed.preprintsCollapsed, 0);
+	assert.equal(uncollapsed.duplicates, 2);
+	assert.equal(uncollapsed.records.length, 3);
+	const linkedPreprint = uncollapsed.records.find((item) => item.doi === "10.1101/2025.01.01.888888");
 	assert.ok(linkedPreprint);
 	assert.equal(linkedPreprint.publishedVersionDoi, "10.1038/s41598-025-17505-0");
 });

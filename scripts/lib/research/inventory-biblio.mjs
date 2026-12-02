@@ -1,5 +1,10 @@
 // Envanter kayıtları için künye çıkarma, açık erişim üstverisi ve kayıt
 // birleştirme yardımcıları (`inventory.mjs` ile `batch-scrape` arasında ortak).
+import { authorsMatch, extractAuthorProfiles, unifyAuthors } from "./author-identity.mjs";
+import { PREPRINT_DOI_PREFIXES, isPreprintDoi } from "./preprint-linker.mjs";
+
+export { PREPRINT_DOI_PREFIXES, isPreprintDoi };
+
 export const INTEGRITY_RANK = {
 	unknown: 0,
 	clean: 1,
@@ -8,14 +13,6 @@ export const INTEGRITY_RANK = {
 	expression_of_concern: 4,
 	retracted: 5,
 };
-
-export const PREPRINT_DOI_PREFIXES = [
-	"10.1101/",
-	"10.48550/",
-	"10.21203/",
-	"10.31219/",
-	"10.20944/",
-];
 
 export const STUDY_DESIGN_RANK = {
 	article: 0,
@@ -39,11 +36,6 @@ export function cleanStr(value) {
 
 export function asObj(value) {
 	return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-
-export function isPreprintDoi(doi) {
-	if (!doi) return false;
-	return PREPRINT_DOI_PREFIXES.some((prefix) => doi.startsWith(prefix));
 }
 
 export function extractOaMetadata(row) {
@@ -119,6 +111,75 @@ export function linkPreprintRelation(left, right) {
 	}
 }
 
+function mergeAuthorsInto(target, incoming) {
+	const targetProfiles = extractAuthorProfiles(target);
+	const incomingProfiles = extractAuthorProfiles(incoming);
+	if (targetProfiles.length === 0 && incomingProfiles.length > 0) {
+		target.authors = incomingProfiles.map((p) => p.canonicalName);
+		target.authorProfiles = incomingProfiles;
+		return;
+	}
+	if (targetProfiles.length > 0 && incomingProfiles.length > 0) {
+		const merged = targetProfiles.map((tProf) => {
+			const match = incomingProfiles.find((iProf) => authorsMatch(tProf, iProf));
+			return match ? (unifyAuthors([tProf, match]).authorProfiles[0] ?? tProf) : tProf;
+		});
+		target.authors = merged.map((p) => p.canonicalName);
+		target.authorProfiles = merged;
+	}
+}
+
+function mergePreprintVersionsInto(target, incoming) {
+	if (!Array.isArray(incoming.preprintVersions) || incoming.preprintVersions.length === 0) return;
+	const existing = Array.isArray(target.preprintVersions) ? [...target.preprintVersions] : [];
+	for (const ver of incoming.preprintVersions) {
+		if (!ver || (!ver.doi && !ver.url && !ver.server)) continue;
+		const dup = existing.some(
+			(ev) => (ver.doi && ev.doi === ver.doi) || (!ver.doi && ver.url && ev.url === ver.url),
+		);
+		if (!dup) existing.push({ ...ver });
+	}
+	if (existing.length > 0) target.preprintVersions = existing;
+}
+
+/**
+ * Ön baskı kaydındaki yararlı üstveriyi (PDF, özet, ORCID, arXiv, kaynaklar, bütünlük)
+ * hakemli yayının dergi/yıl/DOI/cilt/sayı/sayfa bilgilerini ezmeden birleştirir.
+ */
+export function mergePreprintIntoPublishedRecord(published, preprint) {
+	for (const source of preprint.sources ?? []) {
+		if (!published.sources.includes(source)) published.sources.push(source);
+	}
+	for (const indexName of preprint.effectiveIndexes ?? []) {
+		if (!published.effectiveIndexes.includes(indexName)) published.effectiveIndexes.push(indexName);
+	}
+	if (!published.arxivId && preprint.arxivId) published.arxivId = preprint.arxivId;
+	if (!published.pmid && preprint.pmid) published.pmid = preprint.pmid;
+	if (!published.pmcid && preprint.pmcid) published.pmcid = preprint.pmcid;
+	if (!published.abstract && preprint.abstract) published.abstract = preprint.abstract;
+	if (!published.openAccessPdf && preprint.openAccessPdf) published.openAccessPdf = preprint.openAccessPdf;
+	if (!published.scidbPdf && preprint.scidbPdf) published.scidbPdf = preprint.scidbPdf;
+	if (!published.scidbUrl && preprint.scidbUrl) published.scidbUrl = preprint.scidbUrl;
+	if (published.citationCount === null && preprint.citationCount !== null) {
+		published.citationCount = preprint.citationCount;
+	}
+	if ((INTEGRITY_RANK[preprint.integrity] ?? 0) > (INTEGRITY_RANK[published.integrity] ?? 0)) {
+		published.integrity = preprint.integrity;
+	}
+	for (const notice of preprint.integrityNotices ?? []) {
+		if (!published.integrityNotices.some((item) => item.type === notice.type && item.noticeDoi === notice.noticeDoi)) {
+			published.integrityNotices.push(notice);
+		}
+	}
+	mergeAuthorsInto(published, preprint);
+	mergePreprintVersionsInto(published, preprint);
+	if (preprint.doi && !published.preprintOfDoi) published.preprintOfDoi = preprint.doi;
+	published.oaStatus = preferOaStatus(published.oaStatus ?? null, preprint.oaStatus ?? null);
+	published.oaLandingUrl ||= preprint.oaLandingUrl ?? null;
+	published.isPreprint = false;
+	if (published.studyDesign === "preprint") published.studyDesign = "article";
+}
+
 export function mergeRecordInto(target, incoming) {
 	for (const source of incoming.sources) if (!target.sources.includes(source)) target.sources.push(source);
 	for (const indexName of incoming.effectiveIndexes) {
@@ -139,7 +200,7 @@ export function mergeRecordInto(target, incoming) {
 		// Türkçe ya da daha tam başlık varsa boş/kesik olanı tamamla.
 		target.title = incoming.title;
 	}
-	if (target.authors.length === 0 && incoming.authors.length > 0) target.authors = incoming.authors;
+	mergeAuthorsInto(target, incoming);
 	if (target.year === null && incoming.year !== null) target.year = incoming.year;
 	if ((!target.venue || isGenericVenue(target.venue)) && incoming.venue && !isGenericVenue(incoming.venue)) {
 		target.venue = incoming.venue;
@@ -169,6 +230,7 @@ export function mergeRecordInto(target, incoming) {
 	if (!target.url && incoming.url) target.url = incoming.url;
 	if (!target.preprintOfDoi && incoming.preprintOfDoi) target.preprintOfDoi = incoming.preprintOfDoi;
 	if (!target.publishedVersionDoi && incoming.publishedVersionDoi) target.publishedVersionDoi = incoming.publishedVersionDoi;
+	mergePreprintVersionsInto(target, incoming);
 	const pubSeen = new Set((target.publicationTypes ??= []).map((item) => item.toLowerCase()));
 	for (const item of incoming.publicationTypes ?? []) {
 		if (!pubSeen.has(item.toLowerCase())) {
@@ -202,6 +264,12 @@ export function cloneRecord(record) {
 	return {
 		...record,
 		authors: [...record.authors],
+		...(Array.isArray(record.authorProfiles)
+			? { authorProfiles: record.authorProfiles.map((p) => ({ ...p, aliases: [...(p.aliases ?? [])] })) }
+			: {}),
+		...(Array.isArray(record.preprintVersions)
+			? { preprintVersions: record.preprintVersions.map((v) => ({ ...v })) }
+			: {}),
 		integrityNotices: [...(record.integrityNotices ?? [])],
 		sources: [...record.sources],
 		effectiveIndexes: [...record.effectiveIndexes],

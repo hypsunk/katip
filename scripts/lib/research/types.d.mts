@@ -1,5 +1,7 @@
 // Kanıt paketi tipleri. Motor bilimsel hüküm üretmez; bu tipler yalnız kayıt
 // biçimini ve programın denetlediği bağlantıları tanımlar.
+export type { AuthorProfile } from "./author-identity.mjs";
+export type { PreprintLinks, PreprintPairReason, PreprintVersionEntry } from "./preprint-linker.mjs";
 
 export type SourceIntegrity = "clean" | "retracted" | "expression_of_concern" | "corrected" | "unknown";
 export type SnapshotOrigin = "tool_output" | "imported_file";

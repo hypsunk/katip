@@ -2,6 +2,7 @@
 import { existsSync } from "node:fs";
 import { extname, join } from "node:path";
 
+import { authorsMatch, canonicalizeCorpusAuthors, extractAuthorProfiles, unifyAuthors } from "./author-identity.mjs";
 import { formatBibliography, formatCitationCluster, formatSingleReference, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
 import { allocateCitationKey } from "./export-scrape.mjs";
 import { normalizeDoi, normalizePmcid, normalizePmid, normalizeTitle } from "./identity.mjs";
@@ -70,13 +71,25 @@ function pickMoreInformativeIntegrity(existing, incoming) {
 	return (INTEGRITY_RANK[next] ?? 1) >= (INTEGRITY_RANK[cur] ?? 1) ? next : cur;
 }
 
+function hasRichAuthorProfiles(profiles, explicit = false) {
+	return (
+		Array.isArray(profiles) &&
+		profiles.length > 0 &&
+		(explicit || profiles.some((p) => Boolean(p?.orcid) || (Array.isArray(p?.aliases) && p.aliases.length > 0)))
+	);
+}
+
 function buildEntry(raw) {
 	const doi = cleanString(raw.doi), pmid = cleanString(raw.pmid), pmcid = cleanString(raw.pmcid);
 	const integrity = normalizeIntegrity(raw.integrity);
+	const explicitProfiles = Array.isArray(raw.authorProfiles) && raw.authorProfiles.length > 0;
+	const extractedProfiles = extractAuthorProfiles(raw);
+	const authors = Array.isArray(raw.authors) ? raw.authors.filter(Boolean) : extractedProfiles.map((p) => p.canonicalName);
 	return {
 		citekey: cleanString(raw.citekey) ?? "ref",
 		title: cleanString(raw.title) ?? "(Başlıksız kayıt)",
-		authors: Array.isArray(raw.authors) ? raw.authors.filter(Boolean) : [],
+		authors,
+		...(hasRichAuthorProfiles(extractedProfiles, explicitProfiles) ? { authorProfiles: extractedProfiles } : {}),
 		year: parseYear(raw.year),
 		venue: cleanString(raw.venue), volume: cleanString(raw.volume),
 		issue: cleanString(raw.issue), pages: cleanString(raw.pages),
@@ -248,6 +261,8 @@ export function parseCslJson(input) {
 		return buildEntry({
 			citekey: cleanString(item["citation-key"]) ?? cleanString(item.id) ?? `ref-${idx + 1}`,
 			title: item.title, authors: Array.isArray(item.author) ? item.author.map(formatCslAuthor) : [],
+			author: Array.isArray(item.author) ? item.author : undefined,
+			authorProfiles: Array.isArray(item.authorProfiles) ? item.authorProfiles : undefined,
 			year: item.issued?.["date-parts"]?.[0]?.[0] ?? item.issued?.raw ?? item.issued?.literal ?? item.year,
 			venue: item["container-title"] ?? item["collection-title"] ?? item.publisher,
 			volume: item.volume, issue: item.issue, pages: item.page ?? item.pages,
@@ -279,10 +294,29 @@ function findMatchingIndex(entries, candidate) {
 }
 
 function mergeEntry(existing, incoming, now) {
+	const existingProfiles = extractAuthorProfiles(existing);
+	const incomingProfiles = extractAuthorProfiles(incoming);
+	let mergedAuthors = Array.isArray(existing.authors) && existing.authors.length > 0 ? [...existing.authors] : [...(incoming.authors ?? [])];
+	let mergedProfiles = existingProfiles;
+	if (existingProfiles.length === 0 && incomingProfiles.length > 0) {
+		mergedProfiles = incomingProfiles;
+		mergedAuthors = incomingProfiles.map((p) => p.canonicalName);
+	} else if (existingProfiles.length > 0 && incomingProfiles.length > 0) {
+		mergedProfiles = existingProfiles.map((eProf) => {
+			const match = incomingProfiles.find((iProf) => authorsMatch(eProf, iProf));
+			return match ? (unifyAuthors([eProf, match]).authorProfiles[0] ?? eProf) : eProf;
+		});
+		mergedAuthors = mergedProfiles.map((p) => p.canonicalName);
+	}
+	const explicitProfiles = Boolean(
+		(Array.isArray(existing.authorProfiles) && existing.authorProfiles.length > 0) ||
+		(Array.isArray(incoming.authorProfiles) && incoming.authorProfiles.length > 0),
+	);
 	const merged = {
 		citekey: cleanString(existing.citekey) ?? cleanString(incoming.citekey) ?? "ref",
 		title: existing.title && existing.title !== "(Başlıksız kayıt)" ? existing.title : incoming.title,
-		authors: Array.isArray(existing.authors) && existing.authors.length > 0 ? existing.authors : incoming.authors,
+		authors: mergedAuthors,
+		...(hasRichAuthorProfiles(mergedProfiles, explicitProfiles) ? { authorProfiles: mergedProfiles } : {}),
 		year: existing.year ?? incoming.year ?? null,
 	};
 	for (const field of MERGE_FIELDS) merged[field] = existing[field] || incoming[field] || null;
@@ -302,6 +336,8 @@ function normalizeLibraryRecord(raw) {
 		citekey: explicitKey ?? "__pending__",
 		title: raw.title,
 		authors,
+		author: Array.isArray(raw.authors) ? raw.authors : undefined,
+		authorProfiles: Array.isArray(raw.authorProfiles) ? raw.authorProfiles : undefined,
 		year: raw.year ?? raw.issued?.["date-parts"]?.[0]?.[0],
 		venue: raw.venue ?? raw.journal ?? raw["container-title"],
 		volume: raw.volume,
@@ -339,8 +375,17 @@ function upsertEntriesIntoLibrary(workspaceRoot, libraryPath, items) {
 			updated += 1;
 		}
 	}
-	writeFileAtomicSync(resolvedLibrary.absolute, `${JSON.stringify({ schemaVersion: 1, updatedAt: now, entries }, null, 2)}\n`);
-	return { libraryPath: resolvedLibrary.relative, added, updated, total: entries.length, entries };
+	const unifiedEntries = canonicalizeCorpusAuthors(entries).map((entry, idx) => {
+		const orig = entries[idx];
+		const hadExplicit = Array.isArray(orig?.authorProfiles) && orig.authorProfiles.length > 0;
+		if (!hasRichAuthorProfiles(entry.authorProfiles, hadExplicit)) {
+			const { authorProfiles: _omitted, ...rest } = entry;
+			return rest;
+		}
+		return entry;
+	});
+	writeFileAtomicSync(resolvedLibrary.absolute, `${JSON.stringify({ schemaVersion: 1, updatedAt: now, entries: unifiedEntries }, null, 2)}\n`);
+	return { libraryPath: resolvedLibrary.relative, added, updated, total: unifiedEntries.length, entries: unifiedEntries };
 }
 
 /** BibTeX veya CSL-JSON dosyasını okuyup tekilleştirerek kütüphaneye atomik yazar. */
@@ -388,7 +433,9 @@ export function collectPublishedLibraryRecords(workspace, state, { publishedOnly
 	if (sources) return enrichSourcesFromInventory(sources.filter((record) => record && typeof record === "object" && !Array.isArray(record)), inventory).filter(eligible);
 	if (publishedOnly || !Array.isArray(inventory?.records)) return [];
 	return inventory.records.filter(eligible).map((record) => ({
-		title: record.title, authors: record.authors, year: record.year, venue: record.venue,
+		title: record.title, authors: record.authors,
+		...(Array.isArray(record.authorProfiles) && record.authorProfiles.length > 0 ? { authorProfiles: record.authorProfiles } : {}),
+		year: record.year, venue: record.venue,
 		volume: record.volume ?? null, issue: record.issue ?? null, pages: record.pages ?? null,
 		doi: record.doi, doiUrl: record.doiUrl, url: record.url, pmid: record.pmid, pmcid: record.pmcid,
 		type: record.type ?? record.publicationTypes?.[0] ?? record.studyDesign ?? null, abstract: record.abstract, integrity: record.integrity,

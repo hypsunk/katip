@@ -59,7 +59,7 @@ function extractEuropePmcDois(body: string): string[] {
 test("verifyReferencesIntegrity batches 50 DOIs into 2 concurrent Crossref batch calls (40 + 10)", async () => {
 	const entries = Array.from({ length: 50 }, (_, idx) => ({
 		citekey: `paper${idx + 1}`,
-		title: `Paper ${idx + 1}`,
+		title: `Title for 10.1000/batch.${idx + 1}`,
 		doi: `10.1000/batch.${idx + 1}`,
 	}));
 
@@ -206,6 +206,8 @@ test("DataCite/arXiv prefixes skip Crossref HTTP calls while still honoring Retr
 			corrected: 0,
 			notFound: 0,
 			unverified: 3,
+			metadataMismatch: 0,
+			journalWarnings: 0,
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

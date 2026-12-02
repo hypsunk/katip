@@ -55,8 +55,12 @@ test("buildHelpSections exposes Araştırma Motoru and DOCX Dışa Aktarma secti
 	assert.ok(engineSection?.commands.some((cmd) => cmd.usage.startsWith("/arastirma")));
 
 	const docxSection = sections.find((section) => section.title === "DOCX Dışa Aktarma");
-	assert.ok(docxSection?.commands.some((cmd) => cmd.usage.startsWith("/docx ")));
-	assert.ok(docxSection?.commands.some((cmd) => cmd.usage.startsWith("/docx-ayar")));
+	assert.ok(docxSection?.commands.some((cmd) => cmd.usage.startsWith("/docx <slug|ayar>")));
+	assert.equal(docxSection?.commands.some((cmd) => cmd.usage.startsWith("/docx-ayar")), false);
+
+	const allSections = buildHelpSections(pi, { includeHidden: true });
+	const allDocxSection = allSections.find((section) => section.title === "DOCX Dışa Aktarma");
+	assert.ok(allDocxSection?.commands.some((cmd) => cmd.usage.startsWith("/docx-ayar")));
 
 	// Dynamic section fallback: a newly added section outside the preferred list is still included.
 	const dynamicSpec = {

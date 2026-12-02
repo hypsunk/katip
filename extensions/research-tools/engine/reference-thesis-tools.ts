@@ -130,12 +130,21 @@ function loadThesisIntegrityInputs(workspace: string, inventoryRelPath: string, 
 		const items = Array.isArray(inv.sources) && inv.sources.length > 0 ? inv.sources : Array.isArray(inv.records) ? inv.records : [];
 		if (items.length > 0) return items;
 	}
-	return readReferenceLibrary(root, libraryPath).entries.map((entry) => ({
-		citekey: entry.citekey,
-		title: entry.title,
-		doi: entry.doi,
-		url: entry.url,
-	}));
+	return readReferenceLibrary(root, libraryPath).entries.map((entry) => {
+		const extra = entry as unknown as { issn?: string | null };
+		return {
+			citekey: entry.citekey,
+			title: entry.title,
+			authors: entry.authors,
+			year: entry.year,
+			venue: entry.venue,
+			...(extra.issn ? { issn: extra.issn } : {}),
+			doi: entry.doi,
+			url: entry.url,
+			pmid: entry.pmid,
+			pmcid: entry.pmcid,
+		};
+	});
 }
 
 export function createReferenceThesisHandlers(deps: ReferenceThesisDeps = {}) {
@@ -225,15 +234,30 @@ export function createReferenceThesisHandlers(deps: ReferenceThesisDeps = {}) {
 
 			const library = readReferenceLibrary(workspace, params.kutuphane);
 			const target = params.kutuphane ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE;
-			const integrityEntries: ReferenceIntegrityInput[] = library.entries.map(({ citekey, title, doi, url }) => ({ citekey, title, doi, url }));
+			const integrityEntries: ReferenceIntegrityInput[] = library.entries.map((entry) => {
+				const extra = entry as unknown as { issn?: string | null };
+				return {
+					citekey: entry.citekey,
+					title: entry.title,
+					authors: entry.authors,
+					year: entry.year,
+					venue: entry.venue,
+					...(extra.issn ? { issn: extra.issn } : {}),
+					doi: entry.doi,
+					url: entry.url,
+					pmid: entry.pmid,
+					pmcid: entry.pmcid,
+				};
+			});
 			const report = await verifyFn(integrityEntries, {
 				...deps.integrityOptions,
 				...(params.cevrimdisi ? { offlineOnly: true } : {}),
 			});
-			const hasCritical = report.summary.retracted > 0 || report.summary.notFound > 0;
+			const metadataMismatch = report.summary.metadataMismatch ?? 0;
+			const hasCritical = report.summary.retracted > 0 || report.summary.notFound > 0 || metadataMismatch > 0;
 			const lines = [formatIntegrityReportTurkish(report)];
 			if (hasCritical) {
-				lines.push(`Uyarı: Kaynak bütünlük denetiminde ${report.summary.retracted} geri çekilmiş ve ${report.summary.notFound} Crossref'te bulunamayan DOI saptandı.`);
+				lines.push(`Uyarı: Kaynak bütünlük denetiminde ${report.summary.retracted} geri çekilmiş, ${report.summary.notFound} bulunamayan (olası uydurma) ve ${metadataMismatch} üstveri uyuşmazlıklı kaynak saptandı.`);
 			}
 			return makeOutcome(
 				lines.join("\n"),
@@ -308,9 +332,10 @@ export function createReferenceThesisHandlers(deps: ReferenceThesisDeps = {}) {
 				const entries = loadThesisIntegrityInputs(workspace, result.inventoryPath, params.kutuphane);
 				integrityReport = await verifyFn(entries, { ...deps.integrityOptions, ...(params.cevrimdisi ? { offlineOnly: true } : {}) });
 				lines.push(formatIntegrityReportTurkish(integrityReport));
-				hasCritical = integrityReport.summary.retracted > 0 || integrityReport.summary.notFound > 0;
+				const thesisMetadataMismatch = integrityReport.summary.metadataMismatch ?? 0;
+				hasCritical = integrityReport.summary.retracted > 0 || integrityReport.summary.notFound > 0 || thesisMetadataMismatch > 0;
 				if (hasCritical) {
-					lines.push(`Uyarı (tez doğrulama): ${integrityReport.summary.retracted} geri çekilmiş ve ${integrityReport.summary.notFound} Crossref'te bulunamayan kaynak saptandı.`);
+					lines.push(`Uyarı (tez doğrulama): ${integrityReport.summary.retracted} geri çekilmiş, ${integrityReport.summary.notFound} bulunamayan (olası uydurma) ve ${thesisMetadataMismatch} üstveri uyuşmazlıklı kaynak saptandı.`);
 				}
 			}
 

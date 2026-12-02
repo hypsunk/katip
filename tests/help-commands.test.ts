@@ -16,7 +16,7 @@ const ownedDescriptions = new Map<string, string>([
 // Runs the real /yardim handler and captures what the selector was given. KATIP
 // commands report their own Turkish description (Pi reads it from the prompt or
 // extension); package commands report the text the package ships, in English.
-async function renderHelp(liveNames: string[]): Promise<Rendered> {
+async function renderHelp(liveNames: string[], args = ""): Promise<Rendered> {
 	const captured: { value?: Rendered } = {};
 	let handler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
 	const pi = {
@@ -31,7 +31,7 @@ async function renderHelp(liveNames: string[]): Promise<Rendered> {
 	} as never;
 	registerHelpCommand(pi);
 	assert.ok(handler, "/yardim kaydedilmedi");
-	await handler("", {
+	await handler(args, {
 		ui: {
 			select: async (title: string, items: string[]) => {
 				captured.value = { title, items };
@@ -57,6 +57,27 @@ test("/yardim lists every visible package command and none of the hidden ones", 
 			assert.equal(listed, false, `gizli /${name} hâlâ /yardim içinde`);
 		} else {
 			assert.ok(listed, `/yardim içinde /${name} yok`);
+		}
+	}
+	assert.equal(
+		items.some((line) => line.startsWith("/docx-ayar ") || line.startsWith("/docx-ayar —")),
+		false,
+		"gizli /docx-ayar varsayılan /yardim içinde olmamalı",
+	);
+	assert.equal(
+		items.some((line) => line.startsWith("/docparser:doctor ") || line.startsWith("/docparser:doctor —")),
+		false,
+		"gizli /docparser:doctor varsayılan /yardim içinde olmamalı",
+	);
+});
+
+test("/yardim --tumu and /yardim tumu include hidden KATIP and package commands", async () => {
+	for (const flag of ["--tumu", "tumu"]) {
+		const { title, items } = await renderHelp([...ownedNames, ...packageNames], flag);
+		assert.equal(title, "KATIP Yardım (Tümü)");
+		for (const name of ["docparser:doctor", "docx-ayar", "subagents", "websearch"]) {
+			const listed = items.some((line) => line.startsWith(`/${name} `) || line.startsWith(`/${name} —`));
+			assert.ok(listed, `/yardim ${flag} içinde /${name} yok`);
 		}
 	}
 });

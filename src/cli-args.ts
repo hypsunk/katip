@@ -11,6 +11,8 @@ export const CLI_OPTIONS = {
 	export: { type: "string" },
 	fork: { type: "string" },
 	help: { type: "boolean", short: "h" },
+	tumu: { type: "boolean" },
+	gelismis: { type: "boolean" },
 	version: { type: "boolean", short: "v" },
 	"alpha-login": { type: "boolean" },
 	"alpha-logout": { type: "boolean" },
@@ -51,6 +53,8 @@ export interface KatipCliValues {
 	export?: string;
 	fork?: string;
 	help?: boolean;
+	tumu?: boolean;
+	gelismis?: boolean;
 	version?: boolean;
 	"alpha-login"?: boolean;
 	"alpha-logout"?: boolean;

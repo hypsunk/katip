@@ -1,5 +1,21 @@
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+
 import type { ExtensionAPI, ExtensionContext, InputEventResult } from "@earendil-works/pi-coding-agent";
 
+import type { ConsistencyResult } from "../../../scripts/lib/research/consistency-check.mjs";
+import {
+	formatIntegrityReportTurkish,
+	verifyReferencesIntegrity,
+	type ReferenceIntegrityInput,
+} from "../../../scripts/lib/research/doi-integrity.mjs";
+import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library.mjs";
+import {
+	assembleThesis,
+	initThesisWorkspace,
+	thesisStatus,
+} from "../../../scripts/lib/research/thesis-assembler.mjs";
+import { ResearchError, readJsonFile, resolveWorkspaceRoot } from "../../../scripts/lib/research/workspace.mjs";
 import {
 	LITERATUR_MODES,
 	listWorkspaceDocuments,
@@ -13,6 +29,26 @@ import { openCommandInputOverlay, openSearchableOverlay } from "./overlay-picker
 
 const MANUAL_ENTRY_OPTION = "Elle yol veya konu gir...";
 const DOCUMENT_COMMANDS = new Set(["ozetle", "incele", "denetle", "tekrarla"]);
+const DETERMINISTIC_TEZ_SUBCOMMANDS = new Set(["baslat", "durum", "birlestir", "yardim"]);
+const SUPPORTED_STYLES = new Set<string>(["apa", "isnad", "ieee", "vancouver", "numeric"]);
+const SUPPORTED_LOCALES: Record<string, "tr-TR" | "en-US"> = {
+	tr: "tr-TR",
+	"tr-tr": "tr-TR",
+	en: "en-US",
+	"en-us": "en-US",
+};
+
+type CitationStyle = "apa" | "isnad" | "ieee" | "vancouver" | "numeric";
+
+const TEZ_TUI_USAGE = [
+	"Kullanım: /tez <konu-veya-slug>  (yapay zekâ destekli tez yazım iş akışı)",
+	"",
+	"Yerel tez yönetimi (model çağırmaz):",
+	'  /tez baslat <slug> [--baslik "..."] [--yazar "..."] [--danisman "..."] [--kurum "..."] [--derece "..."] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>] [--profil <id|yol>] [--oneri <slug>] [--literatur <slug>]',
+	"  /tez durum [slug]",
+	"  /tez birlestir [slug] [--kutuphane <yol>] [--cikti <yol>] [--stil <stil>] [--dil <tr-TR|en-US>] [--dogrula] [--cevrimdisi] [--kati]",
+	"  /tez yardim",
+].join("\n");
 
 function canUseOverlay(ctx: ExtensionContext): boolean {
 	return typeof ctx.ui?.custom === "function";
@@ -189,12 +225,410 @@ function buildLiteraturCommand(topic: string, mode: string): string {
 	return mode === "konu" ? `/literatur ${topic}` : `/literatur ${topic} kip:${mode}`;
 }
 
+function tokenizeCommandArgs(input: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let quote: '"' | "'" | null = null;
+	let hasToken = false;
+
+	for (let i = 0; i < input.length; i += 1) {
+		const ch = input[i]!;
+		if (quote) {
+			if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+				const next = input[i + 1]!;
+				if (next === '"' || next === "\\") {
+					current += next;
+					i += 1;
+					continue;
+				}
+			}
+			if (ch === quote) {
+				quote = null;
+				continue;
+			}
+			current += ch;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			hasToken = true;
+			continue;
+		}
+		if (/\s/u.test(ch)) {
+			if (hasToken) {
+				tokens.push(current);
+				current = "";
+				hasToken = false;
+			}
+			continue;
+		}
+		current += ch;
+		hasToken = true;
+	}
+	if (hasToken) tokens.push(current);
+	return tokens;
+}
+
+function parseStyleValue(raw: string): CitationStyle {
+	const key = raw.trim().toLowerCase();
+	if (!SUPPORTED_STYLES.has(key)) {
+		throw new Error(`Geçersiz --stil değeri: ${raw}. Desteklenenler: apa, isnad, ieee, vancouver, numeric.`);
+	}
+	return key as CitationStyle;
+}
+
+function parseLocaleValue(raw: string): "tr-TR" | "en-US" {
+	const mapped = SUPPORTED_LOCALES[raw.trim().toLowerCase()];
+	if (!mapped) throw new Error(`Geçersiz --dil değeri: ${raw}. Desteklenenler: tr-TR, en-US.`);
+	return mapped;
+}
+
+function readOptionValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
+	const token = args[index]!;
+	const eqIdx = token.indexOf("=");
+	if (eqIdx !== -1) {
+		const val = token.slice(eqIdx + 1);
+		if (!val) throw new Error(`${flag} için değer gerekli.`);
+		return { value: val, nextIndex: index };
+	}
+	const val = args[index + 1];
+	if (!val || val.startsWith("--")) throw new Error(`${flag} için değer gerekli.`);
+	return { value: val, nextIndex: index + 1 };
+}
+
+function parseTezBaslatArgs(args: string[]): {
+	slug?: string;
+	title?: string;
+	author?: string;
+	advisor?: string;
+	university?: string;
+	degree?: string;
+	citationStyle?: CitationStyle;
+	locale?: "tr-TR" | "en-US";
+	profile?: string;
+	fromProposalSlug?: string;
+	fromLiteratureSlug?: string;
+} {
+	const out: ReturnType<typeof parseTezBaslatArgs> = {};
+	for (let i = 0; i < args.length; i += 1) {
+		const token = args[i]!;
+		const flag = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+		if (flag === "--baslik") {
+			const res = readOptionValue(args, i, "--baslik");
+			out.title = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--yazar") {
+			const res = readOptionValue(args, i, "--yazar");
+			out.author = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--danisman") {
+			const res = readOptionValue(args, i, "--danisman");
+			out.advisor = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--kurum") {
+			const res = readOptionValue(args, i, "--kurum");
+			out.university = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--derece") {
+			const res = readOptionValue(args, i, "--derece");
+			out.degree = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--stil") {
+			const res = readOptionValue(args, i, "--stil");
+			out.citationStyle = parseStyleValue(res.value);
+			i = res.nextIndex;
+		} else if (flag === "--dil") {
+			const res = readOptionValue(args, i, "--dil");
+			out.locale = parseLocaleValue(res.value);
+			i = res.nextIndex;
+		} else if (flag === "--profil") {
+			const res = readOptionValue(args, i, "--profil");
+			out.profile = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--oneri") {
+			const res = readOptionValue(args, i, "--oneri");
+			out.fromProposalSlug = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--literatur") {
+			const res = readOptionValue(args, i, "--literatur");
+			out.fromLiteratureSlug = res.value;
+			i = res.nextIndex;
+		} else if (!out.slug && !token.startsWith("-")) {
+			out.slug = token;
+		} else {
+			throw new Error(`Bilinmeyen argüman: ${token}`);
+		}
+	}
+	return out;
+}
+
+function parseTezBirlestirArgs(args: string[]): {
+	slug?: string;
+	libraryPath?: string;
+	outPath?: string;
+	citationStyle?: CitationStyle;
+	locale?: "tr-TR" | "en-US";
+	verify: boolean;
+	offlineOnly: boolean;
+	strict: boolean;
+} {
+	const out: ReturnType<typeof parseTezBirlestirArgs> = { verify: false, offlineOnly: false, strict: false };
+	for (let i = 0; i < args.length; i += 1) {
+		const token = args[i]!;
+		const flag = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+		if (flag === "--kutuphane") {
+			const res = readOptionValue(args, i, "--kutuphane");
+			out.libraryPath = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--cikti" || flag === "-o") {
+			const res = readOptionValue(args, i, flag);
+			out.outPath = res.value;
+			i = res.nextIndex;
+		} else if (flag === "--stil") {
+			const res = readOptionValue(args, i, "--stil");
+			out.citationStyle = parseStyleValue(res.value);
+			i = res.nextIndex;
+		} else if (flag === "--dil") {
+			const res = readOptionValue(args, i, "--dil");
+			out.locale = parseLocaleValue(res.value);
+			i = res.nextIndex;
+		} else if (token === "--dogrula") {
+			out.verify = true;
+		} else if (token === "--cevrimdisi") {
+			out.offlineOnly = true;
+		} else if (token === "--kati" || token === "--strict") {
+			out.strict = true;
+		} else if (!out.slug && !token.startsWith("-")) {
+			out.slug = token;
+		} else {
+			throw new Error(`Bilinmeyen argüman: ${token}`);
+		}
+	}
+	return out;
+}
+
+function formatConsistencySummary(consistency: ConsistencyResult | undefined): string | undefined {
+	if (!consistency) return undefined;
+	const issues = [...consistency.errors, ...consistency.warnings];
+	if (issues.length === 0) return undefined;
+	const stats = consistency.stats;
+	const parts: string[] = [];
+	if (stats.brokenFigureRefs.length > 0) parts.push(`kırık şekil atfı: ${stats.brokenFigureRefs.join(", ")}`);
+	if (stats.brokenTableRefs.length > 0) parts.push(`kırık tablo atfı: ${stats.brokenTableRefs.join(", ")}`);
+	if (stats.orphanReferences.length > 0) parts.push(`yetim kaynak: ${stats.orphanReferences.length}`);
+	if (stats.numberingIssues.length > 0) parts.push(`numaralandırma sorunu: ${stats.numberingIssues.length}`);
+	return [
+		`Tutarlılık denetimi (${issues.length} bulgu${parts.length ? ` — ${parts.join("; ")}` : ""}):`,
+		...issues.map((issue) => `  - [${issue.code}] ${issue.message}`),
+	].join("\n");
+}
+
+function loadThesisSourcesForVerification(
+	workspace: string,
+	inventoryRelPath: string,
+	libraryPath?: string,
+): ReferenceIntegrityInput[] {
+	const root = resolveWorkspaceRoot(workspace);
+	const invAbs = resolve(root, inventoryRelPath);
+	if (existsSync(invAbs)) {
+		const inv = readJsonFile(invAbs) as { sources?: ReferenceIntegrityInput[]; records?: ReferenceIntegrityInput[] };
+		const items = Array.isArray(inv.sources) && inv.sources.length > 0 ? inv.sources : Array.isArray(inv.records) ? inv.records : [];
+		if (items.length > 0) return items;
+	}
+	return readReferenceLibrary(root, libraryPath).entries.map((entry) => ({
+		citekey: entry.citekey,
+		title: entry.title,
+		doi: entry.doi,
+		url: entry.url,
+	}));
+}
+
+async function promptThesisSlug(ctx: ExtensionContext, subcommand: string): Promise<string | undefined> {
+	const slugs = listWorkspaceThesisSlugs(ctx.cwd);
+	if (slugs.length === 0) {
+		ctx.ui?.notify?.("Bu çalışma alanında kayıtlı tez çalışma alanı yok. Önce /tez baslat <slug> ile oluşturun.", "info");
+		return undefined;
+	}
+	if (canUseOverlay(ctx)) {
+		const picked = await openSearchableOverlay<string>(ctx, {
+			title: `/tez ${subcommand} — Tez Seçin`,
+			placeholder: "Tez slug'ı filtreleyin...",
+			items: slugs.map((slug) => ({
+				value: slug,
+				label: slug,
+				description: "Mevcut tez çalışma alanı",
+				category: "Tez Çalışma Alanları",
+			})),
+		});
+		return picked?.trim() || undefined;
+	}
+	if (typeof ctx.ui?.select === "function") {
+		const picked = await ctx.ui.select(`/tez ${subcommand} için tez seçin`, slugs);
+		return picked?.trim() || undefined;
+	}
+	return undefined;
+}
+
+async function tryHandleDeterministicTezInput(
+	text: string,
+	ctx: ExtensionContext,
+): Promise<InputEventResult | undefined> {
+	const match = text.trimStart().match(/^\/tez(?:\s+([\s\S]*))?$/i);
+	if (!match) return undefined;
+	const rawArgs = (match[1] ?? "").trim();
+	if (!rawArgs) return undefined;
+
+	const tokens = tokenizeCommandArgs(rawArgs);
+	const subcommand = tokens[0]?.toLowerCase();
+	if (!subcommand || !DETERMINISTIC_TEZ_SUBCOMMANDS.has(subcommand)) {
+		return undefined;
+	}
+
+	const rest = tokens.slice(1);
+	const workspace = resolve(ctx.cwd);
+
+	if (subcommand === "yardim") {
+		ctx.ui?.notify?.(TEZ_TUI_USAGE, "info");
+		return { action: "handled" };
+	}
+
+	try {
+		if (subcommand === "durum") {
+			if (rest.length > 1) {
+				ctx.ui?.notify?.("Kullanım: /tez durum [slug]", "warning");
+				return { action: "handled" };
+			}
+			let slug: string | undefined = rest[0];
+			if (!slug) {
+				if (!ctx.hasUI) {
+					ctx.ui?.notify?.("Kullanım: /tez durum <slug>", "warning");
+					return { action: "handled" };
+				}
+				slug = await promptThesisSlug(ctx, "durum");
+				if (!slug) return { action: "handled" };
+			}
+			const status = thesisStatus({ workspace, slug });
+			const lines = [
+				`Tez: ${status.title} (${status.slug})`,
+				`Dizin: ${status.dir}`,
+				`Birleşik çıktı: ${status.assembled ? `mevcut (${status.outputPath})` : `henüz üretilmedi (${status.outputPath})`}`,
+				`Toplam sözcük: ${status.totalWords}`,
+				...status.chapters.map(
+					(ch) => `  - ${ch.file} (${ch.title}): ${ch.status}, ${ch.wordCount} sözcük${ch.exists ? "" : " [dosya yok]"}`,
+				),
+			];
+			ctx.ui?.notify?.(lines.join("\n"), "info");
+			return { action: "handled" };
+		}
+
+		if (subcommand === "baslat") {
+			const parsed = parseTezBaslatArgs(rest);
+			let slug = parsed.slug;
+			if (!slug) {
+				if (!ctx.hasUI) {
+					ctx.ui?.notify?.(
+						'Kullanım: /tez baslat <slug> [--baslik "..."] [--yazar "..."] [--danisman "..."] [--kurum "..."] [--derece "..."] [--stil <stil>] [--dil <dil>] [--profil <id|yol>] [--oneri <slug>] [--literatur <slug>]',
+						"warning",
+					);
+					return { action: "handled" };
+				}
+				slug = await promptForManualInput(
+					ctx,
+					"/tez baslat — Tez Slug'ı Girin",
+					"ornek-tez",
+					"Küçük harf ve kısa çizgi kullanın (ör. klinik-yapay-zeka)",
+				);
+				if (!slug) return { action: "handled" };
+			}
+			const result = initThesisWorkspace({ workspace, ...parsed, slug });
+			const lines = [
+				`Tez çalışma alanı oluşturuldu: ${result.dir}`,
+				`Manifest: ${result.manifestPath}`,
+				`Bölümler (${result.chapters.length}): ${result.chapters.map((c) => c.file).join(", ")}`,
+				...(result.literatureImport
+					? [`Literatür kaynak aktarımı: ${result.literatureImport.recordCount || "aktarılabilir kayıt bulunamadı"}`]
+					: []),
+			];
+			ctx.ui?.notify?.(lines.join("\n"), "info");
+			return { action: "handled" };
+		}
+
+		// subcommand === "birlestir"
+		const parsed = parseTezBirlestirArgs(rest);
+		let slug = parsed.slug;
+		if (!slug) {
+			if (!ctx.hasUI) {
+				ctx.ui?.notify?.(
+					"Kullanım: /tez birlestir <slug> [--kutuphane <yol>] [--cikti <yol>] [--stil <stil>] [--dil <dil>] [--dogrula] [--cevrimdisi] [--kati]",
+					"warning",
+				);
+				return { action: "handled" };
+			}
+			slug = await promptThesisSlug(ctx, "birlestir");
+			if (!slug) return { action: "handled" };
+		}
+		const result = assembleThesis({
+			workspace,
+			slug,
+			libraryPath: parsed.libraryPath,
+			outPath: parsed.outPath,
+			citationStyle: parsed.citationStyle,
+			locale: parsed.locale,
+		});
+		const lines = [
+			`Birleştirilen tez yazıldı: ${result.outputPath}`,
+			`Kaynak kökeni: ${result.provenancePath}`,
+			`Kaynak envanteri: ${result.inventoryPath}`,
+			`Bölüm: ${result.chapterCount} · Toplam kaynak: ${result.totalSources} · Tekil kaynak: ${result.dedupedSources} · Stil: ${result.citationStyle}`,
+		];
+		let level: "info" | "warning" | "error" = "info";
+		if (result.unresolvedCitekeys.length > 0) {
+			lines.push(`Uyarı — çözülemeyen atıf anahtarları: ${result.unresolvedCitekeys.map((k) => `@${k}`).join(", ")}`);
+			level = "warning";
+		}
+		const consistencyText = formatConsistencySummary(result.consistency);
+		if (consistencyText) {
+			lines.push(consistencyText);
+			if (result.consistency.errors.length > 0) level = "error";
+			else if (level === "info") level = "warning";
+		}
+		if (parsed.verify) {
+			const entries = loadThesisSourcesForVerification(workspace, result.inventoryPath, parsed.libraryPath);
+			const report = await verifyReferencesIntegrity(entries, {
+				...(parsed.offlineOnly ? { offlineOnly: true } : {}),
+			});
+			lines.push(formatIntegrityReportTurkish(report));
+			const metadataMismatch = report.summary.metadataMismatch ?? 0;
+			if (report.summary.retracted > 0 || report.summary.notFound > 0 || metadataMismatch > 0) {
+				lines.push(
+					`Uyarı (tez doğrulama): ${report.summary.retracted} geri çekilmiş, ${report.summary.notFound} bulunamayan ve ${metadataMismatch} üstveri uyuşmazlıklı kaynak saptandı.`,
+				);
+				level = parsed.strict ? "error" : level === "error" ? "error" : "warning";
+			}
+		}
+		ctx.ui?.notify?.(lines.join("\n"), level);
+		return { action: "handled" };
+	} catch (error) {
+		const message =
+			error instanceof ResearchError
+				? `${error.code}: ${error.message}`
+				: `Tez komutu hatası: ${error instanceof Error ? error.message : String(error)}`;
+		ctx.ui?.notify?.(message, "error");
+		return { action: "handled" };
+	}
+}
+
 export async function handlePromptCommandInput(
 	event: { text: string; source?: string },
 	ctx: ExtensionContext,
 ): Promise<InputEventResult> {
 	if (event.source === "extension" || !event.text.trimStart().startsWith("/")) {
 		return { action: "continue" };
+	}
+
+	const thesisIntercept = await tryHandleDeterministicTezInput(event.text, ctx);
+	if (thesisIntercept) {
+		return thesisIntercept;
 	}
 
 	const validation = validatePromptCommandInput(event.text);

@@ -26,6 +26,7 @@ import {
 	EXTENDED_SCIENCE_DATABASE_SOURCE_IDS,
 	extendedSourcePhaseLabel,
 	formatScienceDatabaseToolText,
+	isEvidenceLayerSource,
 	isExtendedScienceDatabaseSource,
 	isNativeOffsetExtendedSource,
 	SCIENCE_DATABASE_TOOL_DOCS,
@@ -602,6 +603,7 @@ async function mergeSearch(params: ScienceDatabaseSearchParams): Promise<Record<
 		hasMore: merged.results.length > (params.limit ?? DEFAULT_LIMIT),
 		returned: merged.results.length,
 		duplicates: merged.duplicates,
+		...(merged.preprintsCollapsed > 0 ? { preprintsCollapsed: merged.preprintsCollapsed } : {}),
 		bySource: merged.bySource,
 		totalCounts: merged.totalCounts,
 		results: merged.results,
@@ -756,7 +758,7 @@ export function registerScienceDatabaseTools(pi: ExtensionAPI): void {
 				? result.effectiveSources.filter((item): item is string => typeof item === "string")
 				: [];
 			const effective = typeof result.source === "string" ? result.source : input.source;
-			const evidenceLayer = input.source === "citations" || input.source === "integrity" || input.source === "opencitations";
+			const evidenceLayer = isEvidenceLayerSource(input.source);
 			const channels = evidenceLayer ? [input.source] : input.source === "merge" ? ["merge", ...effectiveSources] : [effective];
 			const blocked = result.status === "blocked";
 			logReceipt({

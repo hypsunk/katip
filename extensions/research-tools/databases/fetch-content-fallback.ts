@@ -61,6 +61,8 @@ const ACADEMIC_HOSTS = new Set([
 	"link.springer.com", "www.mdpi.com", "mdpi.com", "www.semanticscholar.org",
 	"semanticscholar.org", "academic.oup.com", "www.tandfonline.com",
 	"journals.sagepub.com", "www.nature.com", "www.cambridge.org", "doi.org", "dx.doi.org",
+	"chemrxiv.org", "eartharxiv.org", "osf.io", "api.lens.org", "www.lens.org",
+	"metrics-api.dimensions.ai", "app.dimensions.ai", "pub.orcid.org", "orcid.org",
 ]);
 
 const SCRAPLING_FETCH_SCRIPT = [

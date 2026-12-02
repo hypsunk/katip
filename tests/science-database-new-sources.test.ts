@@ -290,7 +290,7 @@ test("all 11 new sources dispatch through scienceDatabaseSearch with schema, sou
 	const requests: URL[] = [];
 	globalThis.fetch = makeMockRouter(requests);
 
-	assert.equal(EXTENDED_SCIENCE_DATABASE_SOURCE_IDS.length, 11);
+	assert.equal(EXTENDED_SCIENCE_DATABASE_SOURCE_IDS.length, 20);
 	const cases: Array<{ source: ScienceDatabaseSource; query: string; checkUrl?: (u: URL) => void }> = [
 		{ source: "bioc", query: "PMC7029759" },
 		{
@@ -480,11 +480,11 @@ test("tool schema accepts all 10 new sources and /arama search-sites resolves al
 	}
 
 	// Verify search-sites.ts + re-exports from search-command.ts
-	assert.equal(SEARCH_SITES.length, 29);
+	assert.equal(SEARCH_SITES.length, 38);
 	assert.strictEqual(REEXPORTED_SEARCH_SITES, SEARCH_SITES);
 	assert.strictEqual(reexportedResolveSite, resolveSite);
-	assert.equal(siteListLines().length, 29);
-	assert.equal(sitePickerItems().length, 29);
+	assert.equal(siteListLines().length, 38);
+	assert.equal(sitePickerItems().length, 38);
 
 	const expectedAliases: Array<[string, string]> = [
 		["bioc", "bioc"],
@@ -499,8 +499,15 @@ test("tool schema accepts all 10 new sources and /arama search-sites resolves al
 		["ulakbim harman", "harman"],
 		["ULAKBİM Harman", "harman"],
 		["osf", "osf"],
-		["psyarxiv", "osf"],
-		["socarxiv", "osf"],
+		["psyarxiv", "psyarxiv"],
+		["socarxiv", "socarxiv"],
+		["chemrxiv", "chemrxiv"],
+		["eartharxiv", "eartharxiv"],
+		["lens", "lens"],
+		["dimensions", "dimensions"],
+		["orcid", "orcid"],
+		["cited_by", "cited_by"],
+		["journal_check", "journal_check"],
 		["edarxiv", "osf"],
 		["zenodo", "zenodo"],
 		["clinicaltrials", "clinicaltrials"],

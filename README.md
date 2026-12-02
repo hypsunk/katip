@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi" /></a>
-  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.7--dev003-18181b?style=flat-square" alt="Sürüm" /></a>
+  <a href="RELEASES.md"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.7--dev005-18181b?style=flat-square" alt="Sürüm" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js" alt="Node.js" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-18181b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -23,7 +23,7 @@
 
 <p>
   <strong>KATIP</strong> (<code>@hypsunk/katip</code>), <a href="https://github.com/earendil-works/pi">Pi</a> çalışma zamanı üzerinde çalışan;
-  <strong>29 akademik kaynaktan</strong> kanıta dayalı literatür taraması, <strong>gerçek CSL kaynakça &amp; DOI doğrulaması</strong>,
+  <strong>38 akademik kaynaktan</strong> kanıta dayalı literatür taraması, <strong>gerçek CSL kaynakça &amp; DOI/halüsinasyon/ISSN doğrulaması</strong>,
   <strong>çok bölümlü tez yönetimi</strong> ve <strong>YÖK Tez / DergiPark uyumlu Microsoft Word (<code>.docx</code>)</strong>
   üretimini tek terminal ortamında birleştiren araştırma aracıdır.
 </p>
@@ -137,13 +137,13 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
 
 ---
 
-## 29 Akademik Kaynak ve Kanıt Katmanı
+## 38 Akademik Kaynak ve Kanıt Katmanı
 
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-sources-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-sources-light.svg" />
-    <img src="assets/katip-sources-dark.svg" alt="KATIP 29 Akademik Kaynak Ekosistemi ve Kanıt Katmanı" width="100%" />
+    <img src="assets/katip-sources-dark.svg" alt="KATIP 38 Akademik Kaynak Ekosistemi ve Kanıt Katmanı" width="100%" />
   </picture>
 </div>
 
@@ -154,8 +154,8 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h4>29 Akademik Kaynak &amp; Kanıt Katmanı</h4>
-      <code>semanticscholar</code>, <code>openalex</code>, <code>crossref</code>, <code>pubmed</code>, <code>europepmc</code>, <code>arxiv</code>, <code>biorxiv</code>, <code>medrxiv</code>, <code>doaj</code>, <code>core</code>, <code>unpaywall</code>, <code>scidb</code>, <code>trdizin</code>, <code>yoktez</code>, <code>dergipark</code>, <code>bioc</code>, <code>openaire</code>, <code>datacite</code>, <code>harman</code>, <code>osf</code>, <code>zenodo</code>, <code>clinicaltrials</code>, <code>opencitations</code>, <code>dblp</code>, <code>eric</code>, <code>iascholar</code> ile atıf bağlamı (<code>citations</code>), Retraction Watch + Crossref DOI denetimi (<code>integrity</code>) ve tekilleştirme (<code>merge</code>).
+      <h4>38 Akademik Kaynak &amp; Kanıt Katmanı</h4>
+      <code>semanticscholar</code>, <code>openalex</code>, <code>crossref</code>, <code>pubmed</code>, <code>europepmc</code>, <code>arxiv</code>, <code>biorxiv</code>, <code>medrxiv</code>, <code>chemrxiv</code>, <code>eartharxiv</code>, <code>osf</code>, <code>psyarxiv</code>, <code>socarxiv</code>, <code>doaj</code>, <code>core</code>, <code>unpaywall</code>, <code>scidb</code>, <code>trdizin</code>, <code>yoktez</code>, <code>dergipark</code>, <code>bioc</code>, <code>openaire</code>, <code>datacite</code>, <code>harman</code>, <code>zenodo</code>, <code>clinicaltrials</code>, <code>opencitations</code>, <code>dblp</code>, <code>eric</code>, <code>iascholar</code>, <code>lens</code>, <code>dimensions</code>, <code>orcid</code> ile atıf bağlamı (<code>citations</code>), 4 açık kaynaklı ileri atıf (<code>cited_by</code>), Retraction Watch + Crossref DOI denetimi (<code>integrity</code>), ISSN/dergi doğrulaması (<code>journal_check</code>) ve ön baskı→yayın + ORCID yazar birleştirmeli tekilleştirme (<code>merge</code>).
     </td>
     <td width="50%" valign="top">
       <h4>15 Araştırma İş Akışı &amp; 3 Alt-Ajan</h4>
@@ -164,12 +164,12 @@ kabuk ortamı (shell)  >  çalışma dizini .env (cwd/.env)  >  genel ~/.katip/.
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h4>Gerçek CSL Kaynakça &amp; DOI Doğrulama</h4>
-      <code>katip kaynak</code> ile BibTeX/CSL-JSON içe aktarma, ortak <code>outputs/.library/references.json</code> kütüphanesi, Markdown içi <code>[@citekey]</code> çözümleme, çevrimdışı <code>apa</code>, <code>isnad</code>, <code>ieee</code>, <code>numeric</code>, <code>vancouver</code> stilleri (<code>tr-TR</code>/<code>en-US</code>) ve Crossref + Retraction Watch bütünlük doğrulaması.
+      <h4>Gerçek CSL Kaynakça &amp; Halüsinasyon / ISSN Doğrulama</h4>
+      <code>katip kaynak</code> ve oturum içi <code>/kaynak</code> ile BibTeX/CSL-JSON içe aktarma, ortak <code>outputs/.library/references.json</code> kütüphanesi, Markdown içi <code>[@citekey]</code> çözümleme, çevrimdışı <code>apa</code>, <code>isnad</code>, <code>ieee</code>, <code>numeric</code>, <code>vancouver</code> stilleri (<code>tr-TR</code>/<code>en-US</code>), Crossref + OpenAlex + Retraction Watch bütünlük doğrulaması, DOI üstveri uyuşmazlığı / DOI'siz halüsinasyon algılama ve ISSN/dergi denetimi.
     </td>
     <td width="50%" valign="top">
       <h4>Çok Bölümlü Tez Çalışma Alanı</h4>
-      <code>katip tez</code> ile <code>outputs/.tez/&lt;slug&gt;/</code> altında bölüm taslakları, <code>--oneri</code> ve <code>--literatur</code> çıktılarından otomatik tohum aktarımı, tekilleştirilmiş küresel kaynakça birleştirme, atıf/şekil/tablo tutarlılık denetimi ve <code>--dogrula</code> DOI bütünlük kapısı.
+      <code>katip tez</code> ve oturum içi <code>/tez baslat|durum|birlestir</code> ile <code>outputs/.tez/&lt;slug&gt;/</code> altında bölüm taslakları, <code>--oneri</code> ve <code>--literatur</code> çıktılarından otomatik tohum aktarımı, tekilleştirilmiş küresel kaynakça birleştirme, atıf/şekil/tablo tutarlılık denetimi ve <code>--dogrula</code> DOI bütünlük kapısı.
     </td>
   </tr>
   <tr>
@@ -242,12 +242,12 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 | Komut | Açıklama |
 | --- | --- |
 | `katip` / `katip sohbet [istem]` | Yeni etkileşimli araştırma oturumu başlatır (`-c`/`--continue` ile son oturumu sürdürür) |
-| `katip yardim` | Komut satırı yardımını gösterir |
+| `katip yardim [--tumu\|--gelismis]` | Kısa akademik komut satırı yardımını gösterir; `--tumu` veya `--gelismis` ile `katip gunluk`, `alpha` ve dahili `arastirma` motoru dâhil tam kataloğu listeler |
 | `katip kurulum [docx\|onizleme]` | 6 bölümlü kurulum sihirbazını açar (model sağlayıcıları, araştırma erişimi, alphaXiv, paketler, önizleme, DOCX) |
 | `katip tani` / `katip durum` | Ortam tanısı, Retraction Watch yerel önbelleği, yerleşik YAML profilleri, CSL XML bütünlüğü ve kurulum özetini gösterir |
 | `katip model <liste\|giris\|cikis\|sec\|katman\|yardim>` | Model sağlayıcı kimliklerini (OAuth / API anahtarı), varsayılan modeli ve hizmet katmanını yönetir |
 | `katip arastirma <liste\|durum\|kontrol\|kanal_durum\|kanit\|asama\|revize\|teslim>` | Kalıcı araştırma koşularını listeler, makbuz ve commit tutarlılığını denetler; `asama ... kaydet` isteğe bağlı `--proposal`, `teslim` ise `--docx`, `--profil`, `--stil`, `--dil`, `--kor-hakem`, `--on-kontrol`, `--dogrula`, `--cevrimdisi`, `--kati`, `--no-library` destekler |
-| `katip kaynak <ice-aktar\|liste\|coz\|dogrula>` | BibTeX/CSL-JSON kütüphanesini yönetir, `[@citekey]` atıflarını gerçek CSL (`apa`, `isnad`, `ieee`, `numeric`, `vancouver`) ile çözer ve Crossref/Retraction Watch DOI doğrulaması yapar |
+| `katip kaynak <ice-aktar\|liste\|coz\|dogrula>` | BibTeX/CSL-JSON kütüphanesini yönetir, `[@citekey]` atıflarını gerçek CSL (`apa`, `isnad`, `ieee`, `numeric`, `vancouver`) ile çözer; Crossref/OpenAlex/Retraction Watch bütünlük, halüsinasyon ve ISSN/dergi doğrulaması yapar |
 | `katip tez <baslat\|birlestir\|durum>` | `outputs/.tez/<slug>/` altında çok bölümlü tez oluşturur (`--oneri`/`--literatur` tohum aktarımı), tutarlılık denetimi ve `--dogrula` kapısıyla birleştirir |
 | `katip docx <durum\|profiller\|ayarla\|uret>` | Birinci sınıf `kaeu` (varsayılan), `yok-tez`, `dergipark`, `both` ve `all` biçimleri ile yerleşik YAML profilleri (`kaeu`, `yok-varsayilan`, `itu`, `odtu`, `hacettepe`) veya özel `.yaml` kullanarak `.docx` üretir (`--rapor`, `--tez`, `--on-kontrol`, `--kor-hakem`, `--dogrula`) |
 | `katip ara <durum\|ayarla\|temizle>` | Web arama sağlayıcısını ve yapılandırma durumunu yönetir |
@@ -266,7 +266,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 | `derinarastir` | Çok turlu paralel araştırma (`researcher`, `verifier`, `reviewer`), tohum envanteri devralma, kanıt doğrulama ve teslimde otomatik `.docx` üretimi |
 | `literatur` | 6 kipli literatür taraması (`konu`, `hizli`, `kapsam`, `sistemli`, `kulliyat`, `guncelle`); `sistemli` kipinde gerçek PRISMA 2020, RoB2, GRADE ve kanıt/atıf kapıları |
 | `oneri` | 11 bölümlü tez/araştırma önerisi paketi, Etik Kurul ve KVKK kontrol listesi (`outputs/<slug>-oneri.md`; `/tez` alanına tohum aktarılabilir) |
-| `tez` | Çok bölümlü tez çalışma alanı kurulumu (`outputs/.tez/<slug>/`), bölüm yazımı, kaynakça tekilleştirme ve YÖK Tez DOCX hazırlığı |
+| `tez` | Çok bölümlü tez çalışma alanı kurulumu (`outputs/.tez/<slug>/`), bölüm yazımı, kaynakça tekilleştirme ve YÖK Tez DOCX hazırlığı; oturum içinde `/tez baslat\|durum\|birlestir\|yardim` doğrudan (modelsiz) çalışır |
 | `scrape` | 20 keşif kanalı + toplu DOI matrisi ile APA 7 raporu ve `.bib`/`.json`/`.csv` çıktıları (`maxPages`, `sort`, `channels`, `exportFormats`) |
 | `incele` | Araştırma belgesini olası itirazlar, önem dereceleri ve düzeltme planıyla eleştirme |
 | `denetle` | Makale iddialarını herkese açık kaynak koduyla karşılaştırma ve tekrarlanabilirlik risklerini belirleme |
@@ -286,8 +286,9 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
 <br />
 
 - `/literatur` ve `/derinarastir` Word çıktıları kaynakçayı ve bilimsel tabloları içerir. Teknik kapsam ve sorgu günlükleri Markdown raporunda bulunur.
-- **Oturum içi yardımcı komutlar:** `/yardim`, `/arama [kaynak] [--sayfa <no>] [--kaydet] [sorgu]`, `/arastirma [panel]`, `/docx`, `/docx-ayar`, `/kurulum`, `/baslat`, `/ciktilar`, `/araclar`, `/hizmet-katmani`.
-- **Birinci sınıf Pi araçları:** `katip_science_database_search` (29 kaynak), `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `subagent` (`researcher`, `reviewer`, `verifier`).
+- **Oturum içi yardımcı komutlar:** `/yardim [--tumu]`, `/arama [kaynak] [--sayfa <no>] [--kaydet] [sorgu]` (TUI'da tek kayıt/tüm sayfa kütüphaneye kaydetme ve `/ozetle` devri), `/kaynak <liste|ice-aktar|coz|dogrula>` (modelsiz kütüphane yönetimi), `/tez <baslat|durum|birlestir|yardim>` (deterministik tez yönetimi; `/tez <konu>` akışı korunur), `/arastirma [panel]` (`--devam` ve `/docx` hızlı eylemleri), `/docx <slug|ayar ...>` (`papers/*.md` otomatik keşfi; `/docx-ayar` gizli geriye dönük takma ad), `/ciktilar` (bağlama duyarlı eylem menüsü), `/kurulum`, `/baslat`, `/araclar`, `/hizmet-katmani`.
+- **Sade `/` tamamlama ve uçtan uca akışlar:** Varsayılan `/` listesi 15 KATIP iş akışını (`scrape`, `deney`, `tekrarla`, `tarif`, `denetle`, `gunluk` dâhil) ve temel Pi komutlarını görünür tutar (`/taslak`, `/karsilastir`, `/oneri` için slug tamamlaması; sade `/ozetle` ipucu); `/skill:*`, `docparser:doctor`, `docx-ayar` ve 13 geliştirici Pi yerleşiğini gizler (`/yardim --tumu` gizli komutları da listeler). Yazım/inceleme akışları (`ozetle`, `karsilastir`, `oneri`, `incele`, `denetle`, `tekrarla`, `taslak`, `gunluk`) kaynakları `outputs/.library/references.json` içine aktarır ve sonraki adıma devreder.
+- **Birinci sınıf Pi araçları:** `katip_science_database_search` (38 kaynak), `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `subagent` (`researcher`, `reviewer`, `verifier`).
 - **Sık kullanılan oturum bayrakları:** `--model <saglayici/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `-p` / `--prompt "<metin>"`, `-c` / `--continue`, `-r` / `--resume`.
 
 </details>
@@ -340,7 +341,7 @@ Katkıda bulunmadan önce depo kuralları, çıktı sözleşmeleri ve sürümlem
 
 | Belge | İçerik |
 | --- | --- |
-| [REHBER-TR.md](REHBER-TR.md) | Ayrıntılı kullanım, model sağlayıcıları, 29 akademik kaynak, SciDB sorun giderme ve `~/.katip` yapılandırması |
+| [REHBER-TR.md](REHBER-TR.md) | Ayrıntılı kullanım, model sağlayıcıları, 38 akademik kaynak, SciDB sorun giderme ve `~/.katip` yapılandırması |
 | [docs/docx-disa-aktarma.md](docs/docx-disa-aktarma.md) | YÖK Tez ve DergiPark DOCX dışa aktarma kılavuzu (üniversite YAML profilleri, CSL stilleri, `SEQ`/`REF`, `--on-kontrol`, `--kor-hakem`, `--dogrula`) |
 | [RELEASES.md](RELEASES.md) | Sürüm notları ve değişiklik geçmişi |
 | [AGENTS.md](AGENTS.md) | Depo ajan sözleşmesi, kaynak kökeni, doğrulama ve dev sürümleme kuralları |
@@ -349,6 +350,6 @@ Katkıda bulunmadan önce depo kuralları, çıktı sözleşmeleri ve sürümlem
 
 <br />
 
-<sub><strong>KATIP</strong> · <code>https://github.com/hypsunk/katip</code> · <code>@hypsunk/katip</code> · <code>v0.6.7-dev003</code> · MIT Lisansı</sub>
+<sub><strong>KATIP</strong> · <code>https://github.com/hypsunk/katip</code> · <code>@hypsunk/katip</code> · <code>v0.6.7-dev005</code> · MIT Lisansı</sub>
 
 </div>

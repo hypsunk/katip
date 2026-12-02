@@ -63,18 +63,17 @@ import {
 	type SubcommandPassthroughArgs,
 } from "./cli-args.js";
 import { handleDocxCommand } from "./commands/docx.js";
+import { isFullHelpRequested, printHelp, printHelpLine } from "./commands/help.js";
 import { handleReferencesCommand } from "./commands/references.js";
 import { runResearchCommand, validateResumeRequest } from "./commands/research.js";
 import { handleThesisCommand } from "./commands/thesis.js";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import { noModelMessage } from "./setup/prompts.js";
-import { ASH, MAUVE, printAsciiHeader, printInfo, printPanel, printSection, RESET } from "./ui/terminal.js";
+import { printInfo, printPanel, printSection } from "./ui/terminal.js";
 import { createModelRuntime } from "./model/registry.js";
 import { refreshEvrenCapabilities } from "./model/evren.js";
 import {
 	cliCommandSections,
-	formatCliWorkflowUsage,
-	legacyFlags,
 	readPromptSpecs,
 	topLevelCommandNames,
 } from "../metadata/commands.mjs";
@@ -87,43 +86,6 @@ const REMOVED_COMMANDS: Record<string, true> = {
 	chat: true, help: true, setup: true, doctor: true, status: true, packages: true, search: true, update: true,
 };
 const ALPHA_HUB_PACKAGE_PATH = ["@companion-ai", "alpha-hub"] as const;
-
-function printHelpLine(usage: string, description: string): void {
-	const width = 30;
-	const padding = Math.max(1, width - usage.length);
-	console.log(`  ${MAUVE}${usage}${RESET}${" ".repeat(padding)}${ASH}${description}${RESET}`);
-}
-
-function printHelp(appRoot: string): void {
-	const workflowCommands = readPromptSpecs(appRoot).filter(
-		(command) => command.section === "Araştırma İş Akışları" && command.topLevelCli,
-	);
-
-	printAsciiHeader([
-		"Açık kaynaklı yapay zekâ araştırma ajanı.",
-		"Yeni bir makinede önce `katip kurulum` komutunu çalıştırın.",
-	]);
-
-	printSection("Komutlar");
-	for (const section of cliCommandSections) {
-		for (const command of section.commands) {
-			printHelpLine(command.usage, command.description);
-		}
-	}
-
-	printSection("Araştırma İş Akışları");
-	for (const command of workflowCommands) {
-		printHelpLine(formatCliWorkflowUsage(command), command.description);
-	}
-
-	printSection("Seçenekler");
-	for (const flag of legacyFlags) {
-		printHelpLine(flag.usage, flag.description);
-	}
-
-	printSection("Etkileşimli Oturum");
-	printInfo("Oturumda /yardim komutuyla yüklü iş akışlarını, uzantı komutlarını ve paket komutlarını Türkçe açıklamalarıyla görebilirsiniz. Pi'nin kendi yerleşik komutları ve paketlerin otomatik tamamlama metinleri İngilizce kalır.");
-}
 
 export function resolveBundledAlphaCliPath(appRoot: string): string {
 	let resolvedPackageAlpha: string | undefined;
@@ -621,7 +583,7 @@ async function runMain(input: {
 	const { values, positionals } = resolvedArgs;
 
 	if (values.help) {
-		printHelp(appRoot);
+		printHelp(appRoot, { showAll: isFullHelpRequested(values, positionals) });
 		return;
 	}
 
@@ -697,7 +659,7 @@ async function runMain(input: {
 		: undefined;
 
 	if (command === "yardim") {
-		printHelp(appRoot);
+		printHelp(appRoot, { showAll: isFullHelpRequested(values, rest) });
 		return;
 	}
 

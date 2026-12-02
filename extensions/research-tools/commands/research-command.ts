@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { ResearchError, checkRun, readChannelReceipts, readRun, runStatus, summarizeChannelReceipts } from "../../../scripts/lib/research/index.mjs";
+import { openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
 import { collectResearchRunItems, openResearchInspectorOverlay } from "../ui/research-inspector.js";
 
 const USAGE = "Kullanım: /arastirma [panel] · /arastirma liste · /arastirma durum <slug> · /arastirma kontrol <slug> · /arastirma kanal_durum <slug>. Diğer alt komutlar (kanit, asama, teslim) araç veya kabuktadır.";
@@ -57,6 +58,29 @@ function formatRunStatus(status: ReturnType<typeof runStatus>): string {
 	].join("\n");
 }
 
+export function buildResearchRunActions(
+	slug: string,
+	status?: Pick<ReturnType<typeof runStatus>, "workflow" | "published">,
+): OverlayPickerItem<string>[] {
+	const isPublished = Boolean(status?.published);
+	const workflow = status?.workflow?.trim() || "arastir";
+	const primaryAction: OverlayPickerItem<string> = isPublished
+		? { value: `/docx ${slug}`, label: "DOCX üret", description: `/docx ${slug}`, category: "Önerilen" }
+		: {
+				value: `/${workflow} --devam ${slug}`,
+				label: "Kaldığı yerden devam et",
+				description: `/${workflow} --devam ${slug}`,
+				category: "Önerilen",
+			};
+
+	return [
+		primaryAction,
+		{ value: `/arastirma durum ${slug}`, label: "Durumu göster", description: `/arastirma durum ${slug}`, category: "Denetim" },
+		{ value: `/arastirma kontrol ${slug}`, label: "Tutarlılığı kontrol et", description: `/arastirma kontrol ${slug}`, category: "Denetim" },
+		{ value: `/arastirma kanal_durum ${slug}`, label: "Kanal makbuzları", description: `/arastirma kanal_durum ${slug}`, category: "Denetim" },
+	];
+}
+
 export function registerResearchCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("arastirma", {
 		description: "Kalıcı araştırma koşularını etkileşimli [panel] görünümünde inceler, listeler, durum/kanal makbuzlarını gösterir veya commit tutarlılığını denetler (model çağırmaz).",
@@ -97,6 +121,24 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 				}
 				const selectedSlug = await openResearchInspectorOverlay(ctx);
 				if (!selectedSlug) return;
+				if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
+					let status: ReturnType<typeof runStatus> | undefined;
+					try {
+						status = runStatus({ workspace: ctx.cwd, slug: selectedSlug });
+					} catch {
+						status = undefined;
+					}
+					const chosen = await openSearchableOverlay<string>(ctx, {
+						title: `Koşu Eylemleri — ${selectedSlug}`,
+						placeholder: "Eylem filtreleyin...",
+						items: buildResearchRunActions(selectedSlug, status),
+					});
+					if (!chosen) return;
+					if (typeof ctx.ui.setEditorText === "function") {
+						ctx.ui.setEditorText(chosen);
+						return;
+					}
+				}
 				if (typeof ctx.ui.setEditorText === "function") {
 					ctx.ui.setEditorText(`/arastirma durum ${selectedSlug}`);
 					return;

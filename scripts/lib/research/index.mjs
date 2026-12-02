@@ -126,10 +126,57 @@ export {
 	dedupeCanonicalRecords,
 	enrichSourcesFromInventory,
 	extractCanonicalRow,
+	mergePreprintIntoPublishedRecord,
 	renderCoverageTableMarkdown,
 	renderQueryLogMarkdown,
 	verifyMetadataMatch,
 } from "./inventory.mjs";
+export {
+	authorsMatch,
+	canonicalizeCorpusAuthors,
+	extractAuthorProfiles,
+	normalizeOrcid,
+	parseAuthorName,
+	pickBestCanonicalName,
+	unifyAuthors,
+} from "./author-identity.mjs";
+export {
+	PREPRINT_DOI_PREFIXES,
+	collapsePreprintPairs,
+	detectPreprintServer,
+	extractPreprintLinks,
+	isPreprintDoi,
+	isPreprintPublishedPair,
+} from "./preprint-linker.mjs";
+export {
+	JOURNAL_CROSSREF_BASE,
+	JOURNAL_DEFAULT_TIMEOUT_MS,
+	JOURNAL_INACTIVE_YEAR_GAP,
+	JOURNAL_OPENALEX_BASE,
+	JOURNAL_USER_AGENT,
+	compareJournalNames,
+	lookupJournalMetadata,
+	normalizeIssn,
+	validateEntryJournal,
+	validateIssnChecksum,
+} from "./journal-validation.mjs";
+export {
+	DOI_METADATA_TITLE_THRESHOLD,
+	FUZZY_CONFLICT_TITLE_THRESHOLD,
+	FUZZY_VERIFIED_TITLE_THRESHOLD,
+	HALLUCINATION_CROSSREF_BASE,
+	HALLUCINATION_DEFAULT_TIMEOUT_MS,
+	HALLUCINATION_OPENALEX_BASE,
+	HALLUCINATION_USER_AGENT,
+	authorsCompatible,
+	compareAuthorLists,
+	computeTitleSimilarity,
+	evaluateYearCompatibility,
+	extractAuthorSurnames,
+	formatIntegrityReportMarkdown,
+	verifyDoiLessReference,
+	verifyDoiMetadataMatch,
+} from "./reference-hallucination.mjs";
 export { lintRenderedReport } from "./output-linter.mjs";
 export { checkDocumentConsistency } from "./consistency-check.mjs";
 export {

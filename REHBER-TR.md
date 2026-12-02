@@ -45,7 +45,7 @@ npm install && npm run build && npm link
 
 ## 2. Araştırma İş Akışları ve Literatür Kipleri
 
-KATIP **15 araştırma iş akışı** (`/arastir`, `/derinarastir`, `/literatur`, `/scrape`, `/oneri`, `/tez`, `/ozetle`, `/karsilastir`, `/denetle`, `/incele`, `/tarif`, `/taslak`, `/tekrarla`, `/deney`, `/gunluk`) ve **15 beceri** (`skills/`) ile 29 akademik kaynağa erişir.
+KATIP **15 araştırma iş akışı** (`/arastir`, `/derinarastir`, `/literatur`, `/scrape`, `/oneri`, `/tez`, `/ozetle`, `/karsilastir`, `/denetle`, `/incele`, `/tarif`, `/taslak`, `/tekrarla`, `/deney`, `/gunluk`) ve **15 beceri** (`skills/`) ile 38 akademik kaynağa erişir.
 
 | İhtiyaç | Önerilen İş Akışı |
 | --- | --- |
@@ -54,13 +54,13 @@ KATIP **15 araştırma iş akışı** (`/arastir`, `/derinarastir`, `/literatur`
 | Yalnızca künye, DOI/tam metin bağlantısı, APA 7 ve `.bib`/`.json`/`.csv` | `/scrape` (varsayılan 20 keşif kanalı, toplu DOI matrisi, dil-duyarlı yönlendirme, varsayılan opt-out ortak kütüphane kaydı, bilimsel çıkarım yok) |
 | Yapılandırılmış literatür taraması | `/literatur` (varsayılan `konu`, yazar/kurum girdisinde `kulliyat`; önceki tohum envanterini devralır; `kip:sistemli` gerçek PRISMA, RoB2, GRADE, `PRISMA2020`, tutarlılık ve çevrimdışı bütünlük kapılarını zorunlu kılar; teslimde kütüphaneyi besler ve otomatik `.docx` üretir) |
 | Tez ve araştırma önerisi paketi | `/oneri` (`belge_uret(docKind: "oneri")` ile 11 bölümlü Tez Önerisi Paketi ve Etik Kurul/KVKK kontrol listesi → `outputs/<slug>-oneri.md`; `/tez` başlatırken `--oneri` tohumu olarak aktarılabilir) |
-| Çok bölümlü tez ve kaynak kütüphanesi | `/tez`, birinci sınıf Pi araçları `katip_tez` / `katip_kaynak` ve terminalde `katip tez <baslat\|birlestir\|durum>` (`--oneri <slug>`, `--literatur <slug>`, `--stil`, `--dil`, `--profil`, tutarlılık denetimi ve `--dogrula [--cevrimdisi] [--kati]`), `katip kaynak <ice-aktar\|liste\|coz\|dogrula>` (BibTeX/CSL-JSON kütüphanesi, 5 CSL stili `apa`/`isnad`/`ieee`/`vancouver`/`numeric` ve Crossref + Retraction Watch DOI doğrulaması) |
+| Çok bölümlü tez ve kaynak kütüphanesi | Oturum içinde modelsiz `/kaynak <liste\|ice-aktar\|coz\|dogrula>` ve `/tez <baslat\|durum\|birlestir\|yardim>` (`/tez <konu>` iş akışının yanında), birinci sınıf Pi araçları `katip_tez` / `katip_kaynak` ve terminalde `katip tez <baslat\|birlestir\|durum>` (`--oneri <slug>`, `--literatur <slug>`, `--stil`, `--dil`, `--profil`, tutarlılık denetimi ve `--dogrula [--cevrimdisi] [--kati]`), `katip kaynak <ice-aktar\|liste\|coz\|dogrula>` (BibTeX/CSL-JSON kütüphanesi, 5 CSL stili `apa`/`isnad`/`ieee`/`vancouver`/`numeric` ve Crossref + Retraction Watch DOI doğrulaması) |
 
 ### Komut Zincirleri ve Ortak Kütüphane
 
-- **Otomatik (opt-out) ortak kütüphane beslemesi:** `/arastir` (`hizli_yayinla`), `/scrape` (`katip_kaynak_tara`), `/literatur` ve `/derinarastir` (`teslim`) yayınlanan kaynakları varsayılan olarak `outputs/.library/references.json` içine aktarır (`saveToLibrary: false` ile devre dışı bırakılabilir). Oturum içi `/arama --kaydet` de seçilen arama sonuçlarını tek adımda kütüphaneye ekler.
+- **Otomatik (opt-out) ortak kütüphane beslemesi ve uçtan uca devir:** `/arastir` (`hizli_yayinla`), `/scrape` (`katip_kaynak_tara`), `/literatur` ve `/derinarastir` (`teslim`) yayınlanan kaynakları varsayılan olarak `outputs/.library/references.json` içine aktarır (`saveToLibrary: false` ile devre dışı bırakılabilir); `/ozetle`, `/karsilastir` ve `/oneri` de kaynak üstverilerini `katip_kaynak` üzerinden kütüphaneye kaydeder. Oturum içi `/arama` sonuç menüsü tek kaydı veya tüm sayfayı kütüphaneye ekleyip `/ozetle` komutuna devredebilir (`/arama --kaydet` ile toplu kayıt korunur). Ayrıca `ozetle`, `karsilastir`, `oneri`, `incele`, `denetle`, `tekrarla`, `taslak` ve `gunluk` iş akışları kapalı uç bırakmadan sonraki komuta devreder.
 - **Tohum envanteri ve öneri/literatür → tez köprüsü:** `/derinarastir` veya `/literatur` aynı `slug` için mevcut `outputs/.drafts/<slug>-inventory.json` ya da `outputs/<slug>-scrape.json` dosyasını tespit ederek devralır. `/oneri` ve `/literatur` çıktıları `katip tez baslat <slug> --oneri <slug> --literatur <slug>` (veya `katip_tez(islem: "baslat", oneriSlug, literaturSlug)`) ile doğrudan tez manifestine ve `bolum-01-giris.md` / `bolum-02-literatur.md` / `bolum-03-yontem.md` taslaklarına aktarılır.
-- **Sadeleştirilmiş beceriler (15 beceri):** `preview` ve `session-search` becerileri kaldırılmıştır; `alpha-research`, `pdf-explore` ve `eli5` becerileri `/arastir`, `/ozetle`, `/incele`, `belge_parcala` ve 29 akademik kaynakla hizalanmıştır.
+- **Sadeleştirilmiş beceriler (15 beceri):** `preview` ve `session-search` becerileri kaldırılmıştır; `alpha-research`, `pdf-explore` ve `eli5` becerileri `/arastir`, `/ozetle`, `/incele`, `belge_parcala` ve 38 akademik kaynakla hizalanmıştır.
 
 ### `/literatur` Kipleri (`kip:<ad>`)
 
@@ -87,7 +87,8 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 ### Çalıştırma Kapıları ve İngilizce Komutlar
 
 - `/tekrarla` kullanıcı ortam seçmeden paket kurmaz; `/deney` plan ve ölçüm komutu onaylanmadan döngüyü başlatmaz.
-- Pi'ye ait `/model`, `/login`, `/logout`, `/quit`, `/new`, `/resume` komutları ve `katip alpha ...` alt komutları İngilizce kalır.
+- Pi'ye ait `/model`, `/thinking`, `/settings`, `/login`, `/logout`, `/import`, `/export`, `/compact`, `/hotkeys`, `/new`, `/quit` komutları ve `katip alpha ...` alt komutları İngilizce kalır.
+- **Sade `/` menüsü ve kademeli yardım:** Varsayılan `/` tamamlama listesi 15 KATIP iş akışını (`scrape`, `deney`, `tekrarla`, `tarif`, `denetle`, `gunluk` dâhil) ve temel Pi komutlarını gösterir; `/skill:*` girdileri, `docparser:doctor`, `docx-ayar` takma adı ve 13 geliştirici Pi yerleşiği gizlenir (komutlar silinmez; `/yardim --tumu` tümünü listeler). Terminalde `katip yardim` kısa akademik yardım sunar; `katip yardim --tumu` (veya `--gelismis`) `katip gunluk`, `alpha` ve dahili `arastirma` motoru dâhil tam kataloğu gösterir.
 
 ---
 
@@ -95,17 +96,17 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 
 | Kategori | Araç / Kaynaklar |
 | --- | --- |
-| Bilimsel veri tabanları (`katip_science_database_search` ve `/arama`, 29 kaynak) | `semanticscholar`, `openalex`, `arxiv`, `pubmed`, `europepmc`, `biorxiv`, `medrxiv`, `crossref`, `doaj`, `core`, `unpaywall`, `scidb`, `trdizin`, `yoktez`, `dergipark`, `bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar` |
-| Kanıt ve bütünlük katmanı | `citations` (`summary` + atıf bağlamı), `integrity` (geri çekme/düzeltme), `merge` (çok kaynaklı tekilleştirme); `/arama --kaydet` ile kütüphaneye kayıt ve zengin `citations`/`integrity`/`bioc` biçimlendirmesi |
+| Bilimsel veri tabanları (`katip_science_database_search` ve `/arama`, 38 kaynak) | `semanticscholar`, `openalex`, `arxiv`, `pubmed`, `europepmc`, `biorxiv`, `medrxiv`, `chemrxiv`, `eartharxiv`, `osf`, `psyarxiv`, `socarxiv`, `crossref`, `doaj`, `core`, `unpaywall`, `scidb`, `trdizin`, `yoktez`, `dergipark`, `bioc`, `openaire`, `datacite`, `harman`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar`, `lens`, `dimensions`, `orcid` |
+| Kanıt ve bütünlük katmanı | `citations` (`summary` + atıf bağlamı), `cited_by` (OpenCitations, Semantic Scholar, OpenAlex, Europe PMC 4 kaynaklı paralel ileri atıf tekilleştirme), `integrity` (geri çekme/düzeltme), `journal_check` (ISSN sağlama toplamı, dergi adı değişikliği/yayın durdurma, DOI–dergi uyuşmazlığı), `merge` (ön baskı→yayın eşlemesi ve ORCID yazar birleştirmeli tekilleştirme); `katip kaynak dogrula` ile DOI üstveri uyuşmazlığı, DOI'siz halüsinasyon algılama ve ISSN doğrulaması; `/arama --kaydet` ile kütüphaneye kayıt |
 | Birinci sınıf oturum araçları | `katip_kaynak` (`ice_aktar`, `liste`, `coz`, `dogrula`), `katip_tez` (`baslat`, `durum`, `birlestir`), `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark` |
 | Derin keşif ve kaynak devri | `/literatur` ve `/derinarastir` ilk geniş turu ana ajanda yürütür. Alt görevler envanter ve `queryLog` üzerinden eksikleri tamamlar. `/arastir` yanıt paragrafları dayanak kayıtlarını gösterir. `/tez`, literatür envanteri eksikse yayımlanmış doğrulama kaynaklarını kullanır. |
-| Oturum inceleme ve çıktılar | `/yardim` (dinamik bölüm listesi), `/ciktilar` (`.docx`/`.png`/`.bib`/`.jsonl` ve `outputs/.tez/`), `/arastirma` paneli (`outputs/.tez/` tez alanları dâhil) |
+| Oturum inceleme ve çıktılar | `/yardim [--tumu]` (dinamik bölüm listesi; `--tumu` gizli komutları da gösterir), `/arama` (TUI tek kayıt/sayfa kütüphane kaydı ve `/ozetle` devri), `/kaynak <liste\|ice-aktar\|coz\|dogrula>`, `/tez <baslat\|durum\|birlestir\|yardim>`, `/docx ayar`, `/ciktilar` (`.docx`/`.png`/`.bib`/`.jsonl`, `outputs/.tez/` ve TUI bağlama duyarlı eylem menüsü), `/arastirma` paneli (`outputs/.tez/` ve `--devam`/`/docx` hızlı eylemleri); `/taslak`, `/karsilastir`, `/oneri` için slug tamamlaması ve sade `/ozetle` ipucu |
 | alphaXiv | `alpha_search`, `alpha_get_paper`, `alpha_ask_paper`, `alpha_read_code` |
 | Hugging Face | `hf_dataset_info`, `hf_repo_files`, `hf_repo_read_file` |
 | Web ve Belgeler | `web_search`, `fetch_content`, `get_search_content`, `document_parse`, `document_search`, `document_screenshot` |
 | Görev devri | `subagent` (`researcher`, `verifier`, `reviewer`) |
 
-### Eklenen 11 Açık Akademik Kaynak
+### Genişletilmiş 20 Akademik Kaynak ve Doğrulama Katmanı
 
 | Kaynak | Kapsam / Özellik | İsteğe Bağlı Ortam Değişkeni |
 | --- | --- | --- |
@@ -114,12 +115,21 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 | `datacite` | DataCite DOI, veri kümesi, yazılım ve toplu DOI sorguları | `DATACITE_MAILTO` (`CROSSREF_MAILTO` / `NCBI_EMAIL` yedeği) |
 | `harman` | ULAKBİM Harman Türkiye üniversite kurumsal açık erişim arşivleri | Anahtar gerekmez |
 | `osf` | OSF Preprints v2 (PsyArXiv, SocArXiv, EdArXiv, MetaArXiv vb.) | `OSF_TOKEN` |
+| `psyarxiv` | PsyArXiv psikoloji ve bilişsel bilimler ön baskıları (OSF ön-filtreli) | `OSF_TOKEN` |
+| `socarxiv` | SocArXiv sosyal bilimler ön baskıları (OSF ön-filtreli) | `OSF_TOKEN` |
+| `chemrxiv` | ChemRxiv kimya ön baskıları (Cambridge Open Engage v1, `vorDoi` ve yazar ORCID) | Anahtar gerekmez |
+| `eartharxiv` | EarthArXiv yer bilimleri ön baskıları (`10.31223/`, Crossref birincil + OpenAlex yedek) | `CROSSREF_MAILTO` / `OPENALEX_API_KEY` |
 | `zenodo` | Zenodo açık veri kümeleri, yazılımlar, raporlar ve PDF dosyaları | `ZENODO_TOKEN` (sayfa tavanı 25 → 100) |
 | `clinicaltrials` | ClinicalTrials.gov v2 klinik çalışma protokolleri, `NCT` kimlikleri ve sonuçları | Anahtar gerekmez |
 | `opencitations` | OpenCitations Index v2 / Meta v1 DOI tabanlı açık atıf grafiği ve üstveri | `OPENCITATIONS_TOKEN` |
+| `cited_by` | 4 açık atıf kaynağından (OpenCitations, Semantic Scholar, OpenAlex, Europe PMC) tekilleştirilmiş ileri atıf listesi | İsteğe bağlı kaynak anahtarları |
 | `dblp` | DBLP bilgisayar bilimleri (birincil SPARQL + REST yedek; HTTP 202 Anubis `blocked` zarfı) | Anahtar gerekmez |
 | `eric` | ERIC eğitim bilimleri (`ED`/`EJ` kimlikleri, hakem durumu, `e_fulltextauth` PDF türetimi) | Anahtar gerekmez |
 | `iascholar` | Internet Archive Scholar / Fatcat v2 kalıcı kimlik çözümü (DOI/PMID/PMCID/arXiv/ISBN-13/`orcid:`/`issn:`) ve Wayback Machine korunmuş PDF bağlantıları | Anahtar gerekmez |
+| `lens` | Lens.org Scholarly API akademik yayın, patent atıf sayıları ve ORCID yazar profilleri | `LENS_API_KEY` (ücretsiz akademik belirteç) |
+| `dimensions` | Dimensions DOI etki metrikleri (atıf, güncel atıf, RCR, FCR — anahtarsız) + DSL v2 konu araması | `DIMENSIONS_API_KEY` (yalnız DSL konu araması için) |
+| `orcid` | ORCID Public API v3.0 araştırmacı profili (ISO 7064 sağlama toplamı, kurum geçmişi, yayınlar) ve yazar araması | Anahtar gerekmez |
+| `journal_check` | ISSN sağlama toplamı, Crossref/OpenAlex dergi durumu (ad değişikliği, yayın durdurma) ve DOI–dergi uyuşmazlığı | `CROSSREF_MAILTO` / `OPENALEX_MAILTO` |
 
 ### SciDB çerezi nasıl alınır?
 
@@ -164,7 +174,7 @@ Tarayıcı açılamayan ortamlarda (CI veya arayüzsüz sunucular) elle çerez y
 
 - `KATIP_HOME`, `.katip` dizininin üst dizinini değiştirir.
 - Üst Pi çalışma zamanı telemetrisi her zaman kapalıdır (`PI_TELEMETRY=0`); isteğe bağlı yapılandırma ve tüm API anahtarı değişkenleri için [.env.example](.env.example) dosyasına bakın.
-- **DOCX Dışa Aktarma (`docxExport`):** `~/.katip/agent/settings.json` içinde varsayılan olarak `"docxExport": { "format": "kaeu", "autoOnDeliver": true, "profile": "kaeu" }` (`/literatur` ve `/derinarastir` teslimine otomatik uygulanır; `kaeu`, `yok-tez`, `dergipark`, `both`, `all` veya `off` biçimleri ve kalıcı `citationStyle`, `locale`, `blindReview`, `preflight` tercihleri saklanabilir) olarak tutulur; `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE` ve `KATIP_DOCX_LOCALE` ortam değişkenleriyle geçersiz kılınabilir. Varsayılan **`kaeu`** biçimi doğrudan `outputs/<slug>-kaeu.docx` üretir ve Python gerektirmez; `both` (`yok-tez` + `dergipark`) ve `all` (`kaeu` + `yok-tez` + `dergipark`) biçimleri her eklentiyi ayrı dosya olarak üretir. Yerleşik profiller (`kaeu` — Kırşehir Ahi Evran Üniversitesi Tez Yazım Kılavuzu; takma adlar: `kaeu-sbe`, `ahievran`, `ahi-evran`, `kirsehir` — ile `yok-varsayilan`, `itu`, `odtu`, `hacettepe`) `katip docx profiller` veya `/docx-ayar profiller` ile listelenir; `katip docx ayarla`, `/docx-ayar` (`kaeu`, `yok-tez`, `dergipark`, `both`, `all`, `off`, `durum`, `profiller`, `profil`, `stil`, `dil`) veya `katip kurulum docx` ile kaydedilir. Terminalde `katip docx uret <slug>` ve oturum içinde `/docx <slug>` komutları `--bicim`, `--profil`, `--stil`, `--dil`, `--on-kontrol`, `--kor-hakem`, `--dogrula`, `--cevrimdisi`, `--kati`, `--rapor <yol>` ve `--tez` bayraklarıyla tam parite sunar; `--tez` / `thesisMode` manifestteki `profile`/`citationStyle`/`locale` değerlerini miras alır. Ayrıntılar için [docs/docx-disa-aktarma.md](docs/docx-disa-aktarma.md) dosyasına bakın.
+- **DOCX Dışa Aktarma (`docxExport`):** `~/.katip/agent/settings.json` içinde varsayılan olarak `"docxExport": { "format": "kaeu", "autoOnDeliver": true, "profile": "kaeu" }` (`/literatur` ve `/derinarastir` teslimine otomatik uygulanır; `kaeu`, `yok-tez`, `dergipark`, `both`, `all` veya `off` biçimleri ve kalıcı `citationStyle`, `locale`, `blindReview`, `preflight` tercihleri saklanabilir) olarak tutulur; `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE` ve `KATIP_DOCX_LOCALE` ortam değişkenleriyle geçersiz kılınabilir. Varsayılan **`kaeu`** biçimi doğrudan `outputs/<slug>-kaeu.docx` üretir ve Python gerektirmez; `both` (`yok-tez` + `dergipark`) ve `all` (`kaeu` + `yok-tez` + `dergipark`) biçimleri her eklentiyi ayrı dosya olarak üretir. Yerleşik profiller (`kaeu` — Kırşehir Ahi Evran Üniversitesi Tez Yazım Kılavuzu; takma adlar: `kaeu-sbe`, `ahievran`, `ahi-evran`, `kirsehir` — ile `yok-varsayilan`, `itu`, `odtu`, `hacettepe`) `katip docx profiller` veya `/docx ayar profiller` ile listelenir; `katip docx ayarla`, `/docx ayar` (`kaeu`, `yok-tez`, `dergipark`, `both`, `all`, `off`, `durum`, `profiller`, `profil`, `stil`, `dil`, `otomatik ac|kapat`; `/docx-ayar` gizli geriye dönük takma ad olarak korunur) veya `katip kurulum docx` ile kaydedilir. Terminalde `katip docx uret <slug>` ve oturum içinde `/docx <slug>` komutları `--bicim`, `--profil`, `--stil`, `--dil`, `--on-kontrol`, `--kor-hakem`, `--dogrula`, `--cevrimdisi`, `--kati`, `--rapor <yol>` ve `--tez` bayraklarıyla tam parite sunar; `/docx <slug>` `outputs/<slug>.md` yoksa `papers/<slug>.md` taslaklarını da otomatik keşfedip `--rapor` olmadan bağlar; `--tez` / `thesisMode` manifestteki `profile`/`citationStyle`/`locale` değerlerini miras alır. Ayrıntılar için [docs/docx-disa-aktarma.md](docs/docx-disa-aktarma.md) dosyasına bakın.
 - **CSL Atıf Stilleri, DOI Bütünlük ve Tutarlılık Denetimi:** `@citation-js/core` + `@citation-js/plugin-csl` ile çevrimdışı `tr-TR`/`en-US` yerellerinde `apa` (APA 7 yazar-tarih), `isnad` (İSNAD 2. Baskı Metin İçi), `ieee`, `vancouver` (KAEÜ görünüm sırası, 6+ yazarda `ve ark.`/`et al.`) ve `numeric` stilleri `katip kaynak coz|liste --stil`, `katip tez baslat|birlestir --stil` ve `katip docx uret --stil` komutlarında kullanılır. `katip kaynak dogrula [--kutuphane] [--cevrimdisi] [--kati]` (ve tez/DOCX `--dogrula`) Crossref + Retraction Watch CSV önbelleğiyle geri çekilmiş/bulunamayan DOI'leri yakalar; çıktı linter'ı ve `katip tez birlestir` tanımsız/yetim atıfları, karşılıksız `Tablo X`/`Şekil X` göndermelerini ve numaralandırma atlamalarını raporlar.
 - **`fetch_content` yapılandırması (`~/.katip/agent/web-search.json`):** `pi-web-access` paketi bu dosyayı `PI_CODING_AGENT_DIR` (KATIP'te `~/.katip/agent`) altından okur. Dosya henüz yoksa `katip kurulum`, mevcut kullanıcı yapılandırmasını ezmeden dosyayı tarayıcı `fetchContent.userAgent` değeri ve `"allowRemoteHostedProviders": false` (isteğe bağlı uzak yedek kapalı) ile oluşturur. Paket varsayılan User-Agent olarak `OpenAI File Downloader, XaiImageApiFetch/1.0` gönderir ve birçok site buna `403` döner. Doğrudan HTTP isteğinin `Accept` başlığı paket içinde sabittir (`text/html,application/xhtml+xml,application/xml;q=0.9,…,*/*;q=0.8`) ve yapılandırılamaz. JS ile çizilen sayfalar ile 403 yanıtlarında Jina Reader (`r.jina.ai`) gibi barındırılan yedekler varsayılan olarak **kapalıdır**: hedef URL üçüncü taraf altyapısına gider, bu yüzden paket açık onay ister. Örnek: [.katip/config/web-search.example.json](.katip/config/web-search.example.json). Elle eklenecek alanlar (mevcut anahtarları koruyun):
 

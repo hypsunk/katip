@@ -1,3 +1,6 @@
+import type { EntryJournalValidationResult } from "./journal-validation.mjs";
+import type { DoiMetadataMatchResult } from "./reference-hallucination.mjs";
+
 export declare const CROSSREF_BASE: string;
 export declare const CROSSREF_USER_AGENT: string;
 export declare const EUROPE_PMC_REST_BASE: string;
@@ -27,6 +30,7 @@ export type ReferenceIntegrityStatus =
 	| "concern"
 	| "corrected"
 	| "not_found"
+	| "metadata_mismatch"
 	| "unverified";
 
 export interface IntegrityNotice {
@@ -103,6 +107,12 @@ export interface DoiIntegrityRecord {
 export interface ReferenceIntegrityInput {
 	citekey?: string | null;
 	title?: string | null;
+	authors?: readonly (string | { family?: string; given?: string; literal?: string; name?: string })[] | null;
+	year?: number | string | null;
+	venue?: string | null;
+	journal?: string | null;
+	issn?: string | null;
+	ISSN?: string | null;
 	doi?: string | null;
 	doiUrl?: string | null;
 	DOI?: string | null;
@@ -129,9 +139,14 @@ export interface VerifyReferencesIntegrityOptions {
 	crossrefBatchSize?: number;
 	crossrefConcurrency?: number;
 	europePmcBatchSize?: number;
+	doiLessConcurrency?: number;
 	biomedicalDois?: Iterable<string>;
 	pacer?: RequestPacer;
 	checkEuropePmc?: boolean;
+	checkDoiLess?: boolean;
+	checkMetadataMatch?: boolean;
+	checkJournals?: boolean;
+	checkJournalStatus?: boolean;
 	allowRetractionWatchDownload?: boolean;
 }
 
@@ -148,6 +163,15 @@ export interface ReferenceIntegrityItem {
 	crossrefTitle?: string;
 	retractionWatch?: { reason?: string; nature?: string };
 	europePmc?: { pmid?: string; comments?: number };
+	matchMethod?: "fuzzy_metadata";
+	confidence?: number;
+	resolvedDoi?: string;
+	matchedTitle?: string;
+	matchedAuthors?: string[];
+	matchedYear?: number;
+	suspectedHallucination?: boolean;
+	metadataMatch?: DoiMetadataMatchResult;
+	journalCheck?: EntryJournalValidationResult;
 	reason?: string;
 	error?: string;
 }
@@ -160,6 +184,8 @@ export interface ReferenceIntegritySummary {
 	corrected: number;
 	notFound: number;
 	unverified: number;
+	metadataMismatch: number;
+	journalWarnings: number;
 }
 
 export interface ReferenceIntegrityReport {

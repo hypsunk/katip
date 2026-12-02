@@ -39,6 +39,27 @@
     "pi yerlesik (llama.cpp, mcp)": [
       "llama",
       "mcp"
+    ],
+    "pi-docparser": [
+      "docparser:doctor"
+    ],
+    "pi yerlesik (gelistirici)": [
+      "bug",
+      "share",
+      "scoped-models",
+      "tree",
+      "fork",
+      "clone",
+      "trust",
+      "changelog",
+      "name",
+      "session",
+      "copy",
+      "resume",
+      "reload"
+    ],
+    "katip (takma-ad)": [
+      "docx-ayar"
     ]
   }
 }

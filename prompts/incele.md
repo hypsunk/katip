@@ -34,5 +34,6 @@ Gerekli çıktılar:
 7. Tam olarak bir son inceleme belgesini `katip_arastirma` aracının `islem: "belge_uret"`, `docKind: "incele"` çağrısıyla (`payload: { schemaVersion: 1, title, documentRef, verificationStatus?, blockedReason?, overallAssessment, strengths, criticalIssues, majorIssues, minorIssues, reproducibility, recommendation, sources }`) `outputs/<slug>-review.md` dosyasına yaz.
 8. Belge ayrıştırılamıyorsa veya kritik kanıta erişilemiyorsa yine de `belge_uret` (`verificationStatus: "BLOCKED"`, `blockedReason`) ile `outputs/<slug>-review.md` dosyasını yaz; engellenen kontrolleri makalenin gerçek zayıflıklarından ayır.
 9. Yanıt vermeden önce `outputs/<slug>-review.md` dosyasının diskte var olduğunu doğrula. Yoksa hata nedenini içeren engellenmiş bir inceleme belgesi olarak hemen oluştur.
+10. Teslim sonunda `outputs/<slug>-review.md` bulgularını sonraki taslak döngüsüne bağlayan somut revizyon devrini paylaş: makale taslağını revize etmek için `/taslak <slug>` veya tez çalışmasını güncellemek için `/tez <slug>` çalıştırıldığında `outputs/<slug>-review.md` içindeki FATAL/MAJOR bulguların doğrudan işleneceğini belirt.
 
 Asla yalnızca planlamadan oluşan bir sohbetle bitirme. Asla bundan sonra ne yapılacağını sorma. `outputs/<slug>-review.md` var olmadıkça incelemenin tamamlandığını asla söyleme.

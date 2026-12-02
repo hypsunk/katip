@@ -1,5 +1,6 @@
 // Kanonik araştırma envanteri, çoklu kimlik tekilleştirme ve deterministik
 // kapsam/sorgu günlüğü Markdown tablo üretimi.
+import { canonicalizeCorpusAuthors, extractAuthorProfiles } from "./author-identity.mjs";
 import { RESEARCH_CHANNELS } from "./coverage.mjs";
 import {
 	foldTurkish,
@@ -8,7 +9,6 @@ import {
 	normalizePmid,
 	normalizePmcid,
 	normalizeTitle,
-	publishedVersionKey,
 } from "./identity.mjs";
 import {
 	INTEGRITY_RANK,
@@ -22,9 +22,11 @@ import {
 	isGenericVenue,
 	isPreprintDoi,
 	linkPreprintRelation,
+	mergePreprintIntoPublishedRecord,
 	mergeRecordInto,
 	preferOaStatus,
 } from "./inventory-biblio.mjs";
+import { collapsePreprintPairs, extractPreprintLinks } from "./preprint-linker.mjs";
 
 export {
 	canMergeRecords,
@@ -34,6 +36,7 @@ export {
 	isGenericVenue,
 	isPreprintDoi,
 	linkPreprintRelation,
+	mergePreprintIntoPublishedRecord,
 	mergeRecordInto,
 	preferOaStatus,
 };
@@ -129,32 +132,7 @@ function parseYear(value) {
 }
 
 function extractAuthors(row) {
-	if (Array.isArray(row.authors)) {
-		const mapped = row.authors
-			.map((entry) => {
-				if (typeof entry === "string") return cleanStr(entry);
-				const obj = asObj(entry);
-				return cleanStr(obj.name) ?? cleanStr(obj.display_name) ?? cleanStr(obj.inPublicationName);
-			})
-			.filter(Boolean)
-			.slice(0, 12);
-		if (mapped.length > 0) return mapped;
-	}
-	const single =
-		(typeof row.authors === "string" ? cleanStr(row.authors) : undefined) ??
-		cleanStr(row.authorString) ??
-		cleanStr(row.author) ??
-		cleanStr(row.firstAuthor) ??
-		cleanStr(row.first_author);
-	if (single) {
-		return single
-			.split(/[,;]/u)
-			.map((part) => cleanStr(part))
-			.filter(Boolean)
-			.slice(0, 12);
-	}
-	const sponsor = cleanStr(asObj(row.leadSponsor).name) ?? cleanStr(asObj(row.organization).fullName);
-	return sponsor ? [sponsor] : [];
+	return extractAuthorProfiles(row).slice(0, 12).map((p) => p.canonicalName);
 }
 
 function extractVenue(row) {
@@ -206,13 +184,6 @@ function extractPublicationTypes(row) {
 		}
 	}
 	return out;
-}
-
-function detectPreprint(row, doi, source, publicationTypes) {
-	if (row.isPreprint === true || isPreprintDoi(doi) || Boolean(publishedVersionKey(row) ?? normalizeDoi(row.publishedVersionDoi))) return true;
-	if (source === "biorxiv" || source === "medrxiv" || source === "osf") return true;
-	if (source === "arxiv" && (!doi || isPreprintDoi(doi))) return true;
-	return publicationTypes.some((item) => /\b(?:preprint|posted[- ]?content)\b/iu.test(item));
 }
 
 function normalizeStudyDesign(value) {
@@ -313,7 +284,8 @@ export function extractCanonicalRow(raw, source, effectiveIndex) {
 	const pmcid = normalizePmcid(row.pmcid) ?? (pmcidFromUrl ? normalizePmcid(pmcidFromUrl) : null) ?? null;
 	const title = cleanStr(row.title) ?? cleanStr(row.titleTr) ?? cleanStr(row.orderTitle)
 		?? cleanStr(row.briefTitle) ?? cleanStr(row.officialTitle) ?? "(Başlıksız kayıt)";
-	const authors = extractAuthors(row);
+	const authorProfiles = extractAuthorProfiles(row).slice(0, 12);
+	const authors = authorProfiles.map((p) => p.canonicalName);
 	const year = parseYear(
 		row.year ?? row.publicationYear ?? row.pubYear ?? row.publicationDate ?? row.published
 			?? row.date ?? row.lastUpdatePostDate ?? row.completionDate ?? row.startDate,
@@ -330,24 +302,27 @@ export function extractCanonicalRow(raw, source, effectiveIndex) {
 		: [source];
 	const effectiveList = effectiveIndex ? [effectiveIndex] : [...sourceList];
 	const publicationTypes = extractPublicationTypes(row);
-	const isPreprint = detectPreprint(row, doi, source, publicationTypes);
+	const preprintLinks = extractPreprintLinks({ ...row, doi, arxivId, sources: sourceList, publicationTypes });
+	const isPreprint = preprintLinks.isPreprint;
 	const studyDesign = deriveStudyDesign(row, publicationTypes, source, isPreprint, title);
 	const { oaStatus, oaLandingUrl } = extractOaMetadata(row);
 	const { volume, issue, pages } = extractBiblioFields(row);
 	const referencedWorksCount = numOrNull(
 		row.referencedWorksCount ?? row.referenced_works_count ?? (Array.isArray(row.referencedWorks) ? row.referencedWorks.length : null),
 	);
+	const preprintVersions = Array.isArray(row.preprintVersions) ? row.preprintVersions.map((v) => ({ ...asObj(v) })) : undefined;
 
 	return {
-		recordId: "", title, authors, year, venue, abstract, citationCount,
+		recordId: "", title, authors, authorProfiles, year, venue, abstract, citationCount,
 		doi, arxivId, pmid, pmcid, url,
 		doiUrl: doi ? `https://doi.org/${doi}` : null,
 		openAccessPdf, scidbPdf: null, scidbStatus: "n/a", arxivDoiStatus: "n/a", unpaywallStatus: "n/a",
 		doiResolution: doi ? "existing" : "unresolved",
 		integrity, integrityNotices: [],
 		sources: sourceList, effectiveIndexes: [...new Set(effectiveList)],
-		preprintOfDoi: normalizeDoi(row.preprintOfDoi) ?? normalizeDoi(row.preprintDoi) ?? null,
-		publishedVersionDoi: publishedVersionKey(row) ?? normalizeDoi(row.publishedVersionDoi) ?? null,
+		preprintOfDoi: preprintLinks.preprintOfDoi ?? null,
+		publishedVersionDoi: preprintLinks.publishedVersionDoi ?? null,
+		...(preprintVersions && preprintVersions.length > 0 ? { preprintVersions } : {}),
 		publicationTypes, studyDesign, isPreprint, oaStatus, oaLandingUrl,
 		referencedWorksCount, citationAttempted: row.citationAttempted === true, abstractEnriched: row.abstractEnriched === true,
 		volume, issue, pages,
@@ -356,11 +331,13 @@ export function extractCanonicalRow(raw, source, effectiveIndex) {
 
 /**
  * Kayıtları çoklu kimlik haritasıyla (DOI, arXiv, PMID, PMCID, başlık+yazar+yıl)
- * birleştirir; farklı iki DOI taşıyan ön baskı ve hakemli sürümü birleştirmez,
- * ilişkilendirir. Deterministik sıralama sonrası R1..Rn atar.
+ * birleştirir; varsayılan olarak eşleşen ön baskıları hakemli sürüme indirger
+ * (`collapsePreprints: false` ile ayrı tutulabilir) ve külliyat yazar adlarını
+ * ORCID/baş harf eşleşmesiyle kanonikleştirir. Deterministik sıralama sonrası R1..Rn atar.
  */
-export function dedupeCanonicalRecords(rows) {
-	const records = [];
+export function dedupeCanonicalRecords(rows, options = {}) {
+	const collapsePreprints = options?.collapsePreprints !== false;
+	let records = [];
 	const byStrongKey = new Map();
 	const byTitleYear = new Map();
 	const byBareTitle = new Map();
@@ -434,6 +411,16 @@ export function dedupeCanonicalRecords(rows) {
 		}
 	}
 
+	let preprintsCollapsed = 0;
+	if (collapsePreprints) {
+		const collapsed = collapsePreprintPairs(records, mergePreprintIntoPublishedRecord);
+		records = collapsed.records;
+		preprintsCollapsed = collapsed.collapsedCount;
+		duplicates += preprintsCollapsed;
+	}
+
+	records = canonicalizeCorpusAuthors(records);
+
 	records.sort((left, right) => {
 		const coverageDiff = right.effectiveIndexes.length - left.effectiveIndexes.length;
 		if (coverageDiff !== 0) return coverageDiff;
@@ -448,7 +435,7 @@ export function dedupeCanonicalRecords(rows) {
 		record.recordId = `R${index + 1}`;
 	});
 
-	return { records, duplicates };
+	return { records, duplicates, preprintsCollapsed };
 }
 
 /**

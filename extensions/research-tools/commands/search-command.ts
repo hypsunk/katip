@@ -1,8 +1,9 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { testableScienceDatabases } from "../databases/science-databases.js";
-import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { normalizeDoi, normalizeTitle } from "../../../scripts/lib/research/identity.mjs";
 import { upsertRecordsToLibrary, type LibraryRecordInput, type UpsertRecordsResult } from "../../../scripts/lib/research/index.mjs";
+import { openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
 import {
 	foldSiteText as fold,
 	resolveSite,
@@ -174,13 +175,63 @@ export function saveSearchRecordsToLibrary(
 			issue: typeof row.issue === "string" || typeof row.issue === "number" ? row.issue : undefined,
 			pages: typeof row.pages === "string" ? row.pages : undefined,
 			doi: typeof row.doi === "string" ? row.doi : typeof row.citingDoi === "string" ? row.citingDoi : undefined,
-			url: typeof row.url === "string" ? row.url : undefined,
+			url: typeof row.url === "string" && row.url.trim() ? row.url.trim() : (readTarget(row) ?? rowLinks(row)[0]?.url),
 			pmid: typeof row.pmid === "string" ? row.pmid : undefined,
 			pmcid: typeof row.pmcid === "string" ? row.pmcid : undefined,
 			abstract: abstractOf(row) || undefined,
 			integrity: row.isRetracted === true || row.is_retracted === true || row.status === "retracted" ? "retracted" : undefined,
 		}));
 	return upsertRecordsToLibrary({ workspace, records, libraryPath });
+}
+
+export interface SavedSingleSearchRecordResult extends UpsertRecordsResult {
+	citekey?: string;
+}
+
+/** Tek bir `/arama` sonucunu yerel referans kütüphanesine kaydeder ve eşleşen `citekey` değerini döndürür. */
+export function saveSingleSearchRecordToLibrary(
+	workspace: string,
+	row: Record<string, unknown>,
+	libraryPath?: string,
+): SavedSingleSearchRecordResult {
+	const saved = saveSearchRecordsToLibrary(workspace, [row], libraryPath);
+	const rawDoi = typeof row.doi === "string" ? row.doi : typeof row.citingDoi === "string" ? row.citingDoi : "";
+	const normDoi = normalizeDoi(rawDoi);
+	const normTitle = normalizeTitle(collapse(String(row.title ?? row.titleTr ?? row.display_name ?? "")));
+	const rowUrl = typeof row.url === "string" && row.url.trim() ? row.url.trim() : (readTarget(row) ?? rowLinks(row)[0]?.url);
+	const matched = saved.entries.find((entry) => {
+		if (normDoi && normalizeDoi(entry.doi ?? "") === normDoi) return true;
+		if (normTitle && normalizeTitle(entry.title ?? "") === normTitle) return true;
+		if (rowUrl && entry.url === rowUrl) return true;
+		return false;
+	}) ?? (saved.added > 0 ? saved.entries.at(-1) : undefined);
+	return { ...saved, citekey: matched?.citekey };
+}
+
+/** `/ozetle <url-or-doi>` devri için kayıttaki en uygun URL veya DOI hedefini seçer. */
+export function resolveSummarizeTarget(row: Record<string, unknown>): string | undefined {
+	const fullText = readTarget(row);
+	if (fullText) return fullText;
+	const firstLink = rowLinks(row)[0]?.url;
+	if (firstLink) return firstLink;
+	const rawDoi = typeof row.doi === "string" ? row.doi : typeof row.citingDoi === "string" ? row.citingDoi : "";
+	return normalizeDoi(rawDoi) ?? undefined;
+}
+
+export function buildSummarizeCommand(row: Record<string, unknown>): string | undefined {
+	const target = resolveSummarizeTarget(row);
+	return target ? `/ozetle ${target}` : undefined;
+}
+
+export type SearchRowActionKind = "save" | "summarize" | "read";
+
+export function buildSearchRowActionItems(row: Record<string, unknown>): OverlayPickerItem<SearchRowActionKind>[] {
+	const summarizeCmd = buildSummarizeCommand(row);
+	return [
+		{ value: "save", label: "Kütüphaneye ekle", description: "Kaydı outputs/.library/references.json içine ekler ve [@citekey] bildirir", category: "İşlemler" },
+		...(summarizeCmd ? [{ value: "summarize" as const, label: "Özetle (/ozetle)", description: `${truncate(summarizeCmd, 84)} komutunu düzenleyiciye yerleştirir`, category: "İşlemler" }] : []),
+		{ value: "read", label: "Tam özeti oku", description: "Tam özet, künye ve tam metin bağlantılarını konuşma kaydına yazar", category: "İşlemler" },
+	];
 }
 
 export function formatSearchResult(
@@ -338,7 +389,9 @@ const SEARCH_FEEDBACK_SLOW_MS = 8_000;
 type SearchCommandUi = {
 	select: (title: string, options: string[]) => Promise<string | undefined>;
 	notify: (message: string, type?: "info" | "warning" | "error") => void;
+	setEditorText?: (text: string) => void;
 	setWidget?: (key: string, content: string[] | undefined) => void;
+	custom?: ExtensionContext["ui"]["custom"];
 	theme?: { fg: (color: "accent" | "muted", text: string) => string };
 };
 
@@ -441,21 +494,61 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 		return { row, source: site.id };
 	};
 
+	const saveSingleRowWithNotify = (ctx: SearchUiContext, row: Record<string, unknown>): void => {
+		try {
+			const saved = saveSingleSearchRecordToLibrary(ctx.cwd ?? process.cwd(), row);
+			if (saved.processed === 0) {
+				ctx.ui.notify("Bu kayıt başlık veya DOI taşımadığı için kütüphaneye eklenemedi.", "warning");
+				return;
+			}
+			const keyTag = saved.citekey ? `[@${saved.citekey}]` : "kayıt";
+			ctx.ui.notify(`Kütüphaneye eklendi: ${keyTag} (${saved.libraryPath}, toplam ${saved.total}).`, "info");
+		} catch (error) {
+			ctx.ui.notify(`Kütüphaneye kaydedilemedi: ${error instanceof Error ? error.message : String(error)}`, "error");
+		}
+	};
+
+	const savePageWithNotify = (ctx: SearchUiContext, pageRows: ReadonlyArray<Record<string, unknown>>): void => {
+		try {
+			const saved = saveSearchRecordsToLibrary(ctx.cwd ?? process.cwd(), pageRows);
+			ctx.ui.notify(`Kütüphaneye kaydedildi (${saved.libraryPath}): +${saved.added} yeni, ${saved.updated} güncel (toplam ${saved.total}).`, "info");
+		} catch (error) {
+			ctx.ui.notify(`Kütüphaneye kaydedilemedi: ${error instanceof Error ? error.message : String(error)}`, "error");
+		}
+	};
+
+	const handoffToSummarize = (ctx: SearchUiContext, row: Record<string, unknown>): void => {
+		const cmd = buildSummarizeCommand(row);
+		if (!cmd) {
+			ctx.ui.notify("Bu kayıtta /ozetle için kullanılabilecek URL veya DOI bulunamadı.", "warning");
+			return;
+		}
+		ctx.ui.setEditorText?.(cmd);
+		ctx.ui.notify(`${cmd} düzenleyiciye yerleştirildi; göndermek için Enter'a basın.`, "info");
+	};
+
 	// One path for both `--oku <n>` and the picker: show the full record, then offer
-	// the paper itself. Only the model can call fetch_content, so reading the full
-	// text is a turn the user explicitly asks for.
-	// `ctx.ui.confirm` renders Pi's English "Yes"/"No"; a select keeps the whole
-	// flow in Turkish and is the same widget style as the rest of KATIP.
-	const askFullText = async (
-		ctx: { hasUI: boolean; ui: { select: (title: string, options: string[]) => Promise<string | undefined> } },
+	// the paper itself plus quick library/summarize actions. Keeping "Evet"/"Hayır"
+	// first preserves Turkish yes/no ordering for both interactive and automated callers.
+	const askEntryAction = async (
+		ctx: SearchUiContext,
 		url: string,
-	): Promise<boolean> => {
-		if (!ctx.hasUI) return false;
-		const answer = await ctx.ui.select(
-			"Tam metin okunsun mu?",
-			[`Evet — model ${url} adresini okuyup makaleyi özetlesin`, "Hayır — özet yeterli"],
-		);
-		return typeof answer === "string" && answer.startsWith("Evet");
+		row: Record<string, unknown>,
+	): Promise<"read" | "save" | "summarize" | "none"> => {
+		if (!ctx.hasUI) return "none";
+		const summarizeCmd = buildSummarizeCommand(row);
+		const options = [
+			`Evet — model ${url} adresini okuyup makaleyi özetlesin`,
+			"Hayır — özet yeterli",
+			"Kütüphaneye ekle — kaydı outputs/.library/references.json içine kaydet",
+			...(summarizeCmd ? [`Özetle (/ozetle) — ${summarizeCmd}`] : []),
+		];
+		const answer = await ctx.ui.select("Tam metin okunsun mu?", options);
+		if (typeof answer !== "string") return "none";
+		if (answer.startsWith("Evet")) return "read";
+		if (answer.startsWith("Kütüphaneye ekle")) return "save";
+		if (answer.startsWith("Özetle (/ozetle)")) return "summarize";
+		return "none";
 	};
 
 	const openEntry = async (
@@ -483,16 +576,22 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 			display: true,
 			details: { source: found.source, query, read: index, fullText: target },
 		});
-		if (target && await askFullText(ctx, target)) {
-			pi.sendUserMessage(`Şu makaleyi tam metninden oku ve araştırma açısından özetle: ${target}`);
-			return;
-		}
 		if (target) {
-			ctx.ui.notify("Tam metin okunmadı; özet yukarıda.", "info");
+			const action = await askEntryAction(ctx, target, found.row);
+			if (action === "read") pi.sendUserMessage(`Şu makaleyi tam metninden oku ve araştırma açısından özetle: ${target}`);
+			else if (action === "save") saveSingleRowWithNotify(ctx, found.row);
+			else if (action === "summarize") handoffToSummarize(ctx, found.row);
+			else ctx.ui.notify("Tam metin okunmadı; özet yukarıda.", "info");
 			return;
 		}
 		ctx.ui.notify("Bu kayıt tam metin bağlantısı vermedi; özet gösterildi.", "warning");
 	};
+
+	type BrowseOverlayChoice =
+		| { kind: "row"; index: number; row: Record<string, unknown> }
+		| { kind: "save_all" }
+		| { kind: "next" }
+		| { kind: "prev" };
 
 	const browse = async (ctx: SearchUiContext, site: SearchSite, query: string, startPage: number, save?: boolean): Promise<void> => {
 		let page = startPage;
@@ -506,6 +605,7 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 				return;
 			}
 			const rows = rowsOf(result);
+			const pageRows = rows.slice(0, limit);
 			pi.sendMessage({
 				customType: "katip-arama",
 				content: formatSearchResult(result, limit, { offset }),
@@ -513,32 +613,66 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 				details: { source: site.id, query, returned: rows.length },
 			});
 			ctx.ui.notify(`/arama ${site.id} ${query} — ${rows.length} sonuç${page > 1 ? ` · sayfa ${page}` : ""}`, rows.length ? "info" : "warning");
-			if (save && rows.length > 0) {
-				try {
-					const saved = saveSearchRecordsToLibrary(ctx.cwd ?? process.cwd(), rows.slice(0, limit));
-					ctx.ui.notify(`Kütüphaneye kaydedildi (${saved.libraryPath}): +${saved.added} yeni, ${saved.updated} güncel (toplam ${saved.total}).`, "info");
-				} catch (error) {
-					ctx.ui.notify(`Kütüphaneye kaydedilemedi: ${error instanceof Error ? error.message : String(error)}`, "error");
-				}
+			if (save && pageRows.length > 0) savePageWithNotify(ctx, pageRows);
+
+			if (!ctx.hasUI || !pageRows.length) return;
+			const hasNext = pageHasMore(result, rows.length, offset, limit);
+
+			if (typeof ctx.ui.custom === "function") {
+				const overlayItems: OverlayPickerItem<BrowseOverlayChoice>[] = [
+					...pageRows.map((row, i) => {
+						const title = collapse(String(row.title ?? row.titleTr ?? row.display_name ?? row.doi ?? "?"));
+						const yearVal = row.year ?? row.publication_year ?? row.publicationYear;
+						const meta = [yearVal ? String(yearVal) : "", rowVenue(row), listValue(row.authors, 2), rowIdentifier(row)].filter(Boolean).join(" · ");
+						return {
+							value: { kind: "row" as const, index: offset + i + 1, row },
+							label: `${offset + i + 1}. ${truncate(title, 82)}`,
+							description: meta || undefined,
+							badge: rowLinks(row)[0]?.label,
+							category: "Sonuçlar",
+						};
+					}),
+					{
+						value: { kind: "save_all" },
+						label: "Tüm sayfayı kütüphaneye ekle",
+						description: `Bu sayfadaki ${pageRows.length} kaydı outputs/.library/references.json içine kaydet`,
+						category: "Toplu İşlem",
+					},
+					...(hasNext ? [{ value: { kind: "next" as const }, label: "Sonraki sayfa →", description: `Sayfa ${page + 1}`, category: "Sayfalama" }] : []),
+					...(page > 1 ? [{ value: { kind: "prev" as const }, label: "← Önceki sayfa", description: `Sayfa ${page - 1}`, category: "Sayfalama" }] : []),
+				];
+				const picked = await openSearchableOverlay(ctx as unknown as ExtensionContext, {
+					title: `${site.label} · Sayfa ${page} (${pageRows.length} sonuç)`,
+					placeholder: "Sonuç veya işlem filtrele...",
+					items: overlayItems,
+				});
+				if (!picked) return;
+				if (picked.kind === "save_all") { savePageWithNotify(ctx, pageRows); return; }
+				if (picked.kind === "next") { page += 1; continue; }
+				if (picked.kind === "prev") { page = Math.max(1, page - 1); continue; }
+				const title = collapse(String(picked.row.title ?? picked.row.titleTr ?? picked.row.display_name ?? picked.row.doi ?? "?"));
+				const action = await openSearchableOverlay(ctx as unknown as ExtensionContext, {
+					title: `${picked.index}. ${truncate(title, 60)}`,
+					placeholder: "İşlem seç...",
+					items: buildSearchRowActionItems(picked.row),
+				});
+				if (action === "save") saveSingleRowWithNotify(ctx, picked.row);
+				else if (action === "summarize") handoffToSummarize(ctx, picked.row);
+				else if (action === "read") await openEntry(ctx, site, query, picked.index);
+				return;
 			}
 
-			if (!ctx.hasUI || !rows.length) return;
 			const choices = [
-				...rows.slice(0, limit).map((row, index) => `${offset + index + 1} — ${truncate(collapse(String(row.title ?? row.titleTr ?? row.display_name ?? row.doi ?? "?")), 90)}`),
-				"★ Sonuçları kütüphaneye kaydet",
-				...(pageHasMore(result, rows.length, offset, limit) ? ["Sonraki sayfa →"] : []),
+				...pageRows.map((row, index) => `${offset + index + 1} — ${truncate(collapse(String(row.title ?? row.titleTr ?? row.display_name ?? row.doi ?? "?")), 90)}`),
+				"★ Tüm sayfayı kütüphaneye ekle",
+				...(hasNext ? ["Sonraki sayfa →"] : []),
 				...(page > 1 ? ["← Önceki sayfa"] : []),
 				"— Kapat",
 			];
 			const picked = await ctx.ui.select("Hangi sonucu okuyalım?", choices);
 			if (!picked || picked === "— Kapat") return;
-			if (picked === "★ Sonuçları kütüphaneye kaydet") {
-				try {
-					const saved = saveSearchRecordsToLibrary(ctx.cwd ?? process.cwd(), rows.slice(0, limit));
-					ctx.ui.notify(`Kütüphaneye kaydedildi (${saved.libraryPath}): +${saved.added} yeni, ${saved.updated} güncel (toplam ${saved.total}).`, "info");
-				} catch (error) {
-					ctx.ui.notify(`Kütüphaneye kaydedilemedi: ${error instanceof Error ? error.message : String(error)}`, "error");
-				}
+			if (picked === "★ Tüm sayfayı kütüphaneye ekle") {
+				savePageWithNotify(ctx, pageRows);
 				return;
 			}
 			if (picked === "Sonraki sayfa →") {

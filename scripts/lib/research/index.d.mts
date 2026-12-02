@@ -13,6 +13,23 @@ export * from "./identity.mjs";
 export * from "./render.mjs";
 export * from "./normalize-json.mjs";
 export * from "./inventory.mjs";
+export * from "./author-identity.mjs";
+export {
+	PREPRINT_DOI_PREFIXES,
+	collapsePreprintPairs,
+	detectPreprintServer,
+	extractPreprintLinks,
+	isPreprintDoi,
+	isPreprintPublishedPair,
+	type CollapsePreprintResult,
+	type PreprintEnrichedFields,
+	type PreprintLinks,
+	type PreprintPairReason,
+	type PreprintPublishedMatch,
+	type PreprintVersionEntry,
+} from "./preprint-linker.mjs";
+export * from "./journal-validation.mjs";
+export * from "./reference-hallucination.mjs";
 export * from "./output-linter.mjs";
 export * from "./consistency-check.mjs";
 export * from "./csl-formatter.mjs";

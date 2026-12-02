@@ -21,15 +21,48 @@ const slashItems = (names: string[]): Item[] => names.map((name) => ({ value: na
 
 test("KATIP command config hides the chosen package command groups without personal or removed entries", () => {
 	const hidden = hiddenCommandNames(process.cwd());
-	assert.equal(hidden.size, 31);
-	for (const name of ["subagents", "subagents-doctor", "websearch", "llama", "mcp"]) {
+	assert.equal(hidden.size, 46);
+	for (const name of [
+		"subagents",
+		"subagents-doctor",
+		"websearch",
+		"llama",
+		"mcp",
+		"docparser:doctor",
+		"docx-ayar",
+		"bug",
+		"share",
+		"reload",
+	]) {
 		assert.ok(hidden.has(name), `${name} gizli değil`);
 	}
 	for (const removed of ["btw", "skill:btw", "skill:ponytail", "skill:reverse-engineer-anything"]) {
 		assert.equal(hidden.has(removed), false, `${removed} commands.json içinde kalmamalı`);
 	}
-	// KATIP's own research surface stays visible.
-	for (const name of ["arastir", "literature-review", "yardim", "arama", "skill:alpha-research"]) {
+	// KATIP's own research surface (all 15 prompts + core commands) and user-facing Pi built-ins stay visible.
+	for (const name of [
+		"arastir",
+		"deney",
+		"tekrarla",
+		"tarif",
+		"denetle",
+		"gunluk",
+		"scrape",
+		"yardim",
+		"arama",
+		"docx",
+		"model",
+		"thinking",
+		"hotkeys",
+		"new",
+		"quit",
+		"import",
+		"export",
+		"compact",
+		"login",
+		"logout",
+		"settings",
+	]) {
 		assert.equal(hidden.has(name), false, `${name} yanlışlıkla gizli`);
 	}
 });
@@ -38,16 +71,39 @@ test("missing or unreadable KATIP command config hides nothing", () => {
 	assert.equal(hiddenCommandNames("/tmp/katip-yok-boyle-bir-dizin").size, 0);
 });
 
-test("autocomplete drops hidden commands and keeps the rest", async () => {
-	const current = provider(slashItems(["arastir", "websearch", "subagents", "literature-review"]), "/");
+test("autocomplete drops hidden commands and skill:* entries while keeping the rest", async () => {
+	const current = provider(
+		slashItems([
+			"arastir",
+			"websearch",
+			"subagents",
+			"docparser:doctor",
+			"docx-ayar",
+			"skill:alpha-research",
+			"skill:literature-review",
+			"literatur",
+		]),
+		"/",
+	);
 	const wrapped = hideCommandsFromAutocomplete(hiddenCommandNames(process.cwd()))(current as never);
 
 	const suggestions = await wrapped.getSuggestions(["/"], 0, 1, { signal: new AbortController().signal });
 	assert.deepEqual(
 		suggestions?.items.map((item) => item.value),
-		["arastir", "literature-review"],
+		["arastir", "literatur"],
 	);
 	assert.equal(suggestions?.prefix, "/");
+});
+
+test("autocomplete hides skill:* commands even when the hidden set is empty", async () => {
+	const current = provider(slashItems(["arastir", "skill:alpha-research", "skill:docx-export"]), "/");
+	const wrapped = hideCommandsFromAutocomplete(new Set())(current as never);
+
+	const suggestions = await wrapped.getSuggestions(["/"], 0, 1, { signal: new AbortController().signal });
+	assert.deepEqual(
+		suggestions?.items.map((item) => item.value),
+		["arastir"],
+	);
 });
 
 test("autocomplete keeps argument completions intact", async () => {

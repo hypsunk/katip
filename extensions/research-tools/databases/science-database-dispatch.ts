@@ -1,15 +1,22 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { searchBioc } from "./science-database-bioc.js";
+import { searchChemRxiv } from "./science-database-chemrxiv.js";
+import { searchCitedBy } from "./science-database-cited-by.js";
 import { searchClinicalTrials } from "./science-database-clinicaltrials.js";
 import { searchDataCite } from "./science-database-datacite.js";
 import { searchDblp } from "./science-database-dblp.js";
+import { searchDimensions } from "./science-database-dimensions.js";
+import { searchEarthArxiv } from "./science-database-eartharxiv.js";
 import { searchEric } from "./science-database-eric.js";
 import { searchHarman } from "./science-database-harman.js";
 import { searchIaScholar } from "./science-database-iascholar.js";
+import { searchJournalCheck } from "./science-database-journal-check.js";
+import { searchLens } from "./science-database-lens.js";
 import { searchOpenAire } from "./science-database-openaire.js";
 import { searchOpenCitations } from "./science-database-opencitations.js";
-import { searchOsf } from "./science-database-osf.js";
+import { searchOrcid } from "./science-database-orcid.js";
+import { searchOsf, searchPsyArxiv, searchSocArxiv } from "./science-database-osf.js";
 import { searchZenodo } from "./science-database-zenodo.js";
 
 // Yeni açık akademik kaynak bağdaştırıcıları için modüler yönlendirici.
@@ -27,6 +34,15 @@ export const EXTENDED_SCIENCE_DATABASE_SOURCE_IDS = [
 	"dblp",
 	"eric",
 	"iascholar",
+	"chemrxiv",
+	"eartharxiv",
+	"psyarxiv",
+	"socarxiv",
+	"lens",
+	"dimensions",
+	"orcid",
+	"cited_by",
+	"journal_check",
 ] as const;
 
 export const EXTENDED_MERGEABLE_SOURCE_IDS = [
@@ -38,6 +54,12 @@ export const EXTENDED_MERGEABLE_SOURCE_IDS = [
 	"clinicaltrials",
 	"dblp",
 	"eric",
+	"chemrxiv",
+	"eartharxiv",
+	"psyarxiv",
+	"socarxiv",
+	"lens",
+	"dimensions",
 ] as const;
 
 export type ExtendedScienceDatabaseSource = (typeof EXTENDED_SCIENCE_DATABASE_SOURCE_IDS)[number];
@@ -50,13 +72,31 @@ export type ExtendedScienceDatabaseDispatchParams = {
 	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 	source: string;
+	sources?: string;
 };
 
 const EXTENDED_SOURCE_SET = new Set<string>(EXTENDED_SCIENCE_DATABASE_SOURCE_IDS);
-// DBLP (SPARQL OFFSET / REST f), ERIC (start) ve Internet Archive Scholar (offset)
-// sayfalama kaydırmasını doğrudan API düzeyinde uygular; dış dispatcher'ın ikinci kez
-// `rows.slice(offset)` yapmaması gerekir.
-const NATIVE_OFFSET_EXTENDED_SOURCES = new Set<string>(["dblp", "eric", "iascholar"]);
+// Bu kaynaklar sayfalama kaydırmasını doğrudan API/adaptör düzeyinde uygular;
+// dış dispatcher'ın ikinci kez `rows.slice(offset)` yapmaması gerekir.
+const NATIVE_OFFSET_EXTENDED_SOURCES = new Set<string>([
+	"dblp",
+	"eric",
+	"iascholar",
+	"chemrxiv",
+	"eartharxiv",
+	"lens",
+	"dimensions",
+	"orcid",
+	"cited_by",
+]);
+
+const EVIDENCE_LAYER_SOURCE_SET = new Set<string>([
+	"citations",
+	"integrity",
+	"opencitations",
+	"cited_by",
+	"journal_check",
+]);
 
 export function isExtendedScienceDatabaseSource(source: string): source is ExtendedScienceDatabaseSource {
 	return EXTENDED_SOURCE_SET.has(source);
@@ -64,6 +104,10 @@ export function isExtendedScienceDatabaseSource(source: string): source is Exten
 
 export function isNativeOffsetExtendedSource(source: string): boolean {
 	return NATIVE_OFFSET_EXTENDED_SOURCES.has(source);
+}
+
+export function isEvidenceLayerSource(source: string): boolean {
+	return EVIDENCE_LAYER_SOURCE_SET.has(source);
 }
 
 export function extendedSourcePhaseLabel(source: ExtendedScienceDatabaseSource): string {
@@ -90,22 +134,40 @@ export function extendedSourcePhaseLabel(source: ExtendedScienceDatabaseSource):
 			return "ERIC eğitim bilimleri dizini sorgulanıyor";
 		case "iascholar":
 			return "Internet Archive Scholar (Fatcat v2) sorgulanıyor";
+		case "chemrxiv":
+			return "ChemRxiv kimya ön baskıları sorgulanıyor";
+		case "eartharxiv":
+			return "EarthArXiv yer bilimleri ön baskıları sorgulanıyor";
+		case "psyarxiv":
+			return "PsyArXiv psikoloji ön baskıları sorgulanıyor";
+		case "socarxiv":
+			return "SocArXiv sosyal bilimler ön baskıları sorgulanıyor";
+		case "lens":
+			return "Lens.org akademik ve patent atıfları sorgulanıyor";
+		case "dimensions":
+			return "Dimensions atıf ve etki metrikleri sorgulanıyor";
+		case "orcid":
+			return "ORCID araştırmacı profilleri sorgulanıyor";
+		case "cited_by":
+			return "Çok kaynaklı ileri atıf (cited-by) grafiği sorgulanıyor";
+		case "journal_check":
+			return "Dergi ISSN ve yayın durumu doğrulanıyor";
 	}
 }
 
 export const SCIENCE_DATABASE_TOOL_DOCS = {
 	description:
-		"Salt okunur bilimsel yayın veri tabanlarında arama yapar: Semantic Scholar, OpenAlex, arXiv, PubMed, Europe PMC, NCBI BioC (`bioc`, PMC tam metin pasajları), ClinicalTrials.gov (`clinicaltrials`, NCT ve klinik çalışma kayıtları), bioRxiv/medRxiv, OSF Preprints (`osf`: PsyArXiv/SocArXiv/EdArXiv), OpenAIRE Graph (`openaire`), DataCite (`datacite`), Zenodo (`zenodo`), DBLP (`dblp`, bilgisayar bilimleri), ERIC (`eric`, eğitim bilimleri), Internet Archive Scholar (`iascholar`, Fatcat v2 kalıcı kimlik/Wayback PDF çözümü), Crossref, DOAJ, CORE v3 (`core`), Unpaywall, SciDB, Türkçe kaynaklar (TR Dizin, YÖK Tez, DergiPark, ULAKBİM Harman `harman`), ayrıca kanıt katmanları: `citations`, `opencitations`, `integrity` ve `merge`. Kalıcı kimlikleri, bölüm alıntılarını, kaynak URL'lerini ve uç nokta köken bilgisini döndürür.",
+		"Salt okunur 38 bilimsel yayın veri tabanı ve kanıt kaynağında arama yapar: Semantic Scholar, OpenAlex, arXiv, PubMed, Europe PMC, NCBI BioC (`bioc`), ClinicalTrials.gov (`clinicaltrials`), ön baskılar (`biorxiv`, `medrxiv`, `chemrxiv`, `eartharxiv`, `osf`, `psyarxiv`, `socarxiv`), OpenAIRE Graph (`openaire`), DataCite (`datacite`), Zenodo (`zenodo`), DBLP (`dblp`), ERIC (`eric`), Internet Archive Scholar (`iascholar`), Lens.org (`lens`, patent atıfı ve ORCID), Dimensions (`dimensions`, anahtarsız DOI RCR/FCR metrikleri + DSL v2), ORCID (`orcid`, araştırmacı profili ve yayınları), Crossref, DOAJ, CORE v3 (`core`), Unpaywall, SciDB, Türkçe kaynaklar (`trdizin`, `yoktez`, `dergipark`, `harman`) ve kanıt/doğrulama katmanları: `citations`, `opencitations`, `cited_by`, `integrity`, `journal_check` ve `merge` (ön baskı→yayın eşlemesi ve ORCID yazar birleştirme dahil). Kalıcı kimlikleri, bölüm alıntılarını, kaynak URL'lerini ve uç nokta köken bilgisini döndürür.",
 	promptSnippet:
-		"Kaynaklara dayalı literatür kanıtı için Semantic Scholar, OpenAlex, PubMed, Europe PMC, BioC, ClinicalTrials.gov, bioRxiv/medRxiv, OSF, OpenAIRE, DataCite, Zenodo, DBLP, ERIC, Crossref, DOAJ, CORE v3, SciDB, TR Dizin, YÖK Tez, DergiPark veya ULAKBİM Harman üzerinde arama yapın; kimlik ve korunmuş açık PDF için Unpaywall, Internet Archive Scholar (`iascholar`), arXiv ve OpenCitations kullanın; `citations`, `integrity` ve `merge` ile atıf bağlamını, geri çekmeyi ve dizin kapsamını denetleyin.",
+		"Kaynaklara dayalı literatür kanıtı için Semantic Scholar, OpenAlex, PubMed, Europe PMC, BioC, ClinicalTrials.gov, bioRxiv/medRxiv/ChemRxiv/EarthArXiv/OSF/PsyArXiv/SocArXiv, OpenAIRE, DataCite, Zenodo, DBLP, ERIC, Lens.org, Dimensions, Crossref, DOAJ, CORE v3, SciDB, TR Dizin, YÖK Tez, DergiPark veya ULAKBİM Harman üzerinde arama yapın; yazar kimliği için `orcid`, korunmuş açık PDF için Unpaywall, `iascholar` ve arXiv kullanın; `citations`, `opencitations`, `cited_by`, `integrity`, `journal_check` ve `merge` ile ileri atıf, geri çekme, dergi ISSN doğrulaması ve tekilleştirmeyi denetleyin.",
 	promptGuidelines: [
-		"Kaynaklara dayalı iddialardan önce katip_science_database_search ile makaleleri bulun ve kesinleştirin: genel keşif için Semantic Scholar (öncü çalışmaları öne çıkaran varsayılan atıf sıralamasını tercih edin; güncellik için sort=pub_date); disiplinler arası çalışmalar, atıf grafikleri ve gömme araması (`semantic:`) için OpenAlex; yalnızca bilinen arXiv kimlikleri/DOI eşlemesi için arXiv; biyomedikal arama için PubMed; tam metin bölümleri için Europe PMC ve `bioc` (PMCID/PMID/DOI); klinik çalışmalar için `clinicaltrials` (NCT veya konu); ön baskılar için bioRxiv/medRxiv ve `osf` (PsyArXiv/SocArXiv/EdArXiv); açık bilim/veri/yazılım için `openaire`, `datacite` ve `zenodo`; bilgisayar bilimleri için `dblp`; eğitim bilimleri için `eric`; DOI üstverisi için Crossref.",
-		"Ön baskı (`biorxiv`/`medrxiv`): normal konu sorgusu Europe PMC ön baskı indeksinde tarih sınırı olmadan yürür. Tarih daraltması `date_from=`/`date_to=`, `YYYY-MM-DD..YYYY-MM-DD` veya `recent_days=` ile yapılır; `category=` ve `recent_count=` yalnız tek native sayfayı süzerek döner. Sonuçtaki `searchMode` ve `provenance.resolvedVia` alanlarını kaydedin.",
+		"Kaynaklara dayalı iddialardan önce katip_science_database_search ile makaleleri bulun ve kesinleştirin: genel keşif için Semantic Scholar (öncü çalışmaları öne çıkaran varsayılan atıf sıralamasını tercih edin; güncellik için sort=pub_date); disiplinler arası çalışmalar, atıf grafikleri ve gömme araması (`semantic:`) için OpenAlex; yalnızca bilinen arXiv kimlikleri/DOI eşlemesi için arXiv; biyomedikal arama için PubMed; tam metin bölümleri için Europe PMC ve `bioc` (PMCID/PMID/DOI); klinik çalışmalar için `clinicaltrials` (NCT veya konu); ön baskılar için `biorxiv`, `medrxiv`, `chemrxiv` (kimya), `eartharxiv` (yer bilimleri), `osf`, `psyarxiv` (psikoloji) ve `socarxiv` (sosyal bilimler); açık bilim/veri/yazılım için `openaire`, `datacite` ve `zenodo`; bilgisayar bilimleri için `dblp`; eğitim bilimleri için `eric`; patent atıfları için `lens` (`LENS_API_KEY`); DOI etki metrikleri (RCR/FCR, anahtarsız) ve DSL v2 için `dimensions`; araştırmacı kimliği için `orcid`; DOI üstverisi için Crossref.",
+		"Ön baskı (`biorxiv`/`medrxiv`): normal konu sorgusu Europe PMC ön baskı indeksinde tarih sınırı olmadan yürür. Tarih daraltması `date_from=`/`date_to=`, `YYYY-MM-DD..YYYY-MM-DD` veya `recent_days=` ile yapılır; `category=` ve `recent_count=` yalnız tek native sayfayı süzerek döner. `chemrxiv`, `eartharxiv`, `psyarxiv` ve `socarxiv` yayınlanmış sürüm DOI'si (`publishedVersionDoi`) ve yazar ORCID alanlarını döndürür; `merge` ön baskı–yayın çiftlerini otomatik daraltır.",
 		"SciDB (`source: \"scidb\"`) açık erişimli olmayan DOI kayıtlarını ve PDF görüntüleyici adresini çözer; DDoS-Guard durumunda kullanıcının tarayıcısını otomatik açar. Açılamazsa açık erişimli kaynaklara (`unpaywall`, `iascholar`, `core`) veya fetch_content'e dönün.",
-		"Kanıt katmanı kipleri: `merge` (varsayılan: semanticscholar, openalex, crossref; `sources` ile en fazla 5 kaynak, yeni aranabilir dizinler dahil) tekrarları tek kayda indirir. `citations` cümle düzeyinde atıf bağlamı, `opencitations` DOI tabanlı açık atıf/kaynakça grafiği ve Meta künyesi (`references:`, `count:`, `metadata:`), `integrity` ise geri çekme/düzeltme denetimi (en fazla 20 DOI) sağlar; `status: retracted` kayıtları sentezde kullanmayın.",
+		"Kanıt katmanı kipleri: `merge` (varsayılan: semanticscholar, openalex, crossref; `sources` ile en fazla 5 kaynak, yeni ön baskı ve metrik dizinleri dahil) tekrarları, ön baskı→yayın çiftlerini ve ORCID yazarlarını tek kayda indirir. `citations` cümle düzeyinde atıf bağlamı, `opencitations` DOI tabanlı açık atıf/kaynakça grafiği (`references:`, `count:`, `metadata:`), `cited_by` 4 açık kaynaktan (OpenCitations, Semantic Scholar, OpenAlex, Europe PMC) tekilleştirilmiş ileri atıf listesi, `integrity` geri çekme/düzeltme denetimi (en fazla 20 DOI), `journal_check` ise ISSN kontrol basamağı, dergi adı değişikliği/yayın durdurma ve DOI–dergi uyuşmazlığı denetimi sağlar; `status: retracted` kayıtları sentezde kullanmayın.",
 		"Türkçe literatür: `trdizin` (ULAKBİM dergi dizini; `isRetracted` bayrağını dikkate alın), `yoktez` (YÖK Tez), `dergipark` (konu, DOI veya `article:<id>` OAI-PMH), `harman` (ULAKBİM Harman üniversite kurumsal açık erişim arşivleri).",
-		"Kesin literatür kipleri: `openalex_search_works`, `openalex_get_work`, `openalex_citations`, `openalex_references`, `openalex_search_authors`, `openalex_get_author`, `openalex_venue_info`, `arxiv_get_papers`, PubMed (`pmid:`, `convert:`, `related:`, `fulltext:`, `copyright:`, `citation`) ve Europe PMC (`fulltext:`/`sections:`).",
-		"Açık erişim ve kimlikler: `doaj`, `core` (v3 konu, `year_from=`/`year_to=`, `language=`, `type=`, `sort=pub_date`, DOI ve `core:<id>`), `openaire`, `datacite`, `zenodo` konu ve DOI araması yapar; `iascholar` (Internet Archive Scholar / Fatcat v2) anahtarsız olarak DOI, PMID, PMCID, arXiv, ISBN-13, Wikidata QID, CORE ID, `orcid:...` ve `issn:...` kimliklerini ve Wayback Machine'de korunmuş PDF adreslerini çözer; `unpaywall` yalnız DOI alır (`UNPAYWALL_EMAIL` gerekir); `bioc`, `opencitations` ve `iascholar` serbest metin almaz. Dönen tüm kalıcı kimlikleri (DOI, PMID, PMCID, arXiv, NCT, ED/EJ, OpenAlex W/A/S) ve uç nokta köken bilgisini koruyun; belirleyici iddiaları tam metinden doğrulayın.",
+		"Kesin literatür kipleri: `openalex_search_works`, `openalex_get_work`, `openalex_citations`, `openalex_references`, `openalex_search_authors`, `openalex_get_author`, `openalex_venue_info`, `arxiv_get_papers`, PubMed (`pmid:`, `convert:`, `related:`, `fulltext:`, `copyright:`, `citation`), Europe PMC (`fulltext:`/`sections:`) ve `orcid` (ORCID ID ile profil + yayınlar veya `family:`/`given:`/`affiliation:` yazar araması).",
+		"Açık erişim ve kimlikler: `doaj`, `core` (v3 konu, `year_from=`/`year_to=`, `language=`, `type=`, `sort=pub_date`, DOI ve `core:<id>`), `openaire`, `datacite`, `zenodo` konu ve DOI araması yapar; `iascholar` (Internet Archive Scholar / Fatcat v2) anahtarsız olarak DOI, PMID, PMCID, arXiv, ISBN-13, Wikidata QID, CORE ID, `orcid:...` ve `issn:...` kimliklerini ve Wayback Machine'de korunmuş PDF adreslerini çözer; `unpaywall` yalnız DOI alır (`UNPAYWALL_EMAIL` gerekir); `bioc`, `opencitations`, `cited_by` ve `iascholar` serbest metin almaz. Dönen tüm kalıcı kimlikleri (DOI, PMID, PMCID, arXiv, NCT, ED/EJ, ORCID, ISSN, OpenAlex W/A/S) ve uç nokta köken bilgisini koruyun; belirleyici iddiaları tam metinden doğrulayın.",
 	],
 };
 
@@ -120,17 +182,29 @@ export async function dispatchExtendedScienceDatabaseSource(
 		...(params.sort !== undefined ? { sort: params.sort } : {}),
 		...(params.abstractChars !== undefined ? { abstractChars: params.abstractChars } : {}),
 	};
+	const withSignal = {
+		...forwarded,
+		...(params.signal ? { signal: params.signal } : {}),
+	};
 	switch (params.source) {
 		case "bioc":
 			return searchBioc(forwarded);
 		case "openaire":
 			return searchOpenAire(forwarded);
 		case "datacite":
-			return searchDataCite({ ...forwarded, ...(params.signal ? { signal: params.signal } : {}) });
+			return searchDataCite(withSignal);
 		case "harman":
 			return searchHarman(forwarded);
 		case "osf":
-			return searchOsf(forwarded);
+			return searchOsf(withSignal);
+		case "psyarxiv":
+			return searchPsyArxiv(withSignal);
+		case "socarxiv":
+			return searchSocArxiv(withSignal);
+		case "chemrxiv":
+			return searchChemRxiv(withSignal);
+		case "eartharxiv":
+			return searchEarthArxiv(withSignal);
 		case "zenodo":
 			return searchZenodo(forwarded);
 		case "clinicaltrials":
@@ -138,11 +212,32 @@ export async function dispatchExtendedScienceDatabaseSource(
 		case "opencitations":
 			return searchOpenCitations(forwarded);
 		case "dblp":
-			return searchDblp({ ...forwarded, ...(params.signal ? { signal: params.signal } : {}) });
+			return searchDblp(withSignal);
 		case "eric":
 			return searchEric(forwarded);
 		case "iascholar":
-			return searchIaScholar({ ...forwarded, ...(params.signal ? { signal: params.signal } : {}) });
+			return searchIaScholar(withSignal);
+		case "lens":
+			return searchLens(withSignal);
+		case "dimensions":
+			return searchDimensions(withSignal);
+		case "orcid":
+			return searchOrcid(withSignal);
+		case "cited_by":
+			return searchCitedBy({
+				query: params.query,
+				...(params.limit !== undefined ? { limit: params.limit } : {}),
+				...(params.offset !== undefined ? { offset: params.offset } : {}),
+				...(params.sort !== undefined ? { sort: params.sort } : {}),
+				...(params.sources !== undefined ? { sources: params.sources } : {}),
+				...(params.signal ? { signal: params.signal } : {}),
+			});
+		case "journal_check":
+			return searchJournalCheck({
+				query: params.query,
+				...(params.limit !== undefined ? { limit: params.limit } : {}),
+				...(params.signal ? { signal: params.signal } : {}),
+			});
 	}
 }
 

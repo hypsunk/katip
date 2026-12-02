@@ -39,20 +39,45 @@ function createMockProvider(): AutocompleteProvider {
 	};
 }
 
-test("KATIP_COMMAND_GUIDES contains all 15 prompt and 6 extension commands", () => {
+test("KATIP_COMMAND_GUIDES contains all 15 prompt and 11 extension commands", () => {
 	const all = Object.values(KATIP_COMMAND_GUIDES);
 	const prompts = all.filter((g) => g.kind === "prompt");
 	const extensions = all.filter((g) => g.kind === "extension");
 
 	assert.equal(prompts.length, 15);
-	assert.equal(extensions.length, 6);
-	assert.equal(all.length, 21);
+	assert.equal(extensions.length, 11);
+	assert.equal(all.length, 26);
 
 	assert.equal(getCommandGuide("/gunluk")?.requiresArg, false);
 	assert.equal(getCommandGuide("literatur")?.modes?.length, 6);
 	assert.equal(LITERATUR_MODES.length, 6);
 	assert.equal(getCommandGuide("/ozetle")?.flags?.length, 4);
 	assert.equal(getCommandGuide("bilinmeyen"), undefined);
+
+	const docxGuide = getCommandGuide("docx");
+	assert.ok(docxGuide?.usage.includes("<slug|ayar>"));
+	assert.ok(docxGuide?.usage.includes("kaeu"));
+	assert.ok(docxGuide?.usage.includes("all"));
+
+	const docxAyarGuide = getCommandGuide("docx-ayar");
+	assert.ok(docxAyarGuide?.usage.includes("kaeu"));
+	assert.ok(docxAyarGuide?.usage.includes("all"));
+	assert.ok(docxAyarGuide?.shortHint.includes("/docx ayar"));
+
+	const kaynakGuide = getCommandGuide("kaynak");
+	assert.equal(kaynakGuide?.kind, "extension");
+	assert.deepEqual(
+		kaynakGuide?.subcommands?.map((s) => s.value),
+		["liste", "ice-aktar", "coz", "dogrula"],
+	);
+
+	const tezGuide = getCommandGuide("tez");
+	assert.ok(tezGuide?.usage.includes("baslat|durum|birlestir"));
+	assert.ok(tezGuide?.shortHint.includes("baslat|durum|birlestir"));
+
+	for (const extName of ["baslat", "ciktilar", "araclar", "kurulum"]) {
+		assert.equal(getCommandGuide(extName)?.kind, "extension", `/${extName} rehberi eksik`);
+	}
 });
 
 test("validatePromptCommandInput handles ok, missing_arg, invalid_mode, and extension commands", () => {
@@ -98,7 +123,7 @@ test("formatLiveCommandHint returns hints and invalid mode warnings", () => {
 
 	const ozetHint = formatLiveCommandHint("/ozetle ");
 	assert.equal(ozetHint?.command, "ozetle");
-	assert.equal(ozetHint?.hint, "<kaynak> [--window-size N]");
+	assert.equal(ozetHint?.hint, "<makale-pdf-url-veya-belge>");
 
 	const arastirmaHint = formatLiveCommandHint("/arastirma durum");
 	assert.equal(arastirmaHint?.command, "arastirma");
@@ -237,7 +262,7 @@ test("createKatipCommandAutocomplete suggests kip modes, ozetle flags, and works
 		const tezSuggestions = await provider.getSuggestions(["/tez "], 0, "/tez ".length, { signal });
 		assert.deepEqual(
 			tezSuggestions?.items.map((i) => i.value),
-			["tez-alfa", "cikti-beta"],
+			["durum", "birlestir", "baslat", "yardim", "tez-alfa", "cikti-beta"],
 		);
 
 		const fallback = await provider.getSuggestions(["/bilinmeyen "], 0, 12, { signal });

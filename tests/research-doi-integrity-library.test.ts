@@ -87,7 +87,7 @@ test("verifyReferencesIntegrity: doğrulanmış DOI, uydurma/404 DOI, concern, c
 			{ citekey: "duzeltme2023", title: "Düzeltilmiş Çalışma", doi: correctedDoi },
 			{ citekey: "kitap2020", title: "DOI'siz Kitap", url: "https://example.org/kitap" },
 		],
-		{ fetchFn: fakeFetch, cachePath: missingCache, mailto: "test@example.org" },
+		{ fetchFn: fakeFetch, cachePath: missingCache, mailto: "test@example.org", checkDoiLess: false },
 	);
 
 	assert.equal(report.retractionWatchLoaded, false);
@@ -100,6 +100,8 @@ test("verifyReferencesIntegrity: doğrulanmış DOI, uydurma/404 DOI, concern, c
 		corrected: 1,
 		notFound: 1,
 		unverified: 1,
+		metadataMismatch: 0,
+		journalWarnings: 0,
 	});
 	assert.equal(report.results[0]?.status, "verified");
 	assert.equal(report.results[0]?.doi, cleanDoi);
@@ -167,6 +169,8 @@ test("verifyReferencesIntegrity: çevrimdışı kipte yalnızca yerel Retraction
 			corrected: 0,
 			notFound: 0,
 			unverified: 2,
+			metadataMismatch: 0,
+			journalWarnings: 0,
 		});
 		assert.equal(report.results[0]?.status, "retracted");
 		assert.equal(report.results[0]?.isRetracted, true);
@@ -221,6 +225,8 @@ test("verifyReferencesIntegrity: Crossref ağ hatasında yerel Retraction Watch 
 			corrected: 0,
 			notFound: 0,
 			unverified: 1,
+			metadataMismatch: 0,
+			journalWarnings: 0,
 		});
 		assert.equal(report.results[0]?.status, "retracted");
 		assert.equal(report.results[0]?.isRetracted, true);

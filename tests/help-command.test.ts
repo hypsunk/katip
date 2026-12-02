@@ -5,7 +5,7 @@ import { registerDiscoveryCommands } from "../extensions/research-tools/provider
 import { registerHelpCommand } from "../extensions/research-tools/commands/help.js";
 
 test("KATIP help omits hidden package commands and generic scheduler commands", async () => {
-	const registered = new Map<string, { handler: (_args: string[], ctx: unknown) => Promise<void> }>();
+	const registered = new Map<string, { handler: (_args: string | string[], ctx: unknown) => Promise<void> }>();
 	const liveCommandNames = [
 		"agents",
 		"run",
@@ -15,6 +15,8 @@ test("KATIP help omits hidden package commands and generic scheduler commands", 
 		"schedule-prompt",
 		"search",
 		"websearch",
+		"docparser:doctor",
+		"docx-ayar",
 		"hotkeys",
 		"new",
 		"quit",
@@ -25,7 +27,7 @@ test("KATIP help omits hidden package commands and generic scheduler commands", 
 			...liveCommandNames.map((name) => ({ name, description: `${name} command` })),
 			...Array.from(registered, ([name, command]) => ({ name, description: `${name} command`, ...command })),
 		],
-		registerCommand: (name: string, command: { handler: (_args: string[], ctx: unknown) => Promise<void> }) => {
+		registerCommand: (name: string, command: { handler: (_args: string | string[], ctx: unknown) => Promise<void> }) => {
 			registered.set(name, command);
 		},
 	};
@@ -45,12 +47,22 @@ test("KATIP help omits hidden package commands and generic scheduler commands", 
 	await registered.get("yardim")!.handler([], ctx);
 
 	const helpItems = selectedItems[0] ?? [];
-	// `.katip/config/commands.json` hides the whole pi-web-access surface.
+	// `.katip/config/commands.json` hides pi-web-access, docparser:doctor, and docx-ayar by default.
 	assert.equal(helpItems.some((item) => item.startsWith("/search ")), false);
 	assert.equal(helpItems.some((item) => item.startsWith("/websearch ")), false);
+	assert.equal(helpItems.some((item) => item.startsWith("/docparser:doctor ")), false);
+	assert.equal(helpItems.some((item) => item.startsWith("/docx-ayar ")), false);
 	assert.ok(helpItems.some((item) => item.startsWith("/hotkeys ")));
 	assert.equal(helpItems.some((item) => item.startsWith("/ps ")), false);
 	assert.equal(helpItems.some((item) => item.startsWith("/schedule-prompt ")), false);
+
+	// `/yardim --tumu` reveals hidden KATIP/package commands while keeping non-KATIP commands out.
+	await registered.get("yardim")!.handler("--tumu", ctx);
+	const allHelpItems = selectedItems[1] ?? [];
+	assert.ok(allHelpItems.some((item) => item.startsWith("/docparser:doctor ")));
+	assert.ok(allHelpItems.some((item) => item.startsWith("/docx-ayar ")));
+	assert.ok(allHelpItems.some((item) => item.startsWith("/websearch ")));
+	assert.equal(allHelpItems.some((item) => item.startsWith("/ps ")), false);
 });
 
 test("KATIP tool browser omits generic scheduler and process package tools", async () => {

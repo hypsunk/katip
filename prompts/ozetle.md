@@ -149,4 +149,4 @@ Beklenen bölüm yapısı:
 
 Durmadan önce `outputs/<slug>-summary.md` dosyasının diskte var olduğunu doğrula.
 
-Kaynaklar yalnızca Adım 1'de erişilebilir olduğu teyit edilen tek kaynağı içerir. verifier alt-ajanına gerek yoktur; doğrulanacak, bellekten üretilmiş URL yoktur. Kullanıcı isterse özetlenen kaynağın künyesini `katip_kaynak` üzerinden ortak kütüphaneye (`outputs/.library/references.json`) aktarabilir ve birden çok özeti karşılaştırmak için `/karsilastir` iş akışına devredebilirsin.
+Kaynaklar yalnızca Adım 1'de erişilebilir olduğu teyit edilen tek kaynağı içerir. verifier alt-ajanına gerek yoktur; doğrulanacak, bellekten üretilmiş URL yoktur. Özetlenen kaynağın başlık, yazar, yıl ve DOI/URL üstverisi ayırt edilebiliyorsa bunu varsayılan olarak `katip_kaynak` aracıyla ortak kütüphaneye (`outputs/.library/references.json`) kaydet. Teslim sonunda sonraki somut adımları öner: birden çok özeti karşılaştırmak için `/karsilastir <konu>`, makale taslağına geçmek için `/taslak <slug>` veya tez çalışmasına aktarmak için `/tez <slug>`.

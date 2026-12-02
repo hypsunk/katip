@@ -4,7 +4,7 @@
 
 ## GENEL BAKIŞ
 
-Pi'ye 29 akademik kaynak, araştırma motoru, kanal defteri, batch keşif/tarama ve KATIP TUI'sini ekler. Model çağırmayan araçlar deterministik `scripts/lib/research/` ile çalışır.
+Pi'ye 38 akademik kaynak, araştırma motoru, kanal defteri, batch keşif/tarama ve KATIP TUI'sini ekler. Model çağırmayan araçlar deterministik `scripts/lib/research/` ile çalışır.
 
 ## YAPI
 
@@ -12,7 +12,7 @@ Pi'ye 29 akademik kaynak, araştırma motoru, kanal defteri, batch keşif/tarama
 extensions/research-tools.ts   # giriş; kayıt sırası önemli
 shared.ts                      # APP_ROOT, KATIP_VERSION
 commands/                      # /yardim, /baslat, /ciktilar, /arastirma, /arama, /kurulum (7 dosya)
-databases/                     # 29 kaynak adaptörü + dispatch/http/pacing (38 dosya)
+databases/                     # 38 kaynak adaptörü + dispatch/http/pacing
 engine/                        # research run/stage/receipt/bundle + batch-* (25 dosya)
 providers/                     # alpha, discovery, huggingface, magpie, docx-fallback (6 dosya)
 ui/                            # header, statusline, editor, panel, renderer, filtre (20 dosya)

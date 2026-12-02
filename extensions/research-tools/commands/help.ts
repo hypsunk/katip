@@ -12,10 +12,12 @@ import { openSearchableOverlay } from "../ui/overlay-picker.js";
 
 export type HelpCommand = { usage: string; description: string };
 export type HelpSection = { title: string; commands: HelpCommand[] };
+export type BuildHelpSectionsOptions = { includeHidden?: boolean };
 
 const PREFERRED_SECTION_ORDER = [
 	"Araştırma İş Akışları",
 	"Araştırma Motoru",
+	"Kaynak ve Tez Yönetimi",
 	"DOCX Dışa Aktarma",
 	"Proje ve Oturum",
 	"Kaynak Araması",
@@ -65,9 +67,12 @@ const PACKAGE_COMMAND_DESCRIPTIONS: Record<string, string> = {
 	exit: "Pi oturumunu kapatır.",
 };
 
-export function buildHelpSections(pi: ExtensionAPI): HelpSection[] {
+export function buildHelpSections(
+	pi: ExtensionAPI,
+	options: BuildHelpSectionsOptions = {},
+): HelpSection[] {
 	const liveCommands = new Map(pi.getCommands().map((command) => [command.name, command]));
-	const hidden = hiddenCommandNames();
+	const hidden = options.includeHidden ? new Set<string>() : hiddenCommandNames();
 	const promptSpecs = readPromptSpecs(APP_ROOT);
 	const sections = new Map<string, HelpCommand[]>();
 
@@ -135,13 +140,37 @@ export function toEditableCommandPrefix(usage: string): string {
 	return `${trimmed.slice(0, placeholderIndex).trimEnd()} `;
 }
 
+function wantsAllHelpCommands(args: unknown): boolean {
+	const raw =
+		typeof args === "string"
+			? args
+			: Array.isArray(args)
+				? args.filter((part): part is string => typeof part === "string").join(" ")
+				: "";
+	const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+	return tokens.includes("--tumu") || tokens.includes("tumu");
+}
+
 export function registerHelpCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("yardim", {
 		description:
 			getExtensionCommandSpec("yardim")?.description ??
 			"KATIP komutlarını gruplar halinde gösterir ve seçilen komutu düzenleyiciye yerleştirir.",
-		handler: async (_args, ctx) => {
-			const sections = buildHelpSections(pi);
+		getArgumentCompletions: (prefix: string) => {
+			const normalized = prefix.trim().toLowerCase();
+			const options = [
+				{
+					value: "--tumu",
+					label: "--tumu",
+					description: "Gizlenen KATIP ve paket komutlarını da gösterir",
+				},
+			];
+			return normalized ? options.filter((item) => item.value.includes(normalized)) : options;
+		},
+		handler: async (args, ctx) => {
+			const includeHidden = wantsAllHelpCommands(args);
+			const sections = buildHelpSections(pi, { includeHidden });
+			const title = includeHidden ? "KATIP Yardım (Tümü)" : "KATIP Yardım";
 			let usage: string | undefined;
 
 			if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
@@ -154,7 +183,7 @@ export function registerHelpCommand(pi: ExtensionAPI): void {
 					})),
 				);
 				usage = await openSearchableOverlay(ctx, {
-					title: "KATIP Yardım",
+					title,
 					items: overlayItems,
 					placeholder: "Komut veya açıklama ara (ör. arastir, cikti)...",
 				});
@@ -164,7 +193,7 @@ export function registerHelpCommand(pi: ExtensionAPI): void {
 					...section.commands.map((cmd) => `${cmd.usage} — ${cmd.description}`),
 				]);
 
-				const selected = await ctx.ui.select("KATIP Yardım", items);
+				const selected = await ctx.ui.select(title, items);
 				if (!selected || selected.startsWith("---")) return;
 				usage = selected.split(" — ")[0];
 			}

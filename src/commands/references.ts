@@ -230,21 +230,31 @@ export async function handleReferencesCommand(input: ReferencesCommandInput): Pr
 			});
 			const library = readReferenceLibrary(workspace, parsed.libraryPath);
 			const verifyFn = input.verifyIntegrityFn ?? verifyReferencesIntegrity;
-			const integrityEntries: ReferenceIntegrityInput[] = library.entries.map((entry) => ({
-				citekey: entry.citekey,
-				title: entry.title,
-				doi: entry.doi,
-				url: entry.url,
-			}));
+			const integrityEntries: ReferenceIntegrityInput[] = library.entries.map((entry) => {
+				const extra = entry as unknown as { issn?: string | null };
+				return {
+					citekey: entry.citekey,
+					title: entry.title,
+					authors: entry.authors,
+					year: entry.year,
+					venue: entry.venue,
+					...(extra.issn ? { issn: extra.issn } : {}),
+					doi: entry.doi,
+					url: entry.url,
+					pmid: entry.pmid,
+					pmcid: entry.pmcid,
+				};
+			});
 			const report = await verifyFn(integrityEntries, {
 				...input.integrityOptions,
 				...(parsed.offlineOnly ? { offlineOnly: true } : {}),
 			});
 			writeLine(formatIntegrityReportTurkish(report));
-			const hasCritical = report.summary.retracted > 0 || report.summary.notFound > 0;
+			const metadataMismatch = report.summary.metadataMismatch ?? 0;
+			const hasCritical = report.summary.retracted > 0 || report.summary.notFound > 0 || metadataMismatch > 0;
 			if (hasCritical) {
 				writeError(
-					`Uyarı: Kaynak bütünlük denetiminde ${report.summary.retracted} geri çekilmiş ve ${report.summary.notFound} Crossref'te bulunamayan (olası uydurma) DOI saptandı.`,
+					`Uyarı: Kaynak bütünlük denetiminde ${report.summary.retracted} geri çekilmiş, ${report.summary.notFound} bulunamayan (olası uydurma) ve ${metadataMismatch} üstveri uyuşmazlıklı kaynak saptandı.`,
 				);
 				return parsed.strict ? 1 : 0;
 			}

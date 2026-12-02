@@ -30,6 +30,7 @@ import { installKatipStatusLine } from "./research-tools/ui/statusline.js";
 import { registerScienceDatabaseTools } from "./research-tools/databases/science-databases.js";
 import { registerSearchCommand } from "./research-tools/commands/search-command.js";
 import { registerResearchCommand } from "./research-tools/commands/research-command.js";
+import { registerReferenceCommand } from "./research-tools/commands/reference-command.js";
 import { registerReferenceThesisTools } from "./research-tools/engine/reference-thesis-tools.js";
 import { registerResearchEngine } from "./research-tools/engine/research-engine.js";
 import { registerResearchRun } from "./research-tools/engine/research-run.js";
@@ -87,6 +88,7 @@ export default function researchTools(pi: ExtensionAPI): void {
 	registerPubMedFetchFallback(pi);
 	registerWebFetchFallback(pi);
 	registerReferenceThesisTools(pi);
+	registerReferenceCommand(pi);
 	registerResearchEngine(pi);
 	registerResearchCommand(pi);
 	registerResearchRun(pi);

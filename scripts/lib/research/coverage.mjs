@@ -35,6 +35,15 @@ export const EXTENDED_RESEARCH_CHANNELS = [
 	"dblp",
 	"eric",
 	"iascholar",
+	"chemrxiv",
+	"eartharxiv",
+	"psyarxiv",
+	"socarxiv",
+	"lens",
+	"dimensions",
+	"orcid",
+	"cited_by",
+	"journal_check",
 ];
 
 export const TOPIC_CHANNELS = [

@@ -1,3 +1,5 @@
+import type { AuthorProfile } from "./author-identity.mjs";
+
 export declare const DEFAULT_REFERENCE_LIBRARY_RELATIVE = "outputs/.library/references.json";
 
 export type ReferenceSourceFormat = "bibtex" | "csl-json" | "manual";
@@ -6,6 +8,7 @@ export interface ReferenceLibraryEntry {
 	citekey: string;
 	title: string;
 	authors: string[];
+	authorProfiles?: AuthorProfile[];
 	year?: number | null;
 	venue?: string | null;
 	volume?: string | null;
@@ -47,7 +50,8 @@ export interface ImportReferencesResult {
 export interface LibraryRecordInput {
 	citekey?: string | null;
 	title?: string | null;
-	authors?: readonly (string | { family?: string; given?: string; literal?: string; name?: string })[] | null;
+	authors?: readonly (string | { family?: string; given?: string; literal?: string; name?: string; orcid?: string; ORCID?: string })[] | null;
+	authorProfiles?: readonly AuthorProfile[] | null;
 	year?: number | string | null;
 	venue?: string | null;
 	journal?: string | null;

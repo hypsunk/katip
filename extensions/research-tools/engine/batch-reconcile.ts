@@ -33,6 +33,7 @@ import { resolvePmcFullTextLinks, type PmcFullTextLinks } from "./batch-doi-enri
 import { reconcileWaveA, reconcileWaveB, type DoiAccessProgressInfo, type IntegrityCheckFn } from "./batch-reconcile-access.js";
 import { enrichRecordsByDoiBatch, fillMissingPubmedAbstracts, updateReconcileChannelStats, type OpenAlexBatchLookupFn } from "./batch-reconcile-abstracts.js";
 import { isCitationLookupCandidate, resolveArxivIdsFromRecords, resolveMissingDoisByCitation } from "./batch-reconcile-citation.js";
+import { hydratePreprintAndAuthorMetadata, reconcilePreprintsAndAuthors } from "./batch-reconcile-preprints.js";
 import { resolveArxivDoisBatch, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
 import { checkIntegrity } from "../databases/science-database-integrity.js";
 import { scienceDatabaseSearch, type ScienceDatabaseSearchParams } from "../databases/science-databases.js";
@@ -261,7 +262,7 @@ export async function runBatchReconcile(
 		}
 	}
 
-	const initialDeduped = dedupeCanonicalRecords(baseRecords);
+	const initialDeduped = dedupeCanonicalRecords(hydratePreprintAndAuthorMetadata(baseRecords));
 	let records = initialDeduped.records;
 	let totalDuplicates = (inventory.duplicates ?? 0) + initialDeduped.duplicates;
 	const queryLog: QueryLogEntry[] = Array.isArray(inventory.queryLog) ? [...inventory.queryLog] : [];
@@ -477,9 +478,10 @@ export async function runBatchReconcile(
 		for (const key of recordIdentityKeys(rec)) extraFinalKeys.add(key);
 	}
 
-	const rededuped = dedupeCanonicalRecords(records);
+	const preprintReconciled = reconcilePreprintsAndAuthors(records);
+	const rededuped = dedupeCanonicalRecords(preprintReconciled.records);
 	records = rededuped.records;
-	totalDuplicates += rededuped.duplicates;
+	totalDuplicates += preprintReconciled.preprintsCollapsed + rededuped.duplicates;
 
 	const runScopedReceipts = readChannelReceipts({ workspace: workspaceRoot, slug: runSlug, runId });
 	const fallbackSinceReceipts =

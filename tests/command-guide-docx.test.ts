@@ -196,7 +196,7 @@ test("/docx-ayar stil and dil open interactive selector when value is omitted in
 		},
 	});
 	assert.equal(nonUiErrors[0].level, "error");
-	assert.match(nonUiErrors[0].msg, /^Kullanım: \/docx-ayar stil/u);
+	assert.match(nonUiErrors[0].msg, /^Kullanım: \/docx ayar stil/u);
 
 	// UI opens selector for stil and saves
 	const uiNotices: Array<{ msg: string; level: string }> = [];

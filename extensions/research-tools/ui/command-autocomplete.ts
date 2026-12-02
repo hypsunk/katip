@@ -5,10 +5,55 @@ import {
 	LITERATUR_MODES,
 	listWorkspaceDocuments,
 	listWorkspaceOutputSlugs,
+	listWorkspaceRunSlugs,
 	listWorkspaceThesisSlugs,
 } from "./command-guide-catalog.js";
 
 const DOCUMENT_COMMANDS = new Set(["ozetle", "incele", "denetle", "tekrarla"]);
+const SLUG_WORKFLOW_COMMANDS = new Set(["taslak", "karsilastir", "oneri"]);
+
+const TEZ_SUBCOMMANDS: readonly AutocompleteItem[] = [
+	{ value: "durum", label: "durum", description: "Tez bölümlerinin sözcük sayısı ve durumunu gösterir" },
+	{ value: "birlestir", label: "birlestir", description: "Tez bölümlerini tekil kaynakça ile birleştirir" },
+	{ value: "baslat", label: "baslat", description: "Yeni tez çalışma alanı ve bölüm taslakları kurar" },
+	{ value: "yardim", label: "yardim", description: "/tez yazım ve yönetim kullanımını gösterir" },
+];
+
+const TEZ_STYLE_ITEMS: readonly AutocompleteItem[] = [
+	{ value: "apa", label: "apa", description: "APA 7 atıf stili" },
+	{ value: "isnad", label: "isnad", description: "İSNAD 2 atıf stili" },
+	{ value: "ieee", label: "ieee", description: "IEEE atıf stili" },
+	{ value: "vancouver", label: "vancouver", description: "Vancouver atıf stili" },
+	{ value: "numeric", label: "numeric", description: "Numaralı [1] atıf stili" },
+];
+
+const TEZ_LOCALE_ITEMS: readonly AutocompleteItem[] = [
+	{ value: "tr-TR", label: "tr-TR", description: "Türkçe kaynakça biçimi" },
+	{ value: "en-US", label: "en-US", description: "İngilizce kaynakça biçimi" },
+];
+
+const TEZ_BASLAT_FLAGS: readonly AutocompleteItem[] = [
+	{ value: "--baslik", label: "--baslik", description: "Tez başlığı" },
+	{ value: "--yazar", label: "--yazar", description: "Yazar adı" },
+	{ value: "--danisman", label: "--danisman", description: "Danışman adı" },
+	{ value: "--kurum", label: "--kurum", description: "Üniversite / kurum adı" },
+	{ value: "--derece", label: "--derece", description: "Derece türü (Yüksek Lisans / Doktora)" },
+	{ value: "--stil", label: "--stil", description: "Atıf stili (apa|isnad|ieee|vancouver|numeric)" },
+	{ value: "--dil", label: "--dil", description: "Dil ayarı (tr-TR|en-US)" },
+	{ value: "--profil", label: "--profil", description: "DOCX kurum profili" },
+	{ value: "--oneri", label: "--oneri", description: "Kaynak öneri slug'ı" },
+	{ value: "--literatur", label: "--literatur", description: "Kaynak literatür taraması slug'ı" },
+];
+
+const TEZ_BIRLESTIR_FLAGS: readonly AutocompleteItem[] = [
+	{ value: "--kutuphane", label: "--kutuphane", description: "Alternatif kütüphane JSON yolu" },
+	{ value: "--cikti", label: "--cikti", description: "Birleşik tez çıktı yolu" },
+	{ value: "--stil", label: "--stil", description: "Atıf stili (apa|isnad|ieee|vancouver|numeric)" },
+	{ value: "--dil", label: "--dil", description: "Dil ayarı (tr-TR|en-US)" },
+	{ value: "--dogrula", label: "--dogrula", description: "DOI bütünlük doğrulaması çalıştır" },
+	{ value: "--cevrimdisi", label: "--cevrimdisi", description: "Doğrulamayı çevrimdışı önbellekle çalıştır" },
+	{ value: "--kati", label: "--kati", description: "Doğrulama bulgusunda hata bildir" },
+];
 
 function filterItems(items: AutocompleteItem[], query: string): AutocompleteItem[] {
 	if (!query) return items;
@@ -94,26 +139,109 @@ function buildDocumentCommandSuggestions(
 	return filteredDocs;
 }
 
-function buildTezSuggestions(lastToken: string, cwd: string): AutocompleteItem[] {
-	const seen = new Set<string>();
-	const items: AutocompleteItem[] = [];
+function buildTezSuggestions(argTail: string, lastToken: string, cwd: string): AutocompleteItem[] {
+	const endsWithSpace = /\s$/u.test(argTail);
+	const rawTokens = argTail.trim() ? argTail.trim().split(/\s+/u) : [];
+	const completedTokens = endsWithSpace ? rawTokens : rawTokens.slice(0, -1);
 
-	for (const slug of listWorkspaceThesisSlugs(cwd)) {
-		seen.add(slug);
-		items.push({
+	if (completedTokens.length === 0) {
+		const seen = new Set<string>(TEZ_SUBCOMMANDS.map((item) => item.value));
+		const items: AutocompleteItem[] = [...TEZ_SUBCOMMANDS];
+
+		for (const slug of listWorkspaceThesisSlugs(cwd)) {
+			if (seen.has(slug)) continue;
+			seen.add(slug);
+			items.push({
+				value: slug,
+				label: slug,
+				description: "Mevcut tez çalışma alanı",
+			});
+		}
+
+		for (const slug of listWorkspaceOutputSlugs(cwd)) {
+			if (seen.has(slug)) continue;
+			seen.add(slug);
+			items.push({
+				value: slug,
+				label: slug,
+				description: "Mevcut çıktı slug'ı",
+			});
+		}
+
+		return filterItems(items, lastToken);
+	}
+
+	const sub = completedTokens[0]!.toLowerCase();
+	const prevToken = completedTokens.at(-1);
+
+	if (sub === "durum") {
+		if (completedTokens.length > 1) return [];
+		const thesisItems: AutocompleteItem[] = listWorkspaceThesisSlugs(cwd).map((slug) => ({
 			value: slug,
 			label: slug,
 			description: "Mevcut tez çalışma alanı",
-		});
+		}));
+		return filterItems(thesisItems, lastToken);
 	}
 
+	if (sub === "birlestir") {
+		if (prevToken === "--stil") return filterItems([...TEZ_STYLE_ITEMS], lastToken);
+		if (prevToken === "--dil") return filterItems([...TEZ_LOCALE_ITEMS], lastToken);
+		if (lastToken.startsWith("-")) return filterItems([...TEZ_BIRLESTIR_FLAGS], lastToken);
+		if (completedTokens.length === 1) {
+			const thesisItems: AutocompleteItem[] = listWorkspaceThesisSlugs(cwd).map((slug) => ({
+				value: slug,
+				label: slug,
+				description: "Birleştirilecek tez çalışma alanı",
+			}));
+			return filterItems(thesisItems, lastToken);
+		}
+		return lastToken === "" ? [...TEZ_BIRLESTIR_FLAGS] : [];
+	}
+
+	if (sub === "baslat") {
+		if (prevToken === "--stil") return filterItems([...TEZ_STYLE_ITEMS], lastToken);
+		if (prevToken === "--dil") return filterItems([...TEZ_LOCALE_ITEMS], lastToken);
+		if (prevToken === "--oneri" || prevToken === "--literatur") {
+			const slugs: AutocompleteItem[] = listWorkspaceOutputSlugs(cwd).map((slug) => ({
+				value: slug,
+				label: slug,
+				description: "Mevcut çıktı slug'ı",
+			}));
+			return filterItems(slugs, lastToken);
+		}
+		if (lastToken.startsWith("-")) return filterItems([...TEZ_BASLAT_FLAGS], lastToken);
+		return [];
+	}
+
+	return [];
+}
+
+function buildSlugWorkflowSuggestions(argTail: string, lastToken: string, cwd: string): AutocompleteItem[] {
+	const endsWithSpace = /\s$/u.test(argTail);
+	const rawTokens = argTail.trim() ? argTail.trim().split(/\s+/u) : [];
+	const completedTokens = endsWithSpace ? rawTokens : rawTokens.slice(0, -1);
+	if (completedTokens.length > 0) return [];
+
+	const seen = new Set<string>();
+	const items: AutocompleteItem[] = [];
+
 	for (const slug of listWorkspaceOutputSlugs(cwd)) {
-		if (seen.has(slug)) continue;
 		seen.add(slug);
 		items.push({
 			value: slug,
 			label: slug,
 			description: "Mevcut çıktı slug'ı",
+		});
+	}
+
+	for (const slug of listWorkspaceRunSlugs(cwd)) {
+		if (seen.has(slug)) continue;
+		seen.add(slug);
+		items.push({
+			value: slug,
+			label: slug,
+			description: "Mevcut araştırma koşusu slug'ı",
 		});
 	}
 
@@ -148,7 +276,9 @@ export function createKatipCommandAutocomplete(
 				} else if (DOCUMENT_COMMANDS.has(cmdName)) {
 					items = buildDocumentCommandSuggestions(cmdName, lastToken, cwd);
 				} else if (cmdName === "tez") {
-					items = buildTezSuggestions(lastToken, cwd);
+					items = buildTezSuggestions(argTail, lastToken, cwd);
+				} else if (SLUG_WORKFLOW_COMMANDS.has(cmdName)) {
+					items = buildSlugWorkflowSuggestions(argTail, lastToken, cwd);
 				}
 
 				if (items.length > 0) {
