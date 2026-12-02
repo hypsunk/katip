@@ -189,7 +189,7 @@ test("/kaynak interactive TUI pickers for empty args, ice-aktar, and coz + getAr
 		process.chdir(workspace);
 		assert.deepEqual(
 			cmd.getArgumentCompletions?.("")?.map((i) => i.value),
-			["liste", "ice-aktar", "coz", "dogrula", "yardim"],
+			["panel", "liste", "ice-aktar", "coz", "dogrula", "yardim"],
 		);
 		assert.deepEqual(
 			cmd.getArgumentCompletions?.("liste --")?.map((i) => i.value),
@@ -333,7 +333,7 @@ test("/tez autocomplete suggests subcommands + slugs and completes thesis slugs 
 		const rootSuggestions = await provider.getSuggestions(["/tez "], 0, "/tez ".length, { signal });
 		assert.deepEqual(
 			rootSuggestions?.items.map((i) => i.value),
-			["durum", "birlestir", "baslat", "yardim", "tez-alfa", "cikti-beta"],
+			["panel", "durum", "birlestir", "baslat", "yardim", "tez-alfa", "cikti-beta"],
 		);
 
 		const durumSlugs = await provider.getSuggestions(["/tez durum "], 0, "/tez durum ".length, { signal });

@@ -2,6 +2,7 @@ import type { Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { reapplyBgAfterResets } from "./assistant-card.js";
+import { labelBuiltinToolTr } from "./labels-tr.js";
 
 type RenderArgs = Record<string, unknown>;
 type RenderDetails = Record<string, unknown>;
@@ -35,12 +36,12 @@ export const BUILTIN_TOOL_NAMES = new Set([
 const BUILTIN_LABELS: Record<string, string> = {
 	bash: "$",
 	powershell: "PS>",
-	grep: "grep",
-	find: "find",
-	ls: "ls",
-	read: "read",
-	edit: "edit",
-	write: "write",
+	grep: labelBuiltinToolTr("grep"),
+	find: labelBuiltinToolTr("find"),
+	ls: labelBuiltinToolTr("ls"),
+	read: labelBuiltinToolTr("read"),
+	edit: labelBuiltinToolTr("edit"),
+	write: labelBuiltinToolTr("write"),
 };
 
 export function resolveCardStyle(

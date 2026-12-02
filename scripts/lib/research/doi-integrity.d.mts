@@ -148,6 +148,8 @@ export interface VerifyReferencesIntegrityOptions {
 	checkJournals?: boolean;
 	checkJournalStatus?: boolean;
 	allowRetractionWatchDownload?: boolean;
+	signal?: AbortSignal;
+	onProgress?: (progress: { completed: number; total: number; current?: string }) => void;
 }
 
 export interface ReferenceIntegrityItem {

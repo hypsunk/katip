@@ -5,6 +5,13 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { getExtensionCommandSpec } from "../../../metadata/commands.mjs";
 import { openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
+import {
+	buildRichArtifactActions,
+	executeOutputAction,
+	formatRelativeMtime,
+	hasMatchingDocx,
+	parseOutputArtifactKind,
+} from "./output-actions.js";
 import { buildProjectAgentsTemplate, buildSessionLogsReadme } from "./project-scaffold.js";
 
 async function pathExists(path: string): Promise<boolean> {
@@ -154,68 +161,7 @@ export function registerInitCommand(pi: ExtensionAPI): void {
 }
 
 export function buildArtifactActions(filePath: string): OverlayPickerItem<string>[] | null {
-	const normalized = filePath.replaceAll("\\", "/");
-
-	const thesisMatch = /^outputs\/\.tez\/([^/]+)\/tez\.json$/u.exec(normalized);
-	if (thesisMatch) {
-		const slug = thesisMatch[1]!;
-		return [
-			{ value: `/tez durum ${slug}`, label: "Tez durumu", description: `/tez durum ${slug}`, category: "Tez Yönetimi" },
-			{ value: `/tez birlestir ${slug}`, label: "Tezi birleştir", description: `/tez birlestir ${slug}`, category: "Tez Yönetimi" },
-			{ value: `/docx ${slug} --tez`, label: "Tez DOCX üret", description: `/docx ${slug} --tez`, category: "Tez Yönetimi" },
-			{ value: `${normalized} dosyasını oku`, label: "Oku", description: `${normalized} dosyasını oku`, category: "Belge" },
-		];
-	}
-
-	const reviewMatch = /^outputs\/([^/]+)-review\.md$/u.exec(normalized);
-	if (reviewMatch) {
-		return [
-			{ value: `${normalized} dosyasını oku`, label: "Oku", description: `${normalized} dosyasını oku`, category: "Belge" },
-			{
-				value: `${normalized} inceleme bulgularına göre ilgili taslağı revize et`,
-				label: "İnceleme bulgularıyla revize et",
-				description: "Hakem bulgularını taslağa uygula",
-				category: "Sonraki Adım",
-			},
-		];
-	}
-
-	const oneriMatch = /^outputs\/([^/]+)-oneri\.md$/u.exec(normalized);
-	if (oneriMatch) {
-		const slug = oneriMatch[1]!;
-		return [
-			{ value: `${normalized} dosyasını oku`, label: "Oku", description: `${normalized} dosyasını oku`, category: "Belge" },
-			{
-				value: `/tez baslat ${slug} --oneri ${slug}`,
-				label: "Tez çalışma alanı başlat",
-				description: `/tez baslat ${slug} --oneri ${slug}`,
-				category: "Sonraki Adım",
-			},
-		];
-	}
-
-	const outputMdMatch = /^outputs\/([^/]+)\.md$/u.exec(normalized);
-	if (outputMdMatch && !normalized.endsWith(".provenance.md")) {
-		const slug = outputMdMatch[1]!;
-		return [
-			{ value: `${normalized} dosyasını oku`, label: "Oku", description: `${normalized} dosyasını oku`, category: "Belge" },
-			{ value: `/docx ${slug}`, label: "DOCX üret", description: `/docx ${slug}`, category: "Sonraki Adım" },
-			{ value: `/incele ${normalized}`, label: "Hakem incelemesi", description: `/incele ${normalized}`, category: "Sonraki Adım" },
-			{ value: `/tez ${slug}`, label: "Teze aktar", description: `/tez ${slug}`, category: "Sonraki Adım" },
-		];
-	}
-
-	const paperMdMatch = /^papers\/([^/]+)\.md$/u.exec(normalized);
-	if (paperMdMatch && !normalized.endsWith(".provenance.md")) {
-		const slug = paperMdMatch[1]!;
-		return [
-			{ value: `${normalized} dosyasını oku`, label: "Oku", description: `${normalized} dosyasını oku`, category: "Belge" },
-			{ value: `/incele ${normalized}`, label: "Hakem incelemesi", description: `/incele ${normalized}`, category: "Sonraki Adım" },
-			{ value: `/docx ${slug}`, label: "DOCX üret", description: `/docx ${slug}`, category: "Sonraki Adım" },
-		];
-	}
-
-	return null;
+	return buildRichArtifactActions(filePath);
 }
 
 export function registerOutputsCommand(pi: ExtensionAPI): void {
@@ -231,23 +177,24 @@ export function registerOutputsCommand(pi: ExtensionAPI): void {
 			if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
 				const selectedPath = await openSearchableOverlay(ctx, {
 					title: `Araştırma Çıktıları (${items.length})`,
-					items: items.map((item) => ({
-						value: item.path,
-						label: item.path,
-						description: item.title || undefined,
-						category: item.category,
-						badge: item.size || undefined,
-					})),
-					placeholder: "Dosya adı veya başlık ara...",
+					items: items.map((item) => {
+						const parsed = parseOutputArtifactKind(item.path);
+						const relTime = formatRelativeMtime(item.mtime);
+						const docxTag = parsed.kind !== "docx" && hasMatchingDocx(ctx.cwd, parsed.slug) ? " [DOCX]" : "";
+						const descParts = [item.title, relTime].filter(Boolean);
+						return {
+							value: item.path,
+							label: item.path,
+							description: descParts.length > 0 ? descParts.join(" · ") : undefined,
+							category: item.category,
+							badge: `${item.size}${docxTag}`.trim() || undefined,
+						};
+					}),
+					placeholder: "Dosya adı, tür veya başlık ara...",
 				});
 				if (!selectedPath) return;
 
-				const actions = buildArtifactActions(selectedPath);
-				if (!actions) {
-					ctx.ui.setEditorText(`${selectedPath} dosyasını oku`);
-					return;
-				}
-
+				const actions = buildRichArtifactActions(selectedPath);
 				const normalized = selectedPath.replaceAll("\\", "/");
 				const chosen = await openSearchableOverlay<string>(ctx, {
 					title: `Eylem Seç — ${normalized}`,
@@ -255,7 +202,7 @@ export function registerOutputsCommand(pi: ExtensionAPI): void {
 					placeholder: "Eylem filtreleyin...",
 				});
 				if (chosen) {
-					ctx.ui.setEditorText(chosen);
+					await executeOutputAction(ctx, chosen);
 				}
 				return;
 			}

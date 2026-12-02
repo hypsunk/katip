@@ -196,7 +196,7 @@ test("input hook yeni koşu açar, --devam ile sürdürür ve hatayı handled d�
 	assert.equal((fake.entries.at(-1) as { slug: string }).slug, "migren-ve-glp-1");
 
 	const resumed = input({ type: "input", text: "/derinarastir --devam migren-ve-glp-1", source: "user" }, ctx);
-	assert.deepEqual(resumed, { action: "transform", text: "/derinarastir" });
+	assert.deepEqual(resumed, { action: "transform", text: "/derinarastir Migren ve GLP-1" });
 
 	const conflict = input({ type: "input", text: "/derinarastir --devam migren-ve-glp-1 yeni konu", source: "user" }, ctx);
 	assert.deepEqual(conflict, { action: "handled" });
@@ -311,7 +311,7 @@ test("workflow argümanları dar doğrulanır ve derin hedef kısıtı uygulanı
 	// Üretilen script geçerli async JavaScript olmalı.
 	const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 	assert.doesNotThrow(() => new AsyncFunction("runs", "args", script.script));
-	assert.equal(script.hostCommands.length, 10);
+	assert.equal(script.hostCommands.length, 4);
 	assert.match(script.script, /gorev=kesif envanter=outputs\/\.drafts\/migren-glp1-inventory\.json/u);
 	assert.match(script.script, /queryLog.*Geniş tarama ana ajana ait/u);
 	assert.ok(script.hostCommands.every((grant) => grant.command.includes("/repo/bin/katip.js") || grant.command.startsWith("node")));
@@ -349,15 +349,6 @@ test("derin workflow keşif çocukları bitmeden uzlaştırma ve commit çalış
 		"all:end:evidence-t1,evidence-t2",
 		"run:evidence-reconcile-a1",
 		"host:commit-evidence",
-		"host:gate-draft",
-		"run:draft-a1",
-		"host:commit-draft",
-		"host:gate-verify",
-		"run:verify-a1",
-		"host:commit-verify",
-		"host:gate-review",
-		"run:review-a1",
-		"host:commit-review",
 	]);
 });
 
@@ -398,10 +389,11 @@ test("uzlaştırıcı hazır değilse evidence commit'i ve sonraki aşamalar ça
 
 test("gate skip keşif ve uzlaştırmayı atlar, blocked model çağrısından önce durur", async () => {
 	const skipping = createWorkflowHarness({ actions: { evidence: "skip" } });
-	await compileWorkflow(buildResearchWorkflowScript(deepPlan(), HOST_PATHS).script)(skipping.runs, {});
+	const preResult = await compileWorkflow(buildResearchWorkflowScript(deepPlan(), HOST_PATHS).script)(skipping.runs, {}) as { nextStage?: string };
 	assert.equal(skipping.events.some((event) => event.startsWith("run:evidence-")), false);
 	assert.equal(skipping.events.includes("host:commit-evidence"), false);
-	assert.equal(skipping.events.includes("run:draft-a1"), true);
+	assert.equal(skipping.events.includes("run:draft-a1"), false);
+	assert.equal(preResult?.nextStage, "draft");
 
 	const blocked = createWorkflowHarness({ actions: { evidence: "blocked" } });
 	await assert.rejects(compileWorkflow(buildResearchWorkflowScript(deepPlan(), HOST_PATHS).script)(blocked.runs, {}), /evidence engellendi/u);
@@ -421,7 +413,7 @@ test("literatur ve iş akışsız üretimlerde uzlaştırma düğümü yoktur", 
 		await compileWorkflow(resolved.script)(harness.runs, {});
 		assert.deepEqual(harness.events.filter((event) => event.startsWith("run:evidence-reconcile")), []);
 		assert.equal(harness.events.includes("host:commit-evidence"), true);
-		assert.equal(harness.events.includes("run:draft-a1"), true);
+		assert.equal(harness.events.includes("run:draft-a1"), false);
 	}
 });
 
@@ -488,8 +480,9 @@ test("uzlaştırıcı gerçek çocuk referanslarını veri olarak alır", async 
 
 test("downstream görevleri commit edilmiş evidence kaydını okur", async () => {
 	const harness = createWorkflowHarness({ runResults: { "evidence-reconcile-a1": { ok: true, structuredOutput: { status: "ready", reason: "tamam" } } } });
-	await compileWorkflow(buildResearchWorkflowScript(deepPlan(), HOST_PATHS).script)(harness.runs, {});
-	for (const key of ["draft-a1", "verify-a1", "review-a1"]) {
+	await compileWorkflow(buildResearchWorkflowScript(deepPlan({ phase: "post_draft" }), HOST_PATHS).script)(harness.runs, {});
+	assert.equal(harness.runCalls.some((entry) => entry.key === "draft-a1"), false);
+	for (const key of ["verify-a1", "review-a1"]) {
 		const call = harness.runCalls.find((entry) => entry.key === key)!;
 		const task = String(call.params.task);
 		assert.ok(task.includes("artifacts.evidence"), key);

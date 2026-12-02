@@ -2,12 +2,12 @@
 import { resolve } from "node:path";
 
 import {
-	formatIntegrityReportTurkish,
-	verifyReferencesIntegrity,
 	type ReferenceIntegrityInput,
 	type ReferenceIntegrityReport,
 	type VerifyReferencesIntegrityOptions,
 } from "../../scripts/lib/research/doi-integrity.mjs";
+import { verifySourcesGate } from "../../scripts/lib/research/verify-gate.mjs";
+import { withCliSpinner } from "../ui/cli-spinner.js";
 import {
 	DEFAULT_REFERENCE_LIBRARY_RELATIVE,
 	formatReferenceEntry,
@@ -229,34 +229,19 @@ export async function handleReferencesCommand(input: ReferencesCommandInput): Pr
 				allowPositional: false, allowOutput: false, allowStyle: false, allowVerifyFlags: true,
 			});
 			const library = readReferenceLibrary(workspace, parsed.libraryPath);
-			const verifyFn = input.verifyIntegrityFn ?? verifyReferencesIntegrity;
-			const integrityEntries: ReferenceIntegrityInput[] = library.entries.map((entry) => {
-				const extra = entry as unknown as { issn?: string | null };
-				return {
-					citekey: entry.citekey,
-					title: entry.title,
-					authors: entry.authors,
-					year: entry.year,
-					venue: entry.venue,
-					...(extra.issn ? { issn: extra.issn } : {}),
-					doi: entry.doi,
-					url: entry.url,
-					pmid: entry.pmid,
-					pmcid: entry.pmcid,
-				};
-			});
-			const report = await verifyFn(integrityEntries, {
-				...input.integrityOptions,
-				...(parsed.offlineOnly ? { offlineOnly: true } : {}),
-			});
-			writeLine(formatIntegrityReportTurkish(report));
-			const metadataMismatch = report.summary.metadataMismatch ?? 0;
-			const hasCritical = report.summary.retracted > 0 || report.summary.notFound > 0 || metadataMismatch > 0;
-			if (hasCritical) {
-				writeError(
-					`Uyarı: Kaynak bütünlük denetiminde ${report.summary.retracted} geri çekilmiş, ${report.summary.notFound} bulunamayan (olası uydurma) ve ${metadataMismatch} üstveri uyuşmazlıklı kaynak saptandı.`,
-				);
-				return parsed.strict ? 1 : 0;
+			const gate = await withCliSpinner("Kaynak bütünlüğü doğrulanıyor", ({ update }) =>
+				verifySourcesGate(library.entries, {
+					...input.integrityOptions,
+					strict: parsed.strict,
+					offlineOnly: parsed.offlineOnly,
+					...(input.verifyIntegrityFn ? { verifyFn: input.verifyIntegrityFn } : {}),
+					onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
+				}),
+			);
+			writeLine(gate.formattedReport);
+			if (!gate.passed) {
+				writeError(`Uyarı: ${gate.summaryLine}`);
+				return gate.strictBlocked ? 1 : 0;
 			}
 			return 0;
 		}

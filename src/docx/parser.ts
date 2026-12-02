@@ -6,8 +6,9 @@ import { readReferenceLibrary, resolveCitekeysInMarkdown } from "../../scripts/l
 import { assignFigureAndTableNumbers, consumeFigureBlock, consumePrecedingTableCaption, isFigureOrCaptionStart } from "./figures.js";
 import {
 	applyQuickScanMetadata, isQuickScanReport, parseQuickScanSources,
-	resolveQuickScanPaths, synthesizeQuickScanVerification,
+	synthesizeQuickScanVerification,
 } from "./quick-scan-adapter.js";
+import { resolveWorkspaceDocxArtifacts } from "./report-paths.js";
 
 import type {
 	DocxBlock,
@@ -18,13 +19,13 @@ import type {
 	DocxPrismaCounts,
 	DocxSection,
 	DocxSource,
-	DocxWorkspacePaths,
 } from "./types.js";
 
 export interface ParseKatipWorkspaceOptions {
 	workspace: string;
 	slug?: string;
 	reportPath?: string;
+	preferThesis?: boolean;
 }
 
 interface RawInventoryRecord {
@@ -646,35 +647,6 @@ function mapInventoryRecordToSource(rec: RawInventoryRecord, idx: number): DocxS
 	};
 }
 
-function firstExisting(candidates: string[]): string {
-	return candidates.find((p) => existsSync(p)) ?? candidates[0];
-}
-
-/** `outputs/<slug>.md` yoksa `-tez.md`, `papers/<slug>.md`, ardından `-hizli.md` aranır. */
-function resolveWorkspacePaths(workspaceRoot: string, slug: string, reportPath: string | null): DocxWorkspacePaths {
-	let final = reportPath;
-	if (!final) {
-		const candidates = [`outputs/${slug}.md`, `outputs/${slug}-tez.md`, `papers/${slug}.md`, `outputs/${slug}-hizli.md`];
-		final = candidates.map((rel) => join(workspaceRoot, rel)).find((p) => existsSync(p)) ?? null;
-		if (!final) {
-			throw new Error(
-				`KATIP final markdown bulunamadı (slug: ${slug}). Denenen yollar: ${candidates.join(", ")}. Farklı bir dosya için --rapor <yol> kullanın.`,
-			);
-		}
-	}
-	const quickPaths = resolveQuickScanPaths(workspaceRoot, slug, final);
-	if (quickPaths) return quickPaths;
-	const dir = dirname(final);
-	const stem = basename(final, extname(final));
-	const drafts = join(workspaceRoot, "outputs", ".drafts");
-	return {
-		final,
-		provenance: firstExisting([join(dir, `${stem}.provenance.md`), join(workspaceRoot, `outputs/${slug}.provenance.md`)]),
-		verification: firstExisting([join(dir, `${stem}-verification.md`), join(workspaceRoot, `outputs/${slug}-verification.md`)]),
-		inventory: firstExisting([`${stem}-inventory.json`, `${slug}-tez-inventory.json`, `${slug}-inventory.json`].map((f) => join(drafts, f))),
-	};
-}
-
 /** `[@citekey]` atıflarını `outputs/.library/references.json` ile çözer; kütüphane yok/boşsa veya hiçbir atıf çözülmezse `null`. */
 function resolveLibraryCitekeys(workspaceRoot: string, markdown: string, baseCount: number): { markdown: string; sources: DocxSource[] } | null {
 	if (!/\[[^\]\n]*@[\p{L}\p{N}_]/u.test(markdown)) return null;
@@ -709,7 +681,10 @@ export function parseKatipWorkspace(options: ParseKatipWorkspaceOptions): DocxIr
 		throw new Error("parseKatipWorkspace için slug veya reportPath gereklidir.");
 	}
 
-	const paths = resolveWorkspacePaths(workspaceRoot, slug, resolvedReportPath);
+	const paths = resolveWorkspaceDocxArtifacts(workspaceRoot, slug, {
+		reportPath: resolvedReportPath,
+		preferThesis: options.preferThesis,
+	});
 
 	let markdownRaw = readValidatedMarkdown(paths.final);
 	const isQuickScan = isQuickScanReport(paths.final, markdownRaw);

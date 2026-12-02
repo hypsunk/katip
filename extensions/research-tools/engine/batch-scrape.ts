@@ -1,39 +1,50 @@
 // `katip_kaynak_tara` — `/scrape` deterministik çok dilli kaynak ve DOI/erişim
-// verisi toplayıcısı. Alaka puanı, sentez veya `citations`/`integrity`/`merge` yoktur.
+// verisi toplayıcısı. Alaka puanı, sentez veya `citations`/`merge` yoktur.
+import { unlinkSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import {
-	SCRAPE_DOI_MATRIX_CHANNELS, SCRAPE_EXTENDED_DISCOVERY_CHANNELS, YEAR_FLAG_CHANNELS,
-	allocateScrapePaths, foldSlugText, foldTurkish, normalizeDoi,
+	SCRAPE_DOI_MATRIX_CHANNELS, SCRAPE_EXTENDED_DISCOVERY_CHANNELS,
+	allocateScrapePaths, foldTurkish, normalizeDoi, normalizeResearchSlug,
 	renderScrapeOutputs, resolveWorkspaceRoot,
 	serializeScrapeBibtex, serializeScrapeCslJson, serializeScrapeCsv,
-	upsertRecordsToLibrary, verifyReferencesIntegrity, writeScrapeBundle,
+	upsertRecordsToLibrary, verifySourcesGate, writeScrapeBundle,
 	type ScrapeProvenanceRow, type ScrapeRecord, type ScrapeScopeRow,
 } from "../../../scripts/lib/research/index.mjs";
 import { asObj, cleanStr as rawCleanStr } from "../../../scripts/lib/research/inventory-biblio.mjs";
 import { scienceDatabaseSearch, type ScienceDatabaseSearchParams, type ScienceDatabaseSource } from "../databases/science-databases.js";
 import { SciDbBlockedError } from "../databases/science-database-scidb.js";
 import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
+import { relaxLongQuery } from "./batch-discovery-relax.js";
+import { resolveDiscoveryChannelPlan, type DiscoveryDomainHint } from "./batch-discovery-routing.js";
 import { dedupeScrapeRecords, extractScrapeRecord, mergeScrapeInto, readResearchEnvValue } from "./batch-doi-enrich.js";
+import {
+	PUB_DATE_SORT_SUPPORTED_CHANNELS, SCRAPE_DISCOVERY_PAGE_SIZE,
+	normalizeScrapeYearBounds, runScrapeDiscoveryJobs,
+	type ScrapeChannelBucket,
+} from "./batch-scrape-discovery.js";
 import {
 	resolveMissingDoisParallel, routeVariantsForChannel, runBatchedDoiHydration,
 	type BatchHydrators, type DiscoveryVariant,
 } from "./batch-scrape-matrix.js";
 
+export { relaxLongQuery };
+
 const MAX_DOI_MATRIX_QUEUE = 120;
 const DOI_MATRIX_CONCURRENCY = 3;
 const SCIDB_BREAKER_THRESHOLD = 3;
-const DISCOVERY_PAGE_SIZE = 20;
-const NON_BATCHED_DOI_CHANNELS = ["trdizin", "dergipark", "doaj", "core", "biorxiv", "medrxiv", "arxiv", "scidb", "unpaywall"] as const;
-const YEAR_FLAG_SET = new Set<string>(YEAR_FLAG_CHANNELS);
+const NON_BATCHED_DOI_CHANNELS = ["trdizin", "dergipark", "doaj", "core", "biorxiv", "medrxiv", "arxiv", "scidb", "unpaywall", "iascholar"] as const;
+const DOI_STRICT_MATCH_CHANNELS = new Set(["crossref", "pubmed", "europepmc", "dergipark", "doaj", "biorxiv", "medrxiv", "trdizin", "scidb", "iascholar"]);
 const EXTENDED_DISCOVERY_SET = new Set<string>(SCRAPE_EXTENDED_DISCOVERY_CHANNELS);
 const VALID_EXPORT_FORMATS = new Set<ScrapeExportFormat>(["bib", "json", "csv"]);
+const STYLE_LABEL_MAP: Record<string, string> = { apa: "APA 7", isnad: "İSNAD 2", ieee: "IEEE", vancouver: "Vancouver" };
 
 export type ScrapeSearchFn = (params: ScienceDatabaseSearchParams) => Promise<Record<string, unknown>>;
 export type ScrapeExportFormat = "bib" | "json" | "csv";
+export type ScrapeCitationStyle = "apa" | "isnad" | "ieee" | "vancouver";
 
 export interface BatchScrapeInput {
 	workspace: string; slug: string; topic?: string;
@@ -41,7 +52,10 @@ export interface BatchScrapeInput {
 	englishDirect: string; englishSynonym?: string;
 	yearFrom?: number; yearTo?: number; skipSciDb?: boolean;
 	maxPages?: number; sort?: "relevance" | "pub_date";
-	channels?: string[]; exportFormats?: ScrapeExportFormat[];
+	channels?: string[]; domainHint?: DiscoveryDomainHint;
+	exportFormats?: ScrapeExportFormat[];
+	citationStyle?: ScrapeCitationStyle;
+	locale?: "tr-TR" | "en-US";
 	/** Varsayılan `true` (opt-out): tekilleştirilen kayıtları `outputs/.library/references.json` içine kaydeder. */
 	saveToLibrary?: boolean;
 	/** İsteğe bağlı çevrimdışı Retraction Watch / bütünlük taraması (`offlineOnly: true`). */
@@ -53,7 +67,12 @@ export interface BatchScrapeResult {
 	bibPath?: string; jsonPath?: string; csvPath?: string;
 	bibUri?: string; jsonUri?: string; csvUri?: string;
 	librarySaved?: { libraryPath: string; added: number; updated: number; total: number };
-	integritySummary?: { total: number; retracted: number; concern: number; corrected: number; unverified: number };
+	libraryWarning?: string;
+	integritySummary?: { total: number; retracted: number; concern: number; corrected: number; unverified: number; retractionWatchLoaded?: boolean };
+	integrityWarnings?: string[];
+	unknownChannels?: string[];
+	channelStats?: Array<{ channel: string; status: string; returned: number | null; detail?: string }>;
+	doiStats?: { resolved: number; unresolved: number };
 	records: ScrapeRecord[]; digest: string; summaryText: string;
 	/** Tüm keşif kanalları hata/engel döndürdüğünde `true`. */
 	isError?: boolean;
@@ -64,6 +83,8 @@ export interface BatchScrapeDeps {
 	progress?: ToolProgressReporter; signal?: AbortSignal;
 	batchHydrators?: BatchHydrators; useBatchMatrix?: boolean;
 	retractionWatchCachePath?: string;
+	channelTimeoutMs?: number;
+	discoveryConcurrency?: number;
 }
 
 const CHANNEL_LABELS: Record<string, string> = {
@@ -72,81 +93,18 @@ const CHANNEL_LABELS: Record<string, string> = {
 	dergipark: "DergiPark (TR + EN)", doaj: "DOAJ", core: "CORE", biorxiv: "bioRxiv", medrxiv: "medRxiv",
 	openaire: "OpenAIRE (TR + EN)", datacite: "DataCite", harman: "ULAKBİM Harman (TR + EN)",
 	osf: "OSF Preprints", zenodo: "Zenodo", clinicaltrials: "ClinicalTrials.gov", dblp: "DBLP", eric: "ERIC",
+	chemrxiv: "ChemRxiv", eartharxiv: "EarthArXiv", psyarxiv: "PsyArXiv", socarxiv: "SocArXiv",
+	lens: "Lens.org", dimensions: "Dimensions",
 };
 
 const cleanStr = (value: unknown): string | null => rawCleanStr(value) ?? null;
 const isSciDbBlocked = (error: unknown): boolean =>
 	error instanceof SciDbBlockedError || /DDoS-Guard|çerez|cookie|erişilemedi|ulaşılamadı|blocked/iu.test(error instanceof Error ? error.message : String(error));
 
-const RELAX_STOPWORDS = new Set<string>([
-	"a", "an", "and", "are", "as", "at", "between", "by", "for", "from", "in", "into", "is", "of", "on", "or", "the", "to", "with",
-	"bir", "bu", "da", "de", "icin", "için", "ile", "mi", "mı", "mu", "mü", "ve", "veya",
-]);
-
-/** Katı AND uygulayan kanallarda ≥4 içerik terimli 0/0 sorguyu tek kontrollü 3 terimli sorguya gevşetir. */
-export function relaxLongQuery(baseQuery: string): string | null {
-	const trimmed = baseQuery.trim();
-	if (!trimmed) return null;
-	if (/["()]|\b(?:OR|AND|NOT)\b|^(?:semantic|openalex_\w+|trdizin_\w+|dergipark_\w+|arxiv\w*|pmid|pmcid|doi|article|fulltext):/iu.test(trimmed)) {
-		return null;
-	}
-	const tokens = trimmed.split(/\s+/u).filter(Boolean);
-	const content: string[] = [];
-	const seen = new Set<string>();
-	for (const token of tokens) {
-		const folded = foldTurkish(token).toLowerCase().trim();
-		if (!folded || RELAX_STOPWORDS.has(folded) || seen.has(folded)) continue;
-		seen.add(folded);
-		content.push(token);
-	}
-	if (content.length < 4) return null;
-	const relaxed = content.slice(0, 3).join(" ");
-	return relaxed.toLowerCase() === trimmed.toLowerCase() ? null : relaxed;
-}
-
-function formatQuery(channel: string, base: string, yearFrom?: number, yearTo?: number): string {
-	let query = base.trim();
-	if (YEAR_FLAG_SET.has(channel)) {
-		const parts = [query];
-		if (yearFrom !== undefined && !/\byear_from=/iu.test(query)) parts.push(`year_from=${yearFrom}`);
-		if (yearTo !== undefined && !/\byear_to=/iu.test(query)) parts.push(`year_to=${yearTo}`);
-		query = parts.join(" ");
-	} else if ((channel === "biorxiv" || channel === "medrxiv" || channel === "pubmed") && (yearFrom !== undefined || yearTo !== undefined) && !/\bdate_from=/iu.test(query) && !/\bdate_to=/iu.test(query)) {
-		const isPubmed = channel === "pubmed";
-		const fromY = yearFrom ?? (isPubmed ? 1900 : 2000);
-		const toY = yearTo ?? new Date().getUTCFullYear();
-		const sep = isPubmed ? "/" : "-";
-		if (fromY <= toY) query = `${query} date_from=${fromY}${sep}01${sep}01 date_to=${toY}${sep}12${sep}31`;
-	}
-	if ((channel === "openalex" || channel === "europepmc") && !/\babstracts=/iu.test(query)) query = `${query} abstracts=true`;
-	return query;
-}
-
-function recordDiscoveryOutcome(params: {
-	res: Record<string, unknown>; channel: string; lang: string; label: string;
-	variantText: string; okReason: string; emptyReason: string;
-	bucket: { okCount: number; blockedCount: number; returned: number };
-	rawRecords: ScrapeRecord[]; provenanceRows: ScrapeProvenanceRow[];
-}): { blocked: boolean; hits: unknown[] } {
-	const { res, channel, lang, label, variantText, okReason, emptyReason, bucket, rawRecords, provenanceRows } = params;
-	const effectiveSource = typeof res.source === "string" && res.source ? res.source : channel;
-	if (res.blocked === true || res.status === "blocked") {
-		bucket.blockedCount += 1;
-		const reason = cleanStr(res.note ?? res.message ?? res.error) ?? "kaynak anti-bot/erişim engeli döndürdü";
-		provenanceRows.push({ stage: "keşif", source: channel, effectiveSource, language: lang, query: label, status: "blocked", returned: null, reason: reason.slice(0, 160) });
-		return { blocked: true, hits: [] };
-	}
-	const hits = Array.isArray(res.results) ? res.results : [];
-	bucket.okCount += 1;
-	bucket.returned += hits.length;
-	for (const hit of hits) rawRecords.push(extractScrapeRecord(hit, channel, `${lang}: ${variantText}`));
-	provenanceRows.push({
-		stage: "keşif", source: channel, effectiveSource, language: lang, query: label,
-		status: hits.length > 0 ? "ok" : "empty", returned: hits.length,
-		linked: hits.length > 0 ? `${hits.length} aday` : "0",
-		reason: hits.length > 0 ? okReason : emptyReason,
-	});
-	return { blocked: false, hits };
+function isTurkishLanguage(lang: string | null | undefined): boolean {
+	if (!lang) return false;
+	const norm = foldTurkish(lang).toLowerCase().trim();
+	return norm === "tr" || norm.startsWith("tr-") || norm.startsWith("tr_") || norm === "tur" || norm === "turkish" || norm === "turkce";
 }
 
 function buildMatrixQuery(source: string, doi: string): { query: string; limit: number } {
@@ -155,14 +113,28 @@ function buildMatrixQuery(source: string, doi: string): { query: string; limit: 
 	if (source === "pubmed") return { query: `${doi}[AID]`, limit: 3 };
 	if (source === "europepmc") return { query: `DOI:${doi}`, limit: 3 };
 	if (source === "crossref") return { query: doi, limit: 3 };
+	if (source === "dergipark") return { query: doi, limit: 5 };
 	return { query: doi, limit: 1 };
 }
 
-function resolveDiscoveryChannels(channels?: string[]): string[] {
-	if (!Array.isArray(channels) || channels.length === 0) return [...SCRAPE_EXTENDED_DISCOVERY_CHANNELS];
-	const valid = [...new Set(channels.map((ch) => ch.trim().toLowerCase()).filter((ch) => EXTENDED_DISCOVERY_SET.has(ch)))];
-	if (valid.length === 0) throw new Error("katip_kaynak_tara için en az bir geçerli keşif kanalı gerekir.");
-	return valid;
+function resolveDiscoveryChannels(channels?: string[]): { valid: string[]; unknown: string[]; explicit: boolean } {
+	if (!Array.isArray(channels) || channels.length === 0) {
+		return { valid: [...SCRAPE_EXTENDED_DISCOVERY_CHANNELS], unknown: [], explicit: false };
+	}
+	const valid: string[] = [];
+	const unknown: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of channels) {
+		const ch = raw.trim().toLowerCase();
+		if (!ch || seen.has(ch)) continue;
+		seen.add(ch);
+		if (EXTENDED_DISCOVERY_SET.has(ch)) valid.push(ch);
+		else unknown.push(ch);
+	}
+	if (valid.length === 0) {
+		throw new Error(`katip_kaynak_tara için en az bir geçerli keşif kanalı gerekir.${unknown.length > 0 ? ` Tanınmayan kanallar: ${unknown.join(", ")}` : ""}`);
+	}
+	return { valid, unknown, explicit: true };
 }
 
 function resolveExportFormats(formats?: ScrapeExportFormat[]): ScrapeExportFormat[] {
@@ -179,16 +151,29 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	const searchFn = deps.searchFn ?? scienceDatabaseSearch;
 	const workspaceRoot = resolveWorkspaceRoot(input.workspace);
-	const baseSlug = foldSlugText(input.slug).split("-").filter(Boolean).slice(0, 8).join("-");
+	const baseSlug = normalizeResearchSlug(input.slug, 5);
 	if (!baseSlug || !/^[a-z0-9][a-z0-9-]{0,79}$/u.test(baseSlug)) throw new Error(`Geçersiz scrape slug'ı: "${input.slug}".`);
 	const trDirect = cleanStr(input.turkishDirect);
 	const enDirect = cleanStr(input.englishDirect);
 	if (!trDirect || !enDirect) throw new Error("katip_kaynak_tara için turkishDirect ve englishDirect zorunludur.");
+	const { yearFrom, yearTo } = normalizeScrapeYearBounds(input.yearFrom, input.yearTo);
 	const trSyn = cleanStr(input.turkishSynonym);
 	const enSyn = cleanStr(input.englishSynonym);
-	const discoveryChannels = resolveDiscoveryChannels(input.channels);
+	const resolvedChannels = resolveDiscoveryChannels(input.channels);
+	const channelPlan = input.domainHint && !resolvedChannels.explicit
+		? resolveDiscoveryChannelPlan({
+			requestedChannels: resolvedChannels.valid as ScienceDatabaseSource[],
+			explicitChannels: false,
+			domainHint: input.domainHint,
+			topic: cleanStr(input.topic) ?? undefined,
+			englishQuery: enDirect,
+			turkishDirect: trDirect,
+		})
+		: null;
+	const discoveryChannels: string[] = channelPlan ? [...channelPlan.activeChannels] : resolvedChannels.valid;
 	const maxPages = clampMaxPages(input.maxPages);
 	const exportFormats = resolveExportFormats(input.exportFormats);
+	const styleLabel = input.citationStyle ? (STYLE_LABEL_MAP[input.citationStyle] ?? input.citationStyle.toUpperCase()) : "APA 7";
 
 	const rawVariants: DiscoveryVariant[] = [
 		{ lang: "TR", text: trDirect, label: "doğrudan TR" },
@@ -199,6 +184,12 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	const seenQueryNorm = new Set<string>();
 	const activeVariants: DiscoveryVariant[] = [];
 	const provenanceRows: ScrapeProvenanceRow[] = [];
+	if (resolvedChannels.unknown.length > 0) {
+		provenanceRows.push({
+			stage: "keşif", source: "channels", language: "—", query: resolvedChannels.unknown.join(", "),
+			status: "n/a", returned: null, reason: `Tanınmayan keşif kanalları atlandı: ${resolvedChannels.unknown.join(", ")}`,
+		});
+	}
 	for (const v of rawVariants) {
 		const norm = foldTurkish(v.text).replace(/\s+/gu, " ").trim();
 		if (seenQueryNorm.has(norm)) {
@@ -209,12 +200,12 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		activeVariants.push(v);
 	}
 
-	// Adım 1: Dil-akıllı yönlendirme + sayfalama (`maxPages`) ile keşif.
+	// Adım 1: Dil-akıllı yönlendirme + eşzamanlılık havuzu + sayfalama ile keşif.
 	const rawRecords: ScrapeRecord[] = [];
-	const scopeByChannel = new Map<string, { queries: string[]; okCount: number; blockedCount: number; errReason: string | null; returned: number }>();
+	const scopeByChannel = new Map<string, ScrapeChannelBucket>();
 	const plannedJobs: Array<{ channel: string; variant: DiscoveryVariant }> = [];
 	for (const channel of discoveryChannels) {
-		scopeByChannel.set(channel, { queries: [], okCount: 0, blockedCount: 0, errReason: null, returned: 0 });
+		scopeByChannel.set(channel, { queries: [], okCount: 0, errorCount: 0, blockedCount: 0, errReason: null, returned: 0 });
 		const routed = routeVariantsForChannel(channel, activeVariants);
 		for (const skipped of routed.skipped) {
 			provenanceRows.push({ stage: "keşif", source: channel, language: skipped.lang, query: skipped.text, status: "n/a", returned: null, reason: "çağrı yapılmadı: EN-only kanal" });
@@ -223,7 +214,6 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	}
 
 	const discoveryTotal = plannedJobs.length;
-	let discoveryDone = 0;
 	deps.progress?.update({
 		phase: `${discoveryChannels.length} keşif kanalı taranıyor`,
 		detail: `${activeVariants.length} sorgu varyantı · ${discoveryTotal} arama`,
@@ -233,72 +223,15 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 			{ id: "discovery", label: `${discoveryChannels.length} Kanal Keşif`, status: "running", completed: 0, total: discoveryTotal },
 			{ id: "citation_doi", label: "Künye→DOI", status: "pending" },
 			{ id: "doi_matrix", label: "DOI Matrisi", status: "pending" },
-			{ id: "render", label: "APA 7 & Dışa Aktarım", status: "pending" },
+			{ id: "render", label: `${styleLabel} & Dışa Aktarım`, status: "pending" },
 		],
 	}, { force: true });
 
-	await Promise.all(
-		plannedJobs.map(async ({ channel, variant }) => {
-			let activeQuery = formatQuery(channel, variant.text, input.yearFrom, input.yearTo);
-			let activeVariantText = variant.text;
-			const bucket = scopeByChannel.get(channel)!;
-			bucket.queries.push(activeQuery);
-			const sortParam = input.sort ? { sort: input.sort } : channel === "semanticscholar" ? { sort: "relevance" as const } : {};
-			for (let page = 0; page < maxPages; page += 1) {
-				if (deps.signal?.aborted) break;
-				const qLabel = maxPages > 1 ? `${activeQuery} [sayfa ${page + 1}]` : activeQuery;
-				try {
-					const res = await searchFn({
-						source: channel as ScienceDatabaseSource, query: activeQuery, limit: DISCOVERY_PAGE_SIZE, offset: page * DISCOVERY_PAGE_SIZE,
-						...sortParam, signal: deps.signal,
-					});
-					const { blocked, hits } = recordDiscoveryOutcome({
-						res, channel, lang: variant.lang, label: qLabel, variantText: activeVariantText,
-						okReason: `${variant.label} keşfi`, emptyReason: "kayıt döndürmedi", bucket, rawRecords, provenanceRows,
-					});
-					if (blocked) break;
-					if (page === 0 && hits.length === 0 && !deps.signal?.aborted) {
-						const relaxedBase = relaxLongQuery(variant.text);
-						if (relaxedBase) {
-							const relaxedQuery = formatQuery(channel, relaxedBase, input.yearFrom, input.yearTo);
-							const relLabel = maxPages > 1 ? `${relaxedQuery} [sayfa 1]` : relaxedQuery;
-							try {
-								const relRes = await searchFn({
-									source: channel as ScienceDatabaseSource, query: relaxedQuery, limit: DISCOVERY_PAGE_SIZE, offset: 0,
-									...sortParam, signal: deps.signal,
-								});
-								const rel = recordDiscoveryOutcome({
-									res: relRes, channel, lang: variant.lang, label: relLabel, variantText: `${relaxedBase} (gevşetilmiş)`,
-									okReason: `${variant.label} keşfi (gevşetilmiş sorgu)`, emptyReason: "gevşetilmiş sorgu da kayıt döndürmedi",
-									bucket, rawRecords, provenanceRows,
-								});
-								if (rel.blocked) break;
-								if (rel.hits.length >= DISCOVERY_PAGE_SIZE && relRes.hasMore !== false) {
-									activeQuery = relaxedQuery;
-									activeVariantText = `${relaxedBase} (gevşetilmiş)`;
-									continue;
-								}
-							} catch (relError) {
-								const relMsg = relError instanceof Error ? relError.message : String(relError);
-								bucket.errReason ??= relMsg.slice(0, 120);
-								provenanceRows.push({ stage: "keşif", source: channel, language: variant.lang, query: relLabel, status: "error", returned: null, reason: relMsg.slice(0, 160) });
-							}
-						}
-						break;
-					}
-					if (hits.length < DISCOVERY_PAGE_SIZE || res.hasMore === false) break;
-				} catch (error) {
-					const msg = error instanceof Error ? error.message : String(error);
-					bucket.errReason ??= msg.slice(0, 120);
-					provenanceRows.push({ stage: "keşif", source: channel, language: variant.lang, query: qLabel, status: "error", returned: null, reason: msg.slice(0, 160) });
-					break;
-				}
-			}
-			discoveryDone += 1;
-			deps.progress?.setStage("discovery", { status: "running", completed: discoveryDone, total: discoveryTotal });
-			deps.progress?.update({ completed: discoveryDone, total: discoveryTotal, detail: `${channel} (${variant.lang}) · ${rawRecords.length} ham kayıt`, stats: [`${rawRecords.length} ham kayıt`] });
-		}),
-	);
+	await runScrapeDiscoveryJobs({
+		workspaceRoot, slug: baseSlug, plannedJobs, scopeByChannel, rawRecords, provenanceRows,
+		searchFn, yearFrom, yearTo, maxPages, sort: input.sort, signal: deps.signal,
+		progress: deps.progress, timeoutMs: deps.channelTimeoutMs, concurrency: deps.discoveryConcurrency,
+	});
 
 	if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	deps.progress?.setStage("discovery", { status: "done", completed: discoveryTotal, total: discoveryTotal }, { force: true });
@@ -311,7 +244,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		provenanceRows, attemptedArxivIds, concurrency: 3, progress: deps.progress, signal: deps.signal,
 	});
 
-	// Adım 3b: DOI takip matrisi (toplu batch veya eski per-DOI mock yolu).
+	// Adım 3b: DOI takip matrisi (bağlı DOI'ler dahil çok turlu).
 	const unpaywallEmail =
 		deps.unpaywallEmail !== undefined ? (deps.unpaywallEmail ?? "").trim() : (readResearchEnvValue("UNPAYWALL_EMAIL", workspaceRoot) ?? "").trim();
 	const doiQueue: string[] = [];
@@ -332,6 +265,10 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	const extraEnrichedRecords: ScrapeRecord[] = [];
 	let scidbInfraFailures = 0;
 	let scidbCircuitOpen = false;
+	let unpaywallMissingLogged = false;
+	let coreRateLimitCount = 0;
+	let coreCircuitOpen = false;
+	let unpaywallCircuitOpen = false;
 
 	const applyBatchedHydration = async (batchDois: string[]): Promise<void> => {
 		if (batchDois.length === 0) return;
@@ -354,143 +291,242 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	};
 
 	deps.progress?.setStage("doi_matrix", { status: doiQueue.length > 0 ? "running" : "skipped", completed: 0, total: doiQueue.length });
-	const initialBatchCount = doiQueue.length;
-	if (useBatchedMatrix && doiQueue.length > 0) await applyBatchedHydration([...doiQueue]);
-
+	let batchedUpTo = 0;
 	let doiCursor = 0;
 	let doiDone = 0;
-	let unpaywallMissingLogged = false;
-	let coreRateLimitCount = 0;
-	let coreCircuitOpen = false;
-	let unpaywallCircuitOpen = false;
-	const doiWorker = async (): Promise<void> => {
-		while (true) {
-			if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
-			const qIdx = doiCursor;
-			if (qIdx >= doiQueue.length) return;
-			doiCursor += 1;
-			const doi = doiQueue[qIdx]!;
-			const targets = records.filter((r) => r.doi?.toLowerCase() === doi.toLowerCase());
-			deps.progress?.setStage("doi_matrix", { status: "running", completed: doiDone, total: doiQueue.length });
-			deps.progress?.update({
-				phase: useBatchedMatrix ? "DOI matrisi yürütülüyor" : "13 kaynaklı DOI matrisi yürütülüyor",
-				detail: `DOI ${doiDone + 1}/${doiQueue.length}: ${doi}`,
-				completed: doiDone,
-				total: Math.max(1, doiQueue.length),
-				stats: [`${records.length} kayıt`, `${doiQueue.length} DOI`],
-			});
-			const outcomes = await Promise.all(
-				perDoiChannels.map(async (source): Promise<{ kind: "skip" } | { kind: "row"; row: ScrapeProvenanceRow } | { kind: "ok"; source: string; row: ScrapeProvenanceRow; validHits: Record<string, unknown>[] }> => {
-					if (source === "scidb" && input.skipSciDb) return { kind: "skip" };
-					if (source === "scidb" && scidbCircuitOpen) return { kind: "row", row: { stage: "DOI takibi", source: "scidb", language: "—", query: doi, status: "blocked", returned: null, reason: `devre kesici: üst üste ${SCIDB_BREAKER_THRESHOLD} altyapı/çerez engeli sonrası atlandı` } };
-					const pairKey = `${source}::${doi.toLowerCase()}`;
-					if (seenPair.has(pairKey)) return { kind: "skip" };
-					seenPair.add(pairKey);
-					if (source === "arxiv" && targets.some((t) => t.arxivId && attemptedArxivIds.has(t.arxivId))) return { kind: "row", row: { stage: "DOI takibi", source: "arxiv", language: "—", query: doi, status: "n/a", returned: null, reason: "bilinen arXiv kimliği zaten getirildi" } };
-					if (useBatchedMatrix) {
-						if (source === "arxiv" && !targets.some((t) => Boolean(t.arxivId)) && !/^10\.48550\/arxiv\./iu.test(doi)) return { kind: "skip" };
-						if ((source === "biorxiv" || source === "medrxiv") && !doi.toLowerCase().startsWith("10.1101/")) return { kind: "skip" };
-						if ((source === "dergipark" || source === "trdizin") && !targets.some((t) => t.language?.toLowerCase().startsWith("tr") || t.sources.some((s) => ["trdizin", "dergipark", "yoktez", "harman"].includes(s)))) return { kind: "skip" };
-					}
-					if (source === "unpaywall" && (!unpaywallEmail || unpaywallCircuitOpen)) {
-						if (unpaywallMissingLogged) return { kind: "skip" };
-						unpaywallMissingLogged = true;
-						return { kind: "row", row: { stage: "DOI takibi", source: "unpaywall", language: "—", query: doi, status: "error", returned: null, reason: "yapılandırma eksik: UNPAYWALL_EMAIL tanımlı değil" } };
-					}
-					if (source === "core" && coreCircuitOpen) return { kind: "row", row: { stage: "DOI takibi", source: "core", language: "—", query: doi, status: "blocked", returned: null, reason: "devre kesici: CORE hız sınırı (429) sonrası atlandı" } };
-					const arxivTargetId = source === "arxiv" ? targets.find((t) => Boolean(t.arxivId))?.arxivId ?? undefined : undefined;
-					const { query, limit } = buildMatrixQuery(source, arxivTargetId ?? doi);
-					try {
-						const res = await searchFn({ source: source as ScienceDatabaseSource, query, limit, signal: deps.signal });
-						const effectiveSource = typeof res.source === "string" && res.source ? res.source : source;
-						if (res.blocked === true || res.status === "blocked") {
+
+	const runDoiWorkers = async (): Promise<void> => {
+		const worker = async (): Promise<void> => {
+			while (true) {
+				if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+				const qIdx = doiCursor;
+				if (qIdx >= doiQueue.length) return;
+				doiCursor += 1;
+				const doi = doiQueue[qIdx]!;
+				const targets = records.filter((r) => r.doi?.toLowerCase() === doi.toLowerCase());
+				deps.progress?.setStage("doi_matrix", { status: "running", completed: doiDone, total: doiQueue.length });
+				deps.progress?.update({
+					phase: useBatchedMatrix ? "DOI matrisi yürütülüyor" : "DOI matrisi yürütülüyor",
+					detail: `DOI ${doiDone + 1}/${doiQueue.length}: ${doi}`,
+					completed: doiDone,
+					total: Math.max(1, doiQueue.length),
+					stats: [`${records.length} kayıt`, `${doiQueue.length} DOI`],
+				});
+				const outcomes = await Promise.all(
+					perDoiChannels.map(async (source): Promise<{ kind: "skip" } | { kind: "row"; row: ScrapeProvenanceRow } | { kind: "ok"; source: string; row: ScrapeProvenanceRow; validHits: Record<string, unknown>[] }> => {
+						if (source === "scidb" && input.skipSciDb) return { kind: "skip" };
+						if (source === "scidb" && scidbCircuitOpen) return { kind: "row", row: { stage: "DOI takibi", source: "scidb", language: "—", query: doi, status: "blocked", returned: null, reason: `devre kesici: üst üste ${SCIDB_BREAKER_THRESHOLD} altyapı/çerez engeli sonrası atlandı` } };
+						const pairKey = `${source}::${doi.toLowerCase()}`;
+						if (seenPair.has(pairKey)) return { kind: "skip" };
+						seenPair.add(pairKey);
+						if (source === "arxiv" && targets.some((t) => t.arxivId && attemptedArxivIds.has(t.arxivId))) return { kind: "row", row: { stage: "DOI takibi", source: "arxiv", language: "—", query: doi, status: "n/a", returned: null, reason: "bilinen arXiv kimliği zaten getirildi" } };
+						if (useBatchedMatrix) {
+							if (source === "arxiv" && !targets.some((t) => Boolean(t.arxivId)) && !/^10\.48550\/arxiv\./iu.test(doi)) return { kind: "skip" };
+							if ((source === "biorxiv" || source === "medrxiv") && !doi.toLowerCase().startsWith("10.1101/")) return { kind: "skip" };
+							if ((source === "dergipark" || source === "trdizin") && targets.length > 0 && !targets.some((t) => isTurkishLanguage(t.language) || t.sources.some((s) => ["trdizin", "dergipark", "yoktez", "harman"].includes(s)))) return { kind: "skip" };
+						}
+						if (source === "unpaywall" && (!unpaywallEmail || unpaywallCircuitOpen)) {
+							if (unpaywallMissingLogged) return { kind: "skip" };
+							unpaywallMissingLogged = true;
+							return { kind: "row", row: { stage: "DOI takibi", source: "unpaywall", language: "—", query: doi, status: "error", returned: null, reason: "yapılandırma eksik: UNPAYWALL_EMAIL tanımlı değil" } };
+						}
+						if (source === "core" && coreCircuitOpen) return { kind: "row", row: { stage: "DOI takibi", source: "core", language: "—", query: doi, status: "blocked", returned: null, reason: "devre kesici: CORE hız sınırı (429) sonrası atlandı" } };
+						const arxivTargetId = source === "arxiv" ? targets.find((t) => Boolean(t.arxivId))?.arxivId ?? undefined : undefined;
+						const { query, limit } = buildMatrixQuery(source, arxivTargetId ?? doi);
+						try {
+							const res = await searchFn({
+								source: source as ScienceDatabaseSource,
+								query,
+								limit,
+								signal: deps.signal,
+								...(source === "scidb" ? { allowInteractiveBrowser: false } : {}),
+							});
+							const effectiveSource = typeof res.source === "string" && res.source ? res.source : source;
+							if (res.blocked === true || res.status === "blocked") {
+								if (source === "scidb") {
+									scidbInfraFailures += 1;
+									if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) scidbCircuitOpen = true;
+								}
+								const reason = cleanStr(res.note ?? res.message ?? res.error) ?? "kaynak anti-bot/erişim engeli döndürdü";
+								return { kind: "row", row: { stage: "DOI takibi", source, effectiveSource, language: "—", query, status: "blocked", returned: null, reason: reason.slice(0, 140) } };
+							}
+							if (source === "scidb") scidbInfraFailures = 0;
+							if (source === "core") coreRateLimitCount = 0;
+							const hits = Array.isArray(res.results) ? res.results : [];
+							if (source === "scidb" && (res.doiNotInSciDb === true || hits.length === 0)) return { kind: "row", row: { stage: "DOI takibi", source, effectiveSource, language: "—", query, status: "empty", returned: 0, reason: res.doiNotInSciDb === true ? "doiNotInSciDb" : "arşivde yok" } };
+							const validHits = hits
+								.filter((rawHit) => {
+									if (!DOI_STRICT_MATCH_CHANNELS.has(source)) return true;
+									const hitDoi = normalizeDoi(asObj(rawHit).doi);
+									return hitDoi ? hitDoi.toLowerCase() === doi.toLowerCase() : source === "scidb";
+								})
+								.map(asObj);
+							return {
+								kind: "ok", source, validHits,
+								row: { stage: "DOI takibi", source, effectiveSource, language: "—", query, status: validHits.length > 0 ? "ok" : "empty", returned: validHits.length, linked: validHits.length > 0 ? `${validHits.length} eşleşme` : "0", reason: validHits.length > 0 ? "künye/bağlantı zenginleştirildi" : "eşleşen kayıt yok" },
+							};
+						} catch (error) {
 							if (source === "scidb") {
-								scidbInfraFailures += 1;
+								scidbInfraFailures = isSciDbBlocked(error) ? scidbInfraFailures + 1 : 0;
 								if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) scidbCircuitOpen = true;
 							}
-							const reason = cleanStr(res.note ?? res.message ?? res.error) ?? "kaynak anti-bot/erişim engeli döndürdü";
-							return { kind: "row", row: { stage: "DOI takibi", source, effectiveSource, language: "—", query, status: "blocked", returned: null, reason: reason.slice(0, 140) } };
+							const msg = error instanceof Error ? error.message : String(error);
+							if (source === "core" && /429|hız sınır|rate limit/iu.test(msg)) {
+								coreRateLimitCount += 1;
+								if (coreRateLimitCount >= 2) coreCircuitOpen = true;
+							}
+							if (source === "unpaywall" && /UNPAYWALL_EMAIL/u.test(msg)) {
+								unpaywallCircuitOpen = true;
+								unpaywallMissingLogged = true;
+							}
+							return { kind: "row", row: { stage: "DOI takibi", source, language: "—", query, status: "error", returned: null, reason: msg.slice(0, 140) } };
 						}
-						if (source === "scidb") scidbInfraFailures = 0;
-						if (source === "core") coreRateLimitCount = 0;
-						const hits = Array.isArray(res.results) ? res.results : [];
-						if (source === "scidb" && (res.doiNotInSciDb === true || hits.length === 0)) return { kind: "row", row: { stage: "DOI takibi", source, effectiveSource, language: "—", query, status: "empty", returned: 0, reason: res.doiNotInSciDb === true ? "doiNotInSciDb" : "arşivde yok" } };
-						const validHits = hits
-							.filter((rawHit) => (["crossref", "pubmed", "europepmc", "dergipark"].includes(source) ? normalizeDoi(asObj(rawHit).doi)?.toLowerCase() === doi.toLowerCase() : true))
-							.map(asObj);
-						return {
-							kind: "ok", source, validHits,
-							row: { stage: "DOI takibi", source, effectiveSource, language: "—", query, status: validHits.length > 0 ? "ok" : "empty", returned: validHits.length, linked: validHits.length > 0 ? `${validHits.length} eşleşme` : "0", reason: validHits.length > 0 ? "künye/bağlantı zenginleştirildi" : "eşleşen kayıt yok" },
-						};
-					} catch (error) {
-						if (source === "scidb") {
-							scidbInfraFailures = isSciDbBlocked(error) ? scidbInfraFailures + 1 : 0;
-							if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) scidbCircuitOpen = true;
+					}),
+				);
+				for (const item of outcomes) {
+					if (item.kind === "skip") continue;
+					if (item.kind === "ok") {
+						for (const rawHit of item.validHits) {
+							const enriched = extractScrapeRecord(rawHit, item.source);
+							if (enriched.preprintOfDoi) enqueueDoi(enriched.preprintOfDoi);
+							if (enriched.publishedVersionDoi) enqueueDoi(enriched.publishedVersionDoi);
+							if (targets.length === 0 || (enriched.doi && enriched.doi.toLowerCase() !== doi.toLowerCase())) {
+								extraEnrichedRecords.push(enriched);
+								if (enriched.doi) enqueueDoi(enriched.doi);
+							} else {
+								for (const t of targets) mergeScrapeInto(t, enriched);
+							}
 						}
-						const msg = error instanceof Error ? error.message : String(error);
-						if (source === "core" && /429|hız sınır|rate limit/iu.test(msg)) {
-							coreRateLimitCount += 1;
-							if (coreRateLimitCount >= 2) coreCircuitOpen = true;
-						}
-						if (source === "unpaywall" && /UNPAYWALL_EMAIL/u.test(msg)) {
-							unpaywallCircuitOpen = true;
-							unpaywallMissingLogged = true;
-						}
-						return { kind: "row", row: { stage: "DOI takibi", source, language: "—", query, status: "error", returned: null, reason: msg.slice(0, 140) } };
 					}
-				}),
-			);
-			for (const item of outcomes) {
-				if (item.kind === "skip") continue;
-				if (item.kind === "ok") {
-					for (const rawHit of item.validHits) {
-						const enriched = extractScrapeRecord(rawHit, item.source);
-						if (enriched.preprintOfDoi) enqueueDoi(enriched.preprintOfDoi);
-						if (enriched.publishedVersionDoi) enqueueDoi(enriched.publishedVersionDoi);
-						if (enriched.doi && enriched.doi.toLowerCase() !== doi.toLowerCase()) {
-							extraEnrichedRecords.push(enriched);
-							enqueueDoi(enriched.doi);
-						} else for (const t of targets) mergeScrapeInto(t, enriched);
-					}
+					provenanceRows.push(item.row);
 				}
-				provenanceRows.push(item.row);
+				doiDone += 1;
 			}
-			doiDone += 1;
+		};
+		if (doiCursor < doiQueue.length) {
+			await Promise.all(Array.from({ length: Math.min(DOI_MATRIX_CONCURRENCY, doiQueue.length - doiCursor) }, () => worker()));
 		}
 	};
-	if (doiQueue.length > 0) {
-		await Promise.all(Array.from({ length: Math.min(DOI_MATRIX_CONCURRENCY, doiQueue.length) }, () => doiWorker()));
+
+	// Bağlı DOI'ler ikinci turda keşfedildiyse en fazla 2 turda tamamlanır.
+	for (let pass = 0; pass < 2; pass += 1) {
+		if (useBatchedMatrix && batchedUpTo < doiQueue.length) {
+			const nextBatch = doiQueue.slice(batchedUpTo);
+			batchedUpTo = doiQueue.length;
+			await applyBatchedHydration(nextBatch);
+		}
+		if (doiCursor < doiQueue.length) {
+			await runDoiWorkers();
+		}
+		if (batchedUpTo >= doiQueue.length && doiCursor >= doiQueue.length) break;
 	}
-	if (useBatchedMatrix && doiQueue.length > initialBatchCount) await applyBatchedHydration(doiQueue.slice(initialBatchCount));
+
 	if (doiQueueCapped) {
 		provenanceRows.push({ stage: "DOI takibi", source: "doi_matrix", language: "—", query: `limit=${MAX_DOI_MATRIX_QUEUE}`, status: "empty", returned: 0, reason: `DOI kuyruğu güvenlik sınırı (${MAX_DOI_MATRIX_QUEUE}) aşıldığı için ek bağlı DOI'ler atlandı` });
 	}
 
 	deps.progress?.setStage("doi_matrix", { status: doiQueue.length > 0 ? "done" : "skipped", completed: doiQueue.length, total: doiQueue.length });
 	deps.progress?.setStage("render", { status: "running" });
-	deps.progress?.update({ phase: "APA 7 kaynakça ve dışa aktarım dosyaları yazılıyor", detail: `${records.length} kayıt biçimleniyor`, completed: 1, total: 1 }, { force: true });
+	deps.progress?.update({ phase: `${styleLabel} kaynakça ve dışa aktarım dosyaları yazılıyor`, detail: `${records.length} kayıt biçimleniyor`, completed: 1, total: 1 }, { force: true });
 
 	records = dedupeScrapeRecords([...records, ...extraEnrichedRecords]);
+
 	const integrityByDoi = new Map<string, string>();
 	let integritySummary: BatchScrapeResult["integritySummary"];
+	let integrityWarnings: string[] = [];
 	if (input.verifyIntegrity === true && records.length > 0) {
-		const report = await verifyReferencesIntegrity(
-			records.map((rec) => ({ title: rec.title, doi: rec.doi ?? undefined, doiUrl: rec.doiUrl ?? undefined, url: rec.url ?? undefined })),
-			{ offlineOnly: true, cachePath: deps.retractionWatchCachePath },
-		);
-		for (const row of report.results) {
+		const gate = await verifySourcesGate(records, {
+			offlineOnly: true,
+			strict: false,
+			cachePath: deps.retractionWatchCachePath,
+			signal: deps.signal,
+		});
+		for (const row of gate.report.results) {
 			if (row.doi && row.status !== "unverified") integrityByDoi.set(row.doi.toLowerCase(), row.status);
 		}
+		for (const rec of records) {
+			const status = rec.doi ? integrityByDoi.get(rec.doi.toLowerCase()) : undefined;
+			if (status) rec.integrity = status;
+			else if (rec.isRetracted) rec.integrity = "retracted";
+		}
 		integritySummary = {
-			total: report.summary.total,
-			retracted: report.summary.retracted,
-			concern: report.summary.concern,
-			corrected: report.summary.corrected,
-			unverified: report.summary.unverified,
+			total: gate.report.summary.total,
+			retracted: gate.report.summary.retracted,
+			concern: gate.report.summary.concern,
+			corrected: gate.report.summary.corrected,
+			unverified: gate.report.summary.unverified,
+			retractionWatchLoaded: gate.report.retractionWatchLoaded,
 		};
+		integrityWarnings = gate.warnings;
 	}
 
+	const scopeRows: ScrapeScopeRow[] = discoveryChannels.map((channel) => {
+		const b = scopeByChannel.get(channel)!;
+		const status: ScrapeScopeRow["status"] =
+			b.okCount === 0 && b.blockedCount > 0 ? "blocked"
+			: b.okCount === 0 ? "error"
+			: b.returned > 0 ? "ok"
+			: b.blockedCount > 0 ? "blocked"
+			: b.errorCount > 0 ? "partial_error"
+			: "empty";
+		const queryText = b.queries.join(" / ");
+		return { label: CHANNEL_LABELS[channel] ?? channel, query: queryText, status, returned: b.okCount === 0 ? null : b.returned };
+	});
+
+	const channelStats = discoveryChannels.map((channel) => {
+		const b = scopeByChannel.get(channel)!;
+		const status = b.okCount === 0 && b.blockedCount > 0 ? "blocked" : b.okCount === 0 ? "error" : b.returned > 0 ? "ok" : b.errorCount > 0 ? "error" : "empty";
+		return { channel, status, returned: b.okCount === 0 ? null : b.returned, ...(b.errReason ? { detail: b.errReason } : {}) };
+	});
+
+	const writeBib = exportFormats.includes("bib");
+	const writeJson = exportFormats.includes("json");
+	const writeCsv = exportFormats.includes("csv");
+	const resolvedDois = records.filter((r) => Boolean(r.doi)).length;
+	const doiStats = { resolved: resolvedDois, unresolved: records.length - resolvedDois };
+	const sortNote = input.sort === "pub_date"
+		? (() => {
+			const unsupported = discoveryChannels.filter((ch) => !PUB_DATE_SORT_SUPPORTED_CHANNELS.has(ch));
+			return unsupported.length > 0
+				? `, sıralama: pub_date (desteklemeyen kanallar varsayılan sırada: ${unsupported.join(", ")})`
+				: ", sıralama: pub_date";
+		})()
+		: input.sort ? `, sıralama: ${input.sort}` : "";
+	const windowNotes = maxPages > 1 || input.sort ? `Keşif çağrısı başına limit: ${SCRAPE_DISCOVERY_PAGE_SIZE}, en fazla ${maxPages} sayfa${sortNote}` : undefined;
+
+	const allocated = allocateScrapePaths(workspaceRoot, baseSlug);
+	let rendered: ReturnType<typeof renderScrapeOutputs>;
+	try {
+		rendered = renderScrapeOutputs({
+			slug: allocated.slug, topic: cleanStr(input.topic) ?? trDirect, date: deps.date,
+			queries: { turkishDirect: trDirect, turkishSynonym: trSyn, englishDirect: enDirect, englishSynonym: enSyn },
+			scopeRows, windowNotes, records, provenanceRows,
+			doiStats,
+			reportRelativePath: allocated.reportPath.relative, provenanceRelativePath: allocated.provenancePath.relative,
+			...(writeBib ? { bibRelativePath: allocated.bibPath.relative } : {}),
+			...(writeJson ? { jsonRelativePath: allocated.jsonPath.relative } : {}),
+			...(writeCsv ? { csvRelativePath: allocated.csvPath.relative } : {}),
+			...(input.citationStyle ? { citationStyle: input.citationStyle } : {}),
+			...(input.locale ? { locale: input.locale } : {}),
+			...(integritySummary ? { integritySummary } : {}),
+			...(integrityWarnings.length > 0 ? { integrityWarnings } : {}),
+		});
+
+		writeScrapeBundle(allocated, {
+			report: rendered.report,
+			provenance: rendered.provenance,
+			...(writeBib ? { bib: serializeScrapeBibtex(records) } : {}),
+			...(writeJson ? { json: serializeScrapeCslJson(records) } : {}),
+			...(writeCsv ? { csv: serializeScrapeCsv(records, { bom: true }) } : {}),
+		});
+	} catch (error) {
+		try { unlinkSync(allocated.reportPath.absolute); } catch {}
+		throw error;
+	}
+
+	// Kütüphane kaydı yalnızca rapor ve bundle başarıyla yazıldıktan sonra yapılır.
 	let librarySaved: BatchScrapeResult["librarySaved"];
+	let libraryWarning: string | undefined;
 	if (input.saveToLibrary !== false && records.length > 0) {
 		try {
 			const saved = upsertRecordsToLibrary({
@@ -500,48 +536,17 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 					volume: rec.volume, issue: rec.issue, pages: rec.pages, doi: rec.doi, doiUrl: rec.doiUrl,
 					url: rec.url, publisherUrl: rec.publisherUrl, pmid: rec.pmid, pmcid: rec.pmcid,
 					type: rec.type, abstract: rec.abstract,
-					integrity: rec.doi ? (integrityByDoi.get(rec.doi.toLowerCase()) ?? null) : null,
+					integrity: rec.integrity ?? (rec.doi ? (integrityByDoi.get(rec.doi.toLowerCase()) ?? null) : null),
 				})),
 			});
 			librarySaved = { libraryPath: saved.libraryPath, added: saved.added, updated: saved.updated, total: saved.total };
-		} catch {
-			// Kütüphane kaydı ana tarama çıktısını bozmaz.
+		} catch (error) {
+			libraryWarning = `Kütüphane kaydı başarısız: ${error instanceof Error ? error.message : String(error)}`;
 		}
 	}
 
-	const scopeRows: ScrapeScopeRow[] = discoveryChannels.map((channel) => {
-		const b = scopeByChannel.get(channel)!;
-		const status: ScrapeScopeRow["status"] = b.okCount === 0 && b.blockedCount > 0 ? "blocked" : b.okCount === 0 ? "error" : b.returned > 0 ? "ok" : "empty";
-		return { label: CHANNEL_LABELS[channel] ?? channel, query: b.queries.slice(0, 2).join(" / "), status, returned: b.okCount === 0 ? null : b.returned };
-	});
+	deps.progress?.setStage("render", { status: "done", completed: 1, total: 1 }, { force: true });
 
-	const allocated = allocateScrapePaths(workspaceRoot, baseSlug);
-	const writeBib = exportFormats.includes("bib");
-	const writeJson = exportFormats.includes("json");
-	const writeCsv = exportFormats.includes("csv");
-	const resolvedDois = records.filter((r) => Boolean(r.doi)).length;
-	const windowNotes = maxPages > 1 || input.sort ? `Keşif çağrısı başına limit: ${DISCOVERY_PAGE_SIZE}, en fazla ${maxPages} sayfa${input.sort ? `, sıralama: ${input.sort}` : ""}` : undefined;
-
-	const rendered = renderScrapeOutputs({
-		slug: allocated.slug, topic: cleanStr(input.topic) ?? trDirect, date: deps.date,
-		queries: { turkishDirect: trDirect, turkishSynonym: trSyn, englishDirect: enDirect, englishSynonym: enSyn },
-		scopeRows, windowNotes, records, provenanceRows,
-		doiStats: { resolved: resolvedDois, unresolved: records.length - resolvedDois },
-		reportRelativePath: allocated.reportPath.relative, provenanceRelativePath: allocated.provenancePath.relative,
-		...(writeBib ? { bibRelativePath: allocated.bibPath.relative } : {}),
-		...(writeJson ? { jsonRelativePath: allocated.jsonPath.relative } : {}),
-		...(writeCsv ? { csvRelativePath: allocated.csvPath.relative } : {}),
-	});
-
-	writeScrapeBundle(allocated, {
-		report: rendered.report,
-		provenance: rendered.provenance,
-		...(writeBib ? { bib: serializeScrapeBibtex(records) } : {}),
-		...(writeJson ? { json: serializeScrapeCslJson(records) } : {}),
-		...(writeCsv ? { csv: serializeScrapeCsv(records) } : {}),
-	});
-
-	// Hiçbir keşif kanalı başarılı çağrı yapmadıysa boş rapor "sonuç yok" değil, tarama hatasıdır.
 	const allChannelsFailed = discoveryChannels.length > 0 && discoveryChannels.every((ch) => scopeByChannel.get(ch)!.okCount === 0);
 	const failureNote = allChannelsFailed
 		? `⚠ Uyarı: ${discoveryChannels.length} keşif kanalının hiçbiri başarılı yanıt vermedi (hata/engel); rapor boş olabilir, sonuç yokluğu kanıtı değildir.`
@@ -553,6 +558,12 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	const jsonUri = writeJson ? pathToFileURL(allocated.jsonPath.absolute).href : undefined;
 	const csvUri = writeCsv ? pathToFileURL(allocated.csvPath.absolute).href : undefined;
 
+	const integrityLine = integritySummary
+		? (integritySummary.retractionWatchLoaded === false
+			? `- Çevrimdışı bütünlük: taranamadı (yerel Retraction Watch önbelleği yok; ${integritySummary.total} kaynak doğrulanmadı)`
+			: `- Çevrimdışı bütünlük: ${integritySummary.retracted} geri çekilmiş, ${integritySummary.concern} endişe, ${integritySummary.corrected} düzeltme`)
+		: null;
+
 	return {
 		slug: allocated.slug, reportPath: allocated.reportPath.relative, provenancePath: allocated.provenancePath.relative,
 		reportUri, provenanceUri,
@@ -560,11 +571,17 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		...(writeJson ? { jsonPath: allocated.jsonPath.relative, jsonUri } : {}),
 		...(writeCsv ? { csvPath: allocated.csvPath.relative, csvUri } : {}),
 		...(librarySaved ? { librarySaved } : {}),
+		...(libraryWarning ? { libraryWarning } : {}),
 		...(integritySummary ? { integritySummary } : {}),
+		...(integrityWarnings.length > 0 ? { integrityWarnings } : {}),
+		...(resolvedChannels.unknown.length > 0 ? { unknownChannels: resolvedChannels.unknown } : {}),
+		channelStats,
+		doiStats,
 		records, digest: rendered.digest,
 		...(allChannelsFailed ? { isError: true } : {}),
 		summaryText: [
 			...(failureNote ? [failureNote] : []),
+			...(resolvedChannels.unknown.length > 0 ? [`⚠ Tanınmayan kanallar atlandı: ${resolvedChannels.unknown.join(", ")}`] : []),
 			`Kaynak taraması tamamlandı (${records.length} tekil kayıt):`,
 			`- Rapor: ${allocated.reportPath.relative} (${reportUri})`,
 			`- Köken günlüğü: ${allocated.provenancePath.relative} (${provenanceUri})`,
@@ -572,7 +589,8 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 			...(writeJson ? [`- CSL-JSON: ${allocated.jsonPath.relative} (${jsonUri})`] : []),
 			...(writeCsv ? [`- CSV: ${allocated.csvPath.relative} (${csvUri})`] : []),
 			...(librarySaved ? [`- Kütüphane: ${librarySaved.libraryPath} (+${librarySaved.added} yeni, ${librarySaved.updated} güncel, toplam ${librarySaved.total})`] : []),
-			...(integritySummary ? [`- Çevrimdışı bütünlük: ${integritySummary.retracted} geri çekilmiş, ${integritySummary.concern} endişe, ${integritySummary.corrected} düzeltme`] : []),
+			...(libraryWarning ? [`- ⚠ ${libraryWarning}`] : []),
+			...(integrityLine ? [integrityLine] : []),
 		].join("\n"),
 	};
 }
@@ -586,23 +604,40 @@ function coerceStringArray(raw: unknown): string[] | undefined {
 	return split.length > 0 ? split : undefined;
 }
 
+function coerceBoolean(raw: unknown): boolean | undefined {
+	if (typeof raw === "boolean") return raw;
+	if (typeof raw === "string") {
+		const norm = raw.trim().toLowerCase();
+		if (norm === "true" || norm === "1" || norm === "evet") return true;
+		if (norm === "false" || norm === "0" || norm === "hayir" || norm === "hayır") return false;
+	}
+	return undefined;
+}
+
 export function registerBatchScrapeTool(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "katip_kaynak_tara",
 		label: "KATIP Kaynak ve Erişim Tarayıcısı (/scrape)",
-		description: "Dil-akıllı keşif kanallarında TR/EN sorgu varyantlarını (sayfalama/sıralama ile) tarar, eksik DOI'leri 3 işçiyle çözer, toplu DOI matrisini çalıştırır ve APA 7 + BibTeX/CSL-JSON/CSV dosyalarını üretir.",
+		description: "Dil-akıllı keşif kanallarında TR/EN sorgu varyantlarını (sayfalama/sıralama ile) tarar, eksik DOI'leri 3 işçiyle çözer, toplu DOI matrisini çalıştırır ve APA 7/İSNAD/IEEE/Vancouver + BibTeX/CSL-JSON/CSV dosyalarını üretir.",
 		promptSnippet: "`/scrape` iş akışı için tek tek arama yapmak yerine `katip_kaynak_tara` çağırın; Türkçe/İngilizce sorgu varyantlarını verin.",
 		prepareArguments: (args) => {
 			if (!args || typeof args !== "object" || Array.isArray(args)) return args as never;
 			const input = { ...(args as Record<string, unknown>) };
-			for (const key of ["topic", "turkishSynonym", "englishSynonym", "yearFrom", "yearTo", "skipSciDb", "maxPages", "sort", "channels", "exportFormats", "saveToLibrary", "verifyIntegrity"]) {
+			for (const key of ["topic", "turkishSynonym", "englishSynonym", "yearFrom", "yearTo", "skipSciDb", "maxPages", "sort", "channels", "domainHint", "exportFormats", "citationStyle", "locale", "saveToLibrary", "verifyIntegrity"]) {
 				if (input[key] === null || input[key] === "" || input[key] === "null") delete input[key];
 			}
 			for (const numKey of ["yearFrom", "yearTo", "maxPages"]) {
 				const raw = input[numKey];
 				if (typeof raw === "string" && /^\d+$/u.test(raw.trim())) input[numKey] = Number(raw.trim());
 			}
+			for (const boolKey of ["saveToLibrary", "verifyIntegrity", "skipSciDb"]) {
+				if (boolKey in input) {
+					const parsed = coerceBoolean(input[boolKey]);
+					if (parsed !== undefined) input[boolKey] = parsed;
+				}
+			}
 			if (typeof input.sort === "string") input.sort = input.sort.trim().toLowerCase();
+			if (typeof input.citationStyle === "string") input.citationStyle = input.citationStyle.trim().toLowerCase();
 			if ("channels" in input) { const list = coerceStringArray(input.channels); if (list) input.channels = list; else delete input.channels; }
 			if ("exportFormats" in input) {
 				if (Array.isArray(input.exportFormats) && input.exportFormats.length === 0) input.exportFormats = [];
@@ -618,13 +653,16 @@ export function registerBatchScrapeTool(pi: ExtensionAPI): void {
 				turkishSynonym: Type.Optional(Type.String({ description: "Yerleşik Türkçe eş anlamlı." })),
 				englishDirect: Type.String({ description: "Konunun İngilizce karşılığı." }),
 				englishSynonym: Type.Optional(Type.String({ description: "Yerleşik İngilizce eş anlamlı." })),
-				yearFrom: Type.Optional(Type.Number({ description: "İsteğe bağlı başlangıç yılı." })),
-				yearTo: Type.Optional(Type.Number({ description: "İsteğe bağlı bitiş yılı." })),
+				yearFrom: Type.Optional(Type.Number({ description: "İsteğe bağlı başlangıç yılı (tam sayı)." })),
+				yearTo: Type.Optional(Type.Number({ description: "İsteğe bağlı bitiş yılı (tam sayı)." })),
 				skipSciDb: Type.Optional(Type.Boolean({ description: "Yalnızca testler için SciDB adımını atlar." })),
 				maxPages: Type.Optional(Type.Number({ description: "Kanal başına en fazla sayfa sayısı (1-5; varsayılan 1)." })),
 				sort: Type.Optional(Type.Union([Type.Literal("relevance"), Type.Literal("pub_date")], { description: "Keşif sıralaması (relevance veya pub_date)." })),
-				channels: Type.Optional(Type.Array(Type.String(), { description: "İsteğe bağlı keşif kanalı alt kümesi (varsayılan: 20 kanalın tamamı)." })),
+				channels: Type.Optional(Type.Array(Type.String(), { description: "İsteğe bağlı keşif kanalı alt kümesi." })),
+				domainHint: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("general"), Type.Literal("biomed"), Type.Literal("cs"), Type.Literal("education"), Type.Literal("social"), Type.Literal("engineering")], { description: "İsteğe bağlı konu alanı yönlendirmesi." })),
 				exportFormats: Type.Optional(Type.Array(Type.Union([Type.Literal("bib"), Type.Literal("json"), Type.Literal("csv")]), { description: "Üretilecek dışa aktarım biçimleri (varsayılan: bib, json, csv)." })),
+				citationStyle: Type.Optional(Type.Union([Type.Literal("apa"), Type.Literal("isnad"), Type.Literal("ieee"), Type.Literal("vancouver")], { description: "Kaynakça stili: apa, isnad, ieee veya vancouver." })),
+				locale: Type.Optional(Type.Union([Type.Literal("tr-TR"), Type.Literal("en-US")], { description: "Kaynakça dili: tr-TR veya en-US." })),
 				saveToLibrary: Type.Optional(Type.Boolean({ description: "Tekilleştirilen kayıtları outputs/.library/references.json içine kaydeder (varsayılan: true)." })),
 				verifyIntegrity: Type.Optional(Type.Boolean({ description: "Yerel Retraction Watch önbelleğiyle çevrimdışı bütünlük denetimi çalıştırır." })),
 			},
@@ -633,26 +671,30 @@ export function registerBatchScrapeTool(pi: ExtensionAPI): void {
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const progress = createToolProgressReporter(onUpdate, { initialPhase: "Kaynak taraması hazırlanıyor", detail: params.turkishDirect });
 			try {
-				const res = await runBatchScrape({ workspace: ctx.cwd, ...params }, { progress, signal });
+				const result = await runBatchScrape({ workspace: ctx.cwd, ...params }, { progress, signal });
 				return {
-					...(res.isError ? { isError: true } : {}),
-					content: [{ type: "text", text: res.summaryText }],
+					...(result.isError ? { isError: true } : {}),
+					content: [{ type: "text", text: result.summaryText }],
 					details: {
-						slug: res.slug, reportPath: res.reportPath, provenancePath: res.provenancePath,
-						reportUri: res.reportUri, provenanceUri: res.provenanceUri,
-						...(res.bibPath ? { bibPath: res.bibPath, bibUri: res.bibUri } : {}),
-						...(res.jsonPath ? { jsonPath: res.jsonPath, jsonUri: res.jsonUri } : {}),
-						...(res.csvPath ? { csvPath: res.csvPath, csvUri: res.csvUri } : {}),
-						...(res.librarySaved ? { librarySaved: res.librarySaved } : {}),
-						...(res.integritySummary ? { integritySummary: res.integritySummary } : {}),
-						recordCount: res.records.length, digest: res.digest,
+						slug: result.slug,
+						reportPath: result.reportPath,
+						provenancePath: result.provenancePath,
+						bibPath: result.bibPath,
+						jsonPath: result.jsonPath,
+						csvPath: result.csvPath,
+						recordCount: result.records.length,
+						digest: result.digest,
+						doiStats: result.doiStats,
+						channelStats: result.channelStats,
+						librarySaved: result.librarySaved,
+						libraryWarning: result.libraryWarning,
+						integritySummary: result.integritySummary,
+						saveToLibrary: params.saveToLibrary !== false,
 					},
 				};
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				return { isError: true, content: [{ type: "text", text: message }], details: { error: message } };
-			} finally {
-				progress.stop();
+				const msg = error instanceof Error ? error.message : String(error);
+				return { isError: true, content: [{ type: "text", text: `katip_kaynak_tara hatası: ${msg}` }], details: { error: msg } };
 			}
 		},
 	});

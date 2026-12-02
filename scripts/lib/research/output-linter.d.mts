@@ -11,6 +11,7 @@ export interface LintOptions {
 	strictConsistency?: boolean;
 	knownCitekeys?: string[];
 	expectedCitationCount?: number;
+	mode?: "default" | "scrape";
 }
 
 export interface LintResult {

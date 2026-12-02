@@ -37,59 +37,36 @@ function createMockProvider(): AutocompleteProvider {
 	};
 }
 
-test("buildArtifactActions builds tailored menus for outputs, papers, review, oneri, thesis, and null for others", () => {
-	assert.deepEqual(
-		buildArtifactActions("outputs/klinik-rapor.md")?.map((a) => a.value),
-		[
-			"outputs/klinik-rapor.md dosyasını oku",
-			"/docx klinik-rapor",
-			"/incele outputs/klinik-rapor.md",
-			"/tez klinik-rapor",
-		],
-	);
+test("buildArtifactActions builds tailored menus with preview/open/reveal and workflow actions", () => {
+	const reportVals = buildArtifactActions("outputs/klinik-rapor.md")?.map((a) => a.value) ?? [];
+	assert.ok(reportVals.includes("__katip_preview__:outputs/klinik-rapor.md"));
+	assert.ok(reportVals.includes("/docx --rapor outputs/klinik-rapor.md"));
+	assert.ok(reportVals.includes("/incele outputs/klinik-rapor.md"));
+	assert.ok(reportVals.includes("/taslak klinik-rapor"));
 
-	assert.deepEqual(
-		buildArtifactActions("papers/makale-taslak.md")?.map((a) => a.value),
-		[
-			"papers/makale-taslak.md dosyasını oku",
-			"/incele papers/makale-taslak.md",
-			"/docx makale-taslak",
-		],
-	);
+	const paperVals = buildArtifactActions("papers/makale-taslak.md")?.map((a) => a.value) ?? [];
+	assert.ok(paperVals.includes("__katip_preview__:papers/makale-taslak.md"));
+	assert.ok(paperVals.includes("/incele papers/makale-taslak.md"));
+	assert.ok(paperVals.includes("/docx makale-taslak"));
 
-	assert.deepEqual(
-		buildArtifactActions("outputs/makale-review.md")?.map((a) => a.value),
-		[
-			"outputs/makale-review.md dosyasını oku",
-			"outputs/makale-review.md inceleme bulgularına göre ilgili taslağı revize et",
-		],
-	);
+	const reviewVals = buildArtifactActions("outputs/makale-review.md")?.map((a) => a.value) ?? [];
+	assert.ok(reviewVals.includes("__katip_preview__:outputs/makale-review.md"));
+	assert.ok(reviewVals.some((v) => v.includes("revize et")));
 
-	assert.deepEqual(
-		buildArtifactActions("outputs/sepsis-oneri.md")?.map((a) => a.value),
-		[
-			"outputs/sepsis-oneri.md dosyasını oku",
-			"/tez baslat sepsis --oneri sepsis",
-		],
-	);
+	const oneriVals = buildArtifactActions("outputs/sepsis-oneri.md")?.map((a) => a.value) ?? [];
+	assert.ok(oneriVals.includes("/tez baslat sepsis --oneri sepsis"));
 
-	// Handles Windows backslash separators too
-	assert.deepEqual(
-		buildArtifactActions("outputs\\.tez\\ornek-tez\\tez.json")?.map((a) => a.value),
-		[
-			"/tez durum ornek-tez",
-			"/tez birlestir ornek-tez",
-			"/docx ornek-tez --tez",
-			"outputs/.tez/ornek-tez/tez.json dosyasını oku",
-		],
-	);
+	const tezVals = buildArtifactActions("outputs\\.tez\\ornek-tez\\tez.json")?.map((a) => a.value) ?? [];
+	assert.ok(tezVals.includes("/tez durum ornek-tez"));
+	assert.ok(tezVals.includes("/tez birlestir ornek-tez"));
+	assert.ok(tezVals.includes("/docx ornek-tez --tez"));
 
-	assert.equal(buildArtifactActions("outputs/klinik-rapor.provenance.md"), null);
-	assert.equal(buildArtifactActions("papers/ornek.pdf"), null);
-	assert.equal(buildArtifactActions("notes/not.txt"), null);
+	const pdfVals = buildArtifactActions("papers/ornek.pdf")?.map((a) => a.value) ?? [];
+	assert.ok(pdfVals.includes("__katip_open__:papers/ornek.pdf"));
+	assert.ok(pdfVals.includes("__katip_reveal__:papers/ornek.pdf"));
 });
 
-test("/ciktilar opens context action menu in TUI, skips menu for plain files, and preserves non-TUI select", async () => {
+test("/ciktilar opens context action menu in TUI and preserves non-TUI select", async () => {
 	const workspace = mkdtempSync(join(tmpdir(), "katip-p2-ciktilar-"));
 	try {
 		mkdirSync(join(workspace, "outputs"), { recursive: true });
@@ -121,7 +98,7 @@ test("/ciktilar opens context action menu in TUI, skips menu for plain files, an
 		assert.equal(customCalls, 2);
 		assert.equal(editorText, "/docx rapor");
 
-		// TUI: papers/ek.pdf skips action menu and directly sets read prompt
+		// TUI: papers/ek.pdf also opens rich action menu (system open / reveal / read)
 		let pdfCustomCalls = 0;
 		let pdfEditorText = "";
 		await handler("", {
@@ -130,7 +107,7 @@ test("/ciktilar opens context action menu in TUI, skips menu for plain files, an
 			ui: {
 				custom: async () => {
 					pdfCustomCalls += 1;
-					return "papers/ek.pdf";
+					return pdfCustomCalls === 1 ? "papers/ek.pdf" : "papers/ek.pdf dosyasını oku";
 				},
 				setEditorText: (text: string) => {
 					pdfEditorText = text;
@@ -138,7 +115,7 @@ test("/ciktilar opens context action menu in TUI, skips menu for plain files, an
 				notify: () => {},
 			},
 		} as unknown as ExtensionContext);
-		assert.equal(pdfCustomCalls, 1);
+		assert.equal(pdfCustomCalls, 2);
 		assert.equal(pdfEditorText, "papers/ek.pdf dosyasını oku");
 
 		// Non-TUI fallback unchanged

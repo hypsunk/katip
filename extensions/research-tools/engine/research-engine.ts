@@ -274,7 +274,18 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				validatedBundlePath: Type.Optional(Type.String({ description: "rapor_uret için isteğe bağlı .claims.validated.json yolu." })),
 				autoRevalidate: Type.Optional(Type.Boolean({ description: "rapor_uret için true ise atıflı belge üzerinde kanıt paketini yeniden doğrular ve verify önerisi yazar." })),
 				overwrite: Type.Optional(Type.Boolean({ description: "hizli_yayinla ve belge_uret için mevcut dosyanın üzerine yazmaya izin verir (varsayılan false: -2 soneki üretir)." })),
-				saveToLibrary: Type.Optional(Type.Boolean({ description: "hizli_yayinla eşik üstü kabul edilen kayıtları varsayılan olarak kütüphaneye ekler. Kapatmak için false verin." })),
+				saveToLibrary: Type.Optional(Type.Boolean({ description: "hizli_yayinla, teslim ve belge_uret kaynaklarını varsayılan olarak kütüphaneye ekler. Kapatmak için false verin." })),
+				standalone: Type.Optional(Type.Boolean({ description: "kanit_paketi_kur için koşusuz (yardımcı belge) doğrulama kipini zorlar." })),
+				phase: Type.Optional(Type.Union([Type.Literal("pre_draft"), Type.Literal("post_draft")], { description: "baslat için iş akışı fazı: pre_draft (plan→evidence) veya post_draft (verify→review)." })),
+				docx: Type.Optional(Type.String({ description: "teslim için DOCX dışa aktarma biçimi (kaeu|yok-tez|dergipark|both|all|off)." })),
+				profil: Type.Optional(Type.String({ description: "teslim DOCX üretimi için profil kimliği veya YAML yolu." })),
+				stil: Type.Optional(Type.String({ description: "teslim DOCX üretimi için atıf stili (apa|isnad|ieee|vancouver|numeric)." })),
+				dil: Type.Optional(Type.String({ description: "teslim DOCX üretimi için dil (tr-TR|en-US)." })),
+				korHakem: Type.Optional(Type.Boolean({ description: "teslim DOCX üretiminde kör hakem anonimleştirmesi." })),
+				onKontrol: Type.Optional(Type.Boolean({ description: "teslim DOCX üretiminde ön kontrol kapısı." })),
+				dogrula: Type.Optional(Type.Boolean({ description: "teslim öncesinde DOI bütünlük doğrulaması çalıştırır." })),
+				cevrimdisi: Type.Optional(Type.Boolean({ description: "dogrula için çevrimdışı Retraction Watch kipi." })),
+				kati: Type.Optional(Type.Boolean({ description: "dogrula sonucunda kritik bütünlük hatası varsa teslimi durdurur." })),
 				exportFormats: Type.Optional(Type.Array(Type.Union([Type.Literal("bib"), Type.Literal("json")]), { description: "hizli_yayinla için isteğe bağlı ek çıktı biçimleri: [\"bib\", \"json\"]." })),
 				attempt: Type.Optional(Type.Number({ description: "inceleme_kaydet, asama_once veya asama_kaydet için isteğe bağlı attempt numarası." })),
 				docKind: Type.Optional(
@@ -366,6 +377,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					planDigest: params.planDigest,
 					candidateAttempt: params.candidateAttempt,
 					workflow: state.workflow,
+					...(params.phase ? { phase: params.phase } : {}),
 					evidenceTasks: params.evidenceTasks,
 				});
 				if (!scoped.ok) {
@@ -389,6 +401,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					planDigest: scoped.plan.planDigest,
 					candidateAttempt: scoped.plan.candidateAttempt,
 					workflow: state.workflow,
+					...(scoped.plan.phase ? { phase: scoped.plan.phase } : {}),
 					evidenceTasks: scoped.plan.evidenceTasks,
 				};
 				const request = buildWorkflowSpawnRequest({ requestId, workflow: RESEARCH_RESOURCE_NAME, args: workflowArgs, cwd: ctx.cwd });
@@ -513,6 +526,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					workspace: ctx.cwd,
 					documentPath: params.documentPath,
 					slug: params.slug,
+					standalone: params.standalone,
 					evidenceJudgment: resolvedEvidence.value,
 					fromPath: resolvedEvidence.fromPath,
 					receipts: receiptStore.getReceipts(workspaceRoot, receiptFilter),
@@ -592,7 +606,20 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				return { ...(outcome.ok ? {} : { isError: true }), content: [{ type: "text", text: outcome.text }], details: outcome.details };
 			}
 			if (params.islem === "teslim") {
-				const outcome = await handlePublishRun({ workspace: ctx.cwd, slug: params.slug });
+				const outcome = await handlePublishRun({
+					workspace: ctx.cwd,
+					slug: params.slug,
+					saveToLibrary: params.saveToLibrary,
+					docx: params.docx,
+					profil: params.profil,
+					stil: params.stil,
+					dil: params.dil,
+					korHakem: params.korHakem,
+					onKontrol: params.onKontrol,
+					dogrula: params.dogrula,
+					cevrimdisi: params.cevrimdisi,
+					kati: params.kati,
+				});
 				return { ...(outcome.ok ? {} : { isError: true }), content: [{ type: "text", text: outcome.text }], details: outcome.details };
 			}
 			if (params.islem === "revize") {
@@ -629,6 +656,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					payload: params.payload,
 					outputPath: params.outputPath,
 					overwrite: params.overwrite,
+					saveToLibrary: params.saveToLibrary,
 				});
 				return {
 					...(outcome.ok ? {} : { isError: true }),

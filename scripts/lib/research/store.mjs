@@ -31,6 +31,38 @@ export const RUN_PROFILE_VERSION = 1;
 export const RUN_STAGES = ["plan", "evidence", "draft", "verify", "review", "publish", "done"];
 export const RUN_WORKFLOWS = ["derinarastir", "literatur"];
 export const LITERATUR_MODES = ["konu", "hizli", "kapsam", "sistemli", "kulliyat", "guncelle"];
+export const LITERATUR_MODE_ALIASES = Object.freeze({
+	konu: "konu",
+	tarama: "konu",
+	harita: "konu",
+	hizli: "hizli",
+	rapid: "hizli",
+	kapsam: "kapsam",
+	scoping: "kapsam",
+	sistemli: "sistemli",
+	sistematik: "sistemli",
+	systematic: "sistemli",
+	kulliyat: "kulliyat",
+	yazar: "kulliyat",
+	lab: "kulliyat",
+	corpus: "kulliyat",
+	guncelle: "guncelle",
+	update: "guncelle",
+	tazele: "guncelle",
+});
+
+export function normalizeLiteraturMode(raw) {
+	if (typeof raw !== "string") return null;
+	const folded = foldSlugText(raw.normalize("NFC").trim());
+	return LITERATUR_MODE_ALIASES[folded] ?? null;
+}
+
+/** Koşu çakışma (`-<8hex>`) veya güncelleme (`-guncel`, `-guncel-N`) soneklerini soyarak temel slug'ı döndürür. */
+export function stripSlugRunSuffix(slug) {
+	const clean = String(slug ?? "").trim();
+	if (!clean) return "";
+	return clean.replace(/(?:-[0-9a-f]{8}|-guncel(?:-\d+)?)$/iu, "") || clean;
+}
 
 // Her aşamanın doğrudan bağımlılıkları; inputDigest yalnız bunları hash'ler.
 const STAGE_DEPENDENCIES = {
@@ -129,8 +161,19 @@ export function runPaths(workspaceRoot, slug) {
 }
 
 /** Slug hedefi zaten kullanılıyorsa yeni bir koşu için boş namespace seçer. */
-export function allocateSlug(workspaceRoot, topic) {
+export function allocateSlug(workspaceRoot, topic, options = {}) {
 	const base = normalizeResearchSlug(topic, 5) || `arastirma-${randomUUID().slice(0, 8)}`;
+	if (options.mode === "guncelle") {
+		const rootBase = stripSlugRunSuffix(base) || base;
+		const maxPrefix = 73; // 80 - "-guncel".length
+		const boundedBase = rootBase.length > maxPrefix ? joinBoundedSlug(rootBase.split("-").filter(Boolean), maxPrefix) : rootBase;
+		const primary = `${boundedBase}-guncel`;
+		if (!namespaceTaken(workspaceRoot, primary)) return primary;
+		for (let idx = 2; idx < 100; idx += 1) {
+			const candidate = `${boundedBase}-guncel-${idx}`;
+			if (candidate.length <= 80 && !namespaceTaken(workspaceRoot, candidate)) return candidate;
+		}
+	}
 	if (!namespaceTaken(workspaceRoot, base)) return base;
 	const short = joinBoundedSlug(base.split("-").filter(Boolean).slice(0, 4), 71) || "arastirma";
 	for (let attempt = 0; attempt < 32; attempt += 1) {
@@ -226,18 +269,29 @@ export function createRun(input) {
 	if (!RUN_WORKFLOWS.includes(input.workflow)) {
 		throw new ResearchError("E_WORKFLOW_INVALID", `Desteklenmeyen iş akışı: ${String(input.workflow)}. Geçerli: ${RUN_WORKFLOWS.join(", ")}.`);
 	}
-	const mode = input.mode ?? null;
-	if (input.workflow === "derinarastir" && mode !== null) {
+	const rawMode = input.mode ?? null;
+	if (input.workflow === "derinarastir" && rawMode !== null) {
 		throw new ResearchError("E_MODE_INVALID", "derinarastir için kip verilmez.");
 	}
-	if (input.workflow === "literatur" && !LITERATUR_MODES.includes(mode)) {
-		throw new ResearchError("E_MODE_INVALID", `literatur kipi geçersiz: ${String(mode)}. Geçerli: ${LITERATUR_MODES.join(", ")}.`);
+	let mode = rawMode;
+	if (input.workflow === "literatur") {
+		if (rawMode === null || rawMode === "") {
+			mode = "konu";
+		} else {
+			const normalized = normalizeLiteraturMode(String(rawMode));
+			if (!normalized) {
+				throw new ResearchError("E_MODE_INVALID", `literatur kipi geçersiz: ${String(rawMode)}. Geçerli: ${LITERATUR_MODES.join(", ")}.`);
+			}
+			mode = normalized;
+		}
 	}
 	const topic = typeof input.topic === "string" ? input.topic.trim() : "";
 	if (topic.length === 0) {
 		throw new ResearchError("E_TOPIC_EMPTY", "Araştırma konusu boş olamaz.");
 	}
-	const slug = allocateSlug(workspaceRoot, topic);
+	const baseTopicSlug = normalizeResearchSlug(topic, 5);
+	const slug = allocateSlug(workspaceRoot, topic, { mode });
+	const parentSlug = mode === "guncelle" && baseTopicSlug && baseTopicSlug !== slug ? stripSlugRunSuffix(baseTopicSlug) : undefined;
 	const paths = runPaths(workspaceRoot, slug);
 	ensureDir(paths.plansDirectory);
 	const now = new Date().toISOString();
@@ -245,6 +299,7 @@ export function createRun(input) {
 		schemaVersion: RUN_SCHEMA_VERSION,
 		runId: randomUUID(),
 		slug,
+		...(parentSlug ? { parentSlug } : {}),
 		workspace: workspaceRoot,
 		workflow: input.workflow,
 		mode,

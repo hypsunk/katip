@@ -1,4 +1,5 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { REQUEST_TIMEOUT_MS } from "./science-database-http.js";
@@ -13,6 +14,7 @@ export type HarmanSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 };
 
@@ -285,7 +287,7 @@ async function fetchHarmanPayload(url: URL): Promise<{ ok: true; payload: Record
 	try {
 		const response = await harmanPacer(HARMAN_MIN_GAP_MS, () => fetch(url, {
 			headers: { accept: "application/json" },
-			signal: controller.signal,
+			signal: combineAdapterSignal(controller.signal),
 		}));
 		if (!response.ok) {
 			await response.body?.cancel();

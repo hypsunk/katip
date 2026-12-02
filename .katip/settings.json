@@ -12,5 +12,11 @@
     "format": "kaeu",
     "autoOnDeliver": true,
     "profile": "kaeu"
+  },
+  "katipUi": {
+    "splash": true,
+    "animations": true,
+    "autoMaximize": true,
+    "compactHeader": "auto"
   }
 }

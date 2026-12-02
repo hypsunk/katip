@@ -21,9 +21,12 @@ import { registerHuggingFaceTools } from "./research-tools/providers/huggingface
 import { registerLaunchNotice } from "./research-tools/ui/launch-notice.js";
 import { registerLocalLinks } from "./research-tools/ui/local-links.js";
 import { registerKatipMarkdownPolish } from "./research-tools/ui/markdown-polish.js";
+import { registerKatipMessageRenderers } from "./research-tools/ui/message-renderers.js";
 import { registerMagpieProvider } from "./research-tools/providers/magpie.js";
 import { registerModelErrorHint } from "./research-tools/ui/model-error-hint.js";
 import { registerNextStepsWidget } from "./research-tools/ui/next-steps-widget.js";
+import { registerPipelineWidget } from "./research-tools/ui/pipeline-widget.js";
+import { registerSessionSummaryCommand } from "./research-tools/ui/session-summary-overlay.js";
 import { registerInitCommand, registerOutputsCommand } from "./research-tools/commands/project.js";
 import { registerServiceTierControls } from "./research-tools/ui/service-tier.js";
 import { registerSetupCommand } from "./research-tools/commands/setup-command.js";
@@ -47,6 +50,7 @@ export default function researchTools(pi: ExtensionAPI): void {
 	let autocompleteFilterInstalled = false;
 
 	registerKatipToolRenderers(pi);
+	registerKatipMessageRenderers(pi);
 	registerKatipMarkdownPolish(pi);
 	registerKatipCommandWizard(pi);
 
@@ -87,6 +91,8 @@ export default function researchTools(pi: ExtensionAPI): void {
 	registerMagpieProvider(pi);
 	registerModelErrorHint(pi);
 	registerNextStepsWidget(pi);
+	registerPipelineWidget(pi);
+	registerSessionSummaryCommand(pi);
 	registerOutputsCommand(pi);
 	registerServiceTierControls(pi);
 	registerSetupCommand(pi);

@@ -6,7 +6,7 @@ import type { ProjectEnvContext } from "../config/env-file.js";
 import { readJsonFile } from "../config/json-file.js";
 import { getKatipStateDir } from "../config/paths.js";
 import { ensureKatipWebSearchConfig, getPiWebAccessStatus, loadPiWebAccessConfig } from "../pi/web-access.js";
-import { ensureKatipSettings } from "../pi/settings.js";
+import { ensureKatipSettings, readKatipUiSettings, updateKatipUiSettings } from "../pi/settings.js";
 import type { ThinkingLevel } from "../pi/settings.js";
 import { installPiPackage, listOptionalPackagePresets } from "../pi/packages.js";
 import { getCurrentModelSpec, runModelSetup } from "../model/commands.js";
@@ -46,7 +46,7 @@ type SetupOptions = {
 	modelOnly?: boolean;
 };
 
-type SetupSectionId = "research" | "model" | "alpha" | "packages" | "preview" | "docx";
+type SetupSectionId = "research" | "model" | "alpha" | "packages" | "preview" | "docx" | "ui";
 type SectionStatus = "saved" | "kept" | "skipped" | "failed";
 
 const SECTION_LABELS: Record<SetupSectionId, string> = {
@@ -56,10 +56,11 @@ const SECTION_LABELS: Record<SetupSectionId, string> = {
 	packages: "İsteğe bağlı paketler",
 	preview: "Önizleme/dışa aktarma",
 	docx: "DOCX dışa aktarma (Tez / DergiPark)",
+	ui: "Görünüm, animasyon ve açılış",
 };
-const MENU_ORDER: SetupSectionId[] = ["model", "research", "alpha", "packages", "preview", "docx"];
+const MENU_ORDER: SetupSectionId[] = ["model", "research", "docx", "ui", "alpha", "packages", "preview"];
 // Research first: model sign-in can take minutes in a browser.
-const RUN_ORDER: SetupSectionId[] = ["research", "model", "alpha", "packages", "preview", "docx"];
+const RUN_ORDER: SetupSectionId[] = ["research", "model", "alpha", "packages", "preview", "docx", "ui"];
 const DEFAULT_SECTIONS: SetupSectionId[] = ["model", "research"];
 const STATUS_LABELS: Record<SectionStatus, string> = {
 	saved: "kaydedildi",
@@ -251,15 +252,48 @@ async function runModelOnlySetup(options: SetupOptions): Promise<{ completed: bo
 	}
 }
 
+async function configureUiPreferences(settingsPath: string): Promise<SectionStatus> {
+	const current = readKatipUiSettings(settingsPath);
+	const splash = await promptConfirm("Açılış animasyonu (splash) gösterilsin mi?", current.splash);
+	const animations = await promptConfirm("Başlık ve arayüz animasyonları açık olsun mu?", current.animations);
+	const autoMaximize = await promptConfirm("Windows'ta terminal açılışta otomatik büyütülsün mü?", current.autoMaximize);
+	const compactAlways = await promptConfirm("Kompakt başlık her zaman kullanılsın mı? (Hayır = otomatik yükseklik)", current.compactHeader === "always");
+	updateKatipUiSettings(settingsPath, {
+		splash,
+		animations,
+		autoMaximize,
+		compactHeader: compactAlways ? "always" : "auto",
+	});
+	printSuccess(`Görünüm ayarları kaydedildi (splash: ${splash ? "açık" : "kapalı"}, animasyon: ${animations ? "açık" : "kapalı"}).`);
+	return "saved";
+}
+
+function buildSectionHints(options: SetupOptions): Record<SetupSectionId, string> {
+	const modelSpec = getCurrentModelSpec(options.settingsPath);
+	const envCount = Object.keys(options.projectEnv.values).length;
+	const docx = getConfiguredDocxExport(options.settingsPath);
+	const ui = readKatipUiSettings(options.settingsPath);
+	return {
+		model: modelSpec ? `mevcut: ${modelSpec}` : "ayarlanmadı",
+		research: envCount > 0 ? `${envCount} anahtar kayıtlı` : "anahtar yok (ücretsiz dizinler açık)",
+		docx: `${docx.format} · profil: ${docx.profile}`,
+		ui: `splash: ${ui.splash ? "açık" : "kapalı"} · anim: ${ui.animations ? "açık" : "kapalı"}`,
+		alpha: isAlphaLoggedIn() ? "bağlı" : "bağlı değil",
+		packages: "isteğe bağlı Pi paketleri",
+		preview: resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS) ? "pandoc hazır" : "pandoc eksik",
+	};
+}
+
 async function runFullSetup(options: SetupOptions): Promise<{ completed: boolean }> {
 	printSetupHeader();
 	let sections: SetupSectionId[];
 	try {
 		await promptIntro("KATIP kurulumu");
 		printInfo("Araştırma ayarları proje .env dosyasına, model girişleri Pi kimlik deposuna kaydedilir.");
+		const hints = buildSectionHints(options);
 		sections = await promptMultiSelect(
 			"Hangi bölümleri yapılandırmak istersiniz?",
-			MENU_ORDER.map((id) => ({ value: id, label: SECTION_LABELS[id] })),
+			MENU_ORDER.map((id) => ({ value: id, label: SECTION_LABELS[id], hint: hints[id] })),
 			DEFAULT_SECTIONS,
 		);
 	} catch (error) {
@@ -297,6 +331,8 @@ async function runFullSetup(options: SetupOptions): Promise<{ completed: boolean
 			} else if (id === "docx") {
 				await configureDocxExport(options.settingsPath, options.appRoot);
 				statuses[id] = "saved";
+			} else if (id === "ui") {
+				statuses[id] = await configureUiPreferences(options.settingsPath);
 			} else {
 				statuses[id] = await maybeInstallPreviewDependencies();
 			}

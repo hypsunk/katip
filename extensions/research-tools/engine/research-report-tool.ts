@@ -101,7 +101,7 @@ function projectEvidenceSource(source: EvidenceSource & Record<string, unknown>,
  * `validateEvidenceBundleSync` + `writeEvidenceArtifacts` çalıştırır.
  */
 export function handleBuildEvidenceBundle(input: {
-	workspaceRoot: string; workspace: string; documentPath: string; slug?: string; evidenceJudgment: unknown; fromPath?: boolean; receipts: CapturedReceipt[];
+	workspaceRoot: string; workspace: string; documentPath: string; slug?: string; standalone?: boolean; evidenceJudgment: unknown; fromPath?: boolean; receipts: CapturedReceipt[];
 }): ReportToolOutcome {
 	try {
 		const proposalResolved = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: `${input.documentPath}${EVIDENCE_BUNDLE_FILE_SUFFIX}`, label: "kanıt önerisi" });
@@ -121,7 +121,13 @@ export function handleBuildEvidenceBundle(input: {
 		const mergedSources = mergeById(existingSources, mat.sources as unknown as EvidenceSource[]);
 		const snapshots = mergeById(existingSnapshots, mat.snapshots as unknown as EvidenceSnapshot[]);
 		const inferredSlug = inferSlugFromDocumentPath(input.documentPath, input.slug);
-		const inventory = (inferredSlug ? readOptionalJson(input.workspaceRoot, join("outputs", ".drafts", `${inferredSlug}-inventory.json`)) : null) as unknown as ResearchInventory | null;
+		const hasActiveRunState = Boolean(
+			inferredSlug && existsSync(join(input.workspaceRoot, "outputs", ".plans", `${inferredSlug}.state.json`)),
+		);
+		const inventory = (inferredSlug
+			? readOptionalJson(input.workspaceRoot, join("outputs", ".drafts", `${inferredSlug}-inventory.json`))
+			: null) as unknown as ResearchInventory | null;
+		const isStandalone = input.standalone === true || (!hasActiveRunState && !inventory);
 		const enrichedSources = inventory ? enrichSourcesFromInventory(mergedSources, inventory) : mergedSources;
 		const snapshotIdSet = new Set(snapshots.map((item) => item.id));
 		const observedIntegrity = extractObservedIntegrityByDoi({

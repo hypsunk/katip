@@ -13,7 +13,7 @@ Bu komut, bu oturumdaki görünür araçları kullanarak sınırlı ve ön pland
 ## Adım 1: Bilgi Topla
 
 `autoresearch.md` ve `autoresearch.jsonl` zaten varsa kullanıcıya kaldığı yerden sürdürmek mi yoksa baştan başlamak mı istediğini sor.
-`CHANGELOG.md` varsa sürdürmeden önce en son ilgili kayıtları oku.
+`CHANGELOG.md` veya aynı konuya ait önceki `outputs/<slug>-reproduction.md`, `outputs/<slug>-recipe.md`, `outputs/<slug>-audit.md` ya da `outputs/<slug>.md` çıktıları varsa planlamadan önce bunları oku.
 
 Aksi hâlde başka bir şey yapmadan önce kullanıcıdan şunları al:
 - Neyin iyileştirileceği (model doğruluğu, getirme kalitesi, eğitim kaybı, ablasyon puanı, değerlendirme gecikmesi vb.)

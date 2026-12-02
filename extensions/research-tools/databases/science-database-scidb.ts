@@ -1,3 +1,4 @@
+import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 import {
 	fetchScidbViaBrowser,
@@ -5,22 +6,25 @@ import {
 	scidbBrowserEnabled,
 	type ScidbBrowserPage,
 } from "./scidb-browser.js";
+import {
+	getSciDbMirrorPool,
+	invalidateSciDbMirrorCache,
+	isIspBlockPage,
+	probeSciDbMirrors,
+	resetSciDbMirrorProbeForTests,
+	resolvePreferredSciDbMirror,
+	SCIDB_BASE_ENV,
+	SCIDB_MIRRORS_ENV,
+	SCIDB_OFFICIAL_MIRRORS,
+} from "./scidb-mirrors.js";
 
 // SciDB (annas-archive.gl/scidb) is Sci-Hub's continuation: a DOI resolves to a
 // record page with the paper's PDF viewer. It has no JSON API, and every page is
 // behind a DDoS-Guard browser check, so a session cookie is required.
-export type SciDbSearchParams = { limit?: number; query: string };
+export type SciDbSearchParams = { limit?: number; query: string; signal?: AbortSignal; allowInteractiveBrowser?: boolean };
 
 export const SCIDB_DEFAULT_BASE = "https://annas-archive.gl";
-// The official FAQ lists these three mirrors. A network-level block on one of
-// them says nothing about the others, so a request walks the list; a pinned
-// ANNAS_ARCHIVE_MIRROR replaces the list with that single host.
-export const SCIDB_OFFICIAL_MIRRORS = [
-	"https://annas-archive.gl",
-	"https://annas-archive.pk",
-	"https://annas-archive.gd",
-];
-export const SCIDB_BASE_ENV = "ANNAS_ARCHIVE_MIRROR";
+export { SCIDB_BASE_ENV, SCIDB_MIRRORS_ENV, SCIDB_OFFICIAL_MIRRORS, probeSciDbMirrors };
 export const SCIDB_COOKIE_ENV = "ANNAS_ARCHIVE_COOKIE";
 export const SCIDB_UA_ENV = "ANNAS_ARCHIVE_USER_AGENT";
 export const SCIDB_MIN_GAP_MS = 1500;
@@ -130,6 +134,7 @@ export function resetSciDbTransportForTests(): void {
 	preferredSetting = undefined;
 	scidbHostPacers.clear();
 	resetScidbInfraBlockForTests();
+	resetSciDbMirrorProbeForTests();
 	setSciDbBrowserHooksForTests(undefined);
 }
 
@@ -147,8 +152,9 @@ function mirrorSetting(): string {
 function mirrorCandidates(): string[] {
 	// A pinned mirror is the only host this process may talk to.
 	if (mirrorSetting()) return [scidbBase()];
-	if (!preferredMirror) return [...SCIDB_OFFICIAL_MIRRORS];
-	return [preferredMirror, ...SCIDB_OFFICIAL_MIRRORS.filter((mirror) => mirror !== preferredMirror)];
+	const pool = getSciDbMirrorPool();
+	if (!preferredMirror || !pool.includes(preferredMirror)) return pool;
+	return [preferredMirror, ...pool.filter((mirror) => mirror !== preferredMirror)];
 }
 
 function rememberMirror(base: string): void {
@@ -374,7 +380,7 @@ async function requestChain(url: string, jar: CookieJar): Promise<{ body: string
 					"user-agent": scidbUserAgent(),
 				},
 				redirect: "manual",
-				signal: controller.signal,
+				signal: combineAdapterSignal(controller.signal),
 			});
 			absorbSetCookies(response.headers, jar, host);
 			const location = response.headers.get("location");
@@ -408,14 +414,17 @@ function pageEndpoints(attempts: string[], finalUrl: string): string[] {
 	return attempts[attempts.length - 1] === finalUrl ? [...attempts] : [...attempts, finalUrl];
 }
 
-async function fetchSciDbPage(path: string): Promise<SciDbPage> {
+async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; allowInteractiveBrowser?: boolean } = {}): Promise<SciDbPage> {
+	if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
+	const probedWinner = await resolvePreferredSciDbMirror({ signal: options.signal, userAgent: scidbUserAgent() });
+	if (probedWinner) rememberMirror(probedWinner);
 	const seed = scidbCookie();
-	// The configured cookie was issued by the configured/default host; handing it
-	// to another mirror would only burn it.
 	const seedHost = new URL(scidbBase()).host;
 	const attempts: string[] = [];
 	const failures: Array<{ host: string; code: string; label: string }> = [];
-	for (const mirror of mirrorCandidates()) {
+	const candidates = mirrorCandidates();
+	for (const mirror of candidates) {
+		if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
 		const url = `${mirror}${path}`;
 		const mirrorHost = new URL(mirror).host;
 		const hostPacer = scidbPacerForHost(mirrorHost);
@@ -425,16 +434,17 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 			result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedHost)));
 		} catch (error) {
 			const failure = preHttpNetworkFailure(error);
-			// A budget abort or a code error is not a mirror problem: today's error stands.
 			if (!failure) throw error;
+			invalidateSciDbMirrorCache(mirror);
 			failures.push({ host: mirrorHost, ...failure });
 			continue;
 		}
-		// Any HTTP response ends the mirror walk: the host answered, so its status
-		// and its body are about the request, not about reachability.
+		if (isIspBlockPage(result.status, result.body)) {
+			invalidateSciDbMirrorCache(mirror);
+			failures.push({ host: mirrorHost, code: `HTTP_${result.status}`, label: "ISS/erişim engeli" });
+			continue;
+		}
 		rememberMirror(mirror);
-		// A challenge on a fresh jar means the hop-rotated cookies were the problem,
-		// not the configured one: drop them and retry exactly once from the seed.
 		if (seed && isBotChallenge(result.status, result.body)) {
 			result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedHost)));
 		}
@@ -451,13 +461,11 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 			};
 		}
 
-		// DDoS-Guard binds the session to the TLS/HTTP2 fingerprint, so a copied
-		// cookie cannot be a durable answer. A real browser passes the check itself.
 		let browserFailure: string | undefined;
-		if (browserFallbackEnabled()) {
+		if (options.allowInteractiveBrowser !== false && browserFallbackEnabled()) {
 			try {
 				const page = await fetchViaBrowser(url);
-				if (!isBotChallenge(page.status, page.body) && page.status < 400) {
+				if (!isBotChallenge(page.status, page.body) && !isIspBlockPage(page.status, page.body) && page.status < 400) {
 					return {
 						html: page.body,
 						url: page.url,
@@ -469,6 +477,11 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 				browserFailure = `tarayıcı HTTP ${page.status} döndürdü`;
 			} catch (error) {
 				browserFailure = error instanceof Error ? error.message : String(error);
+				if (isScidbBrowserNetworkError(error)) {
+					invalidateSciDbMirrorCache(mirror);
+					failures.push({ host: mirrorHost, code: "BROWSER_NET", label: browserFailure.slice(0, 80) });
+					continue;
+				}
 			}
 		}
 		throw new SciDbBlockedError(
@@ -478,26 +491,29 @@ async function fetchSciDbPage(path: string): Promise<SciDbPage> {
 		);
 	}
 	const detail = failures.map((failure) => `${failure.host} (${failure.code}: ${failure.label})`).join("; ");
-	// Node fetch ağ katmanında düştüyse gerçek tarayıcı farklı bir ağ yığınıyla yine de ulaşabilir.
 	let networkBrowserFailure: string | undefined;
 	let browserNetworkBlocked = false;
 	const browserAllowed = browserFallbackEnabled();
 	if (browserAllowed) {
-		try {
-			const page = await fetchViaBrowser(attempts[0] ?? `${mirrorCandidates()[0]}${path}`);
-			if (!isBotChallenge(page.status, page.body) && page.status < 400) {
-				return {
-					html: page.body,
-					url: page.url,
-					viaBrowser: true,
-					origin: pageOrigin(page.url),
-					endpoints: pageEndpoints(attempts, page.url),
-				};
+		for (const candidateUrl of attempts.length > 0 ? attempts : [`${candidates[0] ?? SCIDB_DEFAULT_BASE}${path}`]) {
+			try {
+				const page = await fetchViaBrowser(candidateUrl);
+				if (!isBotChallenge(page.status, page.body) && !isIspBlockPage(page.status, page.body) && page.status < 400) {
+					rememberMirror(pageOrigin(page.url));
+					return {
+						html: page.body,
+						url: page.url,
+						viaBrowser: true,
+						origin: pageOrigin(page.url),
+						endpoints: pageEndpoints(attempts, page.url),
+					};
+				}
+				networkBrowserFailure = `tarayıcı HTTP ${page.status} döndürdü`;
+			} catch (error) {
+				networkBrowserFailure = error instanceof Error ? error.message : String(error);
+				browserNetworkBlocked = isScidbBrowserNetworkError(error);
+				break;
 			}
-			networkBrowserFailure = `tarayıcı HTTP ${page.status} döndürdü`;
-		} catch (error) {
-			networkBrowserFailure = error instanceof Error ? error.message : String(error);
-			browserNetworkBlocked = isScidbBrowserNetworkError(error);
 		}
 	} else {
 		networkBrowserFailure = "kapalı (KATIP_SCIDB_BROWSER ile açılabilir)";
@@ -738,7 +754,7 @@ export async function searchSciDb(params: SciDbSearchParams): Promise<Record<str
 		};
 	}
 	const path = doi ? `/scidb/${scidbDoiPath(doi)}/` : scidbSearchPath(query);
-	const page = await fetchSciDbPage(path);
+	const page = await fetchSciDbPage(path, { signal: params.signal, allowInteractiveBrowser: params.allowInteractiveBrowser });
 	// A DOI SciDB does not hold is redirected to a journal search for that DOI,
 	// so the results still answer the question.
 	const redirectedToSearch = /\/search\b/i.test(new URL(page.url).pathname);

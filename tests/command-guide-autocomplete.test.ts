@@ -45,8 +45,8 @@ test("KATIP_COMMAND_GUIDES contains all 15 prompt and 11 extension commands", ()
 	const extensions = all.filter((g) => g.kind === "extension");
 
 	assert.equal(prompts.length, 15);
-	assert.equal(extensions.length, 11);
-	assert.equal(all.length, 26);
+	assert.equal(extensions.length, 12);
+	assert.equal(all.length, 27);
 
 	assert.equal(getCommandGuide("/gunluk")?.requiresArg, false);
 	assert.equal(getCommandGuide("literatur")?.modes?.length, 6);
@@ -262,7 +262,7 @@ test("createKatipCommandAutocomplete suggests kip modes, ozetle flags, and works
 		const tezSuggestions = await provider.getSuggestions(["/tez "], 0, "/tez ".length, { signal });
 		assert.deepEqual(
 			tezSuggestions?.items.map((i) => i.value),
-			["durum", "birlestir", "baslat", "yardim", "tez-alfa", "cikti-beta"],
+			["panel", "durum", "birlestir", "baslat", "yardim", "tez-alfa", "cikti-beta"],
 		);
 
 		const fallback = await provider.getSuggestions(["/bilinmeyen "], 0, 12, { signal });

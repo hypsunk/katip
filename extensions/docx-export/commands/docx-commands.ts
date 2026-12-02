@@ -8,6 +8,7 @@ import { parseKatipWorkspace } from "../../../dist/docx/parser.js";
 import { formatPreflightReportTurkish } from "../../../dist/docx/preflight.js";
 import { listBuiltinDocxProfiles, loadDocxProfile } from "../../../dist/docx/profiles.js";
 import { detectDocxEngines, exportLiteraturDocx } from "../../../dist/docx/registry.js";
+import { tryResolveDocxReportPath } from "../../../dist/docx/report-paths.js";
 import {
 	expandFormatToPlugins,
 	formatDocxExportLabel,
@@ -19,14 +20,17 @@ import {
 	setConfiguredDocxExport,
 } from "../../../dist/docx/settings.js";
 import { DOCX_EXPORT_FORMATS, type DocxExportFormat } from "../../../dist/docx/types.js";
-import {
-	formatIntegrityReportTurkish,
-	verifyReferencesIntegrity,
-	type ReferenceIntegrityInput,
-} from "../../../scripts/lib/research/doi-integrity.mjs";
+import { verifySourcesGate } from "../../../scripts/lib/research/verify-gate.mjs";
 import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library.mjs";
 import { assembleThesis } from "../../../scripts/lib/research/thesis-assembler.mjs";
 import { readJsonFile, resolveWorkspaceRoot } from "../../../scripts/lib/research/workspace.mjs";
+import { renderCitationPreview } from "../../research-tools/ui/citation-preview.js";
+import { CommandCancelledError, withCommandSpinner } from "../../research-tools/ui/command-progress.js";
+import { runDocxExportWizard } from "../../research-tools/ui/interactive-wizards.js";
+import { labelDocxModeTr } from "../../research-tools/ui/labels-tr.js";
+import { sendKatipReport } from "../../research-tools/ui/message-renderers.js";
+import { publishNextSteps } from "../../research-tools/ui/next-steps-widget.js";
+import { openSearchableOverlay } from "../../research-tools/ui/overlay-picker.js";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -36,6 +40,13 @@ type SelectOption<T> = { label: string; value: T };
 const resolveKatipSettingsPath = (): string => resolve(getAgentDir(), "settings.json");
 
 async function selectOption<T>(ctx: CommandContext, title: string, options: SelectOption<T>[]): Promise<T | undefined> {
+	if (typeof ctx.ui?.custom === "function") {
+		return openSearchableOverlay<T>(ctx, {
+			title,
+			placeholder: "Seçenek filtrele...",
+			items: options.map((o) => ({ value: o.value, label: o.label, category: "Seçenekler" })),
+		});
+	}
 	const selected = await ctx.ui.select(title, options.map((o) => o.label));
 	if (!selected) return undefined;
 	return options.find((o) => o.label === selected)?.value;
@@ -138,27 +149,23 @@ function collectSourcesForVerification(
 	slug: string | undefined,
 	reportPath: string | undefined,
 	inventoryRelPath: string | undefined,
-): ReferenceIntegrityInput[] {
+): unknown[] {
 	const root = resolveWorkspaceRoot(workspace);
 	if (inventoryRelPath) {
 		const invAbs = resolve(root, inventoryRelPath);
 		if (existsSync(invAbs)) {
-			const inv = readJsonFile(invAbs) as { sources?: ReferenceIntegrityInput[]; records?: ReferenceIntegrityInput[] };
+			const inv = readJsonFile(invAbs) as { sources?: unknown[]; records?: unknown[] };
 			const items = Array.isArray(inv.sources) && inv.sources.length > 0 ? inv.sources : Array.isArray(inv.records) ? inv.records : [];
 			if (items.length > 0) return items;
 		}
 	}
 	try {
 		const ir = parseKatipWorkspace({ workspace: root, slug, reportPath });
-		if (ir.sources.length > 0) {
-			return ir.sources.map((src) => ({ citekey: src.citekey, title: src.title, doi: src.doi, url: src.url }));
-		}
+		if (ir.sources.length > 0) return ir.sources;
 	} catch {
 		// IR parse edilemezse yerel referans kütüphanesine düş.
 	}
-	return readReferenceLibrary(root).entries.map((entry) => ({
-		citekey: entry.citekey, title: entry.title, doi: entry.doi, url: entry.url,
-	}));
+	return readReferenceLibrary(root).entries;
 }
 
 function formatSettingsStatus(settingsPath: string): string {
@@ -299,12 +306,13 @@ export function resolveDocxReportPath(
 ): string | undefined {
 	if (parsed.reportPath || parsed.thesisMode || !parsed.slug) return parsed.reportPath;
 	const root = resolveWorkspaceRoot(workspace);
-	if (existsSync(join(root, "outputs", `${parsed.slug}.md`))) return undefined;
-	const paperRelPath = `papers/${parsed.slug}.md`;
-	return existsSync(join(root, paperRelPath)) ? paperRelPath : undefined;
+	const found = tryResolveDocxReportPath(root, parsed.slug);
+	if (!found) return undefined;
+	const rel = found.slice(root.length + 1).replaceAll("\\", "/");
+	return rel === `outputs/${parsed.slug}.md` ? undefined : rel;
 }
 
-function getDocxArgumentCompletions(prefix: string) {
+function getDocxArgumentCompletions(prefix: string, cwd = process.cwd()) {
 	const ayarPrefixMatch = /^(\s*ayar\s+)([\s\S]*)$/iu.exec(prefix);
 	if (ayarPrefixMatch) {
 		const [, ayarBase, afterAyar] = ayarPrefixMatch;
@@ -387,7 +395,7 @@ function getDocxArgumentCompletions(prefix: string) {
 					description: "DOCX biçim, profil, stil ve otomatik üretim ayarlarını yönetir",
 				});
 			}
-			for (const entry of listWorkspaceDocxSlugs(process.cwd(), completedTokens.includes("--tez"))) {
+			for (const entry of listWorkspaceDocxSlugs(cwd, completedTokens.includes("--tez"))) {
 				if (!query || entry.slug.toLowerCase().startsWith(query)) {
 					items.push({
 						value: `${basePrefix}${entry.slug}`,
@@ -452,7 +460,14 @@ function getDocxSettingsArgumentCompletions(prefix: string) {
 		: null;
 }
 
-async function handleDocxSettingsCommand(args: string, ctx: CommandContext): Promise<void> {
+function syncDocxStatusBadge(ctx: CommandContext, settingsPath: string): void {
+	const ui = ctx.ui as { setStatus?: (key: string, value: string | undefined) => void };
+	if (!ui?.setStatus) return;
+	const active = resolveActiveDocxExport(settingsPath);
+	ui.setStatus("katip-docx", active.format === "off" ? undefined : `DOCX: ${labelDocxModeTr(active.format)}`);
+}
+
+async function handleDocxSettingsCommand(pi: ExtensionAPI, args: string, ctx: CommandContext): Promise<void> {
 	const settingsPath = resolveKatipSettingsPath();
 	const rawTrimmed = args.trim();
 	const trimmed = rawTrimmed.toLowerCase();
@@ -463,7 +478,6 @@ async function handleDocxSettingsCommand(args: string, ctx: CommandContext): Pro
 			ctx.ui.notify(formatSettingsStatus(settingsPath), "info");
 			return;
 		}
-
 		const selectedFormat = await selectOption<DocxExportFormat>(
 			ctx,
 			"DOCX dışa aktarma biçimi seçin",
@@ -473,7 +487,6 @@ async function handleDocxSettingsCommand(args: string, ctx: CommandContext): Pro
 			})),
 		);
 		if (selectedFormat === undefined) return;
-
 		let nextProfile = current.profile;
 		let nextAuto = current.autoOnDeliver;
 		if (selectedFormat === "kaeu") {
@@ -483,38 +496,32 @@ async function handleDocxSettingsCommand(args: string, ctx: CommandContext): Pro
 			if (profileChoice !== undefined) nextProfile = profileChoice;
 		}
 		if (selectedFormat !== "off") {
-			const autoChoice = await selectOption<boolean>(
-				ctx,
-				"Literatür tesliminde otomatik DOCX üretilsin mi?",
-				[
-					{ label: current.autoOnDeliver ? "Açık (mevcut)" : "Açık", value: true },
-					{ label: !current.autoOnDeliver ? "Kapalı (mevcut)" : "Kapalı", value: false },
-				],
-			);
+			const autoChoice = await selectOption<boolean>(ctx, "Literatür tesliminde otomatik DOCX üretilsin mi?", [
+				{ label: current.autoOnDeliver ? "Açık (mevcut)" : "Açık", value: true },
+				{ label: !current.autoOnDeliver ? "Kapalı (mevcut)" : "Kapalı", value: false },
+			]);
 			if (autoChoice !== undefined) nextAuto = autoChoice;
 		}
-
 		const saved = setConfiguredDocxExport(settingsPath, { format: selectedFormat, autoOnDeliver: nextAuto, profile: nextProfile });
-		ctx.ui.notify(
-			`DOCX ayarı kaydedildi: ${formatDocxExportLabel(saved.format)} · Profil: ${saved.profile} · Teslimde otomatik: ${saved.autoOnDeliver ? "açık" : "kapalı"}`,
-			"info",
-		);
+		syncDocxStatusBadge(ctx, settingsPath);
+		ctx.ui.notify(`DOCX ayarı kaydedildi: ${formatDocxExportLabel(saved.format)} · Profil: ${saved.profile} · Teslimde otomatik: ${saved.autoOnDeliver ? "açık" : "kapalı"}`, "info");
 		return;
 	}
 
 	if (trimmed === "durum") {
-		ctx.ui.notify(formatSettingsStatus(settingsPath), "info");
+		sendKatipReport(pi, ctx, { title: "DOCX Ayarları ve Motor Durumu", content: formatSettingsStatus(settingsPath), forceCard: true });
 		return;
 	}
 
 	if (trimmed === "profiller") {
 		try {
 			const profiles = listBuiltinDocxProfiles(APP_ROOT);
-			const listLines = [
-				`Yerleşik DOCX profilleri (${profiles.length}):`,
-				...profiles.map((p) => `- ${p.id}: ${p.name} (${p.institution}) · varsayılan atıf stili: ${p.citationStyle}`),
-			];
-			ctx.ui.notify(listLines.join("\n"), "info");
+			sendKatipReport(pi, ctx, {
+				title: "Yerleşik DOCX Profilleri",
+				count: profiles.length,
+				lines: profiles.map((p) => `- ${p.id}: ${p.name} (${p.institution}) · varsayılan atıf stili: ${p.citationStyle}`),
+				forceCard: true,
+			});
 		} catch (error) {
 			ctx.ui.notify(`DOCX profil listesi alınamadı: ${error instanceof Error ? error.message : String(error)}`, "error");
 		}
@@ -522,16 +529,29 @@ async function handleDocxSettingsCommand(args: string, ctx: CommandContext): Pro
 	}
 
 	if (trimmed === "stil" || trimmed === "--stil") {
-		if (ctx.hasUI && typeof ctx.ui?.select === "function") {
+		if (ctx.hasUI && (typeof ctx.ui?.custom === "function" || typeof ctx.ui?.select === "function")) {
 			const current = getConfiguredDocxExport(settingsPath);
-			const selected = await selectOption<string>(
-				ctx,
-				"DOCX atıf stili seçin",
-				DOCX_CITATION_STYLES.map((style) => ({
-					label: style === current.citationStyle ? `${style} (mevcut)` : style,
-					value: style,
-				})),
-			);
+			const selected = typeof ctx.ui?.custom === "function"
+				? await openSearchableOverlay<string>(ctx, {
+						title: "DOCX Atıf Stili Seçin (Canlı Önizleme)",
+						placeholder: "Stil filtrele (apa, isnad, ieee, vancouver)...",
+						items: DOCX_CITATION_STYLES.map((style) => ({
+							value: style,
+							label: style.toUpperCase(),
+							description: style === current.citationStyle ? "mevcut varsayılan" : `Atıf stili: ${style}`,
+							badge: style === current.citationStyle ? "mevcut" : undefined,
+							category: "Atıf Stilleri",
+						})),
+						renderPreview: (item) => renderCitationPreview(item.value, (current.locale === "en-US" ? "en-US" : "tr-TR")),
+					})
+				: await selectOption<string>(
+						ctx,
+						"DOCX atıf stili seçin",
+						DOCX_CITATION_STYLES.map((style) => ({
+							label: style === current.citationStyle ? `${style} (mevcut)` : style,
+							value: style,
+						})),
+					);
 			if (!selected) return;
 			const saved = setConfiguredDocxExport(settingsPath, { citationStyle: selected });
 			ctx.ui.notify(`DOCX atıf stili ${saved.citationStyle} olarak ayarlandı.`, "info");
@@ -638,17 +658,27 @@ async function handleDocxSettingsCommand(args: string, ctx: CommandContext): Pro
 		format: normalized,
 		...(normalized === "kaeu" ? { profile: "kaeu" } : {}),
 	});
+	syncDocxStatusBadge(ctx, settingsPath);
 	ctx.ui.notify(`DOCX biçimi ${formatDocxExportLabel(saved.format)} olarak ayarlandı (profil: ${saved.profile}).`, "info");
 }
 
 export function registerDocxCommands(pi: ExtensionAPI): void {
+	let activeCwd: string | undefined;
+	if (typeof pi.on === "function") {
+		pi.on("session_start", (_event, ctx) => {
+			if (ctx?.cwd) activeCwd = ctx.cwd;
+			syncDocxStatusBadge(ctx as unknown as CommandContext, resolveKatipSettingsPath());
+		});
+	}
+
 	pi.registerCommand("docx", {
 		description: "Yayınlanmış literatür veya tez çıktısını KAEÜ Tez, YÖK Tez ve/veya DergiPark DOCX biçiminde dışa aktarır; `/docx ayar` ile DOCX ayarlarını yönetir.",
-		getArgumentCompletions: getDocxArgumentCompletions,
+		getArgumentCompletions: (prefix) => getDocxArgumentCompletions(prefix, activeCwd ?? process.cwd()),
 		handler: async (args, ctx) => {
+			if (ctx?.cwd) activeCwd = ctx.cwd;
 			const ayarMatch = /^ayar(?:\s+([\s\S]*))?$/iu.exec(args.trim());
 			if (ayarMatch) {
-				await handleDocxSettingsCommand(ayarMatch[1] ?? "", ctx);
+				await handleDocxSettingsCommand(pi, ayarMatch[1] ?? "", ctx);
 				return;
 			}
 
@@ -665,7 +695,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 				return;
 			}
 			if (!parsed.slug && !parsed.reportPath) {
-				if (ctx.hasUI && typeof ctx.ui?.select === "function") {
+				if (ctx.hasUI && (typeof ctx.ui?.custom === "function" || typeof ctx.ui?.select === "function")) {
 					const slugEntries = listWorkspaceDocxSlugs(ctx.cwd, Boolean(parsed.thesisMode));
 					if (slugEntries.length === 0) {
 						ctx.ui.notify(
@@ -676,22 +706,34 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 						);
 						return;
 					}
-					const selectedSlug = await selectOption<string>(
-						ctx,
-						parsed.thesisMode ? "Dışa aktarılacak tez projesini seçin" : "DOCX olarak dışa aktarılacak çıktıyı seçin",
-						slugEntries.map((entry) => ({
-							label: `${entry.slug} (${formatSlugKindLabel(entry)})`,
-							value: entry.slug,
-						})),
-					);
-					if (!selectedSlug) return;
-					parsed.slug = selectedSlug;
+					if (typeof ctx.ui?.custom === "function" && !args.trim()) {
+						const wiz = await runDocxExportWizard(ctx, {
+							slugs: slugEntries.map((e) => ({ slug: e.slug, kindLabel: formatSlugKindLabel(e), isThesis: e.hasThesis && !e.hasOutput && !e.hasPaper })),
+							formats: getOrderedDocxFormats(),
+							currentFormat: active.format,
+							thesisOnly: Boolean(parsed.thesisMode),
+						});
+						if (!wiz) return;
+						parsed.slug = wiz.slug;
+						parsed.format = normalizeDocxExportFormat(wiz.format) ?? parsed.format;
+						if (wiz.thesisMode) parsed.thesisMode = true;
+						if (wiz.verify) parsed.verify = true;
+						if (wiz.preflight) parsed.preflight = true;
+					} else {
+						const selectedSlug = await selectOption<string>(
+							ctx,
+							parsed.thesisMode ? "Dışa aktarılacak tez projesini seçin" : "DOCX olarak dışa aktarılacak çıktıyı seçin",
+							slugEntries.map((entry) => ({ label: `${entry.slug} (${formatSlugKindLabel(entry)})`, value: entry.slug })),
+						);
+						if (!selectedSlug) return;
+						parsed.slug = selectedSlug;
+					}
 				} else if (parsed.thesisMode) {
 					ctx.ui.notify("Kullanım: /docx <slug> --tez [kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <stil>] [--dil <tr-TR|en-US>]", "error");
 					return;
 				} else {
 					ctx.ui.notify(
-						`Kullanım: /docx <slug> [kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <apa|isnad|ieee|numeric|vancouver>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez] | /docx ayar [durum|profiller|kaeu|yok-tez|dergipark|both|all|off|profil|stil|dil|otomatik ac|otomatik kapat] — Etkin ayar: ${formatDocxExportLabel(active.format)} · Profil: ${active.profile} (teslimde otomatik: ${active.autoOnDeliver ? "açık" : "kapalı"})`,
+						`Kullanım: /docx <slug> [kaeu|yok-tez|dergipark|both|all] [--profil <id|yol>] [--stil <apa|isnad|ieee|numeric|vancouver>] [--dil <tr-TR|en-US>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--cikti <dizin>] [--rapor <yol> | --tez] | /docx ayar ... — Etkin: ${formatDocxExportLabel(active.format)} · Profil: ${active.profile}`,
 						"info",
 					);
 					return;
@@ -732,30 +774,51 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 
 				if (parsed.verify) {
 					const entries = collectSourcesForVerification(ctx.cwd, parsed.slug, reportPath, assembledInventoryPath);
-					const report = await verifyReferencesIntegrity(entries, { ...(parsed.offlineOnly ? { offlineOnly: true } : {}) });
-					lines.push(formatIntegrityReportTurkish(report));
-					if (report.summary.retracted > 0 || report.summary.notFound > 0) {
-						lines.push(`Uyarı (DOCX doğrulama): ${report.summary.retracted} geri çekilmiş ve ${report.summary.notFound} bulunamayan kaynak saptandı.`);
-						if (parsed.strict) {
-							ctx.ui.notify(lines.join("\n"), "error");
+					const gate = await withCommandSpinner(
+						ctx,
+						{ title: "DOCX kaynakçası doğrulanıyor", detail: `${entries.length} kayıt` },
+						({ signal, update }) =>
+							verifySourcesGate(entries, {
+								strict: Boolean(parsed.strict),
+								offlineOnly: Boolean(parsed.offlineOnly),
+								signal,
+								onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
+							}),
+					);
+					lines.push(gate.formattedReport);
+					if (!gate.passed) {
+						lines.push(`Uyarı (DOCX doğrulama): ${gate.summaryLine}`);
+						if (gate.strictBlocked) {
+							sendKatipReport(pi, ctx, { title: "DOCX Üretimi Engellendi", severity: "error", warningBanner: gate.summaryLine, lines, forceCard: true });
+							publishNextSteps(ctx, {
+								kind: "fix_issues",
+								slug: parsed.slug,
+								summary: gate.summaryLine,
+								command: `DOCX kaynak doğrulamasındaki şu bulguları düzelt: ${gate.summaryLine}`,
+							});
 							return;
 						}
 					}
 				}
 
-				const runResult = await exportLiteraturDocx({
-					workspace: ctx.cwd,
-					slug: parsed.slug,
-					reportPath,
-					outDir: parsed.outDir,
-					formats: plugins,
-					appRoot: APP_ROOT,
-					profile: profile ?? active.profile,
-					...(citationStyle ?? active.citationStyle ? { citationStyle: citationStyle ?? active.citationStyle } : {}),
-					...(locale ?? active.locale ? { locale: locale ?? active.locale } : {}),
-					...(parsed.blindReview ?? active.blindReview ? { blindReview: true } : {}),
-					...(parsed.preflight ?? active.preflight ? { preflight: true } : {}),
-				});
+				const runResult = await withCommandSpinner(
+					ctx,
+					{ title: "DOCX üretiliyor", detail: `${parsed.slug ?? reportPath ?? "rapor"} · ${labelDocxModeTr(targetFormat)}`, cancellable: false },
+					() =>
+						exportLiteraturDocx({
+							workspace: ctx.cwd,
+							slug: parsed.slug,
+							reportPath,
+							outDir: parsed.outDir,
+							formats: plugins,
+							appRoot: APP_ROOT,
+							profile: profile ?? active.profile,
+							...(citationStyle ?? active.citationStyle ? { citationStyle: citationStyle ?? active.citationStyle } : {}),
+							...(locale ?? active.locale ? { locale: locale ?? active.locale } : {}),
+							...(parsed.blindReview ?? active.blindReview ? { blindReview: true } : {}),
+							...(parsed.preflight ?? active.preflight ? { preflight: true } : {}),
+						}),
+				);
 
 				for (const item of runResult.results) {
 					lines.push(`${item.pluginId}: ${item.outputPath}`);
@@ -771,8 +834,20 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 					ctx.ui.notify("DOCX üretilemedi.", "error");
 					return;
 				}
-				ctx.ui.notify(lines.join("\n"), runResult.errors.length > 0 ? "warning" : "info");
+				sendKatipReport(pi, ctx, {
+					title: `DOCX Çıktısı: ${parsed.slug ?? "rapor"}`,
+					badge: labelDocxModeTr(targetFormat),
+					severity: runResult.errors.length > 0 ? "warning" : "success",
+					lines,
+				});
+				if (runResult.errors.length === 0) {
+					publishNextSteps(ctx, { kind: "docx", slug: parsed.slug });
+				}
 			} catch (error) {
+				if (error instanceof CommandCancelledError) {
+					ctx.ui.notify(error.message, "warning");
+					return;
+				}
 				ctx.ui.notify(`DOCX dışa aktarma hatası: ${error instanceof Error ? error.message : String(error)}`, "error");
 			}
 		},
@@ -782,7 +857,8 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 		description: "DOCX biçimini, tez profilini, atıf stilini, dilini, motor durumunu ve yerleşik profilleri yönetir (/docx ayar takma adı).",
 		getArgumentCompletions: getDocxSettingsArgumentCompletions,
 		handler: async (args, ctx) => {
-			await handleDocxSettingsCommand(args, ctx);
+			if (ctx?.cwd) activeCwd = ctx.cwd;
+			await handleDocxSettingsCommand(pi, args, ctx);
 		},
 	});
 }

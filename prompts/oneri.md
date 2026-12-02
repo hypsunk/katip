@@ -46,6 +46,6 @@ Doğrulama veya şema hatası dönerse yalnızca bildirilen alanları düzeltip 
 ## Adım 4: İsteğe Bağlı Doğrulama ve Teslim
 
 - Kapsamlı bir doktora/tez önerisinde kullanıcı doğrulama veya eleştirel ön inceleme isterse `verifier` (`katip_arastirma(islem: "kanit_paketi_kur")`) ve `reviewer` alt-ajanlarıyla kontrol turu yürüt.
-- **Kütüphane kaydı:** Öneride atıf yapılan temel birincil kaynakların künyelerini (başlık, yazar, yıl, DOI/URL) varsayılan olarak `katip_kaynak` aracıyla ortak kütüphaneye (`outputs/.library/references.json`) kaydet.
+- **Kütüphane kaydı:** `belge_uret` (`docKind: "oneri"`) yapılandırılmış `sources` kayıtlarını otomatik olarak ortak kütüphaneye (`outputs/.library/references.json`) ekler; öneride atıf yapılan temel birincil kaynakların tam künyelerini (başlık, yazar, yıl, DOI/URL) varsayılan olarak `katip_kaynak(islem: "ekle")` aracıyla ortak kütüphanede (`outputs/.library/references.json`) zenginleştir.
 - **Tez çalışma alanına devir:** Öneri teslim edildikten sonra `/tez baslat <slug> --oneri <slug>` geçiş seçeneği KATIP arayüzündeki Sonraki Adımlar çubuğunda otomatik sunulur (araç/CLI karşılığı: `katip_tez(islem: "baslat", slug: "<slug>", oneriSlug: "<slug>")`); sohbet yanıtının sonuna ayrıca komut listesi yazma.
 - Son yanıtta kısa Türkçe özet, etik kurul / KVKK için öncelikli eylem maddeleri ve `outputs/<slug>-oneri.md` ile `outputs/<slug>-oneri.provenance.md` dosyalarının mutlak `file:///...` bağlantılarını paylaş.

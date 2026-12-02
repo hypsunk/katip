@@ -5,7 +5,7 @@ description: alphaXiv destekli makale arama, okuma, soru-cevap, kod inceleme ve 
 
 # Alpha Araştırma Araçları
 
-Genel literatür ve konu taraması için KATIP'in kanonik `/arastir` veya `/literatur` iş akışlarını (29 akademik kaynak: `katip_kesif_yurut` / `katip_science_database_search`), tam makale özeti için `/ozetle`, eleştirel değerlendirme için `/incele` kullan.
+Genel literatür ve konu taraması için KATIP'in kanonik `/arastir` veya `/literatur` iş akışlarını (38 akademik kaynak: `katip_kesif_yurut` / `katip_science_database_search`), tam makale özeti için `/ozetle`, eleştirel değerlendirme için `/incele` kullan.
 
 Kullanıcı açıkça başka bir dil istemedikçe yanıtları ve notları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve teknik kimlikleri özgün biçimleriyle koru.
 

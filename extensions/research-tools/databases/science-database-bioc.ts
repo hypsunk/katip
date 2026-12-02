@@ -1,6 +1,7 @@
 import { XMLParser } from "fast-xml-parser";
 
 import { normalizeDoi, normalizePmcid, normalizePmid } from "../../../scripts/lib/research/identity.mjs";
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { withNcbiRateLimit } from "./ncbi-rate-limit.js";
 import { parseRetryAfterMs, ScienceDatabaseRequestError } from "./science-database-http.js";
 
@@ -46,6 +47,7 @@ export type BiocSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 	source?: string;
 };
@@ -222,7 +224,7 @@ async function fetchNcbiText(url: URL, accept: string): Promise<{ body: string; 
 			try {
 				const response = await fetch(url, {
 					headers: { accept, "user-agent": USER_AGENT },
-					signal: controller.signal,
+					signal: combineAdapterSignal(controller.signal),
 				});
 				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));

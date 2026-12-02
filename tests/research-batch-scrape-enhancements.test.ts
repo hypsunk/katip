@@ -463,7 +463,7 @@ describe("research batch scrape R3 enhancements", () => {
 			assert.ok(reportMd.includes(res.bibPath));
 			assert.ok(JSON.parse(readFileSync(join(workspace, res.jsonPath), "utf8")).length === res.records.length);
 			assert.ok(readFileSync(join(workspace, res.bibPath), "utf8").includes("@"));
-			assert.ok(readFileSync(join(workspace, res.csvPath), "utf8").startsWith("index,title,authors,"));
+			assert.ok(readFileSync(join(workspace, res.csvPath), "utf8").replace(/^\uFEFF/u, "").startsWith("index,title,authors,"));
 
 			// Collision on ONLY -2-scrape.csv must force next run to allocate -3
 			writeFileSync(join(workspace, "outputs", "multi-page-2-scrape.csv"), "existing\r\n");

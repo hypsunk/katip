@@ -1,5 +1,6 @@
 import { XMLParser } from "fast-xml-parser";
 
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer, pacingDisabled } from "./request-pacer.js";
 import { parseRetryAfterMs } from "./science-database-http.js";
@@ -39,6 +40,7 @@ type DergiParkSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "citation" | "pub_date" | "relevance";
 };
 
@@ -165,7 +167,7 @@ async function fetchDergiParkPage(url: string): Promise<{ body: string; status: 
 			const response = await fetch(url, {
 				headers: { accept: "text/html,application/xhtml+xml", "user-agent": USER_AGENT },
 				redirect: "follow",
-				signal: controller.signal,
+				signal: combineAdapterSignal(controller.signal),
 			});
 			return { body: await response.text(), status: response.status, url: response.url || url };
 		} finally {
@@ -206,7 +208,7 @@ async function fetchJson(url: URL, options: FetchJsonOptions = {}): Promise<Reco
 			try {
 				const response = await fetch(url, {
 					headers: { accept: "application/json", "user-agent": `KATIP (https://github.com/hypsunk/katip)` },
-					signal: controller.signal,
+					signal: combineAdapterSignal(controller.signal),
 				});
 				if (response.ok) return recordValue(await response.json());
 				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
@@ -350,7 +352,7 @@ async function fetchOaiRecord(identifier: string): Promise<Record<string, unknow
 		try {
 			const response = await fetch(url, {
 				headers: { accept: "application/xml,text/xml", "user-agent": "KATIP (https://github.com/hypsunk/katip)" },
-				signal: controller.signal,
+				signal: combineAdapterSignal(controller.signal),
 			});
 			return { status: response.status, body: await response.text() };
 		} finally {

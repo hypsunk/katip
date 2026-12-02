@@ -11,6 +11,13 @@ import { getModelsJsonPath } from "../model/registry.js";
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+export {
+	DEFAULT_KATIP_UI_SETTINGS,
+	readKatipUiSettings,
+	updateKatipUiSettings,
+	type KatipUiSettings,
+} from "./ui-settings.js";
+
 type ModelLookup = Pick<ModelRuntime, "getModel">;
 
 export function parseModelSpec(spec: string, modelLookup: ModelLookup) {

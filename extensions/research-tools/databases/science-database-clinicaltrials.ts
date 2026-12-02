@@ -1,3 +1,4 @@
+import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
 
@@ -33,6 +34,7 @@ export type ClinicalTrialsSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 	source?: string;
 };
@@ -47,6 +49,8 @@ type ParsedClinicalTrialsQuery =
 		pageToken?: string;
 		status?: string;
 		term: string;
+		yearFrom?: number;
+		yearTo?: number;
 	};
 
 function recordValue(value: unknown): Record<string, unknown> {
@@ -114,6 +118,8 @@ function parseClinicalTrialsQuery(rawQuery: string): ParsedClinicalTrialsQuery {
 	let status: string | undefined;
 	let hasResults: boolean | undefined;
 	let pageToken: string | undefined;
+	let yearFrom: number | undefined;
+	let yearTo: number | undefined;
 
 	const term = trimmed
 		.replace(/(?:^|\s)(cond|intr|status|has_results|page_token|pageToken|year_from|year_to|date_from|date_to|abstracts)=(?:"([^"]+)"|([^\s]+))/gi, (_match, rawKey: string, quoted?: string, unquoted?: string) => {
@@ -128,6 +134,12 @@ function parseClinicalTrialsQuery(rawQuery: string): ParsedClinicalTrialsQuery {
 				else if (val.toLowerCase() === "false") hasResults = false;
 			} else if (key === "page_token" || key === "pagetoken") {
 				pageToken = val;
+			} else if (key === "year_from" || key === "date_from") {
+				const m = val.match(/^(\d{4})/);
+				if (m?.[1]) yearFrom = Number.parseInt(m[1], 10);
+			} else if (key === "year_to" || key === "date_to") {
+				const m = val.match(/^(\d{4})/);
+				if (m?.[1]) yearTo = Number.parseInt(m[1], 10);
 			}
 			return " ";
 		})
@@ -137,7 +149,7 @@ function parseClinicalTrialsQuery(rawQuery: string): ParsedClinicalTrialsQuery {
 	if (!term && !cond && !intr && !status && hasResults === undefined) {
 		throw new Error("ClinicalTrials.gov araması için arama terimi veya filtre gerekir.");
 	}
-	return { cond, hasResults, intr, mode: "search", pageToken, status, term };
+	return { cond, hasResults, intr, mode: "search", pageToken, status, term, yearFrom, yearTo };
 }
 
 function normalizeOutcomes(raw: unknown): Array<Record<string, unknown>> {
@@ -332,7 +344,7 @@ async function fetchClinicalTrialsJson(
 			try {
 				const response = await fetch(url, {
 					headers: { accept: "application/json", "user-agent": USER_AGENT },
-					signal: controller.signal,
+					signal: combineAdapterSignal(controller.signal),
 				});
 				if (options.allowNotFound && response.status === 404) {
 					await response.body?.cancel();
@@ -388,6 +400,7 @@ async function fetchClinicalTrialsJson(
 }
 
 export async function searchClinicalTrials(params: ClinicalTrialsSearchParams): Promise<Record<string, unknown>> {
+	return runWithAdapterSignal(params.signal, async () => {
 	const parsed = parseClinicalTrialsQuery(params.query);
 	const abstractChars = safeAbstractChars(params.abstractChars);
 	const sort = params.sort ?? "relevance";
@@ -440,8 +453,17 @@ export async function searchClinicalTrials(params: ClinicalTrialsSearchParams): 
 		if (parsed.cond) url.searchParams.set("query.cond", parsed.cond);
 		if (parsed.intr) url.searchParams.set("query.intr", parsed.intr);
 		if (parsed.status) url.searchParams.set("filter.overallStatus", parsed.status);
+		const advClauses: string[] = [];
 		if (parsed.hasResults !== undefined) {
-			url.searchParams.set("filter.advanced", `AREA[HasResults]${parsed.hasResults ? "true" : "false"}`);
+			advClauses.push(`AREA[HasResults]${parsed.hasResults ? "true" : "false"}`);
+		}
+		if (parsed.yearFrom !== undefined || parsed.yearTo !== undefined) {
+			const start = parsed.yearFrom !== undefined ? `${parsed.yearFrom}-01-01` : "MIN";
+			const end = parsed.yearTo !== undefined ? `${parsed.yearTo}-12-31` : "MAX";
+			advClauses.push(`AREA[StartDate]RANGE[${start},${end}]`);
+		}
+		if (advClauses.length) {
+			url.searchParams.set("filter.advanced", advClauses.join(" AND "));
 		}
 		url.searchParams.set("pageSize", String(remaining));
 		url.searchParams.set("countTotal", "true");
@@ -455,7 +477,11 @@ export async function searchClinicalTrials(params: ClinicalTrialsSearchParams): 
 		}
 		const studies = arrayValue(payload?.studies);
 		for (const study of studies) {
-			results.push(normalizeClinicalTrialStudy(study, abstractChars));
+			const normalized = normalizeClinicalTrialStudy(study, abstractChars);
+			const studyYear = typeof normalized.year === "number" ? normalized.year : undefined;
+			if (parsed.yearFrom !== undefined && studyYear !== undefined && studyYear < parsed.yearFrom) continue;
+			if (parsed.yearTo !== undefined && studyYear !== undefined && studyYear > parsed.yearTo) continue;
+			results.push(normalized);
 			if (results.length >= limit) break;
 		}
 		nextPageToken = stringValue(payload?.nextPageToken);
@@ -481,4 +507,5 @@ export async function searchClinicalTrials(params: ClinicalTrialsSearchParams): 
 			endpoints,
 		},
 	};
+	});
 }

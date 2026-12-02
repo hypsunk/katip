@@ -11,6 +11,7 @@ import {
 	resolvePiCliPath,
 } from "./runtime.js";
 import { ensureKatipWebSearchConfig } from "./web-access.js";
+import { readKatipUiSettings } from "./ui-settings.js";
 import { maximizeTerminalWindow } from "./window.js";
 import { resolveAllExecutables } from "../system/executables.js";
 
@@ -111,7 +112,7 @@ const SPLASH_KEEP_VALUES: Record<string, true> = { "0": true, "false": true, "no
 // ("regular") draws on the main screen, so an inherited alt screen would swallow
 // the transcript and leave it behind on exit.
 export function shouldPlayStartupSplash(
-	options: Pick<PiRuntimeOptions, "piArgs">,
+	options: Pick<PiRuntimeOptions, "piArgs"> & { katipUi?: { splash?: boolean; animations?: boolean } },
 	tui: boolean,
 	io: { stdinIsTTY?: boolean; stdoutIsTTY?: boolean } = {
 		stdinIsTTY: process.stdin.isTTY,
@@ -120,11 +121,23 @@ export function shouldPlayStartupSplash(
 	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
 	if (!tui || !io.stdinIsTTY || !io.stdoutIsTTY) return false;
+	if (env.NO_COLOR !== undefined) return false;
+	if ((env.TERM ?? "").toLowerCase() === "dumb") return false;
+	if (env.KATIP_NO_ANIM === "1") return false;
+	if (options.katipUi?.splash === false || options.katipUi?.animations === false) return false;
 	const noSplash = env.KATIP_NO_SPLASH?.trim().toLowerCase();
 	if (noSplash && !SPLASH_KEEP_VALUES[noSplash]) return false;
 	const args = options.piArgs ?? [];
 	const modeIndex = args.indexOf("--tui-mode");
 	return !(modeIndex >= 0 && args[modeIndex + 1] === "regular");
+}
+
+export function shouldAutoMaximizeTerminal(
+	katipUi: { autoMaximize?: boolean } | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	if (env.KATIP_NO_MAXIMIZE === "1") return false;
+	return katipUi?.autoMaximize !== false;
 }
 
 export function ensureLaunchWebSearchConfig(
@@ -142,26 +155,21 @@ export async function launchPiChat(options: PiRuntimeOptions): Promise<void> {
 	ensureKatipCommandShim(options.appRoot, options.katipAgentDir);
 	ensureKatipWorkspaceScaffold(options.workingDir);
 	ensureLaunchWebSearchConfig(options.katipAgentDir);
-	// Outside RPC mode Pi reads piped stdin until EOF and prepends it to the
-	// prompt, so an open but idle stdin from a non-TTY parent would hang an
-	// explicit prompt forever.
 	const explicitPrompt = Boolean(options.oneShotPrompt || options.initialPrompt);
 	const stdin = explicitPrompt && options.mode !== "rpc" && !process.stdin.isTTY ? "ignore" : "inherit";
-	// Pi's fullscreen UI hides anything printed before it starts, so the TUI
-	// session shows these itself; one-shot and JSON runs print them as before.
 	const notice = options.preLaunchNotice ?? "";
 	const tui = options.mode !== "rpc" && options.mode !== "json" && !options.oneShotPrompt;
-	if (tui && process.stdout.isTTY) await maximizeTerminalWindow();
+	const katipUi = readKatipUiSettings(resolve(options.katipAgentDir, "settings.json"));
+	if (tui && process.stdout.isTTY && shouldAutoMaximizeTerminal(katipUi)) await maximizeTerminalWindow();
 	if (notice && !tui) process.stderr.write(`${notice}\n`);
 	const env = buildPiEnv(options, executables);
 	env.KATIP_LAUNCH_NOTICE = notice && tui ? notice : undefined;
-	const withSplash = shouldPlayStartupSplash(options, tui);
+	if (!katipUi.animations) env.KATIP_NO_ANIM = "1";
+	const withSplash = shouldPlayStartupSplash({ ...options, katipUi }, tui);
 	if (withSplash) await playStartupSplash();
 	try {
 		process.exitCode = await runPi(options, buildPiArgs(options), env, stdin);
 	} finally {
-		// The splash left its alternate screen open for Pi; without this pop the shell
-		// would come back to a frozen splash frame after /quit.
 		if (withSplash) leaveSplashAltScreen();
 	}
 }

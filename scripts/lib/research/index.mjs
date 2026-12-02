@@ -30,6 +30,7 @@ export {
 } from "./evidence.mjs";
 export {
 	LITERATUR_MODES,
+	LITERATUR_MODE_ALIASES,
 	RUN_PROFILE_VERSION,
 	RUN_SCHEMA_VERSION,
 	RUN_STAGES,
@@ -41,6 +42,7 @@ export {
 	createRun,
 	foldSlugText,
 	lastStepFor,
+	normalizeLiteraturMode,
 	normalizeResearchSlug,
 	readRun,
 	resumeRun,
@@ -50,6 +52,7 @@ export {
 	selectSlugWords,
 	stateDigest,
 	stepFor,
+	stripSlugRunSuffix,
 	submitStage,
 	updateRunMetadata,
 	withRunClaim,
@@ -197,6 +200,11 @@ export {
 	retractionWatchIndexFromCsv,
 	verifyReferencesIntegrity,
 } from "./doi-integrity.mjs";
+export {
+	evaluateStrictGate,
+	normalizeIntegrityInput,
+	verifySourcesGate,
+} from "./verify-gate.mjs";
 export {
 	QUICK_SCAN_JUDGMENT_SCHEMA,
 	QUICK_SCAN_RELEVANCE_THRESHOLD,

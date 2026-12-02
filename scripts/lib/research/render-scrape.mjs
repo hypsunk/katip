@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
-import { formatSingleReference, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
+import { formatBibliography, formatSingleReference, normalizeCitationStyle, normalizeCslLocale, parseCslAuthorName } from "./csl-formatter.mjs";
 import { lintRenderedReport } from "./output-linter.mjs";
 import { ResearchError, ensureDir, resolveWorkspacePath, sha256 } from "./workspace.mjs";
 
@@ -45,6 +45,12 @@ export const EN_ONLY_DISCOVERY_CHANNELS = [
 	"clinicaltrials",
 	"dblp",
 	"eric",
+	"chemrxiv",
+	"eartharxiv",
+	"psyarxiv",
+	"socarxiv",
+	"lens",
+	"dimensions",
 ];
 
 export const MULTILINGUAL_DISCOVERY_CHANNELS = [
@@ -68,6 +74,12 @@ export const SCRAPE_EXTENDED_DISCOVERY_CHANNELS = [
 	"clinicaltrials",
 	"dblp",
 	"eric",
+	"chemrxiv",
+	"eartharxiv",
+	"psyarxiv",
+	"socarxiv",
+	"lens",
+	"dimensions",
 ];
 
 export const SCRAPE_DOI_MATRIX_CHANNELS = [
@@ -84,6 +96,7 @@ export const SCRAPE_DOI_MATRIX_CHANNELS = [
 	"arxiv",
 	"scidb",
 	"unpaywall",
+	"iascholar",
 ];
 
 function escapeCell(value) {
@@ -255,33 +268,56 @@ export function writeScrapeBundle(allocated, contents) {
 	}
 }
 
-function formatAuthorsApa(authors) {
+function cleanInlineText(value) {
+	return String(value ?? "").replace(/\r?\n/gu, " ").replace(/\s+/gu, " ").trim();
+}
+
+function formatSingleApaAuthor(raw) {
+	const parsed = parseCslAuthorName(raw);
+	if (!parsed) return cleanInlineText(raw);
+	if (parsed.literal) return parsed.literal;
+	const initials = (parsed.given ?? "")
+		.split(/[\s.-]+/u)
+		.filter(Boolean)
+		.map((part) => `${part[0].toLocaleUpperCase("tr-TR")}.`)
+		.join(" ");
+	return initials ? `${parsed.family}, ${initials}` : parsed.family;
+}
+
+function formatAuthorsApa(authors, locale = "tr-TR", options = {}) {
 	if (!Array.isArray(authors) || authors.length === 0) return "Yazar yok";
-	if (authors.length === 1) return authors[0];
-	if (authors.length <= 20) {
-		return `${authors.slice(0, -1).join(", ")}, & ${authors[authors.length - 1]}`;
+	const abbreviate = options?.abbreviateAuthors === true;
+	const formatted = authors
+		.map((a) => (abbreviate ? formatSingleApaAuthor(a) : cleanInlineText(a)))
+		.filter(Boolean);
+	if (formatted.length === 0) return "Yazar yok";
+	if (formatted.length === 1) return formatted[0];
+	const conj = abbreviate && String(locale).toLowerCase().startsWith("tr") ? " ve " : ", & ";
+	if (formatted.length <= 20) {
+		return `${formatted.slice(0, -1).join(", ")}${conj}${formatted[formatted.length - 1]}`;
 	}
-	return `${authors.slice(0, 19).join(", ")}, … ${authors[authors.length - 1]}`;
+	return `${formatted.slice(0, 19).join(", ")}, … ${formatted[formatted.length - 1]}`;
 }
 
 /**
  * Kaydı APA 7 biçiminde tek satırlık numaralı kaynakça maddesine dönüştürür.
  * Eksik tarih/yazar için (`t.y.`, `Yazar yok`) uydurma yapılmaz.
  */
-export function formatApa7Citation(record, index) {
-	const authorsText = formatAuthorsApa(record.authors);
+export function formatApa7Citation(record, index, options = {}) {
+	const locale = options?.locale ?? "tr-TR";
+	const authorsText = formatAuthorsApa(record.authors, locale, options);
 	const authorPart = authorsText.endsWith(".") ? authorsText : `${authorsText}.`;
 	const yearPart = record.year ? `(${record.year}).` : "(t.y.).";
-	const cleanTitle = escapeCell(record.title) || "(Başlıksız kayıt)";
+	const cleanTitle = cleanInlineText(record.title) || "(Başlıksız kayıt)";
 	const titlePart = /[.!?]$/u.test(cleanTitle) ? cleanTitle : `${cleanTitle}.`;
 
 	const venueParts = [];
-	if (record.venue) venueParts.push(escapeCell(record.venue));
+	if (record.venue) venueParts.push(cleanInlineText(record.venue));
 	if (record.volume) {
-		const issuePart = record.issue ? `(${escapeCell(record.issue)})` : "";
-		venueParts.push(`${escapeCell(record.volume)}${issuePart}`);
+		const issuePart = record.issue ? `(${cleanInlineText(record.issue)})` : "";
+		venueParts.push(`${cleanInlineText(record.volume)}${issuePart}`);
 	}
-	if (record.pages) venueParts.push(escapeCell(record.pages));
+	if (record.pages) venueParts.push(cleanInlineText(record.pages));
 	const venueJoined = venueParts.join(", ");
 	const venueSection = venueJoined.length > 0 ? (/[.!?]$/u.test(venueJoined) ? venueJoined : `${venueJoined}.`) : null;
 
@@ -297,9 +333,8 @@ const SCRAPE_STYLE_LABELS = {
 	numeric: "Sayısal",
 };
 
-function formatScrapeCslReference(record, index, style, locale) {
-	const ref = formatSingleReference(record, { style, locale });
-	if (!ref) return formatApa7Citation(record, index);
+function formatScrapeCslLine(ref, record, index, style, locale) {
+	if (!ref) return formatApa7Citation(record, index, { locale });
 	if (style === "ieee") return `[${index}] ${ref.replace(/^\[\d+\]\s*/u, "")}`;
 	if (style === "vancouver") return `${index}. ${ref.replace(/^\d+\.\s*/u, "")}`;
 	return `[${index}] ${ref}`;
@@ -307,7 +342,7 @@ function formatScrapeCslReference(record, index, style, locale) {
 
 function fieldOrDefault(value, fallback = "sağlanmadı") {
 	if (value === null || value === undefined) return fallback;
-	const str = String(value).trim();
+	const str = cleanInlineText(value);
 	return str.length > 0 ? str : fallback;
 }
 
@@ -332,6 +367,8 @@ export function renderScrapeOutputs({
 	csvRelativePath,
 	citationStyle,
 	locale,
+	integritySummary,
+	integrityWarnings,
 }) {
 	const reportDate = date ?? new Date().toISOString().slice(0, 10);
 	const exportMeta = [
@@ -347,6 +384,14 @@ export function renderScrapeOutputs({
 		`- **Çalıştırılan sorgular:** TR: \`${queries.turkishDirect}\`${queries.turkishSynonym ? ` / \`${queries.turkishSynonym}\`` : ""} · EN: \`${queries.englishDirect}\`${queries.englishSynonym ? ` / \`${queries.englishSynonym}\`` : ""}`,
 		`- **Kapsam penceresi:** ${windowNotes || "Keşif çağrısı başına limit: 20, offset: 0 (tek sayfa)"}`,
 		...(exportMeta.length > 0 ? [`- **Dışa aktarılan dosyalar:** ${exportMeta.join(" · ")}`] : []),
+		...(integritySummary
+			? [
+				`- **Bütünlük denetimi:** ${integritySummary.retractionWatchLoaded === false ? "Retraction Watch önbelleği yok (taranamadı)" : `${integritySummary.retracted} geri çekilmiş, ${integritySummary.concern} endişe, ${integritySummary.corrected} düzeltme`}`,
+			]
+			: []),
+		...(Array.isArray(integrityWarnings) && integrityWarnings.length > 0
+			? integrityWarnings.map((w) => `- **Bütünlük uyarısı:** ${cleanInlineText(w)}`)
+			: []),
 		"",
 		"## 1. Kapsam",
 		"",
@@ -366,7 +411,7 @@ export function renderScrapeOutputs({
 	} else {
 		records.forEach((rec, idx) => {
 			const num = idx + 1;
-			lines.push(`### [${num}] ${escapeCell(rec.title || "(Başlıksız kayıt)")}`, "");
+			lines.push(`### [${num}] ${cleanInlineText(rec.title || "(Başlıksız kayıt)")}`, "");
 			lines.push(`- **Yazarlar:** ${rec.authors?.length ? rec.authors.join("; ") : "sağlanmadı"}`);
 			lines.push(`- **Yayın yılı:** ${rec.year ?? "sağlanmadı"}`);
 			lines.push(`- **Dergi / Kurum:** ${fieldOrDefault(rec.venue)}`);
@@ -375,8 +420,9 @@ export function renderScrapeOutputs({
 			lines.push(
 				`- **Kimlikler:** DOI: ${fieldOrDefault(rec.doi)} · arXiv: ${fieldOrDefault(rec.arxivId)} · PMID: ${fieldOrDefault(rec.pmid)} · PMCID: ${fieldOrDefault(rec.pmcid)}`,
 			);
-			if (rec.preprintOfDoi) lines.push(`- **Ön baskı bağı:** Yayımlanmış DOI \`${rec.preprintOfDoi}\``);
-			if (rec.publishedVersionDoi) lines.push(`- **Yayın sürümü bağı:** Ön baskı DOI \`${rec.publishedVersionDoi}\``);
+			if (rec.preprintOfDoi) lines.push(`- **Ön baskı bağı:** Ön baskı DOI \`${rec.preprintOfDoi}\``);
+			if (rec.publishedVersionDoi) lines.push(`- **Yayın sürümü bağı:** Yayımlanmış DOI \`${rec.publishedVersionDoi}\``);
+			if (rec.integrity) lines.push(`- **Bütünlük durumu:** ${fieldOrDefault(rec.integrity)}`);
 			lines.push(`- **Dil:** ${fieldOrDefault(rec.language)}`);
 			lines.push(
 				`- **OA / Lisans / Sürüm:** ${fieldOrDefault(rec.oaStatus)} · Lisans: ${fieldOrDefault(rec.license)} · Sürüm: ${fieldOrDefault(rec.version)}`,
@@ -396,7 +442,7 @@ export function renderScrapeOutputs({
 	} else {
 		records.forEach((rec, idx) => {
 			const num = idx + 1;
-			lines.push(`**[${num}]** ${escapeCell(rec.title || "(Başlıksız kayıt)")}`);
+			lines.push(`**[${num}]** ${cleanInlineText(rec.title || "(Başlıksız kayıt)")}`);
 			lines.push(`- Makale/yayıncı sayfası: ${fieldOrDefault(rec.publisherUrl ?? rec.url)}`);
 			lines.push(`- DOI resolver: ${fieldOrDefault(rec.doiUrl)}`);
 			lines.push(`- Tam metin HTML: ${rec.fullTextUrls?.length ? rec.fullTextUrls.join(" · ") : "sağlanmadı"}`);
@@ -414,13 +460,28 @@ export function renderScrapeOutputs({
 	lines.push(`## ${bibHeading}`, "");
 	if (!Array.isArray(records) || records.length === 0) {
 		lines.push("Kaynak bulunamadı.", "");
+	} else if (activeStyle) {
+		// Toplu CSL biçimlendirme aynı yazar–yıl kayıtları için 2024a / 2024b ayrımını korur;
+		// alfabetik sıralı stillerde bile her kaydı özgün sırasıyla eşleştiririz.
+		const textById = new Map();
+		try {
+			const tagged = records.map((rec, idx) => ({ ...rec, citekey: `scrape-${idx}` }));
+			const batch = formatBibliography(tagged, { style: activeStyle, locale: activeLocale });
+			for (const entry of Array.isArray(batch?.entries) ? batch.entries : []) {
+				if (entry?.id && entry?.text) textById.set(entry.id, entry.text);
+			}
+		} catch {
+			// Tekil biçimlendirmeye düşülür.
+		}
+		records.forEach((rec, idx) => {
+			const batchText = textById.get(`scrape-${idx}`);
+			const singleText = batchText || formatSingleReference(rec, { style: activeStyle, locale: activeLocale });
+			lines.push(formatScrapeCslLine(singleText, rec, idx + 1, activeStyle, activeLocale));
+		});
+		lines.push("");
 	} else {
 		records.forEach((rec, idx) => {
-			lines.push(
-				activeStyle
-					? formatScrapeCslReference(rec, idx + 1, activeStyle, activeLocale)
-					: formatApa7Citation(rec, idx + 1),
-			);
+			lines.push(formatApa7Citation(rec, idx + 1, { locale: activeLocale }));
 		});
 		lines.push("");
 	}
@@ -430,6 +491,7 @@ export function renderScrapeOutputs({
 		requiredHeadings: ["1. Kapsam", "2. Kayıtlar", "3. Bağlantılar", bibHeading],
 		requireCitations: false,
 		language: "tr",
+		mode: "scrape",
 	});
 	if (!lint.ok) {
 		throw new ResearchError(
@@ -447,6 +509,14 @@ export function renderScrapeOutputs({
 		`- **Kapsam penceresi:** ${windowNotes || "Keşif çağrısı başına limit: 20, offset: 0"}`,
 		`- **Bulunan tekil kayıt:** ${records.length}`,
 		`- **DOI durumu:** çözülen/mevcut ${doiStats?.resolved ?? 0}, çözülemeyen ${doiStats?.unresolved ?? 0}`,
+		...(integritySummary
+			? [
+				`- **Bütünlük denetimi:** ${integritySummary.retractionWatchLoaded === false ? "Retraction Watch önbelleği yok (taranamadı)" : `${integritySummary.retracted} geri çekilmiş, ${integritySummary.concern} endişe, ${integritySummary.corrected} düzeltme`}`,
+			]
+			: []),
+		...(Array.isArray(integrityWarnings) && integrityWarnings.length > 0
+			? integrityWarnings.map((w) => `- **Uyarı:** ${cleanInlineText(w)}`)
+			: []),
 		`- **Rapor:** ${reportRelativePath ?? `outputs/${slug}-scrape.md`}`,
 		`- **Köken dosyası:** ${provenanceRelativePath ?? `outputs/${slug}-scrape.provenance.md`}`,
 		...(bibRelativePath ? [`- **BibTeX:** ${bibRelativePath}`] : []),

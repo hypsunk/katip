@@ -1,4 +1,5 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
@@ -13,6 +14,7 @@ export type EricSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 };
 
@@ -289,7 +291,7 @@ async function fetchEricJson(url: URL): Promise<Record<string, unknown>> {
 			try {
 				const response = await fetch(url, {
 					headers: { accept: "application/json", "user-agent": USER_AGENT },
-					signal: controller.signal,
+					signal: combineAdapterSignal(controller.signal),
 				});
 				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
 				if (!response.ok) {

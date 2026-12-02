@@ -10,7 +10,7 @@ KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları
 
 ## İş Akışı
 
-1. **Çıkar** — Hedef makaleden ve bağlantılı koddan uygulama ayrıntılarını çekmek için `researcher` alt-ajanını kullan. `CHANGELOG.md` varsa planlamadan veya sürdürmeden önce en son ilgili kayıtları oku.
+1. **Çıkar** — Çalışma alanında aynı konuya ait önceki `outputs/<slug>-audit.md`, `outputs/<slug>-summary.md`, `outputs/<slug>-hizli.md` veya `outputs/<slug>.md` çıktıları varsa önce bunları oku; eksik uygulama ayrıntılarını hedef makaleden ve bağlantılı koddan çekmek için `researcher` alt-ajanını kullan. `CHANGELOG.md` varsa planlamadan veya sürdürmeden önce en son ilgili kayıtları oku.
 2. **Tarif turu** — Önce çalışma alanında aynı konuya ait mevcut bir `/tarif` çıktısı (`outputs/<slug>-recipe.md`) olup olmadığını kontrol et; varsa sıfırdan çıkarmak yerine o tarif belgesini okuyup devral. Yoksa ML eğitimi, ince ayar, karşılaştırmalı ölçüm veya veri kümesi ağırlıklı hedeflerde çalıştırma planlamasından önce bir tarif çıkarma turu yap. İddia edilen her sonucu, onu üreten tam veri kümesine, yönteme, hiperparametrelere, hesaplama varsayımlarına, ölçüte ve kod yoluna bağla. Mümkün olduğunda veri kümesi erişilebilirliğini/şemasını doğrula ve kontrol edilmemiş ayrıntıları kullanılabilir olduklarını varsaymak yerine `unverified` olarak işaretle.
 3. **Plan** — Hangi kodun, veri kümelerinin, ölçütlerin ve ortamın gerektiğini belirle. Neyin doğrulandığı, neyin çıkarıldığı, neyin hâlâ eksik olduğu ve tekrarlamanın başarılı olup olmadığına karar vermek için hangi kontrollerin veya test kâhinlerinin kullanılacağı konusunda açık ol.
 4. **Ortam** — Herhangi bir şey çalıştırmadan önce kullanıcıya nerede çalıştırılacağını sor:

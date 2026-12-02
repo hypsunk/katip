@@ -358,7 +358,7 @@ describe("Faz 4: yardımcı araçlar, çakışma koruması ve slash komutları",
 			await handler!("liste", ctx);
 			assert.match(notes.at(-1) ?? "", new RegExp(run.slug));
 			await handler!(`kanal_durum ${run.slug}`, ctx);
-			assert.match(notes.at(-1) ?? "", /web_search=var/);
+			assert.match(notes.at(-1) ?? "", /web_search=var|web araması: var/);
 		} finally {
 			rmSync(workspace, { recursive: true, force: true });
 		}

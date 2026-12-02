@@ -1,4 +1,5 @@
 import { normalizeArxivId, normalizeDoi, normalizePmcid, normalizePmid } from "../../../scripts/lib/research/identity.mjs";
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
@@ -35,6 +36,7 @@ export type OpenAireSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 	source?: string;
 };
@@ -316,7 +318,7 @@ async function fetchOpenAireJson(url: URL): Promise<Record<string, unknown>> {
 					"user-agent": USER_AGENT,
 					...(token ? { authorization: `Bearer ${token}` } : {}),
 				};
-				const response = await fetch(url, { headers, signal: controller.signal });
+				const response = await fetch(url, { headers, signal: combineAdapterSignal(controller.signal) });
 				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
 				if (!response.ok) {
 					await response.body?.cancel();

@@ -13,26 +13,42 @@ import {
 	ResearchError,
 	createRun,
 	foldTurkish,
+	normalizeLiteraturMode as normalizeCanonicalLiteraturMode,
 	readRun,
 	resumeRun,
 } from "../../../scripts/lib/research/index.mjs";
+import { detectSeedInventory, type SeedInventoryInfo } from "./discovery-seed.js";
 import { clearSessionResearchBinding, getSessionResearchBinding, setSessionResearchBinding } from "./research-session-state.js";
 
-const RUN_COMMANDS = new Set(["derinarastir", "literatur"]);
-const WEB_ENABLED_COMMANDS = new Set(["arastir", "scrape", "derinarastir", "literatur", "ozetle", "karsilastir", "denetle", "incele", "tarif", "taslak"]);
-const CUSTOM_ENTRY = "katip:research-run";
+export { detectSeedInventory, type SeedInventoryInfo } from "./discovery-seed.js";
 
-export interface SeedInventoryInfo {
-	path: string;
-	kind: "inventory" | "scrape";
-	recordCount: number;
-}
+const RUN_COMMANDS = new Set(["derinarastir", "literatur"]);
+const ARASTIR_PROMPT_PREFIX = "Şu konu için hızlı kaynak taraması";
+const COMMAND_TOOL_CAPABILITIES: Readonly<Record<string, { web?: boolean; subagent?: boolean }>> = {
+	arastir: { web: true },
+	scrape: { web: true },
+	derinarastir: { web: true, subagent: true },
+	literatur: { web: true, subagent: true },
+	oneri: { web: true, subagent: true },
+	tekrarla: { web: true, subagent: true },
+	tez: { web: true, subagent: true },
+	ozetle: { web: true, subagent: true },
+	karsilastir: { web: true, subagent: true },
+	denetle: { web: true, subagent: true },
+	incele: { web: true, subagent: true },
+	tarif: { web: true, subagent: true },
+	taslak: { web: true, subagent: true },
+};
+const CUSTOM_ENTRY = "katip:research-run";
 
 export interface ResearchRunBinding {
 	slug: string;
+	parentSlug?: string;
+	seedSlug?: string;
 	runId?: string;
 	workflow: "derinarastir" | "literatur";
 	mode: string | null;
+	topic?: string;
 	attempt: number;
 	stage: string;
 	next: string;
@@ -43,13 +59,14 @@ export interface ResearchRunBinding {
 export interface ParsedResearchCommand {
 	command: "derinarastir" | "literatur";
 	resumeSlug: string | null;
+	seedSlug?: string | null;
 	mode: string | null;
+	invalidMode?: string | null;
 	topic: string;
 }
 
 function normalizeLiteraturMode(raw: string): string | null {
-	const folded = foldTurkish(raw.normalize("NFC").trim());
-	return LITERATUR_MODES.includes(folded) ? folded : null;
+	return normalizeCanonicalLiteraturMode(raw);
 }
 
 function parseKipToken(token: string): string | null {
@@ -68,12 +85,18 @@ export function parseResearchCommand(text: string): ParsedResearchCommand | null
 	if (!command || !RUN_COMMANDS.has(command)) return null;
 	const workflow = command === "literatur" ? "literatur" : "derinarastir";
 	let resumeSlug: string | null = null;
+	let seedSlug: string | null = null;
 	let mode: string | null = null;
 	const rest: string[] = [];
 	for (let index = 0; index < tokens.length; index += 1) {
 		const token = tokens[index]!;
 		if (token === "--devam") {
 			resumeSlug = tokens[index + 1] ?? "";
+			index += 1;
+			continue;
+		}
+		if (token === "--tohum") {
+			seedSlug = tokens[index + 1] ?? "";
 			index += 1;
 			continue;
 		}
@@ -96,43 +119,24 @@ export function parseResearchCommand(text: string): ParsedResearchCommand | null
 				remaining.shift();
 			}
 		}
-		return { command: workflow, resumeSlug, mode, topic: remaining.join(" ").trim() };
+		return {
+			command: workflow,
+			resumeSlug,
+			...(seedSlug !== null ? { seedSlug } : {}),
+			mode,
+			topic: remaining.join(" ").trim(),
+		};
 	}
-	return { command: workflow, resumeSlug, mode, topic: rest.join(" ").trim() };
+	return { command: workflow, resumeSlug, ...(seedSlug !== null ? { seedSlug } : {}), mode, topic: rest.join(" ").trim() };
 }
 
-export function buildCleanPrompt(parsed: ParsedResearchCommand): string {
+export function buildCleanPrompt(parsed: ParsedResearchCommand, binding?: Pick<ResearchRunBinding, "mode" | "topic">): string {
 	const parts = [`/${parsed.command}`];
-	if (parsed.mode) parts.push(parsed.mode);
-	if (parsed.topic) parts.push(parsed.topic);
+	const effectiveMode = parsed.mode ?? binding?.mode ?? null;
+	const effectiveTopic = parsed.topic || binding?.topic || "";
+	if (effectiveMode) parts.push(effectiveMode);
+	if (effectiveTopic) parts.push(effectiveTopic);
 	return parts.join(" ");
-}
-
-/** Aynı slug için önceki `/arastir` envanteri veya `/scrape` CSL-JSON çıktısı varsa saptar. */
-export function detectSeedInventory(cwd: string, slug: string): SeedInventoryInfo | null {
-	const candidates: Array<{ rel: string; kind: "inventory" | "scrape" }> = [
-		{ rel: `outputs/.drafts/${slug}-inventory.json`, kind: "inventory" },
-		{ rel: `outputs/${slug}-scrape.json`, kind: "scrape" },
-	];
-	for (const candidate of candidates) {
-		const abs = resolve(cwd, candidate.rel);
-		if (!existsSync(abs)) continue;
-		try {
-			const parsed = JSON.parse(readFileSync(abs, "utf8")) as unknown;
-			const records =
-				candidate.kind === "inventory"
-					? (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray((parsed as { records?: unknown[] }).records)
-						? (parsed as { records: unknown[] }).records
-						: null)
-					: (Array.isArray(parsed) ? parsed : null);
-			if (records && records.length > 0) {
-				return { path: candidate.rel, kind: candidate.kind, recordCount: records.length };
-			}
-		} catch {
-			// Bozuk veya yarım tohum dosyası yoksayılır.
-		}
-	}
-	return null;
 }
 
 /** Motorun koşu yönergesi: aşama kapıları, artefakt yolları ve commit sözleşmesi. */
@@ -298,6 +302,9 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 		cwd: string,
 	): { ok: true; binding: ResearchRunBinding } | { ok: false; error: string } => {
 		try {
+			if (parsed.invalidMode) {
+				return { ok: false, error: `E_MODE_INVALID: literatur kipi geçersiz: ${parsed.invalidMode}. Geçerli: ${LITERATUR_MODES.join(", ")}.` };
+			}
 			if (parsed.resumeSlug !== null) {
 				if (!/^[a-z0-9][a-z0-9-]{0,79}$/u.test(parsed.resumeSlug)) {
 					return { ok: false, error: `Geçersiz çalışma adı: ${parsed.resumeSlug || "(boş)"}` };
@@ -306,17 +313,23 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 					return { ok: false, error: "--devam ile yeni konu verilemez; konu kayıtlı koşudan gelir." };
 				}
 				const context = resumeRun({ workspace: cwd, slug: parsed.resumeSlug });
-				return { ok: true, binding: toBinding(context.state) };
+				return { ok: true, binding: toBinding(context.state, parsed.seedSlug ?? undefined) };
 			}
 			if (parsed.topic.length === 0) {
 				return { ok: false, error: "Araştırma konusu boş olamaz." };
 			}
 			const state = createRun({ workspace: cwd, workflow: parsed.command, mode: parsed.mode, topic: parsed.topic });
-			return { ok: true, binding: toBinding(state) };
+			return { ok: true, binding: toBinding(state, parsed.seedSlug ?? undefined) };
 		} catch (error) {
 			if (error instanceof ResearchError) return { ok: false, error: `${error.code}: ${error.message}` };
 			return { ok: false, error: error instanceof Error ? error.message : String(error) };
 		}
+	};
+
+	const activateCommandTools = (cmd: string) => {
+		const caps = COMMAND_TOOL_CAPABILITIES[cmd];
+		if (!caps) return;
+		enableResearchTools(pi, { includeSubagent: Boolean(caps.subagent) });
 	};
 
 	pi.on("input", (event, ctx) => {
@@ -324,15 +337,18 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 		if (!parsed) {
 			const trimmed = event.text.trim();
 			if (trimmed.startsWith("/")) {
-				const cmd = trimmed.slice(1).split(/\s+/u)[0] ?? "";
-				if (WEB_ENABLED_COMMANDS.has(cmd)) enableResearchTools(pi);
+				const cmd = (trimmed.slice(1).split(/\s+/u)[0] ?? "").toLowerCase();
+				activateCommandTools(cmd);
+				// /derinarastir ve /literatur dışındaki her slash komutu eski koşu bağını temizler.
+				bindings.delete(sessionKey(ctx));
 				if (cmd === "arastir") {
-					bindings.delete(sessionKey(ctx));
 					setSessionResearchBinding(ctx.cwd, {
 						slug: "__arastir__",
 						runId: randomUUID(),
 						workflow: "arastir",
 					});
+				} else {
+					clearSessionResearchBinding(ctx.cwd);
 				}
 			}
 			return { action: "continue" };
@@ -355,7 +371,7 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 		} catch {
 			// Oturuma yazılamazsa bellek içi bağ kalır.
 		}
-		return { action: "transform", text: buildCleanPrompt(parsed) };
+		return { action: "transform", text: buildCleanPrompt(parsed, resolved.binding) };
 	});
 
 	const restoreFromSession = (ctx: { cwd: string; sessionManager?: { getSessionId?: () => string; getEntries?: () => unknown[]; getBranch?: () => unknown[] } }) => {
@@ -366,7 +382,12 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 			if (entry?.type !== "custom" || entry.customType !== CUSTOM_ENTRY || !entry.data?.slug) continue;
 			try {
 				const fresh = readRun(ctx.cwd, entry.data.slug);
-				const binding = toBinding(fresh);
+				if (fresh.published || fresh.status === "completed" || fresh.stage === "done") {
+					bindings.delete(key);
+					clearSessionResearchBinding(ctx.cwd);
+					break;
+				}
+				const binding = toBinding(fresh, entry.data.seedSlug);
 				bindings.set(key, binding);
 				if (binding.runId) {
 					setSessionResearchBinding(ctx.cwd, {
@@ -393,18 +414,33 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", (event, ctx) => {
 		const key = sessionKey(ctx);
 		let binding = bindings.get(key);
+		if (binding) {
+			try {
+				const live = readRun(ctx.cwd, binding.slug);
+				if (live.published || live.status === "completed" || live.stage === "done") {
+					bindings.delete(key);
+					clearSessionResearchBinding(ctx.cwd);
+					binding = undefined;
+				}
+			} catch {
+				// Koşu silindiyse bağı bırak.
+				bindings.delete(key);
+				clearSessionResearchBinding(ctx.cwd);
+				binding = undefined;
+			}
+		}
 		if (!binding) {
 			const candidate = event.messageType === "user" ? event.prompt : "";
 			const parsed = candidate ? parseResearchCommand(candidate) : null;
 			if (!parsed) {
 				const trimmed = candidate.trim();
 				if (trimmed.startsWith("/")) {
-					const cmd = trimmed.slice(1).split(/\s+/u)[0] ?? "";
-					if (WEB_ENABLED_COMMANDS.has(cmd)) enableResearchTools(pi);
+					const cmd = (trimmed.slice(1).split(/\s+/u)[0] ?? "").toLowerCase();
+					activateCommandTools(cmd);
 					if (cmd === "arastir" && getSessionResearchBinding(ctx.cwd)?.workflow !== "arastir") {
 						setSessionResearchBinding(ctx.cwd, { slug: "__arastir__", runId: randomUUID(), workflow: "arastir" });
 					}
-				} else if (trimmed.startsWith("Şu konu için hızlı kaynak taraması yap:")) {
+				} else if (trimmed.startsWith(ARASTIR_PROMPT_PREFIX)) {
 					enableResearchTools(pi);
 					if (getSessionResearchBinding(ctx.cwd)?.workflow !== "arastir") {
 						setSessionResearchBinding(ctx.cwd, { slug: "__arastir__", runId: randomUUID(), workflow: "arastir" });
@@ -432,7 +468,10 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 		enableResearchTools(pi, { includeSubagent: true });
 		const sections = event.systemPromptOptions.sections;
 		if (sections && typeof sections === "object") {
-			const seedInventory = detectSeedInventory(ctx.cwd, binding.slug);
+			const seedInventory = detectSeedInventory(ctx.cwd, binding.slug, {
+				explicitSeedSlug: binding.seedSlug,
+				parentSlug: binding.parentSlug,
+			});
 			sections.katip_research = buildResearchDirective(binding, { seedInventory });
 		}
 	});
@@ -452,12 +491,18 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 	});
 }
 
-function toBinding(state: { slug: string; runId?: string; workflow: string; mode: string | null; activeAttempt: number; stage: string; next: string }): ResearchRunBinding {
+function toBinding(
+	state: { slug: string; parentSlug?: string; runId?: string; workflow: string; mode: string | null; topic?: string; activeAttempt: number; stage: string; next: string },
+	seedSlug?: string,
+): ResearchRunBinding {
 	return {
 		slug: state.slug,
+		...(typeof state.parentSlug === "string" && state.parentSlug ? { parentSlug: state.parentSlug } : {}),
+		...(seedSlug ? { seedSlug } : {}),
 		...(typeof state.runId === "string" && state.runId ? { runId: state.runId } : {}),
 		workflow: state.workflow === "literatur" ? "literatur" : "derinarastir",
 		mode: state.mode,
+		...(typeof state.topic === "string" && state.topic ? { topic: state.topic } : {}),
 		attempt: state.activeAttempt,
 		stage: state.stage,
 		next: state.next,

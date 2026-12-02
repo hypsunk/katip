@@ -1,20 +1,18 @@
 import { Writable } from "node:stream";
 
-import { ASH, MAUVE, ROSE, SAGE, YELLOW } from "./terminal.js";
+import { getCliPalette } from "./terminal.js";
 
-/**
- * clack only exposes ANSI colour names (red/green/yellow/magenta/cyan/gray), so
- * the setup wizard gets the KATIP palette by rewriting those SGR foreground
- * codes on their way to the terminal. Nothing else is touched.
- */
-const FOREGROUND_MAP: Readonly<Record<string, string>> = {
-	"31": ROSE,
-	"32": SAGE,
-	"33": YELLOW,
-	"35": MAUVE,
-	"36": MAUVE,
-	"90": ASH,
-};
+function foregroundMap(): Readonly<Record<string, string>> {
+	const pal = getCliPalette();
+	return {
+		"31": pal.rose,
+		"32": pal.sage,
+		"33": pal.yellow,
+		"35": pal.mauve,
+		"36": pal.mauve,
+		"90": pal.ash,
+	};
+}
 
 /** Extended colour introducers whose following parameters are data, not codes. */
 const EXTENDED_COLOURS: Readonly<Record<string, true>> = { "38": true, "48": true, "58": true };
@@ -54,7 +52,7 @@ function rewriteSgr(params: string): string {
 			continue;
 		}
 
-		const mapped = FOREGROUND_MAP[part];
+		const mapped = foregroundMap()[part];
 		if (mapped) {
 			flush();
 			out.push(mapped);

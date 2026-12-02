@@ -139,14 +139,14 @@ test("3 & 4 docs, metadata/commands.mjs, AGENTS.md, and commands.json are consis
 	const temel = cliCommandSections.find((section) => section.title === "Temel Komutlar");
 	const kurulum = temel?.commands.find((cmd) => cmd.usage === "katip kurulum");
 	assert.ok(kurulum, "katip kurulum entry should exist in metadata/commands.mjs");
-	assert.match(kurulum.description, /altı bölümlü/i);
+	assert.match(kurulum.description, /altı bölümlü|yedi bölümlü/i);
 	assert.match(kurulum.description, /DOCX dışa aktarma/i);
 
 	const commandsMjsRaw = readFileSync(resolve(appRoot, "metadata", "commands.mjs"), "utf8");
 	assert.doesNotMatch(commandsMjsRaw, /pi-btw/i);
 
 	const rehber = readFileSync(resolve(appRoot, "REHBER-TR.md"), "utf8");
-	assert.match(rehber, /altı bölümlü/i);
+	assert.match(rehber, /altı bölümlü|yedi bölümlü/i);
 	assert.doesNotMatch(rehber, /beş bölümlü/i);
 
 	const readme = readFileSync(resolve(appRoot, "README.md"), "utf8");

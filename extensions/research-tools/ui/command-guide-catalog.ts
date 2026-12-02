@@ -173,11 +173,29 @@ export const KATIP_COMMAND_GUIDES: Readonly<Record<string, CommandGuideSpec>> = 
 	scrape: {
 		name: "scrape",
 		kind: "prompt",
-		usage: "/scrape <konu>",
+		usage: "/scrape <konu> [yıl:2020-2026] [stil:apa|isnad|ieee|vancouver] [sayfa:1-5]",
 		shortHint: "<konu>",
 		argKind: "topic",
 		requiresArg: true,
+		flags: [
+			{ flag: "yıl:", description: "Yıl aralığı (ör. 2020-2026)" },
+			{ flag: "stil:", description: "Kaynakça stili (apa|isnad|ieee|vancouver)" },
+			{ flag: "sayfa:", description: "Kanal başına sayfa sayısı (1-5)" },
+		],
 		example: "/scrape yapay zeka etik kuralları",
+	},
+	sonraki: {
+		name: "sonraki",
+		kind: "extension",
+		usage: "/sonraki [1-5|kapat]",
+		shortHint: "[1-5|kapat]",
+		argKind: "none",
+		requiresArg: false,
+		subcommands: [
+			{ value: "1", label: "1", description: "1. önerilen sonraki adımı uygular" },
+			{ value: "kapat", label: "kapat", description: "Sonraki adımlar çubuğunu kapatır" },
+		],
+		example: "/sonraki 1",
 	},
 	tarif: {
 		name: "tarif",

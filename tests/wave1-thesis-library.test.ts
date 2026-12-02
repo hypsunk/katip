@@ -232,14 +232,15 @@ describe("thesis-assembler: öneri/literatür tohum aktarımı ve zengin envante
 			assert.match(ch3, /Etik Kurul ve KVKK Kontrol Listesi/u);
 
 			const lib = readReferenceLibrary(workspace);
-			assert.equal(lib.entries.length, 2);
+			assert.equal(lib.entries.length, 3);
 			assert.equal(lib.entries.find((e) => e.doi === "10.1000/klinik.2024")?.integrity, "verified");
+			assert.ok(lib.entries.some((e) => /Klinik Standartlar/u.test(e.title)));
 
 			const assembled = assembleThesis({ workspace, slug: init.slug });
 			assert.equal(assembled.profile, "kaeu");
 			assert.equal(assembled.citationStyle, "vancouver");
 			assert.equal(assembled.locale, "tr-TR");
-			assert.equal(assembled.dedupedSources, 2);
+			assert.equal(assembled.dedupedSources, 3);
 
 			const inv = JSON.parse(readFileSync(join(workspace, assembled.inventoryPath), "utf8")) as {
 				profile?: string;

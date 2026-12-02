@@ -13,7 +13,7 @@ import { Type } from "typebox";
 import {
 	INVENTORY_SCHEMA_VERSION, TOPIC_CHANNELS, YEAR_FLAG_CHANNELS,
 	activeResearchRun, dedupeCanonicalRecords, extractCanonicalRow, foldTurkish,
-	normalizeResearchSlug, parseCslJson, readJsonFile, recordChannelReceipt, resolveWorkspacePath, resolveWorkspaceRoot,
+	normalizeResearchSlug, recordChannelReceipt, resolveWorkspacePath, resolveWorkspaceRoot,
 	writeFileAtomicSync,
 	type CanonicalRecord, type ChannelStat, type QueryLogEntry, type ResearchInventory,
 } from "../../../scripts/lib/research/index.mjs";
@@ -25,6 +25,7 @@ import {
 	DEFAULT_CHANNEL_TIMEOUT_MS, composeChannelSignal, resolveDiscoveryChannelPlan,
 	type DiscoveryDomainHint,
 } from "./batch-discovery-routing.js";
+import { readDiscoverySeed } from "./discovery-seed.js";
 import { getSessionResearchBinding, setSessionResearchBinding } from "./research-session-state.js";
 
 export { buildSecondaryRelaxedQuery, relaxLongQuery, shouldRelaxChannel } from "./batch-discovery-relax.js";
@@ -60,6 +61,7 @@ export type DiscoverySearchFn = (params: ScienceDatabaseSearchParams) => Promise
 export interface BatchDiscoveryInput {
 	workspace: string;
 	slug: string;
+	seedSlug?: string;
 	topic?: string;
 	englishQuery: string;
 	turkishDirect: string;
@@ -434,24 +436,6 @@ async function runRelaxedCandidates(
 	return { relaxedLogs };
 }
 
-function readDiscoverySeed(workspaceRoot: string, slug: string, inventoryPath: string): CanonicalRecord[] {
-	if (existsSync(inventoryPath)) {
-		try {
-			const inventory = readJsonFile(inventoryPath) as ResearchInventory;
-			if (Array.isArray(inventory?.records) && inventory.records.length) return inventory.records;
-		} catch {
-			// Bozuk tohum dosyası yeni keşfi durdurmaz.
-		}
-	}
-	try {
-		const scrape = resolveWorkspacePath({ workspaceRoot, target: join("outputs", `${slug}-scrape.json`), mustExist: true, label: "tarama tohumu" });
-		const records = readJsonFile(scrape.absolute);
-		return Array.isArray(records) ? parseCslJson(records).map((record) => extractCanonicalRow(record, "scrape_seed")) : [];
-	} catch {
-		return [];
-	}
-}
-
 function buildDiscoveryQueryLog(settled: SettledCall[]): QueryLogEntry[] {
 	const queryLog: QueryLogEntry[] = [];
 	for (const outcome of settled) {
@@ -573,7 +557,12 @@ export async function runBatchDiscovery(
 	});
 
 	const target = resolveWorkspacePath({ workspaceRoot, target: join("outputs", ".drafts", `${slug}-inventory.json`), label: "envanter dosyası" });
-	const seed = managed ? readDiscoverySeed(workspaceRoot, slug, target.absolute) : [];
+	const parentSlug = (matchingActiveRun as { parentSlug?: string } | null)?.parentSlug;
+	const seed = readDiscoverySeed(workspaceRoot, slug, target.absolute, {
+		managed,
+		explicitSeedSlug: input.seedSlug,
+		parentSlug,
+	});
 	const plannedCalls = buildDiscoveryCalls({ channels: activeChannels, englishQuery, turkishDirect, turkishSynonym, extraEnglishQueries, yearFrom, yearTo });
 	const activeCalls = plannedCalls.filter((c) => !c.skippedVariant).length;
 	let completedCalls = 0;

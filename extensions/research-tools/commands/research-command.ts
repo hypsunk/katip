@@ -8,8 +8,10 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { ResearchError, checkRun, readChannelReceipts, readRun, runStatus, summarizeChannelReceipts } from "../../../scripts/lib/research/index.mjs";
+import { formatAttemptLabel, formatWebSearchLabel, labelStageTr, labelStatusTr } from "../ui/labels-tr.js";
+import { sendKatipReport } from "../ui/message-renderers.js";
 import { openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
-import { collectResearchRunItems, openResearchInspectorOverlay } from "../ui/research-inspector.js";
+import { collectResearchRunItems, openResearchInspectorOverlayItem, type ResearchRunInspectorItem } from "../ui/research-inspector.js";
 
 const USAGE = "Kullanım: /arastirma [panel] · /arastirma liste · /arastirma durum <slug> · /arastirma kontrol <slug> · /arastirma kanal_durum <slug>. Diğer alt komutlar (kanit, asama, teslim) araç veya kabuktadır.";
 
@@ -51,11 +53,20 @@ function listResearchRunCompletions(cwd: string): Array<{ value: string; label: 
 function formatRunStatus(status: ReturnType<typeof runStatus>): string {
 	return [
 		`${status.slug} · ${status.workflow}${status.mode ? ` (${status.mode})` : ""}`,
-		`Durum: ${status.status} · Aşama: ${status.stage} · Sıradaki: ${status.next} · Attempt: ${status.activeAttempt} · Revizyon: ${status.revision}`,
-		`Commit edilen: ${status.completed.length > 0 ? status.completed.join(", ") : "yok"}`,
+		`Durum: ${labelStatusTr(status.status)} · Aşama: ${labelStageTr(status.stage)} · Sıradaki: ${labelStageTr(status.next)} · ${formatAttemptLabel(status.activeAttempt)} · Revizyon: ${status.revision}`,
+		`Tamamlanan: ${status.completed.length > 0 ? status.completed.join(", ") : "yok"}`,
 		`Yayın: ${status.published ? `${status.published.digest.slice(0, 19)}… (${status.published.files.length} dosya)` : status.pendingPublication ? "tamamlanmamış yayın niyeti var" : "yok"}`,
 		`Durum dosyası: ${status.paths.state}`,
 	].join("\n");
+}
+
+export function buildThesisActions(slug: string): OverlayPickerItem<string>[] {
+	return [
+		{ value: `/tez durum ${slug}`, label: "Tez durumunu göster", description: `/tez durum ${slug}`, category: "Tez Yönetimi" },
+		{ value: `/tez birlestir ${slug} --dogrula`, label: "Tezi birleştir ve doğrula", description: `/tez birlestir ${slug} --dogrula`, category: "Tez Yönetimi" },
+		{ value: `/docx ${slug} --tez`, label: "Tez DOCX üret", description: `/docx ${slug} --tez`, category: "Tez Yönetimi" },
+		{ value: `/tez panel ${slug}`, label: "Tez panelini aç", description: `/tez panel ${slug}`, category: "Tez Yönetimi" },
+	];
 }
 
 export function buildResearchRunActions(
@@ -63,7 +74,7 @@ export function buildResearchRunActions(
 	status?: Pick<ReturnType<typeof runStatus>, "workflow" | "published">,
 ): OverlayPickerItem<string>[] {
 	const isPublished = Boolean(status?.published);
-	const workflow = status?.workflow?.trim() || "arastir";
+	const workflow = status?.workflow?.trim() || "derinarastir";
 	const primaryAction: OverlayPickerItem<string> = isPublished
 		? { value: `/docx ${slug}`, label: "DOCX üret", description: `/docx ${slug}`, category: "Önerilen" }
 		: {
@@ -82,6 +93,13 @@ export function buildResearchRunActions(
 }
 
 export function registerResearchCommand(pi: ExtensionAPI): void {
+	let activeCwd: string | undefined;
+	if (typeof pi.on === "function") {
+		pi.on("session_start", (_event, ctx) => {
+			if (ctx?.cwd) activeCwd = ctx.cwd;
+		});
+	}
+
 	pi.registerCommand("arastirma", {
 		description: "Kalıcı araştırma koşularını etkileşimli [panel] görünümünde inceler, listeler, durum/kanal makbuzlarını gösterir veya commit tutarlılığını denetler (model çağırmaz).",
 		getArgumentCompletions: (prefix: string) => {
@@ -97,13 +115,14 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 			const rest = match[2]!;
 			if (!SLUG_SUBCOMMANDS.has(sub) || /\s/u.test(rest)) return null;
 			const needle = rest.toLowerCase();
-			const matches = listResearchRunCompletions(process.cwd()).filter((item) => !needle || item.value.toLowerCase().startsWith(needle));
+			const matches = listResearchRunCompletions(activeCwd ?? process.cwd()).filter((item) => !needle || item.value.toLowerCase().startsWith(needle));
 			return matches.length > 0 ? matches : null;
 		},
 		handler: async (args, ctx) => {
+			if (ctx?.cwd) activeCwd = ctx.cwd;
 			const tokens = args.trim().split(/\s+/u).filter(Boolean);
 			const subcommand = tokens[0];
-			let slug = tokens[1];
+			let slug: string | undefined = tokens[1];
 
 			if (!subcommand || subcommand === "panel") {
 				if (tokens.length > 1) {
@@ -119,19 +138,46 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 					ctx.ui.notify("Bu çalışma alanında kayıtlı araştırma koşusu yok.", "info");
 					return;
 				}
-				const selectedSlug = await openResearchInspectorOverlay(ctx);
-				if (!selectedSlug) return;
+				const rawPicked = await openResearchInspectorOverlayItem(ctx);
+				if (!rawPicked) return;
+				const picked = typeof rawPicked === "string" ? { kind: "run" as const, slug: rawPicked } : rawPicked;
+				if (picked.quickAction) {
+					const quickCmd = picked.kind === "thesis"
+						? picked.quickAction === "docx"
+							? `/docx ${picked.slug} --tez`
+							: picked.quickAction === "resume"
+								? `/tez birlestir ${picked.slug} --dogrula`
+								: `/tez durum ${picked.slug}`
+						: picked.quickAction === "docx"
+							? `/docx ${picked.slug}`
+							: picked.quickAction === "check"
+								? `/arastirma kontrol ${picked.slug}`
+								: picked.quickAction === "status"
+									? `/arastirma durum ${picked.slug}`
+									: `/${(() => { try { return runStatus({ workspace: ctx.cwd, slug: picked.slug }).workflow; } catch { return "derinarastir"; } })()} --devam ${picked.slug}`;
+					ctx.ui.setEditorText?.(quickCmd);
+					return;
+				}
+				if (picked.kind === "thesis") {
+					const chosen = await openSearchableOverlay<string>(ctx, {
+						title: `Tez Eylemleri — ${picked.slug}`,
+						placeholder: "Tez eylemi filtreleyin...",
+						items: buildThesisActions(picked.slug),
+					});
+					if (chosen) ctx.ui.setEditorText?.(chosen);
+					return;
+				}
 				if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
 					let status: ReturnType<typeof runStatus> | undefined;
 					try {
-						status = runStatus({ workspace: ctx.cwd, slug: selectedSlug });
+						status = runStatus({ workspace: ctx.cwd, slug: picked.slug });
 					} catch {
 						status = undefined;
 					}
 					const chosen = await openSearchableOverlay<string>(ctx, {
-						title: `Koşu Eylemleri — ${selectedSlug}`,
+						title: `Koşu Eylemleri — ${picked.slug}`,
 						placeholder: "Eylem filtreleyin...",
-						items: buildResearchRunActions(selectedSlug, status),
+						items: buildResearchRunActions(picked.slug, status),
 					});
 					if (!chosen) return;
 					if (typeof ctx.ui.setEditorText === "function") {
@@ -140,11 +186,11 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 					}
 				}
 				if (typeof ctx.ui.setEditorText === "function") {
-					ctx.ui.setEditorText(`/arastirma durum ${selectedSlug}`);
+					ctx.ui.setEditorText(`/arastirma durum ${picked.slug}`);
 					return;
 				}
 				try {
-					ctx.ui.notify(formatRunStatus(runStatus({ workspace: ctx.cwd, slug: selectedSlug })), "info");
+					sendKatipReport(pi, ctx, { title: `Koşu Durumu: ${picked.slug}`, content: formatRunStatus(runStatus({ workspace: ctx.cwd, slug: picked.slug })), forceCard: true });
 				} catch (error) {
 					const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
 					ctx.ui.notify(message, "error");
@@ -177,30 +223,42 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 							next?: string;
 							activeAttempt?: number;
 						};
-						return `- ${state.slug ?? file}: ${state.workflow ?? "?"}${state.mode ? `(${state.mode})` : ""} · ${state.status ?? "?"} · sıradaki: ${state.next ?? "?"} · attempt ${state.activeAttempt ?? 1}`;
+						return `- ${state.slug ?? file}: ${state.workflow ?? "?"}${state.mode ? `(${state.mode})` : ""} · ${labelStatusTr(state.status)} · sıradaki: ${labelStageTr(state.next)} · ${formatAttemptLabel(state.activeAttempt ?? 1)}`;
 					} catch {
 						return `- ${file}: okunamadı`;
 					}
 				});
-				ctx.ui.notify(`Araştırma koşuları (${rows.length}):\n${rows.join("\n")}`, "info");
+				sendKatipReport(pi, ctx, { title: "Araştırma Koşuları", count: rows.length, lines: rows, forceCard: true });
 				return;
 			}
-			if (!slug && tokens.length === 1 && SLUG_SUBCOMMANDS.has(subcommand) && typeof ctx.ui.select === "function") {
-				const items = collectResearchRunItems(ctx.cwd);
-				if (items.length === 0) {
+			if (!slug && tokens.length === 1 && SLUG_SUBCOMMANDS.has(subcommand)) {
+				const runItems = collectResearchRunItems(ctx.cwd).filter((item: ResearchRunInspectorItem) => item.kind !== "thesis");
+				if (runItems.length === 0) {
 					ctx.ui.notify("Bu çalışma alanında kayıtlı araştırma koşusu yok.", "info");
 					return;
 				}
-				const options = items.map((item) => ({
-					label: `${item.slug} — ${item.workflow}${item.mode ? `(${item.mode})` : ""} · ${item.status}`,
-					slug: item.slug,
-				}));
-				const selected = await ctx.ui.select(
-					`/${subcommand} için araştırma koşusu seçin`,
-					options.map((option) => option.label),
-				);
-				if (!selected) return;
-				slug = options.find((option) => option.label === selected)?.slug ?? selected.split(" — ")[0];
+				if (typeof ctx.ui.custom === "function") {
+					slug = await openSearchableOverlay<string>(ctx, {
+						title: `/arastirma ${subcommand} — Koşu Seçin`,
+						placeholder: "Slug veya durum filtrele...",
+						items: runItems.map((item) => ({
+							value: item.slug,
+							label: item.slug,
+							description: `${item.workflow}${item.mode ? `(${item.mode})` : ""} · ${labelStatusTr(item.status)} · ${labelStageTr(item.stage)}`,
+							badge: labelStatusTr(item.status),
+							category: "Araştırma Koşuları",
+						})),
+					});
+					if (!slug) return;
+				} else if (typeof ctx.ui.select === "function") {
+					const options = runItems.map((item) => ({
+						label: `${item.slug} — ${item.workflow}${item.mode ? `(${item.mode})` : ""} · ${labelStatusTr(item.status)}`,
+						slug: item.slug,
+					}));
+					const selected = await ctx.ui.select(`/${subcommand} için araştırma koşusu seçin`, options.map((o) => o.label));
+					if (!selected) return;
+					slug = options.find((o) => o.label === selected)?.slug ?? selected.split(" — ")[0];
+				}
 			}
 			if (!slug || tokens.length > 2) {
 				ctx.ui.notify(`Eksik ya da fazla argüman.\n${USAGE}`, "warning");
@@ -210,25 +268,51 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 			try {
 				if (subcommand === "durum") {
 					const status = runStatus({ workspace: ctx.cwd, slug });
-					ctx.ui.notify(formatRunStatus(status), "info");
+					sendKatipReport(pi, ctx, {
+						title: `Koşu Durumu: ${status.slug}`,
+						badge: labelStatusTr(status.status),
+						content: formatRunStatus(status),
+						forceCard: true,
+					});
 					return;
 				}
 				if (subcommand === "kanal_durum") {
 					const state = readRun(ctx.cwd, slug);
 					const receipts = readChannelReceipts({ workspace: ctx.cwd, slug: state.slug, runId: state.runId, since: state.createdAt });
-					const summary = summarizeChannelReceipts(receipts);
-					ctx.ui.notify(
-						`${state.slug} kanal makbuzları: ${summary.topicChannels.length} konu kanalı, ${summary.channels.length} toplam kanal, web_search=${summary.web ? "var" : "yok"} (${summary.receipts} makbuz).`,
-						"info",
-					);
+					const summary = summarizeChannelReceipts(receipts) as ReturnType<typeof summarizeChannelReceipts> & { blockedChannels?: string[] };
+					const blocked = Array.isArray(summary.blockedChannels) ? summary.blockedChannels : [];
+					const lines = [
+						`${state.slug} kanal makbuzları: ${summary.topicChannels.length} konu kanalı, ${summary.channels.length} toplam kanal, ${formatWebSearchLabel(summary.web)} (${summary.receipts} makbuz).`,
+						...(summary.erroredChannels.length > 0 ? [`Hatalı kanallar (${summary.erroredChannels.length}): ${summary.erroredChannels.join(", ")}`] : []),
+						...(blocked.length > 0 ? [`Engelli kanallar (${blocked.length}): ${blocked.join(", ")}`] : []),
+					];
+					sendKatipReport(pi, ctx, {
+						title: `Kanal Makbuzları: ${state.slug}`,
+						count: summary.receipts,
+						severity: summary.erroredChannels.length > 0 ? "warning" : "info",
+						lines,
+						forceCard: true,
+					});
 					return;
 				}
 				const report = checkRun({ workspace: ctx.cwd, slug });
 				if (report.ok) {
-					ctx.ui.notify(`${report.slug}: commit manifesti ve aşama sırası tutarlı.`, "info");
+					sendKatipReport(pi, ctx, {
+						title: `Koşu Kontrolü: ${report.slug}`,
+						badge: "temiz",
+						severity: "success",
+						lines: [`${report.slug}: commit manifesti ve aşama sırası tutarlı.`],
+						forceCard: true,
+					});
 					return;
 				}
-				ctx.ui.notify(`${report.slug} tutarsız:\n- ${report.problems.join("\n- ")}`, "error");
+				sendKatipReport(pi, ctx, {
+					title: `Koşu Kontrolü: ${report.slug}`,
+					badge: `${report.problems.length} sorun`,
+					severity: "error",
+					lines: report.problems.map((p) => `- ${p}`),
+					forceCard: true,
+				});
 			} catch (error) {
 				const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
 				ctx.ui.notify(message, "error");

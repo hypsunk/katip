@@ -342,6 +342,34 @@ export function thesisStatus({ workspace, slug }) {
 	};
 }
 
+function parseProposalBibliography(bibText) {
+	if (!bibText) return [];
+	const records = [];
+	const lines = bibText.split("\n").map((l) => l.trim()).filter(Boolean);
+	for (const line of lines) {
+		const item = line.replace(/^(?:\d+\.\s+|[-*]\s+|\[\d+\]\s+)/u, "").trim();
+		if (!item || item.length < 8) continue;
+		const doi = /(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)(10\.\d{4,9}\/[^\s),;>\]]+)/iu.exec(item)?.[1]?.replace(/[.,;]+$/u, "");
+		const url = /https?:\/\/[^\s)>\]]+/iu.exec(item)?.[0]?.replace(/[.,;]+$/u, "");
+		const yearMatch = /\((\d{4})[a-z]?\)|\b((?:19|20)\d{2})\b/u.exec(item);
+		const year = yearMatch ? Number.parseInt(yearMatch[1] ?? yearMatch[2], 10) : null;
+		const cleaned = item.replace(/\s*https?:\/\/\S+/gu, "").replace(/\s*doi:\s*\S+/giu, "").trim();
+		const parts = cleaned.split(/\.\s+/u).map((p) => p.trim()).filter(Boolean);
+		const title = parts.length >= 2 ? parts[1] : cleaned;
+		const authorPart = parts.length >= 2 ? parts[0].replace(/\s*\(\d{4}[a-z]?\)\s*$/u, "").trim() : "";
+		const authors = authorPart ? authorPart.split(/\s*(?:;|&|\bve\b)\s*/iu).map((a) => a.trim()).filter(Boolean) : [];
+		records.push({
+			title,
+			authors,
+			year,
+			venue: parts.length >= 3 ? parts[2] : null,
+			...(doi ? { doi, doiUrl: `https://doi.org/${doi}` } : {}),
+			...(url ? { url } : {}),
+		});
+	}
+	return records;
+}
+
 function parseProposalMarkdown(markdown) {
 	const text = markdown.replace(/\r\n?/gu, "\n");
 	const sections = new Map();
@@ -351,17 +379,34 @@ function parseProposalMarkdown(markdown) {
 		if (m) { cur = m[1].trim().toLowerCase(); sections.set(cur, []); }
 		else if (cur) sections.get(cur).push(line);
 	}
-	const sec = (k) => (sections.get(k) ?? []).join("\n").trim() || undefined;
-	const ethicsRaw = sec("etik kurul ve kvkk kontrol listesi");
+	const sec = (...keys) => {
+		for (const k of keys) {
+			const val = (sections.get(k) ?? []).join("\n").trim();
+			if (val) return val;
+		}
+		return undefined;
+	};
+	const ethicsRaw = sec("etik kurul ve kvkk kontrol listesi", "etik kurul ve kvkk");
 	const ethicsStatement = ethicsRaw
 		? ethicsRaw.split("\n").filter((l) => l.startsWith("|") && !/^\|[\s:-]+\|$/u.test(l) && !/Kontrol Maddesi/iu.test(l))
 			.map((l) => l.split("|").map((c) => c.trim()).filter(Boolean).join(": ")).filter(Boolean).join(" · ") || ethicsRaw
 		: undefined;
+	const bibliography = sec("kaynakça", "kaynakca", "references");
 	return {
 		title: /^#\s+(.+)$/mu.exec(text)?.[1]?.replace(/^Tez ve Araştırma Önerisi:\s*/iu, "").trim(),
 		degree: /^-\s+\*\*Düzey:\*\*\s*(.+)$/mu.exec(text)?.[1]?.trim(),
-		ethicsStatement, problem: sec("problem durumu"), purpose: sec("amaç ve önem"),
-		questions: sec("araştırma soruları"), method: sec("yöntem planı"), ethicsSection: ethicsRaw,
+		ethicsStatement,
+		problem: sec("problem durumu"),
+		purpose: sec("amaç ve önem", "amac ve onem"),
+		questions: sec("araştırma soruları", "arastirma sorulari"),
+		hypotheses: sec("hipotezler / varsayımlar", "hipotezler", "varsayımlar", "hipotezler ve varsayımlar"),
+		literatureGap: sec("literatür boşluğu", "literatur boslugu"),
+		method: sec("yöntem planı", "yontem plani"),
+		contributions: sec("beklenen katkılar", "beklenen katkilar"),
+		limitations: sec("sınırlılıklar", "sinirliliklar"),
+		ethicsSection: ethicsRaw,
+		bibliography,
+		bibliographyRecords: parseProposalBibliography(bibliography),
 	};
 }
 
@@ -373,17 +418,31 @@ function loadInventoryItems(absPath) {
 	} catch { return []; }
 }
 
+function resolveLiteratureMarkdownPath(workspace, slug) {
+	const candidates = [`outputs/${slug}.md`, `outputs/${slug}-guncel.md`, `outputs/${slug}-hizli.md`];
+	for (const rel of candidates) {
+		const resolved = wsPath(workspace, rel, "literatür çıktısı");
+		if (existsSync(resolved.absolute)) return resolved.absolute;
+	}
+	return null;
+}
+
 function loadLiteratureRecords(workspace, slug) {
-	const inventory = loadInventoryItems(wsPath(workspace, join("outputs", ".drafts", `${slug}-inventory.json`), "literatür envanteri").absolute);
-	if (inventory.length) return { source: "inventory", records: inventory };
-	try {
-		const state = readRun(workspace, slug);
-		if (state.workflow === "literatur" && state.published) {
-			const records = collectPublishedLibraryRecords(workspace, state, { publishedOnly: true });
-			if (records.length) return { source: "publication", records };
+	const invCandidates = [`${slug}-inventory.json`, `${slug}-guncel-inventory.json`];
+	for (const file of invCandidates) {
+		const inventory = loadInventoryItems(wsPath(workspace, join("outputs", ".drafts", file), "literatür envanteri").absolute);
+		if (inventory.length) return { source: "inventory", records: inventory };
+	}
+	for (const candSlug of [slug, `${slug}-guncel`]) {
+		try {
+			const state = readRun(workspace, candSlug);
+			if ((state.workflow === "literatur" || state.workflow === "derinarastir") && state.published) {
+				const records = collectPublishedLibraryRecords(workspace, state, { publishedOnly: true });
+				if (records.length) return { source: "publication", records };
+			}
+		} catch (error) {
+			if (!(error instanceof ResearchError)) throw error;
 		}
-	} catch (error) {
-		if (!(error instanceof ResearchError)) throw error;
 	}
 	return { source: "none", records: [] };
 }
@@ -391,8 +450,6 @@ function loadLiteratureRecords(workspace, slug) {
 export function initThesisWorkspace(input) {
 	const root = resolveWorkspaceRoot(input.workspace);
 	const norm = requireSlug(input.slug);
-	const dir = thesisWorkspaceDir(root, norm);
-	ensureDir(dir);
 	const specs = Array.isArray(input.chapters) && input.chapters.length > 0
 		? input.chapters.map((c) => ({ file: String(c.file).trim(), ...(cleanOpt(c.title) ? { title: c.title.trim() } : {}) }))
 		: DEFAULT_THESIS_CHAPTERS.map((c) => ({ ...c }));
@@ -400,25 +457,60 @@ export function initThesisWorkspace(input) {
 	const chapterSeeds = new Map();
 	const proposalSlug = cleanOpt(input.fromProposalSlug) ? requireSlug(input.fromProposalSlug) : undefined;
 	const propPath = proposalSlug ? wsPath(root, join("outputs", `${proposalSlug}-oneri.md`), "tez önerisi").absolute : undefined;
-	const proposalSeed = propPath && existsSync(propPath) ? parseProposalMarkdown(readTextFile(propPath)) : null;
-	if (proposalSeed) {
-		const intro = [["Problem Durumu", proposalSeed.problem], ["Amaç ve Önem", proposalSeed.purpose], ["Araştırma Soruları", proposalSeed.questions]]
-			.filter(([, v]) => v).map(([h, v]) => `## ${h}\n\n${v}`).join("\n\n");
-		const method = [["Yöntem Planı", proposalSeed.method], ["Etik Kurul ve KVKK Kontrol Listesi", proposalSeed.ethicsSection]]
-			.filter(([, v]) => v).map(([h, v]) => `## ${h}\n\n${v}`).join("\n\n");
-		if (intro) chapterSeeds.set("bolum-01-giris.md", intro);
-		if (method) chapterSeeds.set("bolum-03-yontem.md", method);
+	if (proposalSlug && (!propPath || !existsSync(propPath))) {
+		throw new ResearchError("E_SEED_MISSING", `Tez önerisi bulunamadı: outputs/${proposalSlug}-oneri.md`);
 	}
+	const proposalSeed = propPath && existsSync(propPath) ? parseProposalMarkdown(readTextFile(propPath)) : null;
 
 	const literatureSlug = cleanOpt(input.fromLiteratureSlug) ? requireSlug(input.fromLiteratureSlug) : undefined;
+	const litPath = literatureSlug ? resolveLiteratureMarkdownPath(root, literatureSlug) : null;
+	const litLoaded = literatureSlug ? loadLiteratureRecords(root, literatureSlug) : null;
+	const litStateExists = literatureSlug
+		? existsSync(wsPath(root, join("outputs", ".plans", `${literatureSlug}.state.json`), "literatür durumu").absolute)
+		: false;
+	if (literatureSlug && !litPath && !litStateExists && (!litLoaded || litLoaded.records.length === 0)) {
+		throw new ResearchError(
+			"E_SEED_MISSING",
+			`Literatür tohumu bulunamadı (slug: ${literatureSlug}). Beklenen: outputs/${literatureSlug}.md, -guncel.md, -hizli.md veya envanter.`,
+		);
+	}
+
+	const dir = thesisWorkspaceDir(root, norm);
+	ensureDir(dir);
+
+	if (proposalSeed) {
+		const intro = [
+			["Problem Durumu", proposalSeed.problem],
+			["Amaç ve Önem", proposalSeed.purpose],
+			["Araştırma Soruları", proposalSeed.questions],
+			["Hipotezler / Varsayımlar", proposalSeed.hypotheses],
+			["Beklenen Katkılar", proposalSeed.contributions],
+			["Sınırlılıklar", proposalSeed.limitations],
+		]
+			.filter(([, v]) => v)
+			.map(([h, v]) => `## ${h}\n\n${v}`)
+			.join("\n\n");
+		const method = [["Yöntem Planı", proposalSeed.method], ["Etik Kurul ve KVKK Kontrol Listesi", proposalSeed.ethicsSection]]
+			.filter(([, v]) => v).map(([h, v]) => `## ${h}\n\n${v}`).join("\n\n");
+		const bibBlock = proposalSeed.bibliography ? `\n\n## Kaynakça\n\n${proposalSeed.bibliography}` : "";
+		if (intro) chapterSeeds.set("bolum-01-giris.md", `${intro}${bibBlock}`);
+		if (proposalSeed.literatureGap) chapterSeeds.set("bolum-02-literatur.md", `## Literatür Boşluğu\n\n${proposalSeed.literatureGap}`);
+		if (method) chapterSeeds.set("bolum-03-yontem.md", `${method}${!intro ? bibBlock : ""}`);
+		if (proposalSeed.bibliographyRecords.length > 0) {
+			upsertRecordsToLibrary({ workspace: root, records: proposalSeed.bibliographyRecords, libraryPath: input.libraryPath });
+		}
+	}
+
 	let literatureImport;
 	if (literatureSlug) {
-		const litPath = wsPath(root, join("outputs", `${literatureSlug}.md`), "literatür çıktısı").absolute;
-		if (existsSync(litPath)) {
+		if (litPath) {
 			const body = prepareChapterBody(readTextFile(litPath)).body;
-			if (body) chapterSeeds.set("bolum-02-literatur.md", body);
+			if (body) {
+				const existingLit = chapterSeeds.get("bolum-02-literatur.md");
+				chapterSeeds.set("bolum-02-literatur.md", existingLit ? `${existingLit}\n\n${body}` : body);
+			}
 		}
-		const { source, records } = loadLiteratureRecords(root, literatureSlug);
+		const { source, records } = litLoaded ?? { source: "none", records: [] };
 		if (records.length) upsertRecordsToLibrary({ workspace: root, records, libraryPath: input.libraryPath });
 		literatureImport = { source, recordCount: records.length };
 	}

@@ -255,7 +255,17 @@ export function registerSetupCommand(pi: ExtensionAPI, overrides: SetupCommandDe
 			running = true;
 			try {
 				const message = await runSetupHandoff(ctx, deps);
-				if (message) ctx.ui.notify(message, message === COMPLETED_MESSAGE ? "info" : "warning");
+				if (message) {
+					ctx.ui.notify(message, message === COMPLETED_MESSAGE ? "info" : "warning");
+					if (message === COMPLETED_MESSAGE && typeof (ctx as { reload?: () => Promise<void> }).reload === "function") {
+						const shouldReload = typeof ctx.ui?.confirm === "function"
+							? await ctx.ui.confirm("Yeni ayarları hemen yüklemek için oturum yenilensin mi?", "Mevcut sohbet korunur")
+							: false;
+						if (shouldReload) {
+							await (ctx as { reload: () => Promise<void> }).reload();
+						}
+					}
+				}
 			} finally {
 				running = false;
 			}

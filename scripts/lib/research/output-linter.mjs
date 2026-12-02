@@ -270,13 +270,16 @@ export function lintRenderedReport(markdown, options = {}) {
 		}
 	}
 
-	// 3) Yer tutucu kalıplar
+	// 3) Yer tutucu kalıplar (scrape modunda dış makale başlık/özetleri taramayı çökertmez, uyarıya düşer)
+	const isScrapeMode = options.mode === "scrape";
 	for (const [lineIdx, line] of lines.entries()) {
 		if (PLACEHOLDER_BRACKET_RE.test(line) || TBD_RE.test(line) || TODO_RE.test(line)) {
-			errors.push({
-				code: "E_LINT_PLACEHOLDER",
+			const finding = {
+				code: isScrapeMode ? "W_LINT_EXTERNAL_PLACEHOLDER" : "E_LINT_PLACEHOLDER",
 				message: `Satır ${lineIdx + 1}: Çözümlenmemiş şablon yer tutucusu tespit edildi.`,
-			});
+			};
+			if (isScrapeMode) warnings.push(finding);
+			else errors.push(finding);
 		}
 	}
 
@@ -381,7 +384,15 @@ export function lintRenderedReport(markdown, options = {}) {
 		knownCitekeys: options.knownCitekeys,
 		expectedCitationCount: options.expectedCitationCount,
 	});
-	errors.push(...consistency.errors);
+	if (isScrapeMode) {
+		// Harici makale özetlerindeki [42] veya [1-5] benzeri sayılar scrape raporunu çökertmemeli.
+		for (const err of consistency.errors) {
+			if (err.code === "E_CONSISTENCY_UNDEFINED_CITATION") warnings.push(err);
+			else errors.push(err);
+		}
+	} else {
+		errors.push(...consistency.errors);
+	}
 	if (options.strictConsistency) {
 		errors.push(...consistency.warnings);
 	} else {

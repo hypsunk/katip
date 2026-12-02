@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runWithAdapterSignal } from "./adapter-signal.js";
 import { searchBioc } from "./science-database-bioc.js";
 import { searchChemRxiv } from "./science-database-chemrxiv.js";
 import { searchCitedBy } from "./science-database-cited-by.js";
@@ -79,6 +80,8 @@ const EXTENDED_SOURCE_SET = new Set<string>(EXTENDED_SCIENCE_DATABASE_SOURCE_IDS
 // Bu kaynaklar sayfalama kaydırmasını doğrudan API/adaptör düzeyinde uygular;
 // dış dispatcher'ın ikinci kez `rows.slice(offset)` yapmaması gerekir.
 const NATIVE_OFFSET_EXTENDED_SOURCES = new Set<string>([
+	"openaire",
+	"datacite",
 	"dblp",
 	"eric",
 	"iascholar",
@@ -175,6 +178,7 @@ export async function dispatchExtendedScienceDatabaseSource(
 	params: ExtendedScienceDatabaseDispatchParams,
 ): Promise<Record<string, unknown> | undefined> {
 	if (!isExtendedScienceDatabaseSource(params.source)) return undefined;
+	return runWithAdapterSignal(params.signal, async () => {
 	const forwarded = {
 		query: params.query,
 		...(params.limit !== undefined ? { limit: params.limit } : {}),
@@ -188,13 +192,13 @@ export async function dispatchExtendedScienceDatabaseSource(
 	};
 	switch (params.source) {
 		case "bioc":
-			return searchBioc(forwarded);
+			return searchBioc(withSignal);
 		case "openaire":
-			return searchOpenAire(forwarded);
+			return searchOpenAire(withSignal);
 		case "datacite":
 			return searchDataCite(withSignal);
 		case "harman":
-			return searchHarman(forwarded);
+			return searchHarman(withSignal);
 		case "osf":
 			return searchOsf(withSignal);
 		case "psyarxiv":
@@ -206,15 +210,15 @@ export async function dispatchExtendedScienceDatabaseSource(
 		case "eartharxiv":
 			return searchEarthArxiv(withSignal);
 		case "zenodo":
-			return searchZenodo(forwarded);
+			return searchZenodo(withSignal);
 		case "clinicaltrials":
-			return searchClinicalTrials(forwarded);
+			return searchClinicalTrials(withSignal);
 		case "opencitations":
-			return searchOpenCitations(forwarded);
+			return searchOpenCitations(withSignal);
 		case "dblp":
 			return searchDblp(withSignal);
 		case "eric":
-			return searchEric(forwarded);
+			return searchEric(withSignal);
 		case "iascholar":
 			return searchIaScholar(withSignal);
 		case "lens":
@@ -239,6 +243,7 @@ export async function dispatchExtendedScienceDatabaseSource(
 				...(params.signal ? { signal: params.signal } : {}),
 			});
 	}
+	});
 }
 
 export const MAX_SCIENCE_DATABASE_INLINE_BYTES = 14 * 1024;

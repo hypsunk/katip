@@ -459,6 +459,69 @@ export function resolveSite(raw: string): SearchSite | undefined {
 	return SEARCH_SITES.find((site) => site.id === id);
 }
 
+const SITE_CATEGORIES: Readonly<Record<string, string>> = {
+	trdizin: "Türkçe Dizinler",
+	yoktez: "Türkçe Dizinler",
+	dergipark: "Türkçe Dizinler",
+	harman: "Türkçe Dizinler",
+	merge: "Genel & Çoklu Dizin",
+	semanticscholar: "Genel & Çoklu Dizin",
+	openalex: "Genel & Çoklu Dizin",
+	crossref: "Genel & Çoklu Dizin",
+	lens: "Genel & Çoklu Dizin",
+	dimensions: "Genel & Çoklu Dizin",
+	pubmed: "Biyomedikal & Klinik",
+	europepmc: "Biyomedikal & Klinik",
+	bioc: "Biyomedikal & Klinik",
+	clinicaltrials: "Biyomedikal & Klinik",
+	biorxiv: "Ön Baskılar",
+	medrxiv: "Ön Baskılar",
+	arxiv: "Ön Baskılar",
+	chemrxiv: "Ön Baskılar",
+	eartharxiv: "Ön Baskılar",
+	osf: "Ön Baskılar",
+	psyarxiv: "Ön Baskılar",
+	socarxiv: "Ön Baskılar",
+	doaj: "Açık Erişim & Veri",
+	core: "Açık Erişim & Veri",
+	openaire: "Açık Erişim & Veri",
+	datacite: "Açık Erişim & Veri",
+	zenodo: "Açık Erişim & Veri",
+	dblp: "Açık Erişim & Veri",
+	eric: "Açık Erişim & Veri",
+	iascholar: "Açık Erişim & Veri",
+	unpaywall: "Açık Erişim & Veri",
+	scidb: "Açık Erişim & Veri",
+	citations: "Atıf, Kimlik & Bütünlük",
+	opencitations: "Atıf, Kimlik & Bütünlük",
+	cited_by: "Atıf, Kimlik & Bütünlük",
+	integrity: "Atıf, Kimlik & Bütünlük",
+	journal_check: "Atıf, Kimlik & Bütünlük",
+	orcid: "Atıf, Kimlik & Bütünlük",
+};
+
+export function siteCategoryOf(siteId: string): string {
+	return SITE_CATEGORIES[siteId] ?? "Diğer Kaynaklar";
+}
+
+export function siteOverlayItems(): Array<{
+	value: string;
+	label: string;
+	description: string;
+	badge: string;
+	category: string;
+	keywords: string[];
+}> {
+	return SEARCH_SITES.map((site) => ({
+		value: site.id,
+		label: `${site.id} — ${site.label}`,
+		description: site.description,
+		badge: site.modes.join("/"),
+		category: siteCategoryOf(site.id),
+		keywords: [site.id, site.label, site.example],
+	}));
+}
+
 export function siteListLines(): string[] {
 	return SEARCH_SITES.map((site) => `${site.id.padEnd(16)} ${site.label} — ${site.description}`);
 }

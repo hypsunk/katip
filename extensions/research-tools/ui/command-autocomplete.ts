@@ -10,9 +10,32 @@ import {
 } from "./command-guide-catalog.js";
 
 const DOCUMENT_COMMANDS = new Set(["ozetle", "incele", "denetle", "tekrarla"]);
-const SLUG_WORKFLOW_COMMANDS = new Set(["taslak", "karsilastir", "oneri"]);
+const SLUG_WORKFLOW_COMMANDS = new Set(["taslak", "karsilastir", "oneri", "arastir", "scrape", "deney", "tarif"]);
+
+const TEZ_PROFILE_ITEMS: readonly AutocompleteItem[] = [
+	{ value: "kaeu", label: "kaeu", description: "Kırşehir Ahi Evran Üniversitesi (varsayılan)" },
+	{ value: "yok-varsayilan", label: "yok-varsayilan", description: "YÖK Genel Tez Yazım Kılavuzu" },
+	{ value: "itu", label: "itu", description: "İstanbul Teknik Üniversitesi" },
+	{ value: "odtu", label: "odtu", description: "Orta Doğu Teknik Üniversitesi" },
+	{ value: "hacettepe", label: "hacettepe", description: "Hacettepe Üniversitesi" },
+];
+
+const SONRAKI_ITEMS: readonly AutocompleteItem[] = [
+	{ value: "1", label: "1", description: "1. önerilen sonraki adımı uygula" },
+	{ value: "2", label: "2", description: "2. önerilen sonraki adımı uygula" },
+	{ value: "3", label: "3", description: "3. önerilen sonraki adımı uygula" },
+	{ value: "4", label: "4", description: "4. önerilen sonraki adımı uygula" },
+	{ value: "5", label: "5", description: "5. önerilen sonraki adımı uygula" },
+	{ value: "kapat", label: "kapat", description: "Sonraki adımlar çubuğunu kapat" },
+];
+
+const RESEARCH_RUN_FLAGS: readonly AutocompleteItem[] = [
+	{ value: "--devam", label: "--devam", description: "Yarıda kalan koşuyu slug ile sürdür" },
+	{ value: "--tohum", label: "--tohum", description: "Önceki /scrape veya /arastir çıktısını tohum olarak aktar" },
+];
 
 const TEZ_SUBCOMMANDS: readonly AutocompleteItem[] = [
+	{ value: "panel", label: "panel", description: "Tez bölümlerini ilerleme çubuğu ve önizlemeyle açar" },
 	{ value: "durum", label: "durum", description: "Tez bölümlerinin sözcük sayısı ve durumunu gösterir" },
 	{ value: "birlestir", label: "birlestir", description: "Tez bölümlerini tekil kaynakça ile birleştirir" },
 	{ value: "baslat", label: "baslat", description: "Yeni tez çalışma alanı ve bölüm taslakları kurar" },
@@ -69,6 +92,38 @@ function filterItems(items: AutocompleteItem[], query: string): AutocompleteItem
 		}
 	}
 	return [...prefixMatches, ...substringMatches];
+}
+
+function buildResearchRunSuggestions(cmdName: string, argTail: string, lastToken: string, cwd: string): AutocompleteItem[] {
+	const endsWithSpace = /\s$/u.test(argTail);
+	const rawTokens = argTail.trim() ? argTail.trim().split(/\s+/u) : [];
+	const completedTokens = endsWithSpace ? rawTokens : rawTokens.slice(0, -1);
+	const prevToken = completedTokens.at(-1)?.toLowerCase();
+
+	if (prevToken === "--devam") {
+		const runs = listWorkspaceRunSlugs(cwd).map((slug) => ({
+			value: slug,
+			label: slug,
+			description: "Sürdürülebilecek araştırma koşusu",
+		}));
+		return filterItems(runs, lastToken);
+	}
+	if (prevToken === "--tohum") {
+		const seeds = listWorkspaceOutputSlugs(cwd).map((slug) => ({
+			value: slug,
+			label: slug,
+			description: "Tohum olarak aktarılacak çıktı slug'ı",
+		}));
+		return filterItems(seeds, lastToken);
+	}
+	if (lastToken.startsWith("-")) {
+		return filterItems([...RESEARCH_RUN_FLAGS], lastToken);
+	}
+	if (cmdName === "literatur") {
+		const litItems = buildLiteraturSuggestions(argTail, lastToken, cwd);
+		return litItems.length > 0 ? litItems : lastToken === "" ? [...RESEARCH_RUN_FLAGS] : [];
+	}
+	return lastToken === "" ? [...RESEARCH_RUN_FLAGS] : [];
 }
 
 function buildLiteraturSuggestions(argTail: string, lastToken: string, cwd: string): AutocompleteItem[] {
@@ -174,7 +229,7 @@ function buildTezSuggestions(argTail: string, lastToken: string, cwd: string): A
 	const sub = completedTokens[0]!.toLowerCase();
 	const prevToken = completedTokens.at(-1);
 
-	if (sub === "durum") {
+	if (sub === "durum" || sub === "panel") {
 		if (completedTokens.length > 1) return [];
 		const thesisItems: AutocompleteItem[] = listWorkspaceThesisSlugs(cwd).map((slug) => ({
 			value: slug,
@@ -202,6 +257,7 @@ function buildTezSuggestions(argTail: string, lastToken: string, cwd: string): A
 	if (sub === "baslat") {
 		if (prevToken === "--stil") return filterItems([...TEZ_STYLE_ITEMS], lastToken);
 		if (prevToken === "--dil") return filterItems([...TEZ_LOCALE_ITEMS], lastToken);
+		if (prevToken === "--profil") return filterItems([...TEZ_PROFILE_ITEMS], lastToken);
 		if (prevToken === "--oneri" || prevToken === "--literatur") {
 			const slugs: AutocompleteItem[] = listWorkspaceOutputSlugs(cwd).map((slug) => ({
 				value: slug,
@@ -271,8 +327,10 @@ export function createKatipCommandAutocomplete(
 				const cwd = getCwd();
 
 				let items: AutocompleteItem[] = [];
-				if (cmdName === "literatur") {
-					items = buildLiteraturSuggestions(argTail, lastToken, cwd);
+				if (cmdName === "literatur" || cmdName === "derinarastir") {
+					items = buildResearchRunSuggestions(cmdName, argTail, lastToken, cwd);
+				} else if (cmdName === "sonraki") {
+					items = filterItems([...SONRAKI_ITEMS], lastToken);
 				} else if (DOCUMENT_COMMANDS.has(cmdName)) {
 					items = buildDocumentCommandSuggestions(cmdName, lastToken, cwd);
 				} else if (cmdName === "tez") {

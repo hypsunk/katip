@@ -15,6 +15,7 @@ import {
 	wrapUpstreamToolRenderer,
 } from "./web-doc-tool-renderers.js";
 import { createSubagentToolRenderer, SUBAGENT_TOOL_NAME } from "./subagent-renderer.js";
+import { labelVerdictTr } from "./labels-tr.js";
 import { buildProgressCardRows, extractToolProgress } from "./tool-progress.js";
 
 type RenderArgs = Record<string, unknown>;
@@ -26,6 +27,7 @@ const TOOL_LABELS: Record<string, string> = {
 	katip_kaynak_tara: "Kaynak Tarama",
 	katip_science_database_search: "Bilim Veritabanı",
 	katip_arastirma: "Araştırma Motoru",
+	katip_docx_kaeu: "KAEÜ Tez DOCX",
 	katip_docx_yok_tez: "YÖK Tez DOCX",
 	katip_docx_dergipark: "DergiPark DOCX",
 	katip_kaynak: "Kaynak Kütüphanesi",
@@ -124,7 +126,7 @@ function pickPrimaryArg(toolName: string, args: RenderArgs): string {
 		const target = clip(args.slug ?? args.documentPath ?? args.inputPath ?? args.sourcePath ?? args.ledgerPath ?? args.style, 48);
 		return op && target ? `${op} · ${target}` : op || target;
 	}
-	if (toolName === "katip_docx_yok_tez" || toolName === "katip_docx_dergipark") {
+	if (toolName === "katip_docx_kaeu" || toolName === "katip_docx_yok_tez" || toolName === "katip_docx_dergipark") {
 		return clip(args.slug ?? args.profile ?? args.outputPath, 72);
 	}
 	return clip(args.query ?? args.paper ?? args.dataset ?? args.repo ?? args.claim ?? args.url ?? args.path, 76);
@@ -394,7 +396,13 @@ function renderReconcileResult(details: RenderDetails | undefined, text: string,
 function renderScrapeResult(details: RenderDetails | undefined, text: string, expanded: boolean, durationMs: number | undefined, theme: Theme, outputPad = 0): Component {
 	const count = typeof details?.recordCount === "number" ? details.recordCount : undefined;
 	const report = typeof details?.reportPath === "string" ? details.reportPath : "";
-	const summary = theme.fg("success", `✓ ${count ?? "?"} kayıt`) + (report ? theme.fg("dim", ` · ${report}`) : "");
+	const doiStats = asRecord(details?.doiStats);
+	const resolvedDois = typeof doiStats?.resolved === "number" ? doiStats.resolved : undefined;
+	const unresolvedDois = typeof doiStats?.unresolved === "number" ? doiStats.unresolved : undefined;
+	const integritySum = asRecord(details?.integritySummary);
+	const retracted = typeof integritySum?.retracted === "number" ? integritySum.retracted : 0;
+	let summary = theme.fg("success", `✓ ${count ?? "?"} kayıt`) + (report ? theme.fg("dim", ` · ${report}`) : "");
+	if (retracted > 0) summary += ` ${theme.fg("error", `[${retracted} geri çekilmiş]`)}`;
 
 	const artifactBadges: string[] = [];
 	if (typeof details?.reportPath === "string") artifactBadges.push("rapor");
@@ -402,17 +410,25 @@ function renderScrapeResult(details: RenderDetails | undefined, text: string, ex
 	if (typeof details?.bibPath === "string") artifactBadges.push(".bib");
 	if (typeof details?.jsonPath === "string") artifactBadges.push(".json");
 	if (typeof details?.csvPath === "string") artifactBadges.push(".csv");
+	if (resolvedDois !== undefined) {
+		artifactBadges.push(`DOI ${resolvedDois}${unresolvedDois ? `/${resolvedDois + unresolvedDois}` : ""}`);
+	}
+	if (typeof details?.librarySaved === "number" && details.librarySaved > 0) {
+		artifactBadges.push(`kütüphane +${details.librarySaved}`);
+	}
 
+	const channelFeedback = formatChannelFeedbackRows(details?.channelStats, theme);
 	const previewLines: string[] = [];
 	if (artifactBadges.length > 0) {
 		previewLines.push(artifactBadges.map((b) => theme.fg("accent", `[${b}]`)).join(" "));
 	}
+	previewLines.push(...channelFeedback.preview);
 	if (typeof details?.provenancePath === "string") {
 		previewLines.push(theme.fg("muted", `▸ Kaynak kökeni: ${details.provenancePath}`));
 	}
-	const topTextLines = text.split("\n").map((line) => line.trimEnd()).filter(Boolean).slice(0, 2);
-	for (const line of topTextLines) {
-		previewLines.push(theme.fg("dim", clip(line, 110)));
+	if (previewLines.length < 2) {
+		const topTextLines = text.split("\n").map((line) => line.trimEnd()).filter(Boolean).slice(0, 2);
+		for (const line of topTextLines) previewLines.push(theme.fg("dim", clip(line, 110)));
 	}
 
 	const detailLines: string[] = [];
@@ -426,6 +442,7 @@ function renderScrapeResult(details: RenderDetails | undefined, text: string, ex
 	for (const [k, v] of pathEntries) {
 		if (typeof v === "string") detailLines.push(theme.fg("muted", `▸ ${k}: ${v}`));
 	}
+	detailLines.push(...channelFeedback.expanded);
 	detailLines.push(...summarizeLines(text, theme, 12));
 
 	return buildCompactResultText(summary, previewLines, detailLines, expanded, durationMs, theme, outputPad);
@@ -547,7 +564,7 @@ function renderEngineResult(
 	let summary = theme.fg("success", `✓ ${op}`);
 	if (verdict) {
 		const color = verdict === "PASS" ? "success" : verdict === "FAIL" ? "error" : "warning";
-		summary = `${theme.fg(color, `◆ ${verdict}`)} ${theme.fg("dim", `(${op})`)}`;
+		summary = `${theme.fg(color, `◆ ${labelVerdictTr(verdict)}`)} ${theme.fg("dim", `(${op})`)}`;
 	} else if (isQuickScan && verificationStatus) {
 		const color = verificationStatus === "PASS" ? "success" : verificationStatus === "BLOCKED" ? "error" : "warning";
 		summary = `${theme.fg(color, `◆ ${verificationStatus}`)} ${theme.fg("dim", `(${op})`)}`;
@@ -601,7 +618,7 @@ function renderDocxToolResult(
 	theme: Theme,
 	outputPad = 0,
 ): Component {
-	const label = toolName === "katip_docx_yok_tez" ? "YÖK Tez DOCX" : "DergiPark DOCX";
+	const label = toolName === "katip_docx_kaeu" ? "KAEÜ Tez DOCX" : toolName === "katip_docx_yok_tez" ? "YÖK Tez DOCX" : "DergiPark DOCX";
 	const outPath = typeof details?.outputPath === "string" ? details.outputPath : typeof details?.path === "string" ? details.path : "";
 	const warnings = Array.isArray(details?.warnings) ? details.warnings : [];
 	const badges: string[] = [];
@@ -686,7 +703,7 @@ function createRendererFor(toolName: string): ToolRenderers {
 			if (toolName === "katip_kaynak_tara") return renderScrapeResult(details, text, options.expanded, context.durationMs, theme, pad);
 			if (toolName === "katip_science_database_search") return renderScienceDbResult(args, details, text, options.expanded, context.durationMs, theme, pad);
 			if (toolName === "katip_arastirma") return renderEngineResult(args, details, text, options.expanded, context.durationMs, theme, pad);
-			if (toolName === "katip_docx_yok_tez" || toolName === "katip_docx_dergipark") return renderDocxToolResult(toolName, details, text, options.expanded, context.durationMs, theme, pad);
+			if (toolName === "katip_docx_kaeu" || toolName === "katip_docx_yok_tez" || toolName === "katip_docx_dergipark") return renderDocxToolResult(toolName, details, text, options.expanded, context.durationMs, theme, pad);
 			if (toolName === "katip_kaynak" || toolName === "katip_tez") return renderLibraryOrThesisResult(toolName, args, details, text, options.expanded, context.durationMs, theme, pad);
 
 			const firstLine = clip(text.split("\n").find((l) => l.trim()) ?? "Tamamlandı", 84);

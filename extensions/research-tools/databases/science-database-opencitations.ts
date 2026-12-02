@@ -1,4 +1,5 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
@@ -13,6 +14,7 @@ export type OpenCitationsSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 };
 
@@ -200,7 +202,7 @@ async function fetchOpenCitationsArray(url: URL): Promise<unknown[]> {
 		try {
 			const response = await openCitationsPacer(OPENCITATIONS_MIN_GAP_MS, () => fetch(url, {
 				headers,
-				signal: controller.signal,
+				signal: combineAdapterSignal(controller.signal),
 			}));
 			if (!response.ok) {
 				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));

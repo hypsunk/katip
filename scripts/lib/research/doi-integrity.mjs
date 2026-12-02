@@ -581,6 +581,9 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		: undefined;
 	const allowDownload = !offlineOnly && (options.allowRetractionWatchDownload ?? (process.env[RETRACTION_WATCH_ENV] === "1"));
 	const notes = [];
+	const signal = options.signal, onProgress = typeof options.onProgress === "function" ? options.onProgress : undefined;
+	const throwIfAborted = () => { if (!signal?.aborted) return; const e = signal.reason instanceof Error ? signal.reason : new Error("Doğrulama iptal edildi."); e.name = "AbortError"; throw e; };
+	throwIfAborted();
 	const rw = await loadRetractionWatch({ cachePath: options.cachePath, offlineOnly, allowDownload, requireOptIn: false, fetchFn, timeoutMs });
 	if (rw.note) notes.push(rw.note);
 
@@ -613,26 +616,28 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		const europePmcDois = checkEuropePmc ? uniqueDois.filter((doi) => shouldQueryEuropePmcForDoi(doi, entriesByDoi.get(doi) ?? [], biomedicalDoiSet)) : [];
 		const doiLessItems = checkDoiLess ? prepared.filter((item) => !item.doi && item.title) : [];
 
+		const totalNetworkItems = crossrefDois.length + doiLessItems.length;
+		let completedNetworkItems = 0;
+		const tickProgress = (current) => { completedNetworkItems += 1; onProgress?.({ completed: Math.min(completedNetworkItems, totalNetworkItems), total: totalNetworkItems, current }); };
+
 		const runCrossref = async () => {
 			if (!crossrefDois.length) return;
 			if (crossrefDois.length === 1) {
+				throwIfAborted();
 				const doi = crossrefDois[0];
-				try {
-					const message = await fetchCrossrefMessage(doi, { fetchFn, mailto, timeoutMs, pacer: options.pacer });
-					crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" });
-				} catch (error) { crossrefErrors += 1; crossrefMap.set(doi, { state: "error", error: errMsg(error) }); }
+				try { const message = await fetchCrossrefMessage(doi, { fetchFn, mailto, timeoutMs, pacer: options.pacer, signal }); crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" }); }
+				catch (error) { crossrefErrors += 1; crossrefMap.set(doi, { state: "error", error: errMsg(error) }); }
+				tickProgress(doi);
 				return;
 			}
 			await runWithConcurrency(chunkArray(crossrefDois, crossrefBatchSize), crossrefConcurrency, async (chunk) => {
+				throwIfAborted();
 				try {
-					const batchMap = await fetchCrossrefBatch(chunk, { fetchFn, mailto, timeoutMs, pacer: options.pacer });
-					for (const doi of chunk) {
-						const message = batchMap.get(doi);
-						crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" });
-					}
+					const batchMap = await fetchCrossrefBatch(chunk, { fetchFn, mailto, timeoutMs, pacer: options.pacer, signal });
+					for (const doi of chunk) { const message = batchMap.get(doi); crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" }); tickProgress(doi); }
 				} catch (error) {
 					const msg = errMsg(error);
-					for (const doi of chunk) { crossrefErrors += 1; crossrefMap.set(doi, { state: "error", error: msg }); }
+					for (const doi of chunk) { crossrefErrors += 1; crossrefMap.set(doi, { state: "error", error: msg }); tickProgress(doi); }
 				}
 			});
 		};
@@ -640,8 +645,9 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		const runEuropePmc = async () => {
 			if (!checkEuropePmc || !europePmcDois.length) return;
 			for (const chunk of chunkArray(europePmcDois, europePmcBatchSize)) {
+				throwIfAborted();
 				try {
-					const batchMap = await fetchEuropePmcBatch(chunk, { fetchFn, timeoutMs: europePmcTimeoutMs, synonym: "FALSE" });
+					const batchMap = await fetchEuropePmcBatch(chunk, { fetchFn, timeoutMs: europePmcTimeoutMs, synonym: "FALSE", signal });
 					for (const doi of chunk) europePmcMap.set(doi, { state: "ok", result: batchMap.get(doi) });
 				} catch (error) {
 					const msg = errMsg(error);
@@ -653,8 +659,10 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		const runDoiLess = async () => {
 			if (!doiLessItems.length) return;
 			await runWithConcurrency(doiLessItems, doiLessConcurrency, async (item) => {
-				const res = await verifyDoiLessReference(item.entry, { fetchFn, mailto, timeoutMs, pacer: options.pacer });
+				throwIfAborted();
+				const res = await verifyDoiLessReference(item.entry, { fetchFn, mailto, timeoutMs, pacer: options.pacer, signal });
 				doiLessMap.set(item.idx, res);
+				tickProgress(item.title ?? item.citekey);
 			});
 		};
 

@@ -5,10 +5,11 @@ import { resolve } from "node:path";
 import type { ConsistencyResult } from "../../scripts/lib/research/consistency-check.mjs";
 import {
 	formatIntegrityReportTurkish,
-	verifyReferencesIntegrity,
 	type ReferenceIntegrityInput,
 	type VerifyReferencesIntegrityOptions,
 } from "../../scripts/lib/research/doi-integrity.mjs";
+import { verifySourcesGate } from "../../scripts/lib/research/verify-gate.mjs";
+import { withCliSpinner } from "../ui/cli-spinner.js";
 import { readReferenceLibrary } from "../../scripts/lib/research/reference-library.mjs";
 import {
 	assembleThesis,
@@ -289,16 +290,18 @@ export async function handleThesisCommand(input: ThesisCommandInput): Promise<nu
 
 			if (parsed.verify) {
 				const entries = loadThesisSourcesForVerification(workspace, result.inventoryPath, parsed.libraryPath);
-				const report = await verifyReferencesIntegrity(entries, {
-					...input.integrityOptions,
-					...(parsed.offlineOnly ? { offlineOnly: true } : {}),
-				});
-				writeLine(formatIntegrityReportTurkish(report));
-				if (report.summary.retracted > 0 || report.summary.notFound > 0) {
-					writeError(
-						`Uyarı (tez doğrulama): ${report.summary.retracted} geri çekilmiş ve ${report.summary.notFound} Crossref'te bulunamayan kaynak saptandı.`,
-					);
-					if (parsed.strict) return 1;
+				const gate = await withCliSpinner("Tez kaynakçası doğrulanıyor", ({ update }) =>
+					verifySourcesGate(entries, {
+						...input.integrityOptions,
+						strict: parsed.strict,
+						offlineOnly: parsed.offlineOnly,
+						onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
+					}),
+				);
+				writeLine(gate.formattedReport);
+				if (!gate.passed) {
+					writeError(`Uyarı (tez doğrulama): ${gate.summaryLine}`);
+					if (gate.strictBlocked) return 1;
 				}
 			}
 			return 0;

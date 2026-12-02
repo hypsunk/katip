@@ -37,11 +37,37 @@ const TOOL_PHASE_LABELS: Record<string, string> = {
 	katip_kaynak_tara: "Kaynaklar ve DOI matrisi taranıyor...",
 	katip_science_database_search: "Akademik veritabanı sorgulanıyor...",
 	katip_arastirma: "Kanıt ve rapor işleniyor...",
+	katip_docx_kaeu: "KAEÜ Tez DOCX hazırlanıyor...",
+	katip_docx_yok_tez: "YÖK Tez DOCX hazırlanıyor...",
+	katip_docx_dergipark: "DergiPark DOCX hazırlanıyor...",
+	katip_kaynak: "Kaynak kütüphanesi güncelleniyor...",
+	katip_tez: "Tez çalışma alanı işleniyor...",
 	source_check: "Kaynaklar doğrulanıyor...",
 	web_search: "Web kaynakları aranıyor...",
 	fetch_content: "Sayfa içeriği getiriliyor...",
+	get_search_content: "Arama içeriği okunuyor...",
+	code_search: "Kod kaynakları taranıyor...",
 	document_parse: "Belge ayrıştırılıyor...",
+	document_search: "Belge içinde aranıyor...",
+	document_screenshot: "Belge sayfası görüntüleniyor...",
 	subagent: "Alt ajan çalışıyor...",
+	alpha_search: "alphaXiv makaleleri aranıyor...",
+	alpha_get_paper: "alphaXiv makalesi alınıyor...",
+	alpha_ask_paper: "alphaXiv makalesi sorgulanıyor...",
+	alpha_annotate_paper: "alphaXiv notu ekleniyor...",
+	alpha_list_annotations: "alphaXiv notları listeleniyor...",
+	alpha_read_code: "alphaXiv kodu okunuyor...",
+	hf_dataset_info: "HF veri kümesi inceleniyor...",
+	hf_repo_files: "HF depo dosyaları listeleniyor...",
+	hf_repo_read_file: "HF dosyası okunuyor...",
+	read: "Dosya okunuyor...",
+	write: "Dosya yazılıyor...",
+	edit: "Dosya düzenleniyor...",
+	grep: "Metin aranıyor...",
+	find: "Dosya aranıyor...",
+	ls: "Dizin listeleniyor...",
+	bash: "Komut çalıştırılıyor...",
+	powershell: "Komut çalıştırılıyor...",
 };
 
 type ActiveToolEntry = {
@@ -318,6 +344,16 @@ export class KatipEditor extends CustomEditor {
 		return /^\/[^\s]+\s+(?:.*\s)?$/u.test(beforeCursor.trimStart());
 	}
 
+	private safeTryTriggerAutocomplete(explicitTab = false): void {
+		try {
+			if (typeof this.internal.tryTriggerAutocomplete === "function") {
+				this.internal.tryTriggerAutocomplete(explicitTab);
+			}
+		} catch {
+			// Pi iç tamamlama API'si değişirse düzenleyici akışını bozma.
+		}
+	}
+
 	override setText(text: string): void {
 		this.guideDismissedForText = undefined;
 		this.renderedPopupHeight = 0;
@@ -329,7 +365,7 @@ export class KatipEditor extends CustomEditor {
 			!text.includes("\n") &&
 			/^\/[^\s]+\s+$/u.test(text.trimStart())
 		) {
-			this.internal.tryTriggerAutocomplete?.(false);
+			this.safeTryTriggerAutocomplete(false);
 		}
 	}
 
@@ -355,7 +391,7 @@ export class KatipEditor extends CustomEditor {
 		if (nextText !== prevText) {
 			this.guideDismissedForText = undefined;
 			if (!this.isShowingAutocomplete() && this.shouldAutoTriggerSlashArgs()) {
-				this.internal.tryTriggerAutocomplete?.(false);
+				this.safeTryTriggerAutocomplete(false);
 			}
 		} else if (wasAutocomplete && !this.isShowingAutocomplete()) {
 			// Esc dismissed active autocomplete: keep static guide suppressed for this exact text.
@@ -499,6 +535,7 @@ export class KatipEditor extends CustomEditor {
 		const scrollTag = hiddenLineCount > 0 ? borderFn(` ↑ ${hiddenLineCount} satır ─`) : "";
 
 		let left = "";
+		let right = scrollTag;
 		if (editorState.isWorking && width >= 20) {
 			const frame = KATIP_WORKING_FRAMES[editorState.spinnerIndex % KATIP_WORKING_FRAMES.length]!;
 			const label = editorState.phaseText || "Çalışıyor...";
@@ -506,6 +543,9 @@ export class KatipEditor extends CustomEditor {
 			const elapsedMs = primary ? Date.now() - primary.startedAt : 0;
 			const elapsedTag = elapsedMs >= 2000 && width >= 44 ? ` ${theme.fg("dim", `· ${formatDuration(elapsedMs)}`)}` : "";
 			left = `${borderFn("─")} ${frame} ${theme.fg("accent", label)}${elapsedTag} `;
+			if (!scrollTag && width >= 62) {
+				right = ` ${theme.fg("dim", "Esc: durdur · Shift+Enter: sıraya al")} ${borderFn("─")}`;
+			}
 		} else if (width >= 28) {
 			const editorText = this.getText();
 			const liveHint = editorText.trimStart().startsWith("/")
@@ -518,10 +558,13 @@ export class KatipEditor extends CustomEditor {
 				left = `${borderFn("─")} ${hintText} `;
 			} else {
 				left = `${borderFn("─")} ${theme.fg("dim", "KATIP")} `;
+				if (!scrollTag && editorText === "" && width >= 60) {
+					right = ` ${theme.fg("dim", "Alt+Enter / Ctrl+J: yeni satır")} ${borderFn("─")}`;
+				}
 			}
 		}
 
-		return fitBorder(left, scrollTag, width, borderFn, ["╭", "╮"]);
+		return fitBorder(left, right, width, borderFn, ["╭", "╮"]);
 	}
 
 	protected override renderBottomBorder(width: number, hiddenLineCount: number): string {

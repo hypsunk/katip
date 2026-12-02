@@ -20,6 +20,15 @@ import {
 	readRun,
 	summarizeChannelReceipts,
 } from "../../../scripts/lib/research/index.mjs";
+import { formatAttemptLabel, formatWebSearchLabel, labelStageTr, labelStatusTr } from "./labels-tr.js";
+
+export type ResearchInspectorQuickAction = "resume" | "check" | "docx" | "status";
+
+export interface ResearchInspectorSelection {
+	kind: "run" | "thesis";
+	slug: string;
+	quickAction?: ResearchInspectorQuickAction;
+}
 
 export interface ResearchChannelSummary {
 	channels: string[];
@@ -219,15 +228,40 @@ export function collectResearchRunItems(cwd: string): ResearchRunInspectorItem[]
 	return items;
 }
 
-export function createResearchInspectorComponent(
+const STAGE_STRIP = ["plan", "evidence", "draft", "verify", "review", "publish"] as const;
+const FILTER_MODES = ["all", "active", "completed", "problem", "thesis"] as const;
+type FilterMode = (typeof FILTER_MODES)[number];
+const FILTER_LABELS: Readonly<Record<FilterMode, string>> = {
+	all: "Tümü",
+	active: "Etkin",
+	completed: "Tamamlandı",
+	problem: "Sorunlu",
+	thesis: "Tez",
+};
+
+function matchesInspectorFilter(item: ResearchRunInspectorItem, mode: FilterMode, query: string): boolean {
+	if (mode === "thesis" && item.kind !== "thesis") return false;
+	if (mode === "completed" && !(item.status === "completed" || item.status === "published" || Boolean(item.published))) return false;
+	if (mode === "problem" && !(item.corrupt || item.status === "blocked" || item.status === "failed" || (item.consistency && !item.consistency.ok))) return false;
+	if (mode === "active" && (item.status === "completed" || item.status === "published" || Boolean(item.published))) return false;
+	const q = query.trim().toLowerCase();
+	if (!q) return true;
+	return `${item.slug} ${item.workflow} ${item.mode ?? ""} ${item.status} ${item.thesisTitle ?? ""}`.toLowerCase().includes(q);
+}
+
+function createResearchInspectorInternal(
 	initialItems: ResearchRunInspectorItem[],
 	tui: TUI,
 	theme: Theme,
 	keybindings: KeybindingsManager,
-	done: (result: string | undefined) => void,
+	done: (result: ResearchInspectorSelection | undefined) => void,
 	onRefresh?: () => ResearchRunInspectorItem[],
 ): Component & Focusable {
-	let items = [...initialItems];
+	let allItems = [...initialItems];
+	let filterMode: FilterMode = "all";
+	let searchMode = false;
+	let searchQuery = "";
+	let items = allItems.slice();
 	let focusedValue = false;
 	let selectedIndex = 0;
 	let scrollTop = 0;
@@ -258,6 +292,13 @@ export function createResearchInspectorComponent(
 		if (selectedIndex < 0) selectedIndex = 0;
 	};
 
+	const applyFilters = () => {
+		items = allItems.filter((it) => matchesInspectorFilter(it, filterMode, searchQuery));
+		clampSelection();
+		invalidate();
+		tui.requestRender();
+	};
+
 	const moveSelection = (delta: number) => {
 		if (items.length === 0) return;
 		selectedIndex = (selectedIndex + delta + items.length) % items.length;
@@ -267,11 +308,21 @@ export function createResearchInspectorComponent(
 
 	const refreshItems = () => {
 		if (onRefresh) {
-			items = [...onRefresh()];
-			clampSelection();
+			allItems = [...onRefresh()];
+			applyFilters();
+			return;
 		}
 		invalidate();
 		tui.requestRender();
+	};
+
+	const selectCurrent = (quickAction?: ResearchInspectorQuickAction) => {
+		const item = items[selectedIndex];
+		if (!item) {
+			done(undefined);
+			return;
+		}
+		done({ kind: item.kind === "thesis" ? "thesis" : "run", slug: item.slug, ...(quickAction ? { quickAction } : {}) });
 	};
 
 	const statusBadge = (item: ResearchRunInspectorItem): { raw: string; styled: string } => {
@@ -283,6 +334,16 @@ export function createResearchInspectorComponent(
 			return { raw: "[✓]", styled: fg("success", "[✓]") };
 		}
 		return { raw: "[●]", styled: fg("accent", "[●]") };
+	};
+
+	const renderStageStrip = (item: ResearchRunInspectorItem): string => {
+		const doneSet = new Set(item.completed.map((c) => c.split("-")[0] ?? c));
+		return STAGE_STRIP.map((st) => {
+			const lbl = labelStageTr(st);
+			if (item.published || doneSet.has(st)) return fg("success", `✓${lbl}`);
+			if (item.stage === st || item.next === st) return fg("accent", bold(`●${lbl}`));
+			return fg("dim", `○${lbl}`);
+		}).join(fg("dim", " → "));
 	};
 
 	const buildDetailLines = (item: ResearchRunInspectorItem | undefined, detailW: number): string[] => {
@@ -303,17 +364,25 @@ export function createResearchInspectorComponent(
 			if (item.thesisTitle) lines.push(clip(`${fg("dim", "Başlık:")} ${item.thesisTitle}`));
 			lines.push(clip(`${fg("dim", "Durum:")} ${item.thesisAssembled ? "birleştirildi" : "taslak"} · ${fg("dim", "Bölüm:")} ${item.thesisChapterCount ?? 0}${item.thesisStyle ? ` · ${fg("dim", "Stil:")} ${item.thesisStyle}` : ""}`));
 			lines.push(clip(`${fg("dim", "Manifest:")} ${item.statePath}`));
-			lines.push(clip(`${fg("dim", "Hızlı aksiyon:")} /tez · /docx ${item.slug} yok-tez`));
+			lines.push(clip(`${fg("dim", "Hızlı:")} [o] /tez durum ${item.slug} · [d] /tez birlestir ${item.slug}`));
+			lines.push(clip(`${fg("dim", "DOCX:")} [w] /docx ${item.slug} yok-tez`));
 			return lines;
 		}
 
-		lines.push(clip(`${fg("dim", "Durum:")} ${item.status} · ${fg("dim", "Aşama:")} ${item.stage} · ${fg("dim", "Sıradaki:")} ${item.next}`));
-		lines.push(clip(`${fg("dim", "Attempt:")} ${item.activeAttempt} · ${fg("dim", "Revizyon:")} ${item.revision}`));
-		lines.push(clip(`${fg("dim", "Commit edilen aşamalar:")} ${item.completed.length > 0 ? item.completed.join(", ") : "yok"}`));
+		lines.push(clip(renderStageStrip(item)));
+		lines.push(clip(`${fg("dim", "Durum:")} ${labelStatusTr(item.status)} · ${fg("dim", "Aşama:")} ${labelStageTr(item.stage)} · ${fg("dim", "Sıradaki:")} ${labelStageTr(item.next)}`));
+		lines.push(clip(`${fg("dim", formatAttemptLabel(item.activeAttempt))} · ${fg("dim", "Revizyon:")} ${item.revision}`));
+		lines.push(clip(`${fg("dim", "Tamamlanan aşamalar:")} ${item.completed.length > 0 ? item.completed.join(", ") : "yok"}`));
 
 		if (item.channelSummary) {
 			const ch = item.channelSummary;
-			lines.push(clip(`${fg("dim", "Kanal Makbuzları:")} ${ch.topicChannels.length} konu kanalı, ${ch.channels.length} toplam kanal, web_search=${ch.web ? "var" : "yok"} (${ch.receipts} makbuz)`));
+			lines.push(clip(`${fg("dim", "Kanal Makbuzları:")} ${ch.topicChannels.length} konu, ${ch.channels.length} toplam, ${formatWebSearchLabel(ch.web)} (${ch.receipts} makbuz)`));
+			if (ch.erroredChannels && ch.erroredChannels.length > 0) {
+				lines.push(fg("error", clip(`  Hatalı kanallar (${ch.erroredChannels.length}): ${ch.erroredChannels.slice(0, 6).join(", ")}`)));
+			}
+			if (ch.blockedChannels && ch.blockedChannels.length > 0) {
+				lines.push(fg("warning", clip(`  Engelli kanallar (${ch.blockedChannels.length}): ${ch.blockedChannels.slice(0, 6).join(", ")}`)));
+			}
 		} else {
 			lines.push(clip(`${fg("dim", "Kanal Makbuzları:")} okunamadı`));
 		}
@@ -325,6 +394,9 @@ export function createResearchInspectorComponent(
 				lines.push(`${fg("dim", "Tutarlılık (kontrol):")} ${fg("error", `✗ ${item.consistency.problems.length} sorun`)}`);
 				for (const problem of item.consistency.problems.slice(0, 3)) {
 					lines.push(fg("error", clip(`  - ${problem}`)));
+				}
+				if (item.consistency.problems.length > 3) {
+					lines.push(fg("warning", clip(`  … +${item.consistency.problems.length - 3} sorun daha`)));
 				}
 			}
 		} else {
@@ -338,7 +410,7 @@ export function createResearchInspectorComponent(
 				: "yok";
 		lines.push(clip(`${fg("dim", "Yayın:")} ${pubText}`));
 		lines.push(clip(`${fg("dim", "Durum dosyası:")} ${item.statePath}`));
-		lines.push(clip(`${fg("dim", "Hızlı aksiyon:")} /arastirma kontrol ${item.slug} · /docx ${item.slug}`));
+		lines.push(clip(`${fg("dim", "Kısayol:")} [d] devam · [k] kontrol · [w] DOCX · [o] durum`));
 		return lines;
 	};
 
@@ -377,7 +449,8 @@ export function createResearchInspectorComponent(
 
 			const thesisCount = items.filter((item) => item.kind === "thesis").length;
 			const runCount = items.length - thesisCount;
-			const countTag = thesisCount > 0 ? ` ${runCount} koşu · ${thesisCount} tez ` : ` ${items.length} koşu `;
+			const filterTag = filterMode !== "all" ? ` · [${FILTER_LABELS[filterMode]}]` : "";
+			const countTag = thesisCount > 0 ? ` ${runCount} koşu · ${thesisCount} tez${filterTag} ` : ` ${items.length} koşu${filterTag} `;
 			const titleText = " ◆ Araştırma Denetçisi ";
 			const topFill = Math.max(0, safeW - 2 - visibleWidth(titleText) - visibleWidth(countTag));
 			const topBorder = truncateToWidth(
@@ -392,7 +465,11 @@ export function createResearchInspectorComponent(
 			const selectedItem = items[selectedIndex];
 			const bodyLines: string[] = [];
 			renderedVisibleIndices = [];
-			renderedRowsStart = 2;
+			renderedRowsStart = searchMode || searchQuery ? 3 : 2;
+
+			if (searchMode || searchQuery) {
+				bodyLines.push(boxRow(`${fg("accent", "Ara:")} ${fg("text", searchQuery)}${searchMode ? fg("accent", "█") : ""}`));
+			}
 
 			if (safeW >= 76) {
 				const leftW = Math.max(20, Math.floor(innerW * 0.36));
@@ -436,18 +513,35 @@ export function createResearchInspectorComponent(
 				for (const dLine of detailLines) bodyLines.push(boxRow(dLine));
 			}
 
-			const footerHint = fg("dim", "↑↓ Gezin · r Yenile · Enter Seç · Esc Kapat");
+			const footerHint = fg("dim", "↑↓ Gezin · / Ara · f Süzgeç · d/k/w/o Hızlı · r Yenile · Enter · Esc");
 			cachedWidth = safeW;
 			cachedLines = [topBorder, sep, ...bodyLines, sep, boxRow(footerHint), bottomBorder];
 			return cachedLines;
 		},
 		handleInput(data: string): void {
+			if (searchMode) {
+				if (matchesKey(data, Key.escape)) { searchMode = false; searchQuery = ""; applyFilters(); return; }
+				if (matchesKey(data, Key.enter)) { searchMode = false; invalidate(); tui.requestRender(); return; }
+				if (matchesKey(data, Key.backspace) || data === "\x7f" || data === "\b") { searchQuery = searchQuery.slice(0, -1); applyFilters(); return; }
+				if (data.length === 1 && data >= " ") { searchQuery += data; applyFilters(); }
+				return;
+			}
 			if (keybindings.matches(data, "tui.select.cancel") || matchesKey(data, Key.escape)) { done(undefined); return; }
-			if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, Key.enter)) { done(items[selectedIndex]?.slug); return; }
+			if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, Key.enter)) { selectCurrent(); return; }
 			if (keybindings.matches(data, "tui.select.up") || matchesKey(data, Key.up)) { moveSelection(-1); return; }
 			if (keybindings.matches(data, "tui.select.down") || matchesKey(data, Key.down)) { moveSelection(1); return; }
 			if (matchesKey(data, Key.pageUp)) { moveSelection(-5); return; }
 			if (matchesKey(data, Key.pageDown)) { moveSelection(5); return; }
+			if (data === "/") { searchMode = true; invalidate(); tui.requestRender(); return; }
+			if (data === "f" || data === "F") {
+				filterMode = FILTER_MODES[(FILTER_MODES.indexOf(filterMode) + 1) % FILTER_MODES.length]!;
+				applyFilters();
+				return;
+			}
+			if (data === "d" || data === "D") { selectCurrent("resume"); return; }
+			if (data === "k" || data === "K") { selectCurrent("check"); return; }
+			if (data === "w" || data === "W") { selectCurrent("docx"); return; }
+			if (data === "o" || data === "O") { selectCurrent("status"); return; }
 			if (data === "r" || data === "R") refreshItems();
 		},
 		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -459,7 +553,7 @@ export function createResearchInspectorComponent(
 				const listOffset = event.y - renderedRowsStart;
 				const targetIndex = listOffset >= 0 ? renderedVisibleIndices[listOffset] : undefined;
 				if (targetIndex !== undefined && items[targetIndex]) {
-					if (targetIndex === selectedIndex) done(items[targetIndex].slug);
+					if (targetIndex === selectedIndex) selectCurrent();
 					else { selectedIndex = targetIndex; invalidate(); tui.requestRender(); }
 					return { handled: true };
 				}
@@ -469,14 +563,30 @@ export function createResearchInspectorComponent(
 	};
 }
 
-export async function openResearchInspectorOverlay(ctx: ExtensionContext): Promise<string | undefined> {
+export function createResearchInspectorComponent(
+	initialItems: ResearchRunInspectorItem[],
+	tui: TUI,
+	theme: Theme,
+	keybindings: KeybindingsManager,
+	done: (result: string | undefined) => void,
+	onRefresh?: () => ResearchRunInspectorItem[],
+): Component & Focusable {
+	return createResearchInspectorInternal(initialItems, tui, theme, keybindings, (sel) => done(sel?.slug), onRefresh);
+}
+
+export async function openResearchInspectorOverlayItem(ctx: ExtensionContext): Promise<ResearchInspectorSelection | undefined> {
 	const items = collectResearchRunItems(ctx.cwd);
-	return ctx.ui.custom<string | undefined>(
+	return ctx.ui.custom<ResearchInspectorSelection | undefined>(
 		(tui, theme, keybindings, done) =>
-			createResearchInspectorComponent(items, tui, theme, keybindings, done, () => collectResearchRunItems(ctx.cwd)),
+			createResearchInspectorInternal(items, tui, theme, keybindings, done, () => collectResearchRunItems(ctx.cwd)),
 		{
 			overlay: true,
 			overlayOptions: { width: "90%", minWidth: 50, maxHeight: "80%", anchor: "center", margin: 1 },
 		},
 	);
+}
+
+export async function openResearchInspectorOverlay(ctx: ExtensionContext): Promise<string | undefined> {
+	const sel = await openResearchInspectorOverlayItem(ctx);
+	return sel?.slug;
 }

@@ -1,3 +1,4 @@
+import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 
 // TR Dizin is TÜBİTAK ULAKBİM's index of Turkish journals. Its search page is an
@@ -8,6 +9,7 @@ export type TrDizinScienceDatabaseSource = "trdizin";
 type TrDizinSearchParams = {
 	limit?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance" | "citation";
 	// A search shows a snippet; reading one record asks for the whole abstract.
 	abstractChars?: number;
@@ -73,7 +75,7 @@ async function fetchTrDizinJson(url: URL, allowNoContent = false): Promise<unkno
 	try {
 		const response = await trDizinPacer(TRDIZIN_MIN_GAP_MS, () => fetch(url, {
 			headers: { accept: "application/json" },
-			signal: controller.signal,
+			signal: combineAdapterSignal(controller.signal),
 		}));
 		if (!response.ok) {
 			throw new TrDizinRequestError(

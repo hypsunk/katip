@@ -1,10 +1,12 @@
+import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
+import { requestSignal } from "./science-database-http.js";
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 
 // Unpaywall DOI'yi açık erişim konumlarına (PDF, iniş sayfası, lisans, sürüm)
 // çözer. Konu araması yoktur: her istek tek bir DOI içindir ve API e-posta
 // parametresi ister. https://unpaywall.org/products/api
-export type UnpaywallSearchParams = { limit?: number; query: string };
+export type UnpaywallSearchParams = { limit?: number; query: string; signal?: AbortSignal };
 
 export const UNPAYWALL_DOCS = "https://unpaywall.org/products/api";
 export const UNPAYWALL_EMAIL_ENV = "UNPAYWALL_EMAIL";
@@ -44,7 +46,7 @@ function numberValue(value: unknown): number | undefined {
 // Unpaywall bot korumasına takılmamak için hesabın sahibine ait bir e-posta
 // gerekir; uydurma veya başkasına ait bir adres göndermek yerine çağrı hiç yapılmaz.
 function unpaywallEmail(): string {
-	const email = process.env[UNPAYWALL_EMAIL_ENV]?.trim();
+	const email = readDatabaseEnv(UNPAYWALL_EMAIL_ENV)?.trim();
 	if (!email) {
 		throw new Error(`Unpaywall için UNPAYWALL_EMAIL ayarlanmalı (${UNPAYWALL_DOCS}).`);
 	}
@@ -106,25 +108,19 @@ function unpaywallRecord(payload: Record<string, unknown>, doi: string): Record<
 	};
 }
 
-async function fetchUnpaywallRecord(url: URL): Promise<{ status: number; payload: unknown }> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-	try {
-		const response = await unpaywallPacer(UNPAYWALL_MIN_GAP_MS, () => fetch(url, {
-			headers: { accept: "application/json" },
-			signal: controller.signal,
-		}));
-		if (response.status === 404) return { status: 404, payload: undefined };
-		if (!response.ok) {
-			throw new UnpaywallRequestError(
-				`Unpaywall isteği başarısız: ${response.status} ${response.statusText}. DOI'yi ve ağ erişimini kontrol edip yeniden deneyin.`,
-				response.status,
-			);
-		}
-		return { status: response.status, payload: await response.json() };
-	} finally {
-		clearTimeout(timeout);
+async function fetchUnpaywallRecord(url: URL, externalSignal?: AbortSignal): Promise<{ status: number; payload: unknown }> {
+	const response = await unpaywallPacer(UNPAYWALL_MIN_GAP_MS, () => fetch(url, {
+		headers: { accept: "application/json" },
+		signal: requestSignal(externalSignal),
+	}));
+	if (response.status === 404) return { status: 404, payload: undefined };
+	if (!response.ok) {
+		throw new UnpaywallRequestError(
+			`Unpaywall isteği başarısız: ${response.status} ${response.statusText}. DOI'yi ve ağ erişimini kontrol edip yeniden deneyin.`,
+			response.status,
+		);
 	}
+	return { status: response.status, payload: await response.json() };
 }
 
 export async function searchUnpaywall(params: UnpaywallSearchParams): Promise<Record<string, unknown>> {
@@ -138,7 +134,7 @@ export async function searchUnpaywall(params: UnpaywallSearchParams): Promise<Re
 	const requestUrl = new URL(`${UNPAYWALL_API_BASE}/${encodeURIComponent(doi)}`);
 	requestUrl.searchParams.set("email", email);
 	const endpoint = publicEndpoint(requestUrl);
-	const fetched = await fetchUnpaywallRecord(requestUrl);
+	const fetched = await fetchUnpaywallRecord(requestUrl, params.signal);
 	if (fetched.status === 404) {
 		return {
 			schema: "katip.scienceDatabaseSearch.v1",

@@ -202,7 +202,7 @@ async function hydratePubMedBatch(
 			db: "pubmed",
 			retmode: "json",
 			retmax: "100",
-			term: chunk.map((d) => `"${d}"[AID]`).join(" OR "),
+			term: chunk.map((d) => `"${d.replace(/"/g, '\\"')}"[AID]`).join(" OR "),
 			...idParams,
 		}).toString();
 		const esearchPayload = asObj(await withNcbiRateLimit(esearchUrl, () => fetchJsonWithTimeout(esearchUrl, {}, ctx.signal)));
@@ -249,7 +249,7 @@ async function hydrateEuropePmcBatch(
 	for (const chunk of chunkArray(dois, EUROPE_PMC_BATCH_CHUNK)) {
 		checkAborted(ctx.signal);
 		const payload = await fetchEuropePmcPostJson(postUrl, {
-			query: chunk.map((d) => `DOI:"${d}"`).join(" OR "),
+			query: chunk.map((d) => `DOI:"${d.replace(/"/g, '\\"')}"`).join(" OR "),
 			resultType: "core",
 			pageSize: "100",
 			format: "json",
@@ -290,6 +290,47 @@ function crossrefYear(item: Record<string, unknown>): number | undefined {
 	return undefined;
 }
 
+const CROSSREF_RETRY_STATUSES = new Set([429, 502, 503, 504]);
+
+function mapCrossrefItem(item: Record<string, unknown>, requested: Set<string>, out: Map<string, Record<string, unknown>>): void {
+	const doi = normalizeDoi(item.DOI);
+	if (!doi || !requested.has(doi.toLowerCase())) return;
+	const authors = asArray(item.author)
+		.map((a) => {
+			const obj = asObj(a);
+			return [cleanStr(obj.given), cleanStr(obj.family)].filter(Boolean).join(" ") || cleanStr(obj.name);
+		})
+		.filter((n): n is string => Boolean(n));
+	const rawAbs = cleanStr(item.abstract);
+	out.set(doi.toLowerCase(), {
+		title: cleanStr(asArray(item.title)[0]), authors, year: crossrefYear(item),
+		venue: cleanStr(asArray(item["container-title"])[0]),
+		volume: cleanStr(item.volume), issue: cleanStr(item.issue), pages: cleanStr(item.page), type: cleanStr(item.type),
+		doi, doiUrl: `https://doi.org/${doi}`, url: cleanStr(item.URL) ?? `https://doi.org/${doi}`,
+		license: cleanStr(asObj(asArray(item.license)[0]).URL),
+		abstract: rawAbs ? stripXmlTagsPreservingInequalities(rawAbs) || undefined : undefined,
+	});
+}
+
+async function fetchCrossrefSingleFallback(
+	doi: string,
+	mailto: string | undefined,
+	requested: Set<string>,
+	out: Map<string, Record<string, unknown>>,
+	signal?: AbortSignal,
+): Promise<void> {
+	const url = new URL(`https://api.crossref.org/works/${doi.split("/").map(encodeURIComponent).join("/")}`);
+	if (mailto) url.searchParams.set("mailto", mailto);
+	try {
+		const payload = asObj(await withCrossrefPacing(Boolean(mailto), () => fetchJsonWithTimeout(url, {}, signal)));
+		const message = asObj(payload.message);
+		if (Object.keys(message).length > 0) mapCrossrefItem(message, requested, out);
+	} catch (err) {
+		if (err instanceof ScienceDatabaseRequestError && err.status === 404) return;
+		throw err;
+	}
+}
+
 async function hydrateCrossrefBatch(
 	dois: string[],
 	ctx: { workspaceRoot?: string; signal?: AbortSignal },
@@ -300,7 +341,17 @@ async function hydrateCrossrefBatch(
 		readResearchEnvValue("CROSSREF_MAILTO", ctx.workspaceRoot)?.trim() ||
 		readResearchEnvValue("NCBI_EMAIL", ctx.workspaceRoot)?.trim();
 
-	for (const chunk of chunkArray(dois, CROSSREF_BATCH_CHUNK)) {
+	const batchDois: string[] = [];
+	for (const d of dois) {
+		if (d.includes(",")) {
+			checkAborted(ctx.signal);
+			await fetchCrossrefSingleFallback(d, mailto, requested, out, ctx.signal).catch(() => undefined);
+		} else {
+			batchDois.push(d);
+		}
+	}
+
+	for (const chunk of chunkArray(batchDois, CROSSREF_BATCH_CHUNK)) {
 		checkAborted(ctx.signal);
 		const url = new URL("https://api.crossref.org/works");
 		url.search = new URLSearchParams({
@@ -308,26 +359,37 @@ async function hydrateCrossrefBatch(
 			rows: "50",
 			...(mailto ? { mailto } : {}),
 		}).toString();
-		const payload = asObj(await withCrossrefPacing(Boolean(mailto), () => fetchJsonWithTimeout(url, {}, ctx.signal)));
-		for (const rawItem of asArray(asObj(payload.message).items)) {
-			const item = asObj(rawItem);
-			const doi = normalizeDoi(item.DOI);
-			if (!doi || !requested.has(doi.toLowerCase())) continue;
-			const authors = asArray(item.author)
-				.map((a) => {
-					const obj = asObj(a);
-					return [cleanStr(obj.given), cleanStr(obj.family)].filter(Boolean).join(" ") || cleanStr(obj.name);
-				})
-				.filter((n): n is string => Boolean(n));
-			const rawAbs = cleanStr(item.abstract);
-			out.set(doi.toLowerCase(), {
-				title: cleanStr(asArray(item.title)[0]), authors, year: crossrefYear(item),
-				venue: cleanStr(asArray(item["container-title"])[0]),
-				volume: cleanStr(item.volume), issue: cleanStr(item.issue), pages: cleanStr(item.page), type: cleanStr(item.type),
-				doi, doiUrl: `https://doi.org/${doi}`, url: cleanStr(item.URL) ?? `https://doi.org/${doi}`,
-				license: cleanStr(asObj(asArray(item.license)[0]).URL),
-				abstract: rawAbs ? stripXmlTagsPreservingInequalities(rawAbs) || undefined : undefined,
-			});
+
+		let payload: Record<string, unknown> | undefined;
+		let lastError: unknown;
+		for (let attempt = 1; attempt <= 3; attempt += 1) {
+			try {
+				payload = asObj(await withCrossrefPacing(Boolean(mailto), () => fetchJsonWithTimeout(url, {}, ctx.signal)));
+				lastError = undefined;
+				break;
+			} catch (err) {
+				lastError = err;
+				const status = err instanceof ScienceDatabaseRequestError ? err.status : undefined;
+				if (!status || !CROSSREF_RETRY_STATUSES.has(status) || attempt >= 3) break;
+				const waitMs = err instanceof ScienceDatabaseRequestError && typeof err.retryAfterMs === "number"
+					? Math.min(8_000, Math.max(0, err.retryAfterMs))
+					: Math.min(8_000, 800 * (2 ** (attempt - 1)));
+				await new Promise((r) => setTimeout(r, waitMs));
+				checkAborted(ctx.signal);
+			}
+		}
+		if (lastError) {
+			if (lastError instanceof ScienceDatabaseRequestError && lastError.status === 400) {
+				for (const d of chunk) {
+					checkAborted(ctx.signal);
+					await fetchCrossrefSingleFallback(d, mailto, requested, out, ctx.signal).catch(() => undefined);
+				}
+				continue;
+			}
+			throw lastError;
+		}
+		for (const rawItem of asArray(asObj(payload?.message).items)) {
+			mapCrossrefItem(asObj(rawItem), requested, out);
 		}
 	}
 	return out;
@@ -410,6 +472,17 @@ export async function resolveMissingDoisParallel(options: ResolveMissingDoisOpti
 		...candidates.filter((r) => !r.arxivId && r.authors.length === 0),
 	];
 	const targets = prioritized.slice(0, MAX_MISSING_DOI_TARGETS);
+	if (prioritized.length > MAX_MISSING_DOI_TARGETS) {
+		provenanceRows.push({
+			stage: "kimlik",
+			source: "citation_doi",
+			language: "—",
+			query: `limit=${MAX_MISSING_DOI_TARGETS}`,
+			status: "empty",
+			returned: 0,
+			reason: `Eksik DOI çözüm sınırı (${MAX_MISSING_DOI_TARGETS}) aşıldığı için ${prioritized.length - MAX_MISSING_DOI_TARGETS} kayıt atlandı`,
+		});
+	}
 	const total = targets.length;
 	progress?.setStage("citation_doi", { status: total > 0 ? "running" : "skipped", completed: 0, total });
 	if (total === 0) return;
@@ -436,6 +509,10 @@ export async function resolveMissingDoisParallel(options: ResolveMissingDoisOpti
 					const res = await searchFn({ source: "arxiv", query: rec.arxivId, limit: 1, signal });
 					const hits = asArray(res.results);
 					const resolvedDoi = normalizeDoi(asObj(hits[0]).doi);
+					if (hits.length > 0) {
+						mergeInto(rec, extractRecord(hits[0], "arxiv"));
+						attachPmcFullTextLinks(rec);
+					}
 					if (resolvedDoi) {
 						rec.doi = resolvedDoi;
 						rec.doiUrl = `https://doi.org/${resolvedDoi}`;

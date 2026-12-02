@@ -25,11 +25,23 @@ export interface OverlayPickerOptions<T = string> {
 	items: OverlayPickerItem<T>[];
 	placeholder?: string;
 	emptyMessage?: string;
+	/** Seçili öğe için alt detay şeridinde gösterilecek özel 1–2 satırlık önizleme. */
+	renderPreview?: (item: OverlayPickerItem<T>, width: number) => string[];
+	/** Varsayılan true: seçili öğenin tam açıklamasını/önizlemesini alt bantta gösterir. */
+	showDetailBar?: boolean;
+	/** Çift tıklama eşiği (ms); testler için ayarlanabilir. */
+	doubleClickMs?: number;
+}
+
+export interface OverlayMultiPickerOptions<T = string> extends OverlayPickerOptions<T> {
+	initialSelected?: readonly T[];
 }
 
 type DisplayRow<T> =
 	| { kind: "category"; title: string }
 	| { kind: "item"; item: OverlayPickerItem<T> };
+
+const DOUBLE_CLICK_DEFAULT_MS = 350;
 
 const TURKISH_ASCII_MAP: Record<string, string> = {
 	ç: "c",
@@ -54,18 +66,53 @@ function padLine(content: string, innerWidth: number): string {
 	return `${clipped}${" ".repeat(gap)}`;
 }
 
-export function createOverlayPickerComponent<T>(
+function wrapToTwoLines(text: string, maxWidth: number): string[] {
+	const clean = text.replace(/\s+/gu, " ").trim();
+	if (!clean) return [];
+	if (visibleWidth(clean) <= maxWidth) return [clean];
+	const words = clean.split(" ");
+	let first = "";
+	let restIdx = 0;
+	for (let i = 0; i < words.length; i += 1) {
+		const cand = first ? `${first} ${words[i]!}` : words[i]!;
+		if (visibleWidth(cand) <= maxWidth) {
+			first = cand;
+			restIdx = i + 1;
+		} else {
+			break;
+		}
+	}
+	if (!first) {
+		return [truncateToWidth(clean, maxWidth, "…")];
+	}
+	const secondRaw = words.slice(restIdx).join(" ").trim();
+	if (!secondRaw) return [first];
+	const second = visibleWidth(secondRaw) > maxWidth ? truncateToWidth(secondRaw, maxWidth, "…") : secondRaw;
+	return [first, second];
+}
+
+function createPickerCore<T, R>(
 	options: OverlayPickerOptions<T>,
 	tui: TUI,
 	theme: Theme,
 	keybindings: KeybindingsManager,
-	done: (result: T | undefined) => void,
+	mode: {
+		multiSelect: boolean;
+		initialSelected?: readonly T[];
+		onConfirmSingle?: (value: T | undefined) => void;
+		onConfirmMulti?: (values: T[] | undefined) => void;
+	},
 ): Component & Focusable {
 	const searchInput = new Input({
 		prompt: "⌕ ",
 		placeholder: options.placeholder ?? "Filtrelemek için yazın...",
 		placeholderStyle: (s) => theme.fg("dim", s),
 	});
+
+	const selectedValues = new Set<T>(mode.initialSelected ?? []);
+	const doubleClickMs = options.doubleClickMs ?? DOUBLE_CLICK_DEFAULT_MS;
+	const hasAnyDescription = options.items.some((item) => Boolean(item.description?.trim()));
+	const detailBarEnabled = options.showDetailBar !== false && (Boolean(options.renderPreview) || hasAnyDescription);
 
 	let focusedValue = false;
 	let lastQuery = "";
@@ -77,6 +124,23 @@ export function createOverlayPickerComponent<T>(
 	let cachedLines: string[] | undefined;
 	let renderedRowsStart = 3;
 	let renderedVisibleRows: { rowIndex: number; row: DisplayRow<T> }[] = [];
+	let lastClickRowIndex = -1;
+	let lastClickAt = 0;
+
+	const finishCancel = () => {
+		if (mode.multiSelect) mode.onConfirmMulti?.(undefined);
+		else mode.onConfirmSingle?.(undefined);
+	};
+
+	const finishConfirm = (explicitItem?: OverlayPickerItem<T>) => {
+		if (mode.multiSelect) {
+			const ordered = options.items.filter((it) => selectedValues.has(it.value)).map((it) => it.value);
+			mode.onConfirmMulti?.(ordered);
+			return;
+		}
+		const target = explicitItem ?? getSelectedItem();
+		mode.onConfirmSingle?.(target?.value);
+	};
 
 	const rebuildRows = () => {
 		const q = normalizeSearchText(searchInput.getValue());
@@ -114,6 +178,13 @@ export function createOverlayPickerComponent<T>(
 		cachedLines = undefined;
 	};
 
+	const setSelectionIndex = (nextIndex: number) => {
+		if (itemRowIndices.length === 0) return;
+		selectedCursor = Math.max(0, Math.min(itemRowIndices.length - 1, nextIndex));
+		invalidate();
+		tui.requestRender();
+	};
+
 	const moveSelection = (delta: number) => {
 		if (itemRowIndices.length === 0) return;
 		selectedCursor = (selectedCursor + delta + itemRowIndices.length) % itemRowIndices.length;
@@ -127,11 +198,21 @@ export function createOverlayPickerComponent<T>(
 		return row?.kind === "item" ? row.item : undefined;
 	};
 
+	const toggleCurrentSelection = () => {
+		const item = getSelectedItem();
+		if (!item) return;
+		if (selectedValues.has(item.value)) selectedValues.delete(item.value);
+		else selectedValues.add(item.value);
+		invalidate();
+		tui.requestRender();
+	};
+
 	rebuildRows();
 
 	const maxListRows = (): number => {
 		const termRows = tui.terminal?.rows ?? 24;
-		return Math.max(5, Math.min(14, Math.floor(termRows * 0.55)));
+		const reserve = detailBarEnabled ? 2 : 0;
+		return Math.max(4, Math.min(14 - reserve, Math.floor(termRows * 0.5) - reserve));
 	};
 
 	const ensureVisible = (windowSize: number) => {
@@ -163,11 +244,13 @@ export function createOverlayPickerComponent<T>(
 				return visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line;
 			};
 
-			const countTag = ` ${itemRowIndices.length} öğe `;
+			const countTag = mode.multiSelect
+				? ` ${selectedValues.size} seçili · ${itemRowIndices.length} öğe `
+				: ` ${itemRowIndices.length} öğe `;
 			const titleText = ` ◆ ${options.title} `;
 			const topFill = Math.max(0, safeW - 2 - visibleWidth(titleText) - visibleWidth(countTag));
 			const topBorder = truncateToWidth(
-				`${border("╭")}${theme.fg("accent", theme.bold(titleText))}${border("─".repeat(topFill))}${theme.fg("dim", countTag)}${border("╮")}`,
+				`${border("╭")}${theme.fg("accent", theme.bold(titleText))}${border("─".repeat(topFill))}${theme.fg(mode.multiSelect && selectedValues.size > 0 ? "success" : "dim", countTag)}${border("╮")}`,
 				safeW,
 				"",
 			);
@@ -195,12 +278,17 @@ export function createOverlayPickerComponent<T>(
 						continue;
 					}
 					const isSelected = index === activeRowIndex;
-					const prefix = isSelected ? theme.fg("accent", "❯ ") : "  ";
+					const isChecked = mode.multiSelect && selectedValues.has(row.item.value);
+					const checkBox = mode.multiSelect
+						? (isChecked ? theme.fg("success", "[✓] ") : theme.fg("dim", "[ ] "))
+						: "";
+					const prefix = `${isSelected ? theme.fg("accent", "❯ ") : "  "}${checkBox}`;
+					const prefixWidth = mode.multiSelect ? 6 : 2;
 					const badge = row.item.badge ? ` ${theme.fg("dim", row.item.badge)}` : "";
 					const labelColW = Math.min(26, Math.max(12, Math.floor(innerW * 0.34)));
 					const clippedLabel = truncateToWidth(row.item.label, labelColW, "…");
 					const labelGap = " ".repeat(Math.max(1, labelColW - visibleWidth(clippedLabel) + 1));
-					const descBudget = Math.max(0, innerW - 2 - visibleWidth(clippedLabel) - labelGap.length - visibleWidth(badge));
+					const descBudget = Math.max(0, innerW - prefixWidth - visibleWidth(clippedLabel) - labelGap.length - visibleWidth(badge));
 					const descText = row.item.description && descBudget > 4
 						? truncateToWidth(row.item.description, descBudget, "…")
 						: "";
@@ -211,23 +299,72 @@ export function createOverlayPickerComponent<T>(
 				}
 			}
 
+			const detailLines: string[] = [];
+			if (detailBarEnabled) {
+				const activeItem = getSelectedItem();
+				if (activeItem) {
+					const rawPreview = options.renderPreview
+						? options.renderPreview(activeItem, innerW).slice(0, 2)
+						: activeItem.description
+							? wrapToTwoLines(activeItem.description, innerW)
+							: [];
+					for (const pLine of rawPreview) {
+						detailLines.push(boxRow(theme.fg("muted", pLine)));
+					}
+				}
+			}
+
 			const scrollHint = rows.length > windowSize
 				? ` · ${scrollTop + 1}-${sliceEnd}/${rows.length}`
 				: "";
-			const footerHint = theme.fg("dim", `↑↓ Gezin · Yazarak filtrele · Enter Seç · Esc Kapat${scrollHint}`);
+			const baseHint = mode.multiSelect
+				? "↑↓ Gezin · Space İşaretle · Ctrl+U Temizle · Enter Onayla · Esc Kapat"
+				: "↑↓ Gezin · Home/End · Ctrl+U Temizle · Enter Seç · Esc Kapat";
+			const footerHint = theme.fg("dim", `${baseHint}${scrollHint}`);
 			const bottomBorder = truncateToWidth(`${border("╰")}${border("─".repeat(Math.max(0, safeW - 2)))}${border("╯")}`, safeW, "");
 
 			cachedWidth = safeW;
-			cachedLines = [topBorder, boxRow(inputLine), sep, ...listLines, sep, boxRow(footerHint), bottomBorder];
+			cachedLines = [
+				topBorder,
+				boxRow(inputLine),
+				sep,
+				...listLines,
+				...(detailLines.length > 0 ? [sep, ...detailLines] : []),
+				sep,
+				boxRow(footerHint),
+				bottomBorder,
+			];
 			return cachedLines;
 		},
 		handleInput(data: string): void {
 			if (keybindings.matches(data, "tui.select.cancel") || matchesKey(data, Key.escape)) {
-				done(undefined);
+				finishCancel();
 				return;
 			}
 			if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, Key.enter)) {
-				done(getSelectedItem()?.value);
+				finishConfirm();
+				return;
+			}
+			if (mode.multiSelect && (data === " " || matchesKey(data, Key.tab))) {
+				toggleCurrentSelection();
+				return;
+			}
+			if (matchesKey(data, Key.ctrl("u"))) {
+				if (searchInput.getValue().length > 0) {
+					searchInput.setValue("");
+					lastQuery = "";
+					rebuildRows();
+					invalidate();
+					tui.requestRender();
+				}
+				return;
+			}
+			if (matchesKey(data, Key.home)) {
+				setSelectionIndex(0);
+				return;
+			}
+			if (matchesKey(data, Key.end)) {
+				setSelectionIndex(Math.max(0, itemRowIndices.length - 1));
 				return;
 			}
 			if (keybindings.matches(data, "tui.select.up") || matchesKey(data, Key.up)) {
@@ -265,7 +402,23 @@ export function createOverlayPickerComponent<T>(
 				const listOffset = event.y - renderedRowsStart;
 				const target = listOffset >= 0 ? renderedVisibleRows[listOffset] : undefined;
 				if (target?.row.kind === "item") {
-					done(target.row.item.value);
+					const cursorIdx = itemRowIndices.indexOf(target.rowIndex);
+					if (cursorIdx >= 0) selectedCursor = cursorIdx;
+					if (mode.multiSelect) {
+						toggleCurrentSelection();
+						return { handled: true };
+					}
+					const now = Date.now();
+					if (lastClickRowIndex === target.rowIndex && now - lastClickAt <= doubleClickMs) {
+						lastClickRowIndex = -1;
+						lastClickAt = 0;
+						finishConfirm(target.row.item);
+						return { handled: true };
+					}
+					lastClickRowIndex = target.rowIndex;
+					lastClickAt = now;
+					invalidate();
+					tui.requestRender();
 					return { handled: true };
 				}
 			}
@@ -274,11 +427,42 @@ export function createOverlayPickerComponent<T>(
 	};
 }
 
+export function createOverlayPickerComponent<T>(
+	options: OverlayPickerOptions<T>,
+	tui: TUI,
+	theme: Theme,
+	keybindings: KeybindingsManager,
+	done: (result: T | undefined) => void,
+): Component & Focusable {
+	return createPickerCore<T, T | undefined>(options, tui, theme, keybindings, {
+		multiSelect: false,
+		onConfirmSingle: done,
+	});
+}
+
+export function createOverlayMultiPickerComponent<T>(
+	options: OverlayMultiPickerOptions<T>,
+	tui: TUI,
+	theme: Theme,
+	keybindings: KeybindingsManager,
+	done: (result: T[] | undefined) => void,
+): Component & Focusable {
+	return createPickerCore<T, T[] | undefined>(options, tui, theme, keybindings, {
+		multiSelect: true,
+		initialSelected: options.initialSelected,
+		onConfirmMulti: done,
+	});
+}
+
 export interface OverlayInputOptions {
 	title: string;
 	subtitle?: string;
 	placeholder?: string;
 	initialValue?: string;
+	/** Tab tuşuyla boş alana doldurulacak örnek değer (yoksa placeholder kullanılır). */
+	exampleValue?: string;
+	/** Canlı girdi doğrulama; hata mesajı dönerse kırmızı satır gösterilir ve Enter engellenir. */
+	validate?: (value: string) => string | null | undefined;
 }
 
 export function createOverlayInputComponent(
@@ -300,10 +484,33 @@ export function createOverlayInputComponent(
 	let focusedValue = false;
 	let cachedWidth: number | undefined;
 	let cachedLines: string[] | undefined;
+	let validationError: string | null = options.validate && options.initialValue
+		? (options.validate(options.initialValue) ?? null)
+		: null;
+	let touched = Boolean(options.initialValue);
+
+	const runValidation = () => {
+		if (!options.validate) {
+			validationError = null;
+			return;
+		}
+		validationError = options.validate(input.getValue()) ?? null;
+	};
 
 	const invalidate = () => {
 		cachedWidth = undefined;
 		cachedLines = undefined;
+	};
+
+	const fillExample = (): boolean => {
+		const sample = (options.exampleValue ?? options.placeholder ?? "").trim();
+		if (!sample || input.getValue().length > 0) return false;
+		input.setValue(sample);
+		touched = true;
+		runValidation();
+		invalidate();
+		tui.requestRender();
+		return true;
 	};
 
 	return {
@@ -345,13 +552,15 @@ export function createOverlayInputComponent(
 			);
 
 			const inputLine = input.render(innerW)[0] ?? "";
-			const footerHint = theme.fg("dim", "Enter Onayla · Esc İptal");
+			const tabHint = options.exampleValue || options.placeholder ? " · Tab Örnek" : "";
+			const footerHint = theme.fg("dim", `Enter Onayla${tabHint} · Ctrl+U Temizle · Esc İptal`);
 
 			cachedWidth = safeW;
 			cachedLines = [
 				topBorder,
 				...(options.subtitle ? [boxRow(theme.fg("dim", options.subtitle))] : []),
 				boxRow(inputLine),
+				...(touched && validationError ? [boxRow(theme.fg("error", `✗ ${validationError}`))] : []),
 				sep,
 				boxRow(footerHint),
 				bottomBorder,
@@ -364,12 +573,42 @@ export function createOverlayInputComponent(
 				return;
 			}
 			if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, Key.enter)) {
+				touched = true;
+				runValidation();
+				if (validationError) {
+					invalidate();
+					tui.requestRender();
+					return;
+				}
 				done(input.getValue());
 				return;
 			}
+			if (matchesKey(data, Key.tab)) {
+				if (fillExample()) return;
+			}
+			if (matchesKey(data, Key.ctrl("u"))) {
+				input.setValue("");
+				touched = true;
+				runValidation();
+				invalidate();
+				tui.requestRender();
+				return;
+			}
 			input.handleInput(data);
+			touched = true;
+			runValidation();
 			invalidate();
 			tui.requestRender();
+		},
+		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+			if (event.type === "click" && event.button === "left") {
+				focusedValue = true;
+				input.focused = true;
+				invalidate();
+				tui.requestRender();
+				return { handled: true };
+			}
+			return undefined;
 		},
 	};
 }
@@ -399,6 +638,25 @@ export async function openSearchableOverlay<T>(
 ): Promise<T | undefined> {
 	return ctx.ui.custom<T | undefined>(
 		(tui, theme, keybindings, done) => createOverlayPickerComponent(options, tui, theme, keybindings, done),
+		{
+			overlay: true,
+			overlayOptions: {
+				width: "86%",
+				minWidth: 46,
+				maxHeight: "78%",
+				anchor: "center",
+				margin: 1,
+			},
+		},
+	);
+}
+
+export async function openMultiSelectOverlay<T>(
+	ctx: ExtensionContext,
+	options: OverlayMultiPickerOptions<T>,
+): Promise<T[] | undefined> {
+	return ctx.ui.custom<T[] | undefined>(
+		(tui, theme, keybindings, done) => createOverlayMultiPickerComponent(options, tui, theme, keybindings, done),
 		{
 			overlay: true,
 			overlayOptions: {

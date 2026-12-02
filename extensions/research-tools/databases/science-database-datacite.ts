@@ -37,6 +37,7 @@ export type DataCiteSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 	source?: string;
 };
@@ -476,7 +477,7 @@ export async function searchDataCite(params: DataCiteSearchParams): Promise<Reco
 
 	if (parsed.mode === "doi") {
 		const endpoints: string[] = [];
-		const record = await fetchSingleDoiRecord(parsed.doi, abstractChars, endpoints);
+		const record = await fetchSingleDoiRecord(parsed.doi, abstractChars, endpoints, params.signal);
 		if (!record) {
 			return {
 				schema: "katip.scienceDatabaseSearch.v1",
@@ -530,7 +531,7 @@ export async function searchDataCite(params: DataCiteSearchParams): Promise<Reco
 	url.searchParams.set("page[number]", String(pageNumber));
 	url.searchParams.set("sort", sort === "pub_date" ? "-published" : "relevance");
 
-	const payload = await fetchDataCiteJson(url);
+	const payload = await fetchDataCiteJson(url, { signal: params.signal });
 	const results = arrayValue(payload?.data).map((item) => normalizeDataCiteRecord(item, abstractChars));
 	const totalCount = numberValue(recordValue(payload?.meta).total) ?? results.length;
 

@@ -31,12 +31,13 @@ Dört kısa sorgu üret; her sorguyu **2–4 çekirdek kavram sözcüğü** ile 
 - İsteğe bağlı alanlar (yalnız kullanıcı isterse geçir):
   - `maxPages` (`1`–`5`, varsayılan `1`, sayfa başına `20` kayıt)
   - `sort` (`"relevance"` | `"pub_date"`)
-  - `channels` (varsayılan: 20 keşif kanalının tamamı; istenirse alt küme seçilebilir: `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `dblp`, `eric` dâhil)
-  - `exportFormats` (varsayılan `["bib", "json", "csv"]`)
+  - `domainHint` (`"auto"` | `"general"` | `"biomed"` | `"cs"` | `"education"` | `"social"` | `"engineering"`, varsayılan `"auto"`)
+  - `channels` (varsayılan: 26 keşif kanalı — 20 temel kanal + `chemrxiv`, `eartharxiv`, `psyarxiv`, `socarxiv`, `lens`, `dimensions`; istenirse alt küme seçilebilir, bilinmeyen kanal adları uyarı olarak raporlanır)
+  - `exportFormats` (varsayılan `["bib", "json", "csv"]`; CSL-JSON `custom.katip` zenginleştirme verisini korur ve sonraki `/arastir`/`/derinarastir`/`/literatur` koşularınca tohum olarak devralınabilir)
   - `saveToLibrary` (varsayılan `true`, opt-out — toplanan kayıtları `outputs/.library/references.json` deposuna otomatik kaydeder; kapatmak için `false` ver)
-  - `verifyIntegrity` (isteğe bağlı `true`: çevrimdışı bütünlük/Retraction Watch taraması; sonrasında kapsamlı kontrol için `katip_kaynak(islem: "dogrula")` da çalıştırılabilir)
-  - `citationStyle` (`"apa"` | `"isnad"` | `"ieee"` | `"vancouver"`, isteğe bağlı `locale`)
-- Araç dil-duyarlı kanal yönlendirmesini (İngilizce ağırlıklı kanallara EN, Türkçe/çok dilli kanallara TR + EN), OpenAlex/Europe PMC `abstracts=true` çekimini, `identity.mjs` tekilleştirmesini, 3 işçili paralel eksik DOI çözümünü (`arXiv → Crossref → OpenAlex`), toplu DOI matrisini (OpenAlex, Semantic Scholar, PubMed, Europe PMC, Crossref, DataCite ve ek kanallar), doğrudan PMCID tam metin bağlantılarını (Europe PMC XML + NCBI BioC JSON), SciDB 3-engel devre kesicisinin `blocked` raporlamasını ve 5 dosyalı çarpışma korumalı çıktı üretimini (`outputs/<slug>-scrape.md`, `.provenance.md`, `.bib`, `.json` CSL-JSON, `.csv`) deterministik yürütür.
+  - `verifyIntegrity` (isteğe bağlı `true`: çevrimdışı bütünlük/Retraction Watch taraması + önbellek güncellik uyarısı; geri çekilmiş kayıtlar rapor ve dışa aktarımlara yansır; sonrasında kapsamlı kontrol için `katip_kaynak(islem: "dogrula")` da çalıştırılabilir)
+  - `citationStyle` (`"apa"` | `"isnad"` | `"ieee"` | `"vancouver"` | `"numeric"`, isteğe bağlı `locale`: `"tr-TR"` | `"en-US"`)
+- Araç dil-duyarlı kanal yönlendirmesini (İngilizce ağırlıklı kanallara EN, Türkçe/çok dilli kanallara TR + EN), OpenAlex/Europe PMC `abstracts=true` çekimini, `identity.mjs` tekilleştirmesini, 3 işçili paralel eksik DOI çözümünü (`arXiv → Crossref → OpenAlex`), 14 kanallı toplu DOI matrisini (OpenAlex, Semantic Scholar, PubMed, Europe PMC, Crossref, DataCite, Unpaywall, SciDB, Internet Archive Scholar `iascholar` ve ek kanallar), doğrudan PMCID tam metin bağlantılarını (Europe PMC XML + NCBI BioC JSON), SciDB 3-engel devre kesicisinin `blocked` raporlamasını ve 5 dosyalı çarpışma korumalı çıktı üretimini (`outputs/<slug>-scrape.md`, `.provenance.md`, `.bib`, `.json` CSL-JSON, `.csv`) deterministik yürütür.
 - `citations` ve `merge` çağırma; alaka puanı, sentez veya klinik öneri üretme.
 
 ## Adım 4: Kısa teslim yanıtı

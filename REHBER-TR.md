@@ -28,7 +28,7 @@ npm install && npm run build && npm link
 
 ### Kurulum Sihirbazı (`katip kurulum` / `/kurulum`)
 
-`katip kurulum` altı bölümlü tek bir sihirbaz açar: **Model sağlayıcıları**, **Araştırma erişimi**, **alphaXiv**, **İsteğe bağlı paketler**, **Önizleme/dışa aktarma** ve **DOCX dışa aktarma (Tez / DergiPark)**.
+`katip kurulum` yedi bölümlü tek bir sihirbaz açar: **Model sağlayıcıları**, **Araştırma erişimi**, **alphaXiv**, **İsteğe bağlı paketler**, **Önizleme/dışa aktarma**, **DOCX dışa aktarma (Tez / DergiPark)** ve **Görünüm / animasyon / splash (`katipUi`)**. Her bölüm satırı canlı kurulum durumu ipucu (`hint`) gösterir; oturum içindeki `/kurulum` bitişinde değişikliklerin anında etkinleşmesi için yeniden yükleme önerir.
 
 - İlk etkileşimli açılışta `~/.katip/.state/setup.json` yoksa sihirbaz bir kez çalışır; sonraki açılışlarda yalnızca model erişimi bozulduğunda onarım istenir.
 - Projeye özel araştırma anahtarları çalışma dizinindeki `.env` dosyasına yazılır; `.env` Git tarafından izleniyorsa yazım reddedilir.
@@ -79,10 +79,20 @@ KATIP **15 araştırma iş akışı** (`/arastir`, `/derinarastir`, `/literatur`
 
 - `maxPages`: `1`–`5` arası sayfa sayısı (varsayılan `1`, sayfa başına `20` kayıt; sonuç `< 20` veya `hasMore: false` olduğunda erken durur).
 - `sort`: `"relevance"` (varsayılan) veya `"pub_date"` (OpenAlex, Crossref, DBLP, ERIC ve uyumlu kaynaklara iletilir).
-- `channels`: Varsayılan 20 keşif kanalı (`openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `dblp`, `eric` dâhil) içinden istenen alt küme seçilebilir.
-- `exportFormats`: Varsayılan `["bib", "json", "csv"]`; 5 dosyalı çarpışma korumasıyla `outputs/<slug>-scrape.md`, `.provenance.md`, `.bib` (BibTeX), `.json` (CSL-JSON) ve `.csv` (RFC 4180) üretir.
+- `domainHint`: `"auto"` (varsayılan), `"general"`, `"biomed"`, `"cs"`, `"education"`, `"social"` veya `"engineering"`.
+- `channels`: Varsayılan 26 keşif kanalı (20 temel kanal + `chemrxiv`, `eartharxiv`, `psyarxiv`, `socarxiv`, `lens`, `dimensions`) içinden istenen alt küme seçilebilir; bilinmeyen kanal adları uyarı olarak raporlanır.
+- `yearFrom` / `yearTo`: İsteğe bağlı yıl aralığı süzgeci (ClinicalTrials.gov dâhil uyumlu tüm kaynaklara iletilir).
+- `citationStyle` / `locale`: `"apa"` (varsayılan), `"isnad"`, `"ieee"`, `"vancouver"` veya `"numeric"` ve `"tr-TR"` / `"en-US"`.
+- `verifyIntegrity`: İsteğe bağlı `true` — çevrimdışı Retraction Watch / bütünlük taraması (önbellek yaşı uyarısıyla birlikte rapor ve dışa aktarımlara yansır).
+- `saveToLibrary`: Varsayılan `true` (opt-out) — toplanan kayıtları `outputs/.library/references.json` deposuna ekler.
+- `exportFormats`: Varsayılan `["bib", "json", "csv"]`; 5 dosyalı çarpışma korumasıyla `outputs/<slug>-scrape.md`, `.provenance.md`, `.bib` (BibTeX, `$` kaçışı + kurumsal yazar `{...}`), `.json` (CSL-JSON + `custom.katip` tohum zenginleştirmesi) ve `.csv` (UTF-8 BOM + formül korumalı 28 sütunlu RFC 4180) üretir.
 
-Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türkçe/çok dilli kanallara TR + EN sorgularını yönlendirir; OpenAlex ve Europe PMC için `abstracts=true` ekler; eksik DOI çözümünü 3 işçili paralel hatla (`arXiv → Crossref → OpenAlex`) yürütür; OpenAlex, Semantic Scholar, PubMed, Europe PMC, Crossref ve DataCite üzerinde toplu (batched) DOI matrisi çalıştırır; `pmcid` taşıyan kayıtlara doğrudan Europe PMC tam metin XML ve NCBI BioC JSON bağlantılarını ekler; SciDB 3 ardışık engel sonrası devre kesicisini (ve DBLP Anubis HTTP 202 engellerini) hata yerine `blocked` durumuyla raporlar.
+Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türkçe/çok dilli kanallara TR + EN sorgularını yönlendirir; OpenAlex ve Europe PMC için `abstracts=true` ekler; eksik DOI çözümünü 3 işçili paralel hatla (`arXiv → Crossref → OpenAlex`) yürütür; 14 kanallı toplu (batched) DOI matrisi (OpenAlex, Semantic Scholar, PubMed, Europe PMC, Crossref, DataCite, Unpaywall, SciDB, Internet Archive Scholar `iascholar` ve ek kanallar) çalıştırır; `pmcid` taşıyan kayıtlara doğrudan Europe PMC tam metin XML ve NCBI BioC JSON bağlantılarını ekler; SciDB 3 ardışık engel sonrası devre kesicisini (ve DBLP Anubis HTTP 202 engellerini) hata yerine `blocked` durumuyla raporlar.
+
+### Arayüz, Kısayollar ve Görünüm Ayarları (`katipUi`)
+
+- **Oturum panelleri ve kısayollar:** `/kisayollar` Türkçe kısayol kartını açar; `Alt+H` (`/yardim`), `Alt+O` (`/ciktilar`), `Alt+R` (`/arastirma panel`), `Alt+K` (`/kaynak panel`), `Alt+1..5` (`/sonraki`) ve çok satırlı giriş için `Alt+Enter` / `Ctrl+J` kullanılabilir. `/oturum-ozeti` aktif oturumun çıktıları ile maliyet/token özetini, `/tez panel` etkileşimli tez bölüm panosunu açar.
+- **Açık/koyu tema ve animasyon denetimi:** CLI ve açılış splash ekranı terminal görünümüne göre Catppuccin Latte (açık) veya Mocha (koyu) paletini seçer; `NO_COLOR`, `KATIP_NO_ANIM`, `KATIP_NO_MAXIMIZE`, `--no-splash`, `--no-anim`, `--no-maximize` bayrakları ve `.katip/settings.json` içindeki `katipUi` (`splash`, `animations`, `autoMaximize`, `compactHeader`) ayarları desteklenir. `katip arastirma durum|kontrol|kanal_durum` etkileşimli terminalde okunaklı tablo, boru hattında veya `--json` ile ham JSON verir.
 
 ### Çalıştırma Kapıları ve İngilizce Komutlar
 
@@ -135,7 +145,7 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 
 `katip_science_database_search` (`source: "scidb"`) Anna's Archive SciDB sayfalarını DOI ile çözer. Site DDoS-Guard kullandığı için çerez istemci TLS/HTTP2 parmak izine bağlıdır; normal kullanımda elle çerez gerekmez:
 
-1. KATIP önce düz HTTP isteği dener; bağlantı kurulamazsa resmî aynaları (`annas-archive.gl`, `.pk`, `.gd`) sırayla dener (`ANNAS_ARCHIVE_MIRROR` ile sabitlenebilir).
+1. KATIP SciDB kullanılmadan önce resmî aynaları (`annas-archive.gl`, `.pk`, `.gd` + varsa `ANNAS_ARCHIVE_MIRRORS`) 5 sn bütçeli paralel sağlık yoklamasıyla (Happy-Eyeballs) test eder, ISS engel sayfalarını (HTTP 451 / BTK engeli) ve zaman aşımına düşen aynaları eleyip en hızlı çalışan aynayı `~/.katip/.state/scidb-mirror.json` içinde 30 dk önbellekler (`ANNAS_ARCHIVE_MIRROR` ile tek ayna sabitlenebilir, `KATIP_SCIDB_PROBE=0` ile yoklama kapatılabilir).
 2. DDoS-Guard challenge dönerse KATIP kullanıcının Chrome/Edge tarayıcısını DevTools protokolüyle açar, doğrulamayı geçer ve profili `~/.katip/.state/scidb-browser` altında tutar.
 
 Tarayıcı açılamayan ortamlarda (CI veya arayüzsüz sunucular) elle çerez yedeği kullanılabilir:

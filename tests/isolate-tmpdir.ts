@@ -6,6 +6,9 @@ import { join } from "node:path";
 
 const root = mkdtempSync(join(tmpdir(), "katip-test-"));
 process.env.TMPDIR = process.env.TEMP = process.env.TMP = root;
+if (!process.env.KATIP_HOME) {
+	process.env.KATIP_HOME = join(root, "katip-home");
+}
 process.on("exit", () => {
 	try {
 		rmSync(root, { recursive: true, force: true });

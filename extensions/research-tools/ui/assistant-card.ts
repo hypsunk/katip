@@ -128,34 +128,38 @@ export function installKatipAssistantCard(ctx: ExtensionContext): boolean {
 	if (!proto[PATCH_SYM]) {
 		proto[PATCH_SYM] = true;
 		const originalUpdateContent = proto.updateContent;
+		if (typeof originalUpdateContent !== "function") return false;
 		proto.updateContent = function (this: AssistantMessageComponent, message, isStreaming) {
 			originalUpdateContent.call(this, message, isStreaming);
 			const themeGetter = activeThemeGetter;
 			if (!themeGetter) return;
+			try {
+				const internal = this as unknown as {
+					contentContainer?: { children?: unknown[] };
+					outputPad?: number;
+					isStreaming?: boolean;
+				};
+				const children = internal.contentContainer?.children;
+				if (!Array.isArray(children)) return;
 
-			const internal = this as unknown as {
-				contentContainer?: { children?: unknown[] };
-				outputPad?: number;
-				isStreaming?: boolean;
-			};
-			const children = internal.contentContainer?.children;
-			if (!Array.isArray(children)) return;
+				const outputPad = typeof internal.outputPad === "number" ? internal.outputPad : 1;
+				const streaming = Boolean(internal.isStreaming);
 
-			const outputPad = typeof internal.outputPad === "number" ? internal.outputPad : 1;
-			const streaming = Boolean(internal.isStreaming);
-
-			for (let i = 0; i < children.length; i += 1) {
-				const child = children[i];
-				if (child instanceof Markdown) {
-					const markdownInternal = child as unknown as { paddingX: number; paddingY: number };
-					markdownInternal.paddingX = 0;
-					markdownInternal.paddingY = 0;
-					children[i] = createFilledMarkdownCardComponent(child, {
-						getTheme: themeGetter,
-						outputPad,
-						isStreaming: streaming,
-					});
+				for (let i = 0; i < children.length; i += 1) {
+					const child = children[i];
+					if (child instanceof Markdown) {
+						const markdownInternal = child as unknown as { paddingX: number; paddingY: number };
+						markdownInternal.paddingX = 0;
+						markdownInternal.paddingY = 0;
+						children[i] = createFilledMarkdownCardComponent(child, {
+							getTheme: themeGetter,
+							outputPad,
+							isStreaming: streaming,
+						});
+					}
 				}
+			} catch {
+				// Pi iç düzeni değişirse varsayılan Markdown görünümüne zarifçe düş.
 			}
 		};
 	}

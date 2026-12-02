@@ -84,11 +84,14 @@ interface EvidenceTask {
 	outputPath: string;
 }
 
+export type ResearchWorkflowPhase = "pre_draft" | "post_draft";
+
 export interface ResearchWorkflowPlan {
 	slug: string;
 	planDigest: string;
 	candidateAttempt: number;
 	workflow: "derinarastir" | "literatur" | null;
+	phase?: ResearchWorkflowPhase;
 	evidenceTasks: EvidenceTask[];
 }
 
@@ -103,7 +106,7 @@ function fail(message: string): { error: string } {
 
 /** Kaynak argümanlarını dar ve sabit alanlarla doğrular. */
 export function validateResearchWorkflowArgs(args: Readonly<Record<string, unknown>>): { ok: true; plan: ResearchWorkflowPlan } | { ok: false; error: string } {
-	const allowed = new Set(["slug", "planDigest", "candidateAttempt", "workflow", "evidenceTasks"]);
+	const allowed = new Set(["slug", "planDigest", "candidateAttempt", "workflow", "phase", "evidenceTasks"]);
 	const unexpected = Object.keys(args).filter((key) => !allowed.has(key));
 	if (unexpected.length > 0) return { ok: false, error: `Desteklenmeyen alan: ${unexpected.join(", ")}` };
 	const slug = args.slug;
@@ -115,6 +118,10 @@ export function validateResearchWorkflowArgs(args: Readonly<Record<string, unkno
 	const workflow = args.workflow;
 	if (workflow !== undefined && workflow !== "derinarastir" && workflow !== "literatur") {
 		return { ok: false, error: "workflow yalnız derinarastir veya literatur olabilir." };
+	}
+	const phase = args.phase;
+	if (phase !== undefined && phase !== "pre_draft" && phase !== "post_draft") {
+		return { ok: false, error: "phase yalnız pre_draft veya post_draft olabilir." };
 	}
 	const tasksRaw = args.evidenceTasks;
 	if (!Array.isArray(tasksRaw) || tasksRaw.length === 0 || tasksRaw.length > MAX_EVIDENCE_TASKS) {
@@ -154,7 +161,17 @@ export function validateResearchWorkflowArgs(args: Readonly<Record<string, unkno
 		outputs.add(String(outputPath));
 		tasks.push({ key, briefPath: String(briefPath), outputPath: String(outputPath) });
 	}
-	return { ok: true, plan: { slug, planDigest, candidateAttempt, workflow: (workflow as "derinarastir" | "literatur" | undefined) ?? null, evidenceTasks: tasks } };
+	return {
+		ok: true,
+		plan: {
+			slug,
+			planDigest,
+			candidateAttempt,
+			workflow: (workflow as "derinarastir" | "literatur" | undefined) ?? null,
+			...(phase ? { phase: phase as ResearchWorkflowPhase } : {}),
+			evidenceTasks: tasks,
+		},
+	};
 }
 
 function hostStep(stage: string, mode: "once" | "kaydet", command: string): string[] {
@@ -268,19 +285,30 @@ export function buildResearchWorkflowScript(plan: ResearchWorkflowPlan, input: {
 		: "";
 	const verifyTask = `run=${plan.slug} aşama=verify attempt=${plan.candidateAttempt}.${deep ? " workflow=derinarastir. Kaynak çeşitliliğini ve kanal kapsamı tablosunu denetle; en az 5 farklı veri tabanı kanalı yoksa FATAL yaz." : ""} Kaynakları getirip kanıt paketini \`katip_arastirma\` (\`islem:\"kanit_paketi_kur\"\`) ile kur; varsa sentez JSON'unu \`rapor_uret\` ile atıflı belgede yeniden üret ve candidateDigest + markdown + claimsValidated alanlarını yaz.${evidenceHandoff}`;
 	const reviewTask = `run=${plan.slug} aşama=review attempt=${plan.candidateAttempt}.${deep ? " workflow=derinarastir. Kanal çeşitliliği ve kapsam tablosu eksikse FATAL bulgu yaz." : ""} İncelemeyi \`katip_arastirma\` (\`islem:\"inceleme_kaydet\"\`) ile kaydet veya candidateDigest (draft commit'inin tam sha256 değeri) + findings alanlarını yaz.${evidenceHandoff}`;
-	const draftTask = `run=${plan.slug} aşama=draft attempt=${plan.candidateAttempt}. Yapılandırılmış sentez JSON'unu \`katip_arastirma\` (\`islem:\"rapor_uret\"\`) ile deterministik taslağa dönüştür ve draft commit önerisini yaz.${evidenceHandoff}`;
+	const phase: ResearchWorkflowPhase = plan.phase ?? "pre_draft";
 	const lines: string[] = [
-		"// KATIP araştırma motoru workflow'u (katip.research.v1).",
+		`// KATIP araştırma motoru workflow'u (katip.research.v1 · phase=${phase}).`,
 		"// Her model düğümünden önce canonical aşama kapısı çalışır; kapı skip derse model çağrılmaz.",
-		...stageBlock(plan, "plan", "researcher", `run=${plan.slug} aşama=plan attempt=${plan.candidateAttempt}. Planı outputs/.plans/${plan.slug}.md yoluna yaz.`, stageCommand("plan", "once"), stageCommand("plan", "kaydet")),
-		...evidenceBlock(plan, stageCommand("evidence", "once"), stageCommand("evidence", "kaydet")),
-		...stageBlock(plan, "draft", "researcher", draftTask, stageCommand("draft", "once"), stageCommand("draft", "kaydet")),
-		...stageBlock(plan, "verify", "verifier", verifyTask, stageCommand("verify", "once"), stageCommand("verify", "kaydet")),
-		...stageBlock(plan, "review", "reviewer", reviewTask, stageCommand("review", "once"), stageCommand("review", "kaydet")),
-		`return { slug: ${JSON.stringify(plan.slug)}, planDigest: ${JSON.stringify(plan.planDigest)}, attempt: ${plan.candidateAttempt} };`,
+		"// Taslak sentezi (draft) ana ajana aittir ve hiçbir alt-ajana devredilmez.",
 	];
+	let stageList: string[];
+	if (phase === "post_draft") {
+		lines.push(
+			...stageBlock(plan, "verify", "verifier", verifyTask, stageCommand("verify", "once"), stageCommand("verify", "kaydet")),
+			...stageBlock(plan, "review", "reviewer", reviewTask, stageCommand("review", "once"), stageCommand("review", "kaydet")),
+			`return { slug: ${JSON.stringify(plan.slug)}, planDigest: ${JSON.stringify(plan.planDigest)}, attempt: ${plan.candidateAttempt}, phase: "post_draft", nextStage: "publish" };`,
+		);
+		stageList = ["verify", "review"];
+	} else {
+		lines.push(
+			...stageBlock(plan, "plan", "researcher", `run=${plan.slug} aşama=plan attempt=${plan.candidateAttempt}. Planı outputs/.plans/${plan.slug}.md yoluna yaz.`, stageCommand("plan", "once"), stageCommand("plan", "kaydet")),
+			...evidenceBlock(plan, stageCommand("evidence", "once"), stageCommand("evidence", "kaydet")),
+			`return { slug: ${JSON.stringify(plan.slug)}, planDigest: ${JSON.stringify(plan.planDigest)}, attempt: ${plan.candidateAttempt}, phase: "pre_draft", nextStage: "draft" };`,
+		);
+		stageList = ["plan", "evidence"];
+	}
 	const script = lines.join("\n");
-	const hostCommands = RUN_STAGES.filter((stage) => stage !== "publish" && stage !== "done").flatMap((stage) => [
+	const hostCommands = RUN_STAGES.filter((stage) => stageList.includes(stage)).flatMap((stage) => [
 		{ key: `gate-${stage}`, command: stageCommand(stage, "once") },
 		{ key: `commit-${stage}`, command: stageCommand(stage, "kaydet") },
 	]);

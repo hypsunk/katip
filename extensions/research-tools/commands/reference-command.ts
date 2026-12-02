@@ -6,11 +6,7 @@ import { join, resolve } from "node:path";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import {
-	formatIntegrityReportTurkish,
-	verifyReferencesIntegrity,
-	type ReferenceIntegrityInput,
-} from "../../../scripts/lib/research/doi-integrity.mjs";
+import { verifySourcesGate } from "../../../scripts/lib/research/verify-gate.mjs";
 import {
 	DEFAULT_REFERENCE_LIBRARY_RELATIVE,
 	formatReferenceEntry,
@@ -25,7 +21,11 @@ import {
 	resolveWorkspaceRoot,
 	writeFileAtomicSync,
 } from "../../../scripts/lib/research/workspace.mjs";
+import { CommandCancelledError, withCommandSpinner } from "../ui/command-progress.js";
+import { sendKatipReport } from "../ui/message-renderers.js";
+import { publishNextSteps } from "../ui/next-steps-widget.js";
 import { openCommandInputOverlay, openSearchableOverlay } from "../ui/overlay-picker.js";
+import { openReferenceBrowserOverlay } from "../ui/reference-browser-overlay.js";
 
 type CitationStyle = "apa" | "isnad" | "ieee" | "vancouver" | "numeric";
 type CitationLocale = "tr-TR" | "en-US";
@@ -50,6 +50,7 @@ const SKIPPED_ROOT_JSON = new Set([
 ]);
 
 const KAYNAK_SUBCOMMANDS: readonly CompletionItem[] = [
+	{ value: "panel", label: "panel", description: "Etkileşimli referans tarayıcısını açar (arama, süzgeç, stil önizleme)" },
 	{ value: "liste", label: "liste", description: "Kütüphanedeki kayıtlı kaynakları listeler" },
 	{ value: "ice-aktar", label: "ice-aktar", description: "BibTeX veya CSL-JSON dosyasını kütüphaneye aktarır" },
 	{ value: "coz", label: "coz", description: "Markdown içindeki [@citekey] atıflarını seçilen stilde çözer" },
@@ -514,11 +515,19 @@ export function getReferenceArgumentCompletions(prefix: string, cwd = process.cw
 }
 
 export function registerReferenceCommand(pi: ExtensionAPI): void {
+	let activeCwd: string | undefined;
+	if (typeof pi.on === "function") {
+		pi.on("session_start", (_event, ctx) => {
+			if (ctx?.cwd) activeCwd = ctx.cwd;
+		});
+	}
+
 	pi.registerCommand("kaynak", {
 		description:
 			"Yerel referans kütüphanesini listeler, BibTeX/CSL-JSON içe aktarır, [@citekey] çözer ve DOI bütünlüğünü doğrular (model çağırmaz).",
-		getArgumentCompletions: (prefix: string) => getReferenceArgumentCompletions(prefix, process.cwd()),
+		getArgumentCompletions: (prefix: string) => getReferenceArgumentCompletions(prefix, activeCwd ?? process.cwd()),
 		handler: async (args, ctx) => {
+			if (ctx?.cwd) activeCwd = ctx.cwd;
 			const workspace = resolve(ctx.cwd);
 			const tokens = tokenizeArgs(args.trim());
 			let subcommand = tokens[0]?.toLowerCase();
@@ -541,6 +550,25 @@ export function registerReferenceCommand(pi: ExtensionAPI): void {
 			}
 
 			try {
+				if (subcommand === "panel" || subcommand === "tarayici") {
+					const parsed = parseOptionArgs(rest, {
+						allowPositional: false,
+						allowOutput: false,
+						allowStyle: false,
+						allowVerifyFlags: false,
+					});
+					const picked = await openReferenceBrowserOverlay(ctx, workspace, parsed.libraryPath);
+					if (!picked) return;
+					if (picked.action === "cite") {
+						ctx.ui.setEditorText?.(`[@${picked.entry.citekey}]`);
+						ctx.ui.notify(`[@${picked.entry.citekey}] düzenleyiciye yerleştirildi.`, "info");
+					} else if (picked.action === "verify") {
+						ctx.ui.setEditorText?.("/kaynak dogrula");
+						ctx.ui.notify("/kaynak dogrula düzenleyiciye yerleştirildi (Enter ile çalıştırın).", "info");
+					}
+					return;
+				}
+
 				if (subcommand === "liste") {
 					const parsed = parseOptionArgs(rest, {
 						allowPositional: false,
@@ -559,7 +587,13 @@ export function registerReferenceCommand(pi: ExtensionAPI): void {
 						`Toplam ${library.entries.length} kaynak (${target}):`,
 						...library.entries.map((entry) => `- [@${entry.citekey}] ${formatReferenceEntry(entry, fmtOptions)}`),
 					];
-					ctx.ui.notify(lines.join("\n"), "info");
+					sendKatipReport(pi, ctx, {
+						customType: "katip-kaynak",
+						title: "Yerel Kaynak Kütüphanesi",
+						badge: parsed.style ?? "apa",
+						count: library.entries.length,
+						lines,
+					});
 					return;
 				}
 
@@ -662,38 +696,44 @@ export function registerReferenceCommand(pi: ExtensionAPI): void {
 						allowVerifyFlags: true,
 					});
 					const library = readReferenceLibrary(workspace, parsed.libraryPath);
-					const integrityEntries: ReferenceIntegrityInput[] = library.entries.map((entry) => {
-						const extra = entry as unknown as { issn?: string | null };
-						return {
-							citekey: entry.citekey,
-							title: entry.title,
-							authors: entry.authors,
-							year: entry.year,
-							venue: entry.venue,
-							...(extra.issn ? { issn: extra.issn } : {}),
-							doi: entry.doi,
-							url: entry.url,
-							pmid: entry.pmid,
-							pmcid: entry.pmcid,
-						};
+					const gate = await withCommandSpinner(
+						ctx,
+						{ title: "Kaynak bütünlüğü doğrulanıyor", detail: `${library.entries.length} kayıt` },
+						({ signal, update }) =>
+							verifySourcesGate(library.entries, {
+								strict: parsed.strict,
+								offlineOnly: parsed.offlineOnly,
+								signal,
+								onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
+							}),
+					);
+					const severity = !gate.passed ? (gate.strictBlocked ? "error" : "warning") : "success";
+					sendKatipReport(pi, ctx, {
+						customType: "katip-kaynak",
+						title: "Kaynak Bütünlük Denetimi",
+						badge: parsed.offlineOnly ? "çevrimdışı" : "canlı",
+						count: library.entries.length,
+						severity,
+						warningBanner: !gate.passed ? gate.summaryLine : undefined,
+						content: gate.formattedReport,
+						forceCard: true,
 					});
-					const report = await verifyReferencesIntegrity(integrityEntries, {
-						...(parsed.offlineOnly ? { offlineOnly: true } : {}),
-					});
-					const reportText = formatIntegrityReportTurkish(report);
-					const metadataMismatch = report.summary.metadataMismatch ?? 0;
-					const hasCritical = report.summary.retracted > 0 || report.summary.notFound > 0 || metadataMismatch > 0;
-					if (hasCritical) {
-						const warningLine = `Uyarı: Kaynak bütünlük denetiminde ${report.summary.retracted} geri çekilmiş, ${report.summary.notFound} bulunamayan (olası uydurma) ve ${metadataMismatch} üstveri uyuşmazlıklı kaynak saptandı.`;
-						ctx.ui.notify(`${reportText}\n${warningLine}`, parsed.strict ? "error" : "warning");
-						return;
+					if (!gate.passed) {
+						publishNextSteps(ctx, {
+							kind: "fix_issues",
+							summary: gate.summaryLine,
+							command: `Kaynak bütünlük denetimindeki şu bulguları incele ve düzelt: ${gate.summaryLine}`,
+						});
 					}
-					ctx.ui.notify(reportText, "info");
 					return;
 				}
 
 				ctx.ui.notify(`Bilinmeyen kaynak alt komutu: ${subcommand}\n${KAYNAK_USAGE}`, "warning");
 			} catch (error) {
+				if (error instanceof CommandCancelledError) {
+					ctx.ui.notify(error.message, "warning");
+					return;
+				}
 				ctx.ui.notify(formatError(error), "error");
 			}
 		},

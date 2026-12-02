@@ -5,6 +5,7 @@
 // DOI ile arama DOAJ sözdiziminde `doi:"<doi>"` alan sorgusudur; konu sorgusu
 // olduğu gibi gönderilir, böylece modelin yazdığı alan/boolean sözdizimi bozulmaz.
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 
 export type DoajScienceDatabaseSource = "doaj";
@@ -65,7 +66,7 @@ async function fetchDoajJson(url: URL): Promise<Record<string, unknown>> {
 	try {
 		const response = await doajPacer(DOAJ_MIN_GAP_MS, () => fetch(url, {
 			headers: { accept: "application/json" },
-			signal: controller.signal,
+			signal: combineAdapterSignal(controller.signal),
 		}));
 		if (!response.ok) {
 			throw new DoajRequestError(
@@ -198,7 +199,8 @@ function normalizeDoajRecord(item: unknown, abstractChars = ABSTRACT_CHARS): Rec
 	};
 }
 
-export async function searchDoaj(params: { query: string; limit?: number }): Promise<Record<string, unknown>> {
+export async function searchDoaj(params: { query: string; limit?: number; signal?: AbortSignal }): Promise<Record<string, unknown>> {
+	return runWithAdapterSignal(params.signal, async () => {
 	const raw = params.query.trim();
 	if (!raw) throw new Error("DOAJ araması için boş olmayan bir sorgu veya DOI gerekir.");
 	const limit = safeLimit(params.limit);
@@ -235,4 +237,5 @@ export async function searchDoaj(params: { query: string; limit?: number }): Pro
 			note: "DOAJ yalnızca açık erişim dergilerini dizinler; buradaki bir kayıt makalenin tam metninin okunduğu anlamına gelmez.",
 		},
 	};
+	});
 }

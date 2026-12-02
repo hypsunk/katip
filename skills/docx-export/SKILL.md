@@ -5,7 +5,7 @@ description: Doğrulanmış araştırma raporlarını (`outputs/<slug>.md`) KAE�
 
 # DOCX Dışa Aktarma (`docx-export`)
 
-KATIP'in araştırma ve tez çıktılarını (`outputs/<slug>.md`, `outputs/<slug>-tez.md` veya `--rapor`) Microsoft Word (`.docx`) biçiminde paketlemek için bu beceriyi kullan. Ayrıntılı kılavuz `docs/docx-disa-aktarma.md` dosyasındadır.
+KATIP'in araştırma ve tez çıktılarını (`outputs/<slug>.md`, `outputs/<slug>-guncel.md`, `outputs/<slug>-tez.md`, `outputs/<slug>-hizli.md`, `papers/<slug>.md`, `outputs/<slug>-oneri.md`, `outputs/<slug>-comparison.md`, `outputs/<slug>-summary.md`, `outputs/<slug>-review.md`, `outputs/<slug>-audit.md`, `outputs/<slug>-reproduction.md`, `outputs/<slug>-recipe.md` veya `--rapor`) ortak `report-paths` çözümleyicisi üzerinden Microsoft Word (`.docx`) biçiminde paketlemek için bu beceriyi kullan; `--dogrula` / `--kati` kapısı ortak `verifySourcesGate` ile tam üstveri, halüsinasyon ve ISSN/dergi doğrulaması yürütür. Ayrıntılı kılavuz `docs/docx-disa-aktarma.md` dosyasındadır.
 
 ## Ne Zaman Çalışır?
 

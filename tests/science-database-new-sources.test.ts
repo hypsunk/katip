@@ -70,34 +70,44 @@ function makeMockRouter(requests: URL[]) {
 
 		if (url.hostname === "api.openaire.eu") {
 			const size = Number(url.searchParams.get("pageSize") ?? "4");
-			const results = Array.from({ length: Math.min(size, 6) }, (_, i) => ({
-				id: `openaire-id-${i + 1}`,
-				mainTitle: `OpenAIRE Study ${i + 1}`,
-				publicationDate: `202${5 - (i % 3)}-05-01`,
-				type: "publication",
-				pids: [{ scheme: "doi", value: `10.1000/oa.${i + 1}` }],
-				authors: [{ fullName: `Author ${i + 1}` }],
-				descriptions: [`OpenAIRE abstract ${i + 1}`],
-			}));
+			const page = Math.max(1, Number(url.searchParams.get("page") ?? "1"));
+			const startIdx = (page - 1) * size;
+			const results = Array.from({ length: Math.min(size, 6) }, (_, i) => {
+				const num = startIdx + i + 1;
+				return {
+					id: `openaire-id-${num}`,
+					mainTitle: `OpenAIRE Study ${num}`,
+					publicationDate: `202${5 - (i % 3)}-05-01`,
+					type: "publication",
+					pids: [{ scheme: "doi", value: `10.1000/oa.${num}` }],
+					authors: [{ fullName: `Author ${num}` }],
+					descriptions: [`OpenAIRE abstract ${num}`],
+				};
+			});
 			return jsonResponse({ header: { numFound: 25 }, results });
 		}
 
 		if (url.hostname === "api.datacite.org") {
 			const size = Number(url.searchParams.get("page[size]") ?? "4");
-			const data = Array.from({ length: Math.min(size, 6) }, (_, i) => ({
-				id: `10.5281/dc.${i + 1}`,
-				type: "dois",
-				attributes: {
-					doi: `10.5281/dc.${i + 1}`,
-					titles: [{ title: `DataCite Dataset ${i + 1}` }],
-					publicationYear: 2025 - (i % 2),
-					publisher: "Zenodo",
-					types: { resourceTypeGeneral: "Dataset" },
-					creators: [{ name: `Creator ${i + 1}` }],
-					descriptions: [{ description: `DataCite description ${i + 1}` }],
-					url: `https://doi.org/10.5281/dc.${i + 1}`,
-				},
-			}));
+			const page = Math.max(1, Number(url.searchParams.get("page[number]") ?? "1"));
+			const startIdx = (page - 1) * size;
+			const data = Array.from({ length: Math.min(size, 6) }, (_, i) => {
+				const num = startIdx + i + 1;
+				return {
+					id: `10.5281/dc.${num}`,
+					type: "dois",
+					attributes: {
+						doi: `10.5281/dc.${num}`,
+						titles: [{ title: `DataCite Dataset ${num}` }],
+						publicationYear: 2025 - (i % 2),
+						publisher: "Zenodo",
+						types: { resourceTypeGeneral: "Dataset" },
+						creators: [{ name: `Creator ${num}` }],
+						descriptions: [{ description: `DataCite description ${num}` }],
+						url: `https://doi.org/10.5281/dc.${num}`,
+					},
+				};
+			});
 			return jsonResponse({ meta: { total: 18 }, data });
 		}
 

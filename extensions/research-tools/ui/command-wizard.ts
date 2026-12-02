@@ -4,11 +4,7 @@ import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, InputEventResult } from "@earendil-works/pi-coding-agent";
 
 import type { ConsistencyResult } from "../../../scripts/lib/research/consistency-check.mjs";
-import {
-	formatIntegrityReportTurkish,
-	verifyReferencesIntegrity,
-	type ReferenceIntegrityInput,
-} from "../../../scripts/lib/research/doi-integrity.mjs";
+import { verifySourcesGate } from "../../../scripts/lib/research/verify-gate.mjs";
 import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library.mjs";
 import {
 	assembleThesis,
@@ -25,11 +21,16 @@ import {
 	type CommandGuideSpec,
 	type CommandModeOption,
 } from "./command-guide-catalog.js";
+import { CommandCancelledError, withCommandSpinner } from "./command-progress.js";
+import { runTezBaslatWizard } from "./interactive-wizards.js";
+import { sendKatipReport } from "./message-renderers.js";
+import { publishNextSteps } from "./next-steps-widget.js";
 import { openCommandInputOverlay, openSearchableOverlay } from "./overlay-picker.js";
+import { openThesisPanelOverlay } from "./thesis-panel-overlay.js";
 
 const MANUAL_ENTRY_OPTION = "Elle yol veya konu gir...";
 const DOCUMENT_COMMANDS = new Set(["ozetle", "incele", "denetle", "tekrarla"]);
-const DETERMINISTIC_TEZ_SUBCOMMANDS = new Set(["baslat", "durum", "birlestir", "yardim"]);
+const DETERMINISTIC_TEZ_SUBCOMMANDS = new Set(["baslat", "durum", "birlestir", "panel", "yardim"]);
 const SUPPORTED_STYLES = new Set<string>(["apa", "isnad", "ieee", "vancouver", "numeric"]);
 const SUPPORTED_LOCALES: Record<string, "tr-TR" | "en-US"> = {
 	tr: "tr-TR",
@@ -427,20 +428,15 @@ function loadThesisSourcesForVerification(
 	workspace: string,
 	inventoryRelPath: string,
 	libraryPath?: string,
-): ReferenceIntegrityInput[] {
+): unknown[] {
 	const root = resolveWorkspaceRoot(workspace);
 	const invAbs = resolve(root, inventoryRelPath);
 	if (existsSync(invAbs)) {
-		const inv = readJsonFile(invAbs) as { sources?: ReferenceIntegrityInput[]; records?: ReferenceIntegrityInput[] };
+		const inv = readJsonFile(invAbs) as { sources?: unknown[]; records?: unknown[] };
 		const items = Array.isArray(inv.sources) && inv.sources.length > 0 ? inv.sources : Array.isArray(inv.records) ? inv.records : [];
 		if (items.length > 0) return items;
 	}
-	return readReferenceLibrary(root, libraryPath).entries.map((entry) => ({
-		citekey: entry.citekey,
-		title: entry.title,
-		doi: entry.doi,
-		url: entry.url,
-	}));
+	return readReferenceLibrary(root, libraryPath).entries;
 }
 
 async function promptThesisSlug(ctx: ExtensionContext, subcommand: string): Promise<string | undefined> {
@@ -469,9 +465,30 @@ async function promptThesisSlug(ctx: ExtensionContext, subcommand: string): Prom
 	return undefined;
 }
 
+function emitWizardReport(
+	pi: ExtensionAPI | undefined,
+	ctx: ExtensionContext,
+	title: string,
+	lines: string[],
+	level: "info" | "warning" | "error",
+	badge?: string,
+): void {
+	if (pi) {
+		sendKatipReport(pi, ctx, {
+			title,
+			badge,
+			severity: level === "info" ? "success" : level,
+			lines,
+		});
+		return;
+	}
+	ctx.ui?.notify?.(lines.join("\n"), level);
+}
+
 async function tryHandleDeterministicTezInput(
 	text: string,
 	ctx: ExtensionContext,
+	pi?: ExtensionAPI,
 ): Promise<InputEventResult | undefined> {
 	const match = text.trimStart().match(/^\/tez(?:\s+([\s\S]*))?$/i);
 	if (!match) return undefined;
@@ -493,6 +510,20 @@ async function tryHandleDeterministicTezInput(
 	}
 
 	try {
+		if (subcommand === "panel") {
+			let slug: string | undefined = rest[0];
+			if (!slug) {
+				if (!ctx.hasUI) {
+					ctx.ui?.notify?.("Kullanım: /tez panel <slug>", "warning");
+					return { action: "handled" };
+				}
+				slug = await promptThesisSlug(ctx, "panel");
+				if (!slug) return { action: "handled" };
+			}
+			await openThesisPanelOverlay(ctx, workspace, slug);
+			return { action: "handled" };
+		}
+
 		if (subcommand === "durum") {
 			if (rest.length > 1) {
 				ctx.ui?.notify?.("Kullanım: /tez durum [slug]", "warning");
@@ -517,12 +548,12 @@ async function tryHandleDeterministicTezInput(
 					(ch) => `  - ${ch.file} (${ch.title}): ${ch.status}, ${ch.wordCount} sözcük${ch.exists ? "" : " [dosya yok]"}`,
 				),
 			];
-			ctx.ui?.notify?.(lines.join("\n"), "info");
+			emitWizardReport(pi, ctx, `Tez Durumu: ${status.slug}`, lines, "info", `${status.totalWords} sözcük`);
 			return { action: "handled" };
 		}
 
 		if (subcommand === "baslat") {
-			const parsed = parseTezBaslatArgs(rest);
+			let parsed = parseTezBaslatArgs(rest);
 			let slug = parsed.slug;
 			if (!slug) {
 				if (!ctx.hasUI) {
@@ -532,13 +563,20 @@ async function tryHandleDeterministicTezInput(
 					);
 					return { action: "handled" };
 				}
-				slug = await promptForManualInput(
-					ctx,
-					"/tez baslat — Tez Slug'ı Girin",
-					"ornek-tez",
-					"Küçük harf ve kısa çizgi kullanın (ör. klinik-yapay-zeka)",
-				);
-				if (!slug) return { action: "handled" };
+				if (canUseOverlay(ctx) && rest.length === 0) {
+					const wiz = await runTezBaslatWizard(ctx, workspace);
+					if (!wiz) return { action: "handled" };
+					parsed = { ...parsed, ...wiz };
+					slug = wiz.slug;
+				} else {
+					slug = await promptForManualInput(
+						ctx,
+						"/tez baslat — Tez Slug'ı Girin",
+						"ornek-tez",
+						"Küçük harf ve kısa çizgi kullanın (ör. klinik-yapay-zeka)",
+					);
+					if (!slug) return { action: "handled" };
+				}
 			}
 			const result = initThesisWorkspace({ workspace, ...parsed, slug });
 			const lines = [
@@ -549,11 +587,11 @@ async function tryHandleDeterministicTezInput(
 					? [`Literatür kaynak aktarımı: ${result.literatureImport.recordCount || "aktarılabilir kayıt bulunamadı"}`]
 					: []),
 			];
-			ctx.ui?.notify?.(lines.join("\n"), "info");
+			emitWizardReport(pi, ctx, `Tez Başlatıldı: ${slug}`, lines, "info", `${result.chapters.length} bölüm`);
+			publishNextSteps(ctx, { kind: "tez_baslat", slug });
 			return { action: "handled" };
 		}
 
-		// subcommand === "birlestir"
 		const parsed = parseTezBirlestirArgs(rest);
 		let slug = parsed.slug;
 		if (!slug) {
@@ -582,33 +620,59 @@ async function tryHandleDeterministicTezInput(
 			`Bölüm: ${result.chapterCount} · Toplam kaynak: ${result.totalSources} · Tekil kaynak: ${result.dedupedSources} · Stil: ${result.citationStyle}`,
 		];
 		let level: "info" | "warning" | "error" = "info";
+		let fixSummary: string | undefined;
 		if (result.unresolvedCitekeys.length > 0) {
 			lines.push(`Uyarı — çözülemeyen atıf anahtarları: ${result.unresolvedCitekeys.map((k) => `@${k}`).join(", ")}`);
 			level = "warning";
+			fixSummary = `çözülemeyen atıflar: ${result.unresolvedCitekeys.map((k) => `@${k}`).join(", ")}`;
 		}
 		const consistencyText = formatConsistencySummary(result.consistency);
 		if (consistencyText) {
 			lines.push(consistencyText);
-			if (result.consistency.errors.length > 0) level = "error";
-			else if (level === "info") level = "warning";
+			if (result.consistency.errors.length > 0) {
+				level = "error";
+				fixSummary = `${result.consistency.errors.length} tutarlılık hatası`;
+			} else if (level === "info") {
+				level = "warning";
+			}
 		}
 		if (parsed.verify) {
 			const entries = loadThesisSourcesForVerification(workspace, result.inventoryPath, parsed.libraryPath);
-			const report = await verifyReferencesIntegrity(entries, {
-				...(parsed.offlineOnly ? { offlineOnly: true } : {}),
-			});
-			lines.push(formatIntegrityReportTurkish(report));
-			const metadataMismatch = report.summary.metadataMismatch ?? 0;
-			if (report.summary.retracted > 0 || report.summary.notFound > 0 || metadataMismatch > 0) {
-				lines.push(
-					`Uyarı (tez doğrulama): ${report.summary.retracted} geri çekilmiş, ${report.summary.notFound} bulunamayan ve ${metadataMismatch} üstveri uyuşmazlıklı kaynak saptandı.`,
-				);
-				level = parsed.strict ? "error" : level === "error" ? "error" : "warning";
+			const gate = await withCommandSpinner(
+				ctx,
+				{ title: "Tez kaynakçası doğrulanıyor", detail: `${entries.length} kayıt` },
+				({ signal, update }) =>
+					verifySourcesGate(entries, {
+						strict: parsed.strict,
+						offlineOnly: parsed.offlineOnly,
+						signal,
+						onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
+					}),
+			);
+			lines.push(gate.formattedReport);
+			if (!gate.passed) {
+				lines.push(`Uyarı (tez doğrulama): ${gate.summaryLine}`);
+				fixSummary = gate.summaryLine;
+				level = gate.strictBlocked ? "error" : level === "error" ? "error" : "warning";
 			}
 		}
-		ctx.ui?.notify?.(lines.join("\n"), level);
+		emitWizardReport(pi, ctx, `Tez Birleştirildi: ${slug}`, lines, level, result.citationStyle);
+		if (fixSummary) {
+			publishNextSteps(ctx, {
+				kind: "fix_issues",
+				slug,
+				summary: fixSummary,
+				command: `outputs/${slug}-tez.md birleştirmesindeki şu sorunları düzelt: ${fixSummary}`,
+			});
+		} else {
+			publishNextSteps(ctx, { kind: "tez_birlestir", slug });
+		}
 		return { action: "handled" };
 	} catch (error) {
+		if (error instanceof CommandCancelledError) {
+			ctx.ui?.notify?.(error.message, "warning");
+			return { action: "handled" };
+		}
 		const message =
 			error instanceof ResearchError
 				? `${error.code}: ${error.message}`
@@ -621,12 +685,13 @@ async function tryHandleDeterministicTezInput(
 export async function handlePromptCommandInput(
 	event: { text: string; source?: string },
 	ctx: ExtensionContext,
+	pi?: ExtensionAPI,
 ): Promise<InputEventResult> {
 	if (event.source === "extension" || !event.text.trimStart().startsWith("/")) {
 		return { action: "continue" };
 	}
 
-	const thesisIntercept = await tryHandleDeterministicTezInput(event.text, ctx);
+	const thesisIntercept = await tryHandleDeterministicTezInput(event.text, ctx, pi);
 	if (thesisIntercept) {
 		return thesisIntercept;
 	}
@@ -757,5 +822,7 @@ export async function handlePromptCommandInput(
 }
 
 export function registerKatipCommandWizard(pi: ExtensionAPI): void {
-	pi.on("input", handlePromptCommandInput);
+	if (typeof pi.on === "function") {
+		pi.on("input", (event, ctx) => handlePromptCommandInput(event, ctx, pi));
+	}
 }

@@ -19,6 +19,7 @@ import {
 	importReferencesToLibrary,
 	readReferenceLibrary,
 	resolveCitekeysInMarkdown,
+	upsertRecordsToLibrary,
 } from "../../../scripts/lib/research/reference-library.mjs";
 import {
 	assembleThesis,
@@ -46,10 +47,15 @@ const LOCALE_SCHEMA = Type.Union([Type.Literal("tr-TR"), Type.Literal("en-US")],
 export const KAYNAK_TOOL_PARAMS = Type.Object(
 	{
 		islem: Type.Union(
-			[Type.Literal("ice_aktar"), Type.Literal("liste"), Type.Literal("coz"), Type.Literal("dogrula")],
-			{ description: "Çalıştırılacak kütüphane işlemi: `ice_aktar`, `liste`, `coz` veya `dogrula`." },
+			[Type.Literal("ice_aktar"), Type.Literal("ekle"), Type.Literal("liste"), Type.Literal("coz"), Type.Literal("dogrula")],
+			{ description: "Çalıştırılacak kütüphane işlemi: `ice_aktar`, `ekle`, `liste`, `coz` veya `dogrula`." },
 		),
 		dosya: Type.Optional(Type.String({ description: "`ice_aktar` (.bib/.json) veya `coz` (.md) için çalışma alanı içi dosya yolu." })),
+		records: Type.Optional(
+			Type.Array(Type.Record(Type.String(), Type.Unknown()), {
+				description: "`ekle` işlemi için kütüphaneye doğrudan eklenecek kaynak kayıtları dizisi ({ title, authors, year, venue, doi, url, ... }).",
+			}),
+		),
 		cikti: Type.Optional(Type.String({ description: "`coz` işlemi için çıktı Markdown yolu (verilmezse kaynak dosya güncellenir)." })),
 		kutuphane: Type.Optional(Type.String({ description: `Özel kütüphane JSON yolu (varsayılan: ${DEFAULT_REFERENCE_LIBRARY_RELATIVE}).` })),
 		stil: Type.Optional(STYLE_SCHEMA),
@@ -164,6 +170,19 @@ export function createReferenceThesisHandlers(deps: ReferenceThesisDeps = {}) {
 					`Kütüphane: ${result.libraryPath}`,
 				].join("\n");
 				return makeOutcome(text, { islem: "ice_aktar", ...result });
+			}
+
+			if (params.islem === "ekle") {
+				const records = Array.isArray(params.records) ? params.records : [];
+				if (records.length === 0) {
+					return makeOutcome("ekle işlemi için en az bir kayıt içeren `records` dizisi zorunludur.", { islem: "ekle", error: "E_ARGUMENT_MISSING" }, true);
+				}
+				const result = upsertRecordsToLibrary({ workspace, records, libraryPath: params.kutuphane });
+				const text = [
+					`Kütüphaneye kaydedildi: ${result.added} yeni, ${result.updated} güncel, toplam ${result.total} kaynak.`,
+					`Kütüphane: ${result.libraryPath}`,
+				].join("\n");
+				return makeOutcome(text, { islem: "ekle", ...result });
 			}
 
 			if (params.islem === "liste") {

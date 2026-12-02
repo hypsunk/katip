@@ -20,6 +20,45 @@ export const MAUVE = rgb(203, 166, 247);
 export const YELLOW = rgb(249, 226, 175);
 export const ROSE = rgb(243, 139, 168);
 
+const LIGHT_PALETTE = {
+	ink: rgb(76, 79, 105),
+	ash: rgb(108, 111, 133),
+	darkAsh: rgb(140, 143, 161),
+	sage: rgb(64, 160, 43),
+	mauve: rgb(136, 57, 239),
+	yellow: rgb(223, 142, 29),
+	rose: rgb(210, 15, 57),
+} as const;
+
+const DARK_PALETTE = {
+	ink: INK,
+	ash: ASH,
+	darkAsh: DARK_ASH,
+	sage: SAGE,
+	mauve: MAUVE,
+	yellow: YELLOW,
+	rose: ROSE,
+} as const;
+
+export type TerminalAppearance = "light" | "dark";
+
+export function detectTerminalAppearance(env: NodeJS.ProcessEnv = process.env): TerminalAppearance {
+	const explicit = (env.KATIP_THEME ?? "").trim().toLowerCase();
+	if (explicit === "light" || explicit === "latte" || explicit === "katip-latte") return "light";
+	if (explicit === "dark" || explicit === "mocha" || explicit === "katip") return "dark";
+	const colorfgbg = env.COLORFGBG?.trim();
+	if (colorfgbg) {
+		const parts = colorfgbg.split(";").map((n) => Number.parseInt(n, 10)).filter(Number.isFinite);
+		const bg = parts.at(-1);
+		if (bg !== undefined && (bg === 7 || bg === 15 || (bg >= 231 && bg <= 255))) return "light";
+	}
+	return "dark";
+}
+
+export function getCliPalette(env: NodeJS.ProcessEnv = process.env) {
+	return detectTerminalAppearance(env) === "light" ? LIGHT_PALETTE : DARK_PALETTE;
+}
+
 /**
  * Colour follows the same switch as the rest of the terminal toolchain:
  * NO_COLOR/TERM=dumb/FORCE_COLOR=0 silence SGR, a TTY or a positive FORCE_COLOR
@@ -41,57 +80,59 @@ function paint(text: string, ...codes: string[]): string {
 }
 
 export function printInfo(text: string): void {
-	console.log(paint(`  ${text}`, ASH));
+	console.log(paint(`  ${text}`, getCliPalette().ash));
 }
 
 export function printSuccess(text: string): void {
-	console.log(paint(`✓ ${text}`, SAGE, BOLD));
+	console.log(paint(`✓ ${text}`, getCliPalette().sage, BOLD));
 }
 
 export function printWarning(text: string): void {
-	console.log(paint(`⚠ ${text}`, YELLOW, BOLD));
+	console.log(paint(`⚠ ${text}`, getCliPalette().yellow, BOLD));
 }
 
 export function printError(text: string): void {
-	console.log(paint(`✗ ${text}`, ROSE, BOLD));
+	console.log(paint(`✗ ${text}`, getCliPalette().rose, BOLD));
 }
 
 export function printSection(title: string): void {
 	console.log("");
-	console.log(paint(`◆ ${title}`, MAUVE, BOLD));
+	console.log(paint(`◆ ${title}`, getCliPalette().mauve, BOLD));
 }
 
 export function printAsciiHeader(subtitleLines: string[] = []): void {
+	const pal = getCliPalette();
 	console.log("");
 	for (const line of KATIP_ASCII_LOGO) {
-		console.log(paint(`  ${line}`, MAUVE, BOLD));
+		console.log(paint(`  ${line}`, pal.mauve, BOLD));
 	}
 	for (const line of subtitleLines) {
-		console.log(paint(`  ${line}`, ASH));
+		console.log(paint(`  ${line}`, pal.ash));
 	}
 	console.log("");
 }
 
 export function printPanel(title: string, subtitleLines: string[] = []): void {
+	const pal = getCliPalette();
 	const termCols = process.stdout.columns ?? 80;
 	const inner = Math.min(Math.max(48, termCols - 6), 88);
 	const border = "─".repeat(inner + 2);
 	const renderLine = (text: string, color: string, bold = false): string => {
 		const clipped = visibleWidth(text) > inner ? truncateToWidth(text, inner, "…") : text;
 		const padded = `${clipped}${" ".repeat(Math.max(0, inner - visibleWidth(clipped)))}`;
-		return `${paint("│", DARK_ASH, BOLD)} ${paint(padded, color, bold ? BOLD : "")} ${paint("│", DARK_ASH, BOLD)}`;
+		return `${paint("│", pal.darkAsh, BOLD)} ${paint(padded, color, bold ? BOLD : "")} ${paint("│", pal.darkAsh, BOLD)}`;
 	};
 
 	console.log("");
-	console.log(paint(`╭${border}╮`, DARK_ASH, BOLD));
-	console.log(renderLine(title, MAUVE, true));
+	console.log(paint(`╭${border}╮`, pal.darkAsh, BOLD));
+	console.log(renderLine(title, pal.mauve, true));
 	if (subtitleLines.length > 0) {
-		console.log(paint(`├${border}┤`, DARK_ASH, BOLD));
+		console.log(paint(`├${border}┤`, pal.darkAsh, BOLD));
 		for (const line of subtitleLines) {
-			console.log(renderLine(line, INK));
+			console.log(renderLine(line, pal.ink));
 		}
 	}
-	console.log(paint(`╰${border}╯`, DARK_ASH, BOLD));
+	console.log(paint(`╰${border}╯`, pal.darkAsh, BOLD));
 	console.log("");
 }
 
@@ -137,16 +178,17 @@ export function printSetupHeader(output: NodeJS.WriteStream = process.stdout): v
 				? KATIP_ASCII_LOGO
 				: null;
 
+	const pal = getCliPalette();
 	const lines: string[] = [];
 	if (logo) {
-		for (const line of logo) lines.push(paint(centerLine(line, columns), MAUVE, BOLD));
+		for (const line of logo) lines.push(paint(centerLine(line, columns), pal.mauve, BOLD));
 		lines.push("");
 	} else if (columns >= 5) {
-		lines.push(paint(centerLine("KATIP", columns), MAUVE, BOLD));
+		lines.push(paint(centerLine("KATIP", columns), pal.mauve, BOLD));
 		lines.push("");
 	}
-	lines.push(paint(centerLine(SETUP_SUBTITLE, columns), ASH));
-	lines.push(paint(centerLine(SETUP_TITLE, columns), ASH, BOLD));
+	lines.push(paint(centerLine(SETUP_SUBTITLE, columns), pal.ash));
+	lines.push(paint(centerLine(SETUP_TITLE, columns), pal.ash, BOLD));
 	lines.push("");
 
 	output.write(`${lines.join("\n")}\n`);

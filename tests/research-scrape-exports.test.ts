@@ -322,15 +322,15 @@ describe("scrape exports: BibTeX, CSL-JSON, CSV", () => {
 		const rows = parseRfc4180Csv(csv);
 		assert.equal(rows.length, 2);
 		assert.deepEqual(rows[0], [...SCRAPE_CSV_HEADERS]);
-		assert.equal(rows[1]!.length, 20);
+		assert.equal(rows[1]!.length, 28);
 		assert.equal(rows[1]![0], "1");
 		assert.equal(rows[1]![1], 'Quote "Alpha", Beta & Türkçe (ğüşıİöç)');
 		assert.equal(rows[1]![2], "Yılmaz, A.; Demir, B.");
 		assert.equal(rows[1]![3], "2024");
-		assert.equal(rows[1]![10], "2401.12345");
-		assert.equal(rows[1]![16], "https://oa.example/a.pdf; https://oa.example/b.pdf");
-		assert.equal(rows[1]![18], "openalex; openaire; eric");
-		assert.equal(rows[1]![19], 'Line 1, with "quotes"\nLine 2 with comma, end.');
+		assert.equal(rows[1]![SCRAPE_CSV_HEADERS.indexOf("arxivId")], "2401.12345");
+		assert.equal(rows[1]![SCRAPE_CSV_HEADERS.indexOf("pdfUrls")], "https://oa.example/a.pdf; https://oa.example/b.pdf");
+		assert.equal(rows[1]![SCRAPE_CSV_HEADERS.indexOf("sources")], "openalex; openaire; eric");
+		assert.equal(rows[1]![SCRAPE_CSV_HEADERS.indexOf("abstract")], 'Line 1, with "quotes"\nLine 2 with comma, end.');
 
 		const withBom = serializeScrapeCsv([tricky], { bom: true });
 		assert.equal(withBom.startsWith("\uFEFF"), true);
@@ -469,7 +469,7 @@ describe("render-scrape enhancements", () => {
 
 	it("exports consistent discovery channel sets without breaking the 12-channel baseline", () => {
 		assert.equal(SCRAPE_DISCOVERY_CHANNELS.length, 12);
-		assert.equal(SCRAPE_DOI_MATRIX_CHANNELS.length, 13);
+		assert.equal(SCRAPE_DOI_MATRIX_CHANNELS.length, 14);
 		assert.deepEqual(EN_ONLY_DISCOVERY_CHANNELS, [
 			"semanticscholar",
 			"pubmed",
@@ -483,6 +483,12 @@ describe("render-scrape enhancements", () => {
 			"clinicaltrials",
 			"dblp",
 			"eric",
+			"chemrxiv",
+			"eartharxiv",
+			"psyarxiv",
+			"socarxiv",
+			"lens",
+			"dimensions",
 		]);
 		assert.deepEqual(MULTILINGUAL_DISCOVERY_CHANNELS, [
 			"openalex",
@@ -498,7 +504,7 @@ describe("render-scrape enhancements", () => {
 		for (const ch of MULTILINGUAL_DISCOVERY_CHANNELS) {
 			assert.equal(enSet.has(ch), false, `Kanal hem EN-only hem multilingual olamaz: ${ch}`);
 		}
-		assert.equal(SCRAPE_EXTENDED_DISCOVERY_CHANNELS.length, 20);
+		assert.equal(SCRAPE_EXTENDED_DISCOVERY_CHANNELS.length, 26);
 		assert.deepEqual(
 			new Set(SCRAPE_EXTENDED_DISCOVERY_CHANNELS),
 			new Set([...EN_ONLY_DISCOVERY_CHANNELS, ...MULTILINGUAL_DISCOVERY_CHANNELS]),

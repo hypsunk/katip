@@ -7,6 +7,7 @@ import {
 	foldSlugText,
 	renderAuxiliaryDoc,
 	resolveWorkspacePath,
+	upsertRecordsToLibrary,
 	writeFileAtomicSync,
 	type AuxiliaryDocKind,
 } from "../../../scripts/lib/research/index.mjs";
@@ -45,6 +46,7 @@ export function handleRenderAuxiliaryDoc(input: {
 	payload: unknown;
 	outputPath?: string;
 	overwrite?: boolean;
+	saveToLibrary?: boolean;
 	date?: string;
 }): AuxiliaryRenderOutcome {
 	try {
@@ -85,10 +87,27 @@ export function handleRenderAuxiliaryDoc(input: {
 			provenanceUri = pathToFileURL(provTarget.absolute).href;
 		}
 
+		let librarySaved: { libraryPath: string; added: number; updated: number; total: number } | undefined;
+		let libraryWarning: string | undefined;
+		const payloadSources =
+			input.payload && typeof input.payload === "object" && !Array.isArray(input.payload) && Array.isArray((input.payload as { sources?: unknown[] }).sources)
+				? ((input.payload as { sources: unknown[] }).sources.filter((s) => s && typeof s === "object") as Record<string, unknown>[])
+				: [];
+		if (input.saveToLibrary !== false && payloadSources.length > 0) {
+			try {
+				const saved = upsertRecordsToLibrary({ workspace: input.workspaceRoot, records: payloadSources });
+				librarySaved = { libraryPath: saved.libraryPath, added: saved.added, updated: saved.updated, total: saved.total };
+			} catch (err) {
+				libraryWarning = `Kaynak kütüphanesine aktarım başarısız: ${err instanceof Error ? err.message : String(err)}`;
+			}
+		}
+
 		const lines = [
 			`Belge motor tarafından üretildi (${input.docKind}):`,
 			`- Belge: ${target.relative} (${outputUri})`,
 			...(provenancePath ? [`- Kaynak kökeni: ${provenancePath} (${provenanceUri})`] : []),
+			...(librarySaved ? [`- Kütüphane: ${librarySaved.libraryPath} (+${librarySaved.added} yeni, ${librarySaved.updated} güncel, toplam ${librarySaved.total})`] : []),
+			...(libraryWarning ? [`- Uyarı: ${libraryWarning}`] : []),
 		];
 		if (rendered.lint.warnings.length > 0) {
 			lines.push(`- Linter notları (${rendered.lint.warnings.length}): ${rendered.lint.warnings.map((w) => w.message).join("; ")}`);
@@ -103,6 +122,8 @@ export function handleRenderAuxiliaryDoc(input: {
 				outputUri,
 				provenancePath,
 				provenanceUri,
+				...(librarySaved ? { librarySaved } : {}),
+				...(libraryWarning ? { libraryWarning } : {}),
 				digest: rendered.digest,
 				lint: rendered.lint,
 			},

@@ -6,6 +6,7 @@ import {
 	SciDbBlockedError,
 	parseSciDbRecordHtml,
 	parseSciDbSearchHtml,
+	probeSciDbMirrors,
 	resetSciDbTransportForTests,
 	scidbDoi,
 	searchSciDb,
@@ -462,5 +463,58 @@ test("SciDB browser defaults to silent --headless=new, suppresses crash-restore 
 		else process.env.KATIP_SCIDB_BROWSER_HEADLESS = prevHeadless;
 		if (prevIdle === undefined) delete process.env.KATIP_SCIDB_BROWSER_IDLE_MS;
 		else process.env.KATIP_SCIDB_BROWSER_IDLE_MS = prevIdle;
+	}
+});
+
+test("probeSciDbMirrors races official mirrors in parallel, rejects ISP block pages, and picks the fastest healthy mirror", async () => {
+	const probedHosts: string[] = [];
+	const mockFetch = (async (input: string | URL) => {
+		const url = String(input);
+		const host = hostOf(url);
+		probedHosts.push(host);
+		if (host === "annas-archive.gl") {
+			return new Response("<html>5651 sayılı kanun gereğince BTK tarafından erişime engellenmiştir</html>", { status: 451 });
+		}
+		if (host === "annas-archive.pk") {
+			await new Promise((r) => setTimeout(r, 40));
+			return new Response("<html><title>Anna's Archive SciDB</title></html>", { status: 200 });
+		}
+		if (host === "annas-archive.gd") {
+			return new Response("<html><title>DDoS-Guard</title>Checking your browser before accessing</html>", { status: 403 });
+		}
+		throw networkError("ENOTFOUND");
+	}) as unknown as typeof fetch;
+
+	const probed = await probeSciDbMirrors({
+		mirrors: [...SCIDB_OFFICIAL_MIRRORS],
+		fetchFn: mockFetch,
+		timeoutMs: 1000,
+		persist: false,
+	});
+	assert.equal(probed.winner, "https://annas-archive.gd");
+	assert.equal(probedHosts.length, 3);
+});
+
+test("SciDB fails over on HTTP 451 / Turkish ISP block pages and honors ANNAS_ARCHIVE_MIRRORS custom pool", async () => {
+	const prevMirrors = process.env.ANNAS_ARCHIVE_MIRRORS;
+	try {
+		process.env.ANNAS_ARCHIVE_MIRRORS = "https://custom-scidb.example, https://annas-archive.pk";
+		resetSciDbTransportForTests();
+		const seen: string[] = [];
+		globalThis.fetch = (async (input: string | URL) => {
+			const url = String(input);
+			seen.push(hostOf(url));
+			if (hostOf(url) === "custom-scidb.example") {
+				return new Response("<html>Erişime engellenmiştir (btk.gov.tr)</html>", { status: 200 });
+			}
+			return new Response(recordPage("Deep learning"), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const res = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+		assert.equal(res.mode, "doi");
+		assert.deepEqual(seen, ["custom-scidb.example", "annas-archive.pk"]);
+	} finally {
+		if (prevMirrors === undefined) delete process.env.ANNAS_ARCHIVE_MIRRORS;
+		else process.env.ANNAS_ARCHIVE_MIRRORS = prevMirrors;
 	}
 });

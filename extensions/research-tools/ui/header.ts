@@ -1,12 +1,16 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { cpus, homedir, totalmem } from "node:os";
 import { execSync } from "node:child_process";
-import { resolve as resolvePath } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir, type Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
+import { resolveActiveDocxExport } from "../../../dist/docx/settings.js";
 import { readPromptSpecs } from "../../../metadata/commands.mjs";
+import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library.mjs";
+import { labelDocxModeTr } from "./labels-tr.js";
 
 import {
 	APP_ROOT,
@@ -453,6 +457,49 @@ function equalizeCardPair(
 	return combined;
 }
 
+function readHeaderUiPrefs(): { animations: boolean; compactHeader: "auto" | "always" | "never" } {
+	try {
+		const raw = JSON.parse(readFileSync(resolvePath(getAgentDir(), "settings.json"), "utf8")) as {
+			katipUi?: { animations?: boolean; compactHeader?: string };
+		};
+		const animations = raw.katipUi?.animations !== false && process.env.KATIP_NO_ANIM !== "1";
+		const mode = raw.katipUi?.compactHeader;
+		const compactHeader = mode === "always" || mode === "never" ? mode : "auto";
+		return { animations, compactHeader };
+	} catch {
+		return { animations: process.env.KATIP_NO_ANIM !== "1", compactHeader: "auto" };
+	}
+}
+
+function summarizeWorkspaceLive(cwd: string): {
+	resumableRuns: number;
+	outputFiles: number;
+	libraryCount: number;
+	docxLabel: string;
+	isEmpty: boolean;
+} {
+	let resumableRuns = 0;
+	let outputFiles = 0;
+	let libraryCount = 0;
+	try {
+		const plansDir = join(cwd, "outputs", ".plans");
+		if (existsSync(plansDir)) {
+			resumableRuns = readdirSync(plansDir).filter((f) => f.endsWith(".state.json")).length;
+		}
+		const outDir = join(cwd, "outputs");
+		if (existsSync(outDir)) {
+			outputFiles = readdirSync(outDir, { withFileTypes: true }).filter((e) => e.isFile() && !e.name.startsWith(".")).length;
+		}
+		libraryCount = readReferenceLibrary(cwd).entries.length;
+	} catch {}
+	let docxLabel = "KAEÜ Tez";
+	try {
+		const active = resolveActiveDocxExport(resolvePath(getAgentDir(), "settings.json"));
+		docxLabel = labelDocxModeTr(active.format);
+	} catch {}
+	return { resumableRuns, outputFiles, libraryCount, docxLabel, isEmpty: resumableRuns === 0 && outputFiles === 0 && libraryCount === 0 };
+}
+
 export function installKatipHeader(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -499,8 +546,8 @@ export function installKatipHeader(
 			brandTerminalTitle(tui?.terminal);
 			const maxLogoW = Math.max(...KATIP_AGENT_LOGO.map((line) => line.length));
 			const dimTheme = createDimmedTheme(theme);
-
-			const animate = shouldAnimateHeader(tui);
+			const uiPrefs = readHeaderUiPrefs();
+			const animate = uiPrefs.animations && shouldAnimateHeader(tui);
 			let startAt = Date.now();
 			let paused = false;
 			let pausedElapsed = 0;
@@ -510,6 +557,9 @@ export function installKatipHeader(
 			const getAnimState = (): HeaderAnimState => {
 				if (!animate) return computeHeaderAnimState(0, false);
 				const elapsed = paused ? pausedElapsed : Math.max(0, Date.now() - startAt);
+				if (elapsed >= HEADER_ENTRANCE_MS && process.env.KATIP_HEADER_LOOP !== "1") {
+					return computeHeaderAnimState(0, false);
+				}
 				return computeHeaderAnimState(elapsed, true);
 			};
 
@@ -527,11 +577,15 @@ export function installKatipHeader(
 				lastRenderKey = animKey(getAnimState());
 				timer = setInterval(() => {
 					if (paused) return;
+					const elapsed = Math.max(0, Date.now() - startAt);
 					const state = getAnimState();
 					const key = animKey(state);
 					if (key !== lastRenderKey) {
 						lastRenderKey = key;
 						tui.requestRender();
+					}
+					if (elapsed >= HEADER_ENTRANCE_MS && process.env.KATIP_HEADER_LOOP !== "1") {
+						clearAnimTimer();
 					}
 				}, 75);
 				timer.unref?.();
@@ -547,17 +601,10 @@ export function installKatipHeader(
 						if (paused) {
 							paused = false;
 							startAt = Date.now() - Math.max(pausedElapsed, HEADER_ENTRANCE_MS);
-							const state = getAnimState();
-							const key = animKey(state);
-							if (key !== lastRenderKey) {
-								lastRenderKey = key;
-								tui.requestRender();
-							}
+							clearAnimTimer();
 						}
 					});
-					pi.on("session_shutdown", () => {
-						clearAnimTimer();
-					});
+					pi.on("session_shutdown", () => clearAnimTimer());
 				}
 			}
 
@@ -566,6 +613,17 @@ export function installKatipHeader(
 				const gridW = safeW >= 4 ? Math.min(safeW - 2, 136) : safeW;
 				const outerPad = " ".repeat(Math.max(0, Math.floor((safeW - gridW) / 2)));
 				const isWide = gridW >= 88;
+				const tuiRows = (tui as unknown as { terminal?: { rows?: number } })?.terminal?.rows;
+				const termRows = tuiRows ?? (process.stdout.isTTY ? process.stdout.rows : undefined) ?? 40;
+				const heightMode = uiPrefs.compactHeader === "always"
+					? "compact"
+					: uiPrefs.compactHeader === "never"
+						? "full"
+						: termRows < 26
+							? "compact"
+							: termRows < 39
+								? "medium"
+								: "full";
 				const animState = getAnimState();
 				const isEntrance = animState.phase === "entrance";
 				const lines: string[] = [];
@@ -581,48 +639,43 @@ export function installKatipHeader(
 				const sysParts = [`${resources.cores} çekirdek`, resources.ramTotal];
 				if (resources.docker) sysParts.push("docker");
 				const sysSummary = sysParts.join(" · ");
-				const agentsSummary = agentLabels.length > 0
-					? agentLabels.join(" · ")
-					: "Araştırmacı · Hakem · Doğrulayıcı";
+				const agentsSummary = agentLabels.length > 0 ? agentLabels.join(" · ") : "Araştırmacı · Hakem · Doğrulayıcı";
+				const ws = summarizeWorkspaceLive(ctx.cwd);
+				const wsSummary = ws.isEmpty
+					? "Temiz çalışma alanı · /arastir, /scrape veya /yardim ile başla"
+					: `${ws.resumableRuns} koşu · ${ws.outputFiles} çıktı · ${ws.libraryCount} kaynak · DOCX: ${ws.docxLabel}`;
 
-				// 1. Centered KATIP Logo at very top
+				if (heightMode === "compact") {
+					push("");
+					push(renderBentoCardLine(
+						theme, gridW, "customMessageBg", "accent",
+						`${theme.fg("accent", theme.bold(`◆ KATIP v${KATIP_VERSION}`))} ${theme.fg("dim", "·")} ${theme.fg("success", "●")} ${theme.fg("text", truncateVisible(modelLabel, 36))} ${theme.fg("dim", `· ${dirLabel}`)}`,
+					));
+					push(renderBentoCardLine(theme, gridW, "userMessageBg", "mdLink", theme.fg(ws.isEmpty ? "accent" : "dim", wsSummary)));
+					push(theme.fg("dim", centerText(truncateVisible(FOOTER_HINT, gridW), gridW)));
+					push("");
+					return lines;
+				}
+
 				push("");
 				if (gridW >= maxLogoW) {
-					const logoLines = renderAnimatedLogoLines(KATIP_AGENT_LOGO, animState, theme);
-					for (const logoLine of logoLines) {
+					for (const logoLine of renderAnimatedLogoLines(KATIP_AGENT_LOGO, animState, theme)) {
 						push(centerText(logoLine, gridW));
 					}
 				} else {
-					const compactLogo = theme.fg("accent", theme.bold(`◆ KATIP v${KATIP_VERSION}`));
-					push(centerText(truncateVisible(compactLogo, gridW), gridW));
+					push(centerText(truncateVisible(theme.fg("accent", theme.bold(`◆ KATIP v${KATIP_VERSION}`)), gridW), gridW));
 				}
 				push("");
 
-				// 2. Centered Info Card directly below KATIP Logo
 				const infoCardW = Math.min(gridW, Math.max(58, Math.floor(gridW * 0.56)));
 				const infoInnerW = Math.max(1, infoCardW - 3);
 				const infoPad = " ".repeat(Math.max(0, Math.floor((gridW - infoCardW) / 2)));
 				const infoRows: Array<{ styled: string; plain: string }> = [
-					{
-						styled: `${theme.fg("accent", theme.bold(`◆ KATIP v${KATIP_VERSION}`))} ${theme.fg("dim", "· Yapay Zekâ Araştırma Ajanı")}`,
-						plain: `◆ KATIP v${KATIP_VERSION} · Yapay Zekâ Araştırma Ajanı`,
-					},
-					{
-						styled: `${theme.fg("success", "●")} ${theme.fg("text", truncateVisible(modelLabel, Math.max(1, infoInnerW - 2)))}`,
-						plain: `● ${truncateVisible(modelLabel, Math.max(1, infoInnerW - 2))}`,
-					},
-					{
-						styled: theme.fg("dim", `${toolCount} araç · ${agentCount} ajan · ${commandCount} komut`),
-						plain: `${toolCount} araç · ${agentCount} ajan · ${commandCount} komut`,
-					},
-					{
-						styled: `${theme.fg("dim", "sistem:")} ${theme.fg("dim", truncateVisible(sysSummary, Math.max(1, infoInnerW - 8)))}`,
-						plain: `sistem: ${truncateVisible(sysSummary, Math.max(1, infoInnerW - 8))}`,
-					},
-					{
-						styled: `${theme.fg("dim", "dizin:")} ${theme.fg("text", truncateVisible(dirLabel, Math.max(1, infoInnerW - 7)))}`,
-						plain: `dizin: ${truncateVisible(dirLabel, Math.max(1, infoInnerW - 7))}`,
-					},
+					{ styled: `${theme.fg("accent", theme.bold(`◆ KATIP v${KATIP_VERSION}`))} ${theme.fg("dim", "· Yapay Zekâ Araştırma Ajanı")}`, plain: `◆ KATIP v${KATIP_VERSION} · Yapay Zekâ Araştırma Ajanı` },
+					{ styled: `${theme.fg("success", "●")} ${theme.fg("text", truncateVisible(modelLabel, Math.max(1, infoInnerW - 2)))}`, plain: `● ${truncateVisible(modelLabel, Math.max(1, infoInnerW - 2))}` },
+					{ styled: theme.fg("dim", `${toolCount} araç · ${agentCount} ajan · ${commandCount} komut`), plain: `${toolCount} araç · ${agentCount} ajan · ${commandCount} komut` },
+					{ styled: `${theme.fg("dim", "sistem:")} ${theme.fg("dim", truncateVisible(sysSummary, Math.max(1, infoInnerW - 8)))}`, plain: `sistem: ${truncateVisible(sysSummary, Math.max(1, infoInnerW - 8))}` },
+					{ styled: `${theme.fg("dim", "dizin:")} ${theme.fg("text", truncateVisible(dirLabel, Math.max(1, infoInnerW - 7)))}`, plain: `dizin: ${truncateVisible(dirLabel, Math.max(1, infoInnerW - 7))}` },
 				];
 				for (let i = 0; i < infoRows.length; i += 1) {
 					const row = infoRows[i]!;
@@ -634,103 +687,51 @@ export function installKatipHeader(
 				}
 				push("");
 
-				// 3. 2x2 Bento Cards below Info Card
 				const colW = isWide ? Math.floor((gridW - 2) / 2) : gridW;
 				const sessionInnerW = Math.max(1, colW - 3);
-
 				const card0Dimmed = isEntrance && 0 >= animState.revealedCards;
 				const card1Dimmed = isEntrance && 1 >= animState.revealedCards;
 				const card2Dimmed = isEntrance && 2 >= animState.revealedCards;
 				const card3Dimmed = isEntrance && 3 >= animState.revealedCards;
-
 				const sessionTheme = card3Dimmed ? dimTheme : theme;
 				const sessionBody: string[] = [
-					formatLabeledRow(sessionTheme, "dizin", dirLabel, sessionInnerW, "text"),
 					formatLabeledRow(sessionTheme, "oturum", sessionId, sessionInnerW, "dim"),
-					formatLabeledRow(sessionTheme, "sistem", sysSummary, sessionInnerW, "dim"),
 					formatLabeledRow(sessionTheme, "ajanlar", agentsSummary, sessionInnerW, "dim"),
+					formatLabeledRow(sessionTheme, "çalışma", ws.isEmpty ? "yeni proje" : `${ws.resumableRuns} koşu · ${ws.outputFiles} çıktı`, sessionInnerW, "text"),
+					formatLabeledRow(sessionTheme, "kütüphane", `${ws.libraryCount} kaynak · DOCX: ${ws.docxLabel}`, sessionInnerW, "dim"),
 				];
-				if (agentData.chains.length > 0) {
-					sessionBody.push(formatLabeledRow(sessionTheme, "zincirler", agentData.chains.join(" · "), sessionInnerW, "dim"));
-				}
-				if (activitySnapshot) {
+				if (ws.isEmpty) {
+					sessionBody.push(formatLabeledRow(sessionTheme, "başla", "/arastir · /scrape · /yardim", sessionInnerW, "text"));
+				} else if (activitySnapshot) {
 					sessionBody.push(formatLabeledRow(sessionTheme, "son etkinlik", activitySnapshot, sessionInnerW, "dim"));
 				}
+				if (agentData.chains.length > 0 && !ws.isEmpty) {
+					sessionBody.push(formatLabeledRow(sessionTheme, "zincirler", agentData.chains.join(" · "), sessionInnerW, "dim"));
+				}
 
-				const topLeftLines = renderWorkflowCard(
-					card0Dimmed ? dimTheme : theme,
-					colW,
-					"userMessageBg",
-					"accent",
-					"◆ Keşif & Literatür",
-					discoveryGroup,
-				);
-				const topRightLines = renderWorkflowCard(
-					card1Dimmed ? dimTheme : theme,
-					colW,
-					"toolSuccessBg",
-					"success",
-					"◆ Analiz & Doğrulama",
-					analysisGroup,
-				);
-				const bottomLeftLines = renderWorkflowCard(
-					card2Dimmed ? dimTheme : theme,
-					colW,
-					"customMessageBg",
-					"mdLink",
-					"◆ Deney & Yazım",
-					experimentGroup,
-				);
-				const bottomRightLines = renderBentoCard(
-					sessionTheme,
-					colW,
-					"userMessageBg",
-					"accent",
-					"◆ Oturum & Ajanlar",
-					sessionBody,
-				);
+				const topLeftLines = renderWorkflowCard(card0Dimmed ? dimTheme : theme, colW, "userMessageBg", "accent", "◆ Keşif & Literatür", discoveryGroup);
+				const topRightLines = renderWorkflowCard(card1Dimmed ? dimTheme : theme, colW, "toolSuccessBg", "success", "◆ Analiz & Doğrulama", analysisGroup);
+				const bottomLeftLines = renderWorkflowCard(card2Dimmed ? dimTheme : theme, colW, "customMessageBg", "mdLink", "◆ Deney & Yazım", experimentGroup);
+				const bottomRightLines = renderBentoCard(sessionTheme, colW, "userMessageBg", "accent", "◆ Oturum & Ajanlar", sessionBody);
 
 				if (isWide) {
-					for (const line of equalizeCardPair(
-						theme,
-						dimTheme,
-						colW,
-						{ lines: topLeftLines, bg: "userMessageBg", rail: "accent", dimmed: card0Dimmed },
-						{ lines: topRightLines, bg: "toolSuccessBg", rail: "success", dimmed: card1Dimmed },
-					)) {
-						push(line);
-					}
+					for (const line of equalizeCardPair(theme, dimTheme, colW, { lines: topLeftLines, bg: "userMessageBg", rail: "accent", dimmed: card0Dimmed }, { lines: topRightLines, bg: "toolSuccessBg", rail: "success", dimmed: card1Dimmed })) push(line);
 					push("");
-					for (const line of equalizeCardPair(
-						theme,
-						dimTheme,
-						colW,
-						{ lines: bottomLeftLines, bg: "customMessageBg", rail: "mdLink", dimmed: card2Dimmed },
-						{ lines: bottomRightLines, bg: "userMessageBg", rail: "accent", dimmed: card3Dimmed },
-					)) {
-						push(line);
-					}
+					for (const line of equalizeCardPair(theme, dimTheme, colW, { lines: bottomLeftLines, bg: "customMessageBg", rail: "mdLink", dimmed: card2Dimmed }, { lines: bottomRightLines, bg: "userMessageBg", rail: "accent", dimmed: card3Dimmed })) push(line);
 				} else {
 					for (const cardLines of [topLeftLines, topRightLines, bottomLeftLines, bottomRightLines]) {
-						for (const line of cardLines) {
-							push(line);
-						}
+						for (const line of cardLines) push(line);
 						push("");
 					}
 				}
 
-				const flowCardLines = renderUsageFlowsCard(
-					card3Dimmed ? dimTheme : theme,
-					gridW,
-					usageFlows,
-					loadedCommandNames,
-				);
-				if (flowCardLines.length > 0) {
-					if (isWide) push("");
-					for (const line of flowCardLines) {
-						push(line);
+				if (heightMode === "full") {
+					const flowCardLines = renderUsageFlowsCard(card3Dimmed ? dimTheme : theme, gridW, usageFlows, loadedCommandNames);
+					if (flowCardLines.length > 0) {
+						if (isWide) push("");
+						for (const line of flowCardLines) push(line);
+						if (!isWide) push("");
 					}
-					if (!isWide) push("");
 				}
 
 				if (isWide) push("");

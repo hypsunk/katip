@@ -82,9 +82,21 @@ async function buildProviderCatalog(authPath: string): Promise<ProviderEntry[]> 
 		});
 	}
 
+	const POPULAR_ORDER = [
+		"anthropic", "openai", "openai-codex", "google", "google-gemini-cli",
+		"openrouter", "deepseek", "magpie", "ollama", "lmstudio",
+	];
+	const rankOf = (entry: ProviderEntry): number => {
+		if (entry.stored || entry.ambient) return -100 + Math.max(0, POPULAR_ORDER.indexOf(entry.id));
+		const idx = POPULAR_ORDER.indexOf(entry.id);
+		return idx >= 0 ? idx : 100;
+	};
 	return [...entries.values()]
 		.filter((entry) => entry.oauth || entry.apiKey)
-		.sort((left, right) => left.label.localeCompare(right.label));
+		.sort((left, right) => {
+			const diff = rankOf(left) - rankOf(right);
+			return diff !== 0 ? diff : left.label.localeCompare(right.label);
+		});
 }
 
 async function configureProvider(entry: ProviderEntry, settingsPath: string, authPath: string): Promise<boolean> {

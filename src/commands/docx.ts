@@ -3,10 +3,11 @@ import { resolve } from "node:path";
 
 import {
 	formatIntegrityReportTurkish,
-	verifyReferencesIntegrity,
 	type ReferenceIntegrityInput,
 	type VerifyReferencesIntegrityOptions,
 } from "../../scripts/lib/research/doi-integrity.mjs";
+import { verifySourcesGate } from "../../scripts/lib/research/verify-gate.mjs";
+import { withCliSpinner } from "../ui/cli-spinner.js";
 import { readReferenceLibrary } from "../../scripts/lib/research/reference-library.mjs";
 import { assembleThesis, readThesisManifest } from "../../scripts/lib/research/thesis-assembler.mjs";
 import { readJsonFile, resolveWorkspaceRoot } from "../../scripts/lib/research/workspace.mjs";
@@ -404,16 +405,18 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 
 			if (parsed.verify) {
 				const entries = collectSourcesForVerification(workspace, parsed.slug, reportPath, assembledInventoryPath);
-				const report = await verifyReferencesIntegrity(entries, {
-					...input.integrityOptions,
-					...(parsed.offlineOnly ? { offlineOnly: true } : {}),
-				});
-				writeLine(formatIntegrityReportTurkish(report));
-				if (report.summary.retracted > 0 || report.summary.notFound > 0) {
-					writeError(
-						`Uyarı (DOCX doğrulama): ${report.summary.retracted} geri çekilmiş ve ${report.summary.notFound} Crossref'te bulunamayan kaynak saptandı.`,
-					);
-					if (parsed.strict) return 1;
+				const gate = await withCliSpinner("Kaynakça DOI doğrulaması", ({ update }) =>
+					verifySourcesGate(entries, {
+						...input.integrityOptions,
+						strict: parsed.strict,
+						offlineOnly: parsed.offlineOnly,
+						onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
+					}),
+				);
+				writeLine(gate.formattedReport);
+				if (!gate.passed) {
+					writeError(`Uyarı (DOCX doğrulama): ${gate.summaryLine}`);
+					if (gate.strictBlocked) return 1;
 				}
 			}
 

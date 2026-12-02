@@ -1,3 +1,4 @@
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 
 // YÖK Ulusal Tez Merkezi holds Turkish theses, which no international index
@@ -15,6 +16,7 @@ type YokTezSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	withAbstracts?: boolean;
 };
 
@@ -85,7 +87,7 @@ async function fetchYokTezPage(jar: CookieJar, url: string, body?: string): Prom
 					...(cookie ? { cookie } : {}),
 				},
 				redirect: "follow",
-				signal: controller.signal,
+				signal: combineAdapterSignal(controller.signal),
 			});
 			jar.absorb(response.headers);
 			return { body: await response.text(), status: response.status, url: response.url || url };

@@ -1,4 +1,5 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
@@ -13,6 +14,7 @@ export type ZenodoSearchParams = {
 	limit?: number;
 	offset?: number;
 	query: string;
+	signal?: AbortSignal;
 	sort?: "pub_date" | "relevance";
 };
 
@@ -232,7 +234,7 @@ async function fetchZenodoJson(url: URL, allowNotFound: boolean): Promise<{ stat
 		try {
 			const response = await zenodoPacer(ZENODO_MIN_GAP_MS, () => fetch(url, {
 				headers,
-				signal: controller.signal,
+				signal: combineAdapterSignal(controller.signal),
 			}));
 			if (allowNotFound && response.status === 404) {
 				await response.body?.cancel();

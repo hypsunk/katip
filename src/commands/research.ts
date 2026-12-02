@@ -27,9 +27,10 @@ import {
 	summarizeChannelReceipts,
 	upsertRecordsToLibrary,
 	validateEvidenceBundle,
-	verifyReferencesIntegrity,
+	verifySourcesGate,
 	writeEvidenceArtifacts,
 } from "../../scripts/lib/research/index.mjs";
+import { withCliSpinner } from "../ui/cli-spinner.js";
 import {
 	exportDocxOnPublish,
 	normalizeDocxCitationStyle,
@@ -51,9 +52,9 @@ export const RESEARCH_USAGE = [
 	"",
 	"  kanit <belge-yolu> <oneri-yolu>   Ajanın kanıt paketini belgeye ve kaynak artefaktlarına karşı doğrular.",
 	"  liste                             Kayıtlı araştırma koşularının slug, iş akışı, aşama ve durum özetini listeler.",
-	"  durum <slug>                      Kalıcı araştırma koşusunun durumunu gösterir.",
-	"  kanal_durum <slug>                Koşunun gerçek kanal makbuzlarını özetler.",
-	"  kontrol <slug>                    Koşunun commit/aşama tutarlılığını denetler.",
+	"  durum <slug> [--json]             Kalıcı araştırma koşusunun durumunu gösterir.",
+	"  kanal_durum <slug> [--json]       Koşunun gerçek kanal makbuzlarını özetler.",
+	"  kontrol <slug> [--json]           Koşunun commit/aşama tutarlılığını denetler.",
 	"  asama <slug> <asama> <attempt> <once|kaydet> [oneri-yolu | --proposal <yol>]",
 	"                                    Workflow host kapısı; once JSON action döndürür, kaydet aşamayı commit eder.",
 	"  teslim <slug> [--docx <off|kaeu|yok-tez|dergipark|both|all>] [--profil <id|yol>] [--stil <stil>] [--dil <dil>] [--kor-hakem] [--on-kontrol] [--dogrula] [--cevrimdisi] [--kati] [--no-library]",
@@ -417,6 +418,59 @@ function loadRunSourcesForVerification(workspace: string, slug: string): Referen
 	return readReferenceLibrary(root).entries.map(({ citekey, title, doi, url }) => ({ citekey, title, doi, url }));
 }
 
+function parseSlugFormatArgs(args: string[]): { slug?: string; wantJson: boolean; invalid?: string } {
+	let slug: string | undefined;
+	let forceJson = false;
+	let forceHuman = false;
+	for (const token of args) {
+		if (token === "--json") forceJson = true;
+		else if (token === "--insan" || token === "--okunabilir") forceHuman = true;
+		else if (token.startsWith("-")) return { wantJson: false, invalid: token };
+		else if (!slug) slug = token;
+		else return { wantJson: false, invalid: token };
+	}
+	const wantJson = forceJson ? true : forceHuman ? false : !Boolean(process.stdout.isTTY);
+	return { slug, wantJson };
+}
+
+function formatRunStatusHuman(status: Record<string, unknown>): string {
+	const lines = [
+		`Koşu: ${String(status.slug ?? "?")} (${String(status.workflow ?? "?")}${status.mode ? ` · kip:${String(status.mode)}` : ""})`,
+		`Durum: ${String(status.status ?? "?")} · Aşama: ${String(status.stage ?? "?")}${status.next ? ` → Sonraki: ${String(status.next)}` : ""}`,
+		`Deneme (attempt): ${String(status.activeAttempt ?? 1)} · Revizyon: ${String(status.revision ?? 0)}`,
+	];
+	if (status.topic) lines.push(`Konu: ${String(status.topic)}`);
+	if (status.outputPath) lines.push(`Çıktı: ${String(status.outputPath)}`);
+	const commits = Array.isArray(status.commits) ? status.commits : [];
+	if (commits.length > 0) lines.push(`Commit sayısı: ${commits.length}`);
+	return lines.join("\n");
+}
+
+function formatChannelSummaryHuman(slug: string, summary: Record<string, unknown>): string {
+	const lines = [`Kanal Özeti (${slug}):`];
+	const channels = Array.isArray(summary.channels) ? summary.channels : [];
+	if (channels.length > 0) {
+		for (const item of channels as Array<Record<string, unknown>>) {
+			lines.push(`  - ${String(item.channel ?? "?")}: ${String(item.status ?? "?")} (${String(item.results ?? 0)} kayıt)`);
+		}
+	} else {
+		lines.push(`  Toplam makbuz: ${String(summary.totalReceipts ?? 0)}`);
+	}
+	const errored = Array.isArray(summary.erroredChannels) ? summary.erroredChannels : [];
+	const blocked = Array.isArray(summary.blockedChannels) ? summary.blockedChannels : [];
+	if (errored.length > 0) lines.push(`Hatalı kanallar: ${errored.join(", ")}`);
+	if (blocked.length > 0) lines.push(`Engelli kanallar: ${blocked.join(", ")}`);
+	return lines.join("\n");
+}
+
+function formatCheckReportHuman(report: { ok: boolean; slug: string; problems: Array<{ code?: string; message?: string }> }): string {
+	const lines = [`Koşu Kontrolü (${report.slug}): ${report.ok ? "TEMİZ" : `SORUNLU (${report.problems.length} bulgu)`}`];
+	for (const p of report.problems) {
+		lines.push(`  - ${p.code ? `[${p.code}] ` : ""}${p.message ?? String(p)}`);
+	}
+	return lines.join("\n");
+}
+
 /** Model çağırmayan kalıcı koşu komutları. */
 async function runRunCommand(input: {
 	subcommand: string;
@@ -428,36 +482,45 @@ async function runRunCommand(input: {
 }): Promise<number> {
 	try {
 		if (input.subcommand === "durum") {
-			const [slug] = input.args;
-			if (!slug || input.args.length > 1) {
-				process.stderr.write(`Kullanım: katip arastirma durum <slug>\n`);
+			const parsed = parseSlugFormatArgs(input.args);
+			if (!parsed.slug || parsed.invalid) {
+				process.stderr.write(`Kullanım: katip arastirma durum <slug> [--json]\n`);
 				return 1;
 			}
-			const status = runStatus({ workspace: input.workspace, slug });
-			writeLine(JSON.stringify(status, null, 2));
+			const status = runStatus({ workspace: input.workspace, slug: parsed.slug });
+			writeLine(parsed.wantJson ? JSON.stringify(status, null, 2) : formatRunStatusHuman(status as unknown as Record<string, unknown>));
 			return 0;
 		}
 
 		if (input.subcommand === "kanal_durum") {
-			const [slug] = input.args;
-			if (!slug || input.args.length > 1) {
-				process.stderr.write("Kullanım: katip arastirma kanal_durum <slug>\n");
+			const parsed = parseSlugFormatArgs(input.args);
+			if (!parsed.slug || parsed.invalid) {
+				process.stderr.write("Kullanım: katip arastirma kanal_durum <slug> [--json]\n");
 				return 1;
 			}
-			const state = readRun(input.workspace, slug);
+			const state = readRun(input.workspace, parsed.slug);
 			const receipts = readChannelReceipts({ workspace: input.workspace, slug: state.slug, runId: state.runId, since: state.createdAt });
-			writeLine(JSON.stringify({ run: state.slug, summary: summarizeChannelReceipts(receipts) }, null, 2));
+			const summary = summarizeChannelReceipts(receipts);
+			writeLine(
+				parsed.wantJson
+					? JSON.stringify({ run: state.slug, summary }, null, 2)
+					: formatChannelSummaryHuman(state.slug, summary as unknown as Record<string, unknown>),
+			);
 			return 0;
 		}
 
 		if (input.subcommand === "kontrol") {
-			const [slug] = input.args;
-			if (!slug || input.args.length > 1) {
-				process.stderr.write(`Kullanım: katip arastirma kontrol <slug>\n`);
+			const parsed = parseSlugFormatArgs(input.args);
+			if (!parsed.slug || parsed.invalid) {
+				process.stderr.write(`Kullanım: katip arastirma kontrol <slug> [--json]\n`);
 				return 1;
 			}
-			const report = checkRun({ workspace: input.workspace, slug });
-			writeLine(JSON.stringify({ ok: report.ok, slug: report.slug, problems: report.problems }, null, 2));
+			const report = checkRun({ workspace: input.workspace, slug: parsed.slug });
+			writeLine(
+				parsed.wantJson
+					? JSON.stringify({ ok: report.ok, slug: report.slug, problems: report.problems }, null, 2)
+					: formatCheckReportHuman(report as unknown as { ok: boolean; slug: string; problems: Array<{ code?: string; message?: string }> }),
+			);
 			return report.ok ? 0 : 2;
 		}
 
@@ -508,16 +571,18 @@ async function runRunCommand(input: {
 		const context = resumeRun({ workspace: input.workspace, slug });
 		if (parsedTeslim.verify) {
 			const entries = loadRunSourcesForVerification(input.workspace, context.state.slug);
-			const report = await verifyReferencesIntegrity(entries, {
-				...input.integrityOptions,
-				...(parsedTeslim.offlineOnly ? { offlineOnly: true } : {}),
-			});
-			writeLine(formatIntegrityReportTurkish(report));
-			if (report.summary.retracted > 0 || report.summary.notFound > 0) {
-				process.stderr.write(
-					`Uyarı (teslim doğrulama): ${report.summary.retracted} geri çekilmiş ve ${report.summary.notFound} Crossref'te bulunamayan kaynak saptandı.\n`,
-				);
-				if (parsedTeslim.strict) return 1;
+			const gate = await withCliSpinner("Teslim kaynakçası doğrulanıyor", ({ update }) =>
+				verifySourcesGate(entries, {
+					...input.integrityOptions,
+					strict: parsedTeslim.strict,
+					offlineOnly: parsedTeslim.offlineOnly,
+					onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
+				}),
+			);
+			writeLine(gate.formattedReport);
+			if (!gate.passed) {
+				process.stderr.write(`Uyarı (teslim doğrulama): ${gate.summaryLine}\n`);
+				if (gate.strictBlocked) return 1;
 			}
 		}
 		const files = buildPublicationFiles(input.workspace, context.state.slug);

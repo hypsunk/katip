@@ -48,6 +48,7 @@ export {
 	type RetractionWatchLoadResult,
 	type VerifyReferencesIntegrityOptions,
 } from "./doi-integrity.mjs";
+export * from "./verify-gate.mjs";
 export * from "./quick-scan-schema.mjs";
 export * from "./render-quick-scan.mjs";
 export * from "./bundle-builder.mjs";

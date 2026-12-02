@@ -8,7 +8,23 @@ import {
 } from "../../../metadata/commands.mjs";
 import { APP_ROOT } from "../shared.js";
 import { hiddenCommandNames } from "../ui/command-filter.js";
+import { sendKatipReport } from "../ui/message-renderers.js";
 import { openSearchableOverlay } from "../ui/overlay-picker.js";
+
+const KATIP_SHORTCUTS_TR: ReadonlyArray<{ key: string; description: string; category: string }> = [
+	{ key: "Enter", description: "İstemi gönderir veya seçimi onaylar", category: "Düzenleyici" },
+	{ key: "Alt+Enter / Ctrl+J", description: "Düzenleyicide yeni satır ekler", category: "Düzenleyici" },
+	{ key: "Shift+Enter", description: "Ajan çalışırken takip mesajını sıraya alır", category: "Düzenleyici" },
+	{ key: "Esc", description: "Çalışan işlemi durdurur veya açılır pencereyi kapatır", category: "Düzenleyici" },
+	{ key: "Tab", description: "Komut, kip, bayrak veya dosya adını tamamlar", category: "Düzenleyici" },
+	{ key: "Ctrl+O", description: "Araç ve rapor kartlarını açar / daraltır", category: "Görünüm" },
+	{ key: "Ctrl+T", description: "Modelin düşünme sürecini gösterir / gizler", category: "Görünüm" },
+	{ key: "Alt+1..5", description: "Sonraki Adımlar çubuğundan ilgili adımı seçer", category: "Hızlı Erişim" },
+	{ key: "Alt+H", description: "/yardim komut rehberini düzenleyiciye yerleştirir", category: "Hızlı Erişim" },
+	{ key: "Alt+O", description: "/ciktilar eylem merkezini düzenleyiciye yerleştirir", category: "Hızlı Erişim" },
+	{ key: "Alt+R", description: "/arastirma denetçi panelini düzenleyiciye yerleştirir", category: "Hızlı Erişim" },
+	{ key: "Alt+K", description: "/kaynak kütüphanesini düzenleyiciye yerleştirir", category: "Hızlı Erişim" },
+];
 
 export type HelpCommand = { usage: string; description: string };
 export type HelpSection = { title: string; commands: HelpCommand[] };
@@ -204,4 +220,46 @@ export function registerHelpCommand(pi: ExtensionAPI): void {
 			ctx.ui.notify(`${editorText.trim()} düzenleyiciye yerleştirildi.`, "info");
 		},
 	});
+
+	pi.registerCommand("kisayollar", {
+		description: "KATIP klavye kısayollarını Türkçe olarak listeler.",
+		handler: async (_args, ctx) => {
+			if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
+				await openSearchableOverlay(ctx, {
+					title: "KATIP Klavye Kısayolları",
+					placeholder: "Kısayol veya işlem ara...",
+					items: KATIP_SHORTCUTS_TR.map((s) => ({
+						value: s.key,
+						label: s.key,
+						description: s.description,
+						category: s.category,
+					})),
+				});
+				return;
+			}
+			sendKatipReport(pi, ctx, {
+				title: "KATIP Klavye Kısayolları",
+				lines: KATIP_SHORTCUTS_TR.map((s) => `- ${s.key}: ${s.description}`),
+				forceCard: true,
+			});
+		},
+	});
+
+	if (typeof pi.registerShortcut === "function") {
+		const quickShortcuts: Array<{ key: "alt+h" | "alt+o" | "alt+r" | "alt+k"; command: string; desc: string }> = [
+			{ key: "alt+h", command: "/yardim", desc: "KATIP komut yardımını açar" },
+			{ key: "alt+o", command: "/ciktilar", desc: "Araştırma çıktılarını açar" },
+			{ key: "alt+r", command: "/arastirma", desc: "Araştırma denetçi panelini açar" },
+			{ key: "alt+k", command: "/kaynak", desc: "Kaynak kütüphanesi menüsünü açar" },
+		];
+		for (const sc of quickShortcuts) {
+			pi.registerShortcut(sc.key, {
+				description: sc.desc,
+				handler: (ctx) => {
+					ctx.ui?.setEditorText?.(sc.command);
+					ctx.ui?.notify?.(`${sc.command} düzenleyiciye yerleştirildi (Enter ile açın).`, "info");
+				},
+			});
+		}
+	}
 }

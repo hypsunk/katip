@@ -13,12 +13,15 @@ export declare const RUN_PROFILE_VERSION: number;
 export declare const RUN_STAGES: readonly RunStage[];
 export declare const RUN_WORKFLOWS: readonly string[];
 export declare const LITERATUR_MODES: readonly string[];
+export declare const LITERATUR_MODE_ALIASES: Readonly<Record<string, string>>;
 
+export declare function normalizeLiteraturMode(raw: unknown): string | null;
+export declare function stripSlugRunSuffix(slug: string): string;
 export declare function foldSlugText(value: string): string;
 export declare function selectSlugWords(value: string, maxWords?: number): string[];
 export declare function normalizeResearchSlug(raw: string, maxWords?: number): string;
 export declare function runPaths(workspaceRoot: string, slug: string): Record<string, string>;
-export declare function allocateSlug(workspaceRoot: string, topic: string): string;
+export declare function allocateSlug(workspaceRoot: string, topic: string, options?: { mode?: string | null }): string;
 export declare function stateDigest(state: RunState): string;
 export declare function readRun(workspace: string, slug: string): RunState;
 export declare function createRun(input: {

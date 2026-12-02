@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { runWithAdapterSignal } from "./adapter-signal.js";
 import { ArxivTopicQueryError, ArxivUnavailableError, searchArxiv } from "./science-database-arxiv.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { searchCore } from "./science-database-core.js";
@@ -82,6 +83,8 @@ export type ScienceDatabaseSearchParams = {
 	query: string;
 	// Çağıranın iptal sinyali; kaynak yardımcılarına aynen iletilir.
 	signal?: AbortSignal;
+	/** Toplu `/scrape` sırasında SciDB'nin tarayıcı açmasını engellemek için false verilir. */
+	allowInteractiveBrowser?: boolean;
 	sort?: "pub_date" | "relevance";
 	source: ScienceDatabaseSource;
 	// `merge` only: which indexes to fan out to, comma separated.
@@ -619,12 +622,13 @@ async function mergeSearch(params: ScienceDatabaseSearchParams): Promise<Record<
 }
 
 async function dispatchScienceDatabaseSource(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
+	return runWithAdapterSignal(params.signal, async () => {
 	if (params.source === "arxiv") return searchArxivWithFallback(params);
 	if (params.source === "biorxiv") return searchPreprints(params, "biorxiv");
 	if (params.source === "medrxiv") return searchPreprints(params, "medrxiv");
 	if (params.source === "pubmed") return searchPubMed(params);
 	if (params.source === "crossref") return searchCrossref(params);
-	if (params.source === "doaj") return searchDoaj({ limit: params.limit, query: params.query });
+	if (params.source === "doaj") return searchDoaj({ limit: params.limit, query: params.query, signal: params.signal });
 	if (params.source === "core") {
 		return searchCore({
 			abstractChars: params.abstractChars,
@@ -635,11 +639,11 @@ async function dispatchScienceDatabaseSource(params: ScienceDatabaseSearchParams
 			sort: params.sort,
 		});
 	}
-	if (params.source === "unpaywall") return searchUnpaywall({ limit: params.limit, query: params.query });
-	if (isSciDbScienceDatabaseSource(params.source)) return searchSciDb({ limit: params.limit, query: params.query });
-	if (isTrDizinScienceDatabaseSource(params.source)) return searchTrDizin({ limit: params.limit, query: params.query, sort: params.sort });
-	if (isYokTezScienceDatabaseSource(params.source)) return searchYokTez({ limit: params.limit, offset: params.offset, query: params.query });
-	if (isDergiParkScienceDatabaseSource(params.source)) return searchDergiPark({ abstractChars: params.abstractChars, limit: params.limit, offset: params.offset, query: params.query, sort: params.sort });
+	if (params.source === "unpaywall") return searchUnpaywall({ limit: params.limit, query: params.query, signal: params.signal });
+	if (isSciDbScienceDatabaseSource(params.source)) return searchSciDb({ limit: params.limit, query: params.query, signal: params.signal, allowInteractiveBrowser: params.allowInteractiveBrowser });
+	if (isTrDizinScienceDatabaseSource(params.source)) return searchTrDizin({ limit: params.limit, query: params.query, sort: params.sort, signal: params.signal });
+	if (isYokTezScienceDatabaseSource(params.source)) return searchYokTez({ limit: params.limit, offset: params.offset, query: params.query, signal: params.signal });
+	if (isDergiParkScienceDatabaseSource(params.source)) return searchDergiPark({ abstractChars: params.abstractChars, limit: params.limit, offset: params.offset, query: params.query, sort: params.sort, signal: params.signal });
 	if (params.source === "citations") return citationContexts({ limit: params.limit, query: params.query });
 	if (params.source === "integrity") return checkIntegrity({ limit: params.limit, query: params.query });
 	if (params.source === "merge") return mergeSearch(params);
@@ -659,6 +663,7 @@ async function dispatchScienceDatabaseSource(params: ScienceDatabaseSearchParams
 		));
 	}
 	return searchEuropePmc(params);
+	});
 }
 
 function preserveNonEnumerableRecords(

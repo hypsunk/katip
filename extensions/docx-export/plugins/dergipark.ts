@@ -11,10 +11,8 @@ import { checkDergiparkRuntime } from "../../../dist/docx/plugins/dergipark/inde
 import { formatPreflightReportTurkish } from "../../../dist/docx/preflight.js";
 import { exportLiteraturDocx } from "../../../dist/docx/registry.js";
 import { resolveActiveDocxExport } from "../../../dist/docx/settings.js";
-import {
-	formatIntegrityReportTurkish,
-	verifyReferencesIntegrity,
-} from "../../../scripts/lib/research/doi-integrity.mjs";
+import { formatIntegrityReportTurkish } from "../../../scripts/lib/research/doi-integrity.mjs";
+import { verifySourcesGate } from "../../../scripts/lib/research/verify-gate.mjs";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -81,13 +79,14 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 			let integrityReport;
 			if (params.verify) {
 				const ir = parseKatipWorkspace({ workspace: ctx.cwd, slug: params.slug, reportPath: params.reportPath });
-				const entries = ir.sources.map((s) => ({ citekey: s.citekey, title: s.title, doi: s.doi, url: s.url }));
-				integrityReport = await verifyReferencesIntegrity(entries, { offlineOnly: Boolean(params.offlineOnly) });
-				if (params.strict && (integrityReport.summary.retracted > 0 || integrityReport.summary.notFound > 0)) {
-					const msg = [
-						formatIntegrityReportTurkish(integrityReport),
-						`Katı doğrulama engeli: ${integrityReport.summary.retracted} geri çekilmiş, ${integrityReport.summary.notFound} bulunamayan kaynak.`,
-					].join("\n");
+				const gate = await verifySourcesGate(ir.sources, {
+					strict: Boolean(params.strict),
+					offlineOnly: Boolean(params.offlineOnly),
+					signal: _signal,
+				});
+				integrityReport = gate.report;
+				if (gate.strictBlocked) {
+					const msg = [gate.formattedReport, `Katı doğrulama engeli: ${gate.summaryLine}`].join("\n");
 					const blocked = { ok: false, pluginId: "dergipark", blockedByIntegrity: true, integrity: asJson(integrityReport) };
 					return { isError: true, content: [{ type: "text", text: msg }], details: blocked, structuredContent: asJson(blocked) };
 				}

@@ -36,12 +36,15 @@ export interface ScrapeRecord {
 	publishedVersionDoi?: string | null;
 	doiResolution?: "existing" | "arxiv" | "crossref" | "openalex" | "unresolved";
 	conflicts?: string[];
+	integrity?: string | null;
+	isRetracted?: boolean;
+	issn?: string | null;
 }
 
 export interface ScrapeScopeRow {
 	label: string;
 	query: string;
-	status: "ok" | "empty" | "error" | "blocked" | "n/a";
+	status: "ok" | "empty" | "error" | "blocked" | "partial_error" | "n/a";
 	returned: number | null;
 }
 
@@ -79,7 +82,7 @@ export declare function writeScrapeBundle(
 	},
 ): void;
 
-export declare function formatApa7Citation(record: ScrapeRecord, index: number): string;
+export declare function formatApa7Citation(record: ScrapeRecord, index: number, options?: { locale?: string }): string;
 
 export declare function renderScrapeOutputs(input: {
 	slug: string;
@@ -103,6 +106,15 @@ export declare function renderScrapeOutputs(input: {
 	csvRelativePath?: string;
 	citationStyle?: string;
 	locale?: string;
+	integritySummary?: {
+		total: number;
+		retracted: number;
+		concern: number;
+		corrected: number;
+		unverified: number;
+		retractionWatchLoaded?: boolean;
+	};
+	integrityWarnings?: string[];
 }): {
 	report: string;
 	provenance: string;

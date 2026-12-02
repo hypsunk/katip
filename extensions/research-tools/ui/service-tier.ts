@@ -1,7 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { openSearchableOverlay } from "./overlay-picker.js";
 
 const KATIP_SERVICE_TIERS = [
 	"auto",
@@ -106,7 +107,18 @@ const SERVICE_TIER_COMPLETIONS = [
 	{ value: "temizle", label: "temizle", description: "Kayıtlı hizmet katmanı tercihini kaldırır" },
 ] as const;
 
+function syncTierStatusBadge(ctx: CommandContext, tier: KatipServiceTier | undefined): void {
+	const ui = ctx.ui as { setStatus?: (key: string, value: string | undefined) => void };
+	ui?.setStatus?.("katip-tier", tier ? `Katman: ${tier}` : undefined);
+}
+
 export function registerServiceTierControls(pi: ExtensionAPI): void {
+	pi.on("session_start", (_event, ctx) => {
+		const activeTier = resolveActiveServiceTier(resolveKatipSettingsPath());
+		const ui = ctx.ui as { setStatus?: (key: string, value: string | undefined) => void };
+		ui?.setStatus?.("katip-tier", activeTier ? `Katman: ${activeTier}` : undefined);
+	});
+
 	pi.on("before_provider_request", (event, ctx) => {
 		if (!ctx.model || !event.payload || typeof event.payload !== "object") {
 			return;
@@ -144,30 +156,57 @@ export function registerServiceTierControls(pi: ExtensionAPI): void {
 				}
 
 				const current = getConfiguredServiceTier(settingsPath);
-				const selected = await selectOption(
-					ctx,
-					"Hizmet katmanı seçin",
-					[
-						{ label: current ? `temizle (mevcut: ${current})` : "temizle (mevcut)", value: null },
-						...KATIP_SERVICE_TIERS.map((tier) => ({
-							label: tier === current ? `${tier} (mevcut)` : tier,
-							value: tier,
-						})),
-					],
-				);
+				let selected: KatipServiceTier | null | undefined;
+				if (typeof ctx.ui?.custom === "function") {
+					selected = await openSearchableOverlay<KatipServiceTier | null>(ctx as unknown as ExtensionContext, {
+						title: "Sağlayıcı Hizmet Katmanı",
+						placeholder: "Katman filtrele...",
+						items: [
+							...SERVICE_TIER_COMPLETIONS.filter((c) => c.value !== "temizle").map((c) => ({
+								value: c.value as KatipServiceTier,
+								label: c.label,
+								description: c.description,
+								badge: c.value === current ? "mevcut" : undefined,
+								category: "Hizmet Katmanları",
+							})),
+							{
+								value: null,
+								label: "temizle",
+								description: "Kayıtlı hizmet katmanı tercihini kaldırır",
+								badge: !current ? "mevcut" : undefined,
+								category: "Sıfırla",
+							},
+						],
+					});
+				} else {
+					selected = await selectOption(
+						ctx,
+						"Hizmet katmanı seçin",
+						[
+							{ label: current ? `temizle (mevcut: ${current})` : "temizle (mevcut)", value: null },
+							...KATIP_SERVICE_TIERS.map((tier) => ({
+								label: tier === current ? `${tier} (mevcut)` : tier,
+								value: tier,
+							})),
+						],
+					);
+				}
 				if (selected === undefined) return;
 				if (selected === null) {
 					setConfiguredServiceTier(settingsPath, undefined);
+					syncTierStatusBadge(ctx, undefined);
 					ctx.ui.notify("Hizmet katmanı tercihi temizlendi.", "info");
 					return;
 				}
 				setConfiguredServiceTier(settingsPath, selected);
+				syncTierStatusBadge(ctx, selected);
 				ctx.ui.notify(`Hizmet katmanı ${selected} olarak ayarlandı.`, "info");
 				return;
 			}
 
 			if (requested === null) {
 				setConfiguredServiceTier(settingsPath, undefined);
+				syncTierStatusBadge(ctx, undefined);
 				ctx.ui.notify("Hizmet katmanı tercihi temizlendi.", "info");
 				return;
 			}
@@ -178,6 +217,7 @@ export function registerServiceTierControls(pi: ExtensionAPI): void {
 			}
 
 			setConfiguredServiceTier(settingsPath, requested);
+			syncTierStatusBadge(ctx, requested);
 			ctx.ui.notify(`Hizmet katmanı ${requested} olarak ayarlandı.`, "info");
 		},
 	});

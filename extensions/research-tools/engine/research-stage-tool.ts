@@ -18,6 +18,7 @@ import {
 	reviseCandidate,
 	stepFor,
 	submitStage,
+	verifySourcesGate,
 	writeFileAtomicSync,
 	type RunStage,
 	type RunState,
@@ -26,6 +27,7 @@ import { upsertRecordsToLibrary } from "../../../scripts/lib/research/reference-
 import { exportDocxOnPublish, resolveActiveDocxExport } from "../../../dist/docx/settings.js";
 import { APP_ROOT } from "../shared.js";
 import type { ReportToolOutcome } from "./research-report-tool.js";
+import { clearSessionResearchBinding } from "./research-session-state.js";
 
 function normalizeSlug(raw: string | undefined): string {
 	return typeof raw === "string" ? foldSlugText(raw).split("-").filter(Boolean).slice(0, 8).join("-") : "";
@@ -126,6 +128,15 @@ export async function handlePublishRun(input: {
 	settingsPath?: string;
 	appRoot?: string;
 	saveToLibrary?: boolean;
+	docx?: string;
+	profil?: string;
+	stil?: string;
+	dil?: string;
+	korHakem?: boolean;
+	onKontrol?: boolean;
+	dogrula?: boolean;
+	cevrimdisi?: boolean;
+	kati?: boolean;
 }): Promise<ReportToolOutcome> {
 	const slug = normalizeSlug(input.slug);
 	if (!slug) {
@@ -133,12 +144,32 @@ export async function handlePublishRun(input: {
 	}
 	try {
 		const state = readRun(input.workspace, slug);
+		const warnings: string[] = [];
+
+		if (input.dogrula) {
+			const records = collectPublishedLibraryRecords(input.workspace, state);
+			if (records.length > 0) {
+				const gate = await verifySourcesGate(records, {
+					strict: Boolean(input.kati),
+					offlineOnly: Boolean(input.cevrimdisi),
+				});
+				warnings.push(...gate.warnings);
+				if (gate.strictBlocked) {
+					return {
+						ok: false,
+						text: `Katı DOI bütünlük doğrulaması teslimi durdurdu: ${gate.failureReasons.join(", ")}\n${gate.formattedReport}`,
+						details: { slug, error: "E_INTEGRITY_STRICT_FAILED", failureReasons: gate.failureReasons, summary: gate.report.summary },
+					};
+				}
+			}
+		}
+
 		const files = buildPublicationFiles(input.workspace, slug);
 		const result = await publishRun({ workspace: input.workspace, slug, files });
+		clearSessionResearchBinding(input.workspace);
 
 		let librarySavedCount: number | undefined;
 		let libraryPath: string | undefined;
-		const warnings: string[] = [];
 		if (input.saveToLibrary !== false) {
 			try {
 				const records = collectPublishedLibraryRecords(input.workspace, state);
@@ -156,20 +187,22 @@ export async function handlePublishRun(input: {
 
 		let docxWritten: string[] = [];
 		let docxWarnings: string[] = [];
-		if (state.workflow === "literatur" || state.workflow === "derinarastir") {
+		const explicitDocx = input.docx?.trim();
+		if (explicitDocx !== "off" && (explicitDocx || state.workflow === "literatur" || state.workflow === "derinarastir")) {
 			const settingsPath = input.settingsPath ?? resolve(getAgentDir(), "settings.json");
 			const activeDocx = resolveActiveDocxExport(settingsPath);
-			if (activeDocx.autoOnDeliver && activeDocx.format !== "off") {
+			const effectiveFormat = explicitDocx || (activeDocx.autoOnDeliver ? activeDocx.format : "off");
+			if (effectiveFormat && effectiveFormat !== "off") {
 				const docxOutcome = await exportDocxOnPublish({
 					workspace: input.workspace,
 					slug,
-					format: activeDocx.format,
+					format: effectiveFormat as never,
 					appRoot: input.appRoot ?? APP_ROOT,
-					profile: activeDocx.profile,
-					citationStyle: activeDocx.citationStyle,
-					locale: activeDocx.locale,
-					blindReview: activeDocx.blindReview,
-					preflight: activeDocx.preflight,
+					profile: input.profil ?? activeDocx.profile,
+					citationStyle: (input.stil as never) ?? activeDocx.citationStyle,
+					locale: (input.dil as never) ?? activeDocx.locale,
+					blindReview: input.korHakem ?? activeDocx.blindReview,
+					preflight: input.onKontrol ?? activeDocx.preflight,
 				});
 				docxWritten = docxOutcome.docxWritten;
 				docxWarnings = docxOutcome.docxWarnings;

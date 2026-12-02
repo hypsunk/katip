@@ -3,13 +3,14 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { testableScienceDatabases } from "../databases/science-databases.js";
 import { normalizeDoi, normalizeTitle } from "../../../scripts/lib/research/identity.mjs";
 import { upsertRecordsToLibrary, type LibraryRecordInput, type UpsertRecordsResult } from "../../../scripts/lib/research/index.mjs";
-import { openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
+import { openMultiSelectOverlay, openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
 import {
 	foldSiteText as fold,
 	resolveSite,
 	SEARCH_SITES,
 	SITE_ALIASES,
 	siteListLines,
+	siteOverlayItems,
 	sitePickerItems,
 	type SearchSite,
 } from "./search-sites.js";
@@ -537,6 +538,19 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 	): Promise<"read" | "save" | "summarize" | "none"> => {
 		if (!ctx.hasUI) return "none";
 		const summarizeCmd = buildSummarizeCommand(row);
+		if (typeof ctx.ui.custom === "function") {
+			const picked = await openSearchableOverlay<"read" | "save" | "summarize" | "none">(ctx as unknown as ExtensionContext, {
+				title: "Tam metin okunsun mu?",
+				placeholder: "İşlem seçin...",
+				items: [
+					{ value: "read", label: "Evet — tam metni oku ve özetle", description: url, badge: "model", category: "İşlemler" },
+					{ value: "none", label: "Hayır — özet yeterli", description: "Yalnızca mevcut özet kartında kal", category: "İşlemler" },
+					{ value: "save", label: "Kütüphaneye ekle", description: "Kaydı outputs/.library/references.json içine kaydet", badge: "kütüphane", category: "İşlemler" },
+					...(summarizeCmd ? [{ value: "summarize" as const, label: "Özetle (/ozetle)", description: summarizeCmd, badge: "/ozetle", category: "İşlemler" }] : []),
+				],
+			});
+			return picked ?? "none";
+		}
 		const options = [
 			`Evet — model ${url} adresini okuyup makaleyi özetlesin`,
 			"Hayır — özet yeterli",
@@ -589,6 +603,7 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 
 	type BrowseOverlayChoice =
 		| { kind: "row"; index: number; row: Record<string, unknown> }
+		| { kind: "select_many" }
 		| { kind: "save_all" }
 		| { kind: "next" }
 		| { kind: "prev" };
@@ -619,19 +634,27 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 			const hasNext = pageHasMore(result, rows.length, offset, limit);
 
 			if (typeof ctx.ui.custom === "function") {
+				const rowItems = pageRows.map((row, i) => {
+					const title = collapse(String(row.title ?? row.titleTr ?? row.display_name ?? row.doi ?? "?"));
+					const yearVal = row.year ?? row.publication_year ?? row.publicationYear;
+					const meta = [yearVal ? String(yearVal) : "", rowVenue(row), listValue(row.authors, 2), rowIdentifier(row)].filter(Boolean).join(" · ");
+					return {
+						value: { kind: "row" as const, index: offset + i + 1, row },
+						label: `${offset + i + 1}. ${truncate(title, 82)}`,
+						description: meta || undefined,
+						badge: rowLinks(row)[0]?.label,
+						category: "Sonuçlar",
+					};
+				});
 				const overlayItems: OverlayPickerItem<BrowseOverlayChoice>[] = [
-					...pageRows.map((row, i) => {
-						const title = collapse(String(row.title ?? row.titleTr ?? row.display_name ?? row.doi ?? "?"));
-						const yearVal = row.year ?? row.publication_year ?? row.publicationYear;
-						const meta = [yearVal ? String(yearVal) : "", rowVenue(row), listValue(row.authors, 2), rowIdentifier(row)].filter(Boolean).join(" · ");
-						return {
-							value: { kind: "row" as const, index: offset + i + 1, row },
-							label: `${offset + i + 1}. ${truncate(title, 82)}`,
-							description: meta || undefined,
-							badge: rowLinks(row)[0]?.label,
-							category: "Sonuçlar",
-						};
-					}),
+					...rowItems,
+					{
+						value: { kind: "select_many" },
+						label: "Seçerek kütüphaneye ekle (Space ile işaretle)",
+						description: "Birden fazla kaydı işaretleyip tek seferde kütüphaneye kaydet",
+						badge: "çoklu",
+						category: "Toplu İşlem",
+					},
 					{
 						value: { kind: "save_all" },
 						label: "Tüm sayfayı kütüphaneye ekle",
@@ -647,6 +670,21 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 					items: overlayItems,
 				});
 				if (!picked) return;
+				if (picked.kind === "select_many") {
+					const selectedRows = await openMultiSelectOverlay<Record<string, unknown>>(ctx as unknown as ExtensionContext, {
+						title: `${site.label} — Kütüphaneye Eklenecek Kayıtları Seçin`,
+						placeholder: "Başlık veya yazar filtrele...",
+						items: rowItems.map((it) => ({
+							value: it.value.row,
+							label: it.label,
+							description: it.description,
+							badge: it.badge,
+							category: "Sayfa Sonuçları",
+						})),
+					});
+					if (selectedRows && selectedRows.length > 0) savePageWithNotify(ctx, selectedRows);
+					return;
+				}
 				if (picked.kind === "save_all") { savePageWithNotify(ctx, pageRows); return; }
 				if (picked.kind === "next") { page += 1; continue; }
 				if (picked.kind === "prev") { page = Math.max(1, page - 1); continue; }
@@ -715,12 +753,21 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 					ctx.ui.notify(`${siteListLines().join("\n")}\n\nKullanım: /arama <kaynak> <sorgu>`, "info");
 					return;
 				}
-				const selected = await ctx.ui.select("KATIP Kaynak Araması", sitePickerItems());
-				if (!selected) {
+				let picked: string | undefined;
+				if (typeof ctx.ui.custom === "function") {
+					picked = await openSearchableOverlay<string>(ctx as unknown as ExtensionContext, {
+						title: `KATIP Kaynak Araması (${SEARCH_SITES.length} kaynak)`,
+						placeholder: "Kaynak adı, kategori veya kip filtrele (trdizin, pubmed, doi)...",
+						items: siteOverlayItems(),
+					});
+				} else {
+					const selected = await ctx.ui.select("KATIP Kaynak Araması", sitePickerItems());
+					picked = selected ? selected.split(" — ")[0] : undefined;
+				}
+				if (!picked) {
 					ctx.ui.notify(`Kullanım: /arama <kaynak> [--sayfa <no>] [--oku <no>] [--kaydet] <sorgu>\n${siteListLines().join("\n")}`, "info");
 					return;
 				}
-				const picked = selected.split(" — ")[0]!;
 				ctx.ui.setEditorText(`/arama ${picked} `);
 				ctx.ui.notify(`${picked} seçildi; sorguyu yazıp Enter'a basın.`, "info");
 				return;
