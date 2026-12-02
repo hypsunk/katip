@@ -10,7 +10,18 @@ import {
 	scidbDoi,
 	searchSciDb,
 } from "../extensions/research-tools/databases/science-database-scidb.js";
-import { scidbNavigationFailure, scidbNavigationRetryable } from "../extensions/research-tools/databases/scidb-browser.js";
+import {
+	SCIDB_BROWSER_IDLE_CLOSE_MS,
+	buildChromeLaunchArgs,
+	sanitizeChromeProfilePreferences,
+	scidbBrowserHeadless,
+	scidbBrowserIdleCloseMs,
+	scidbNavigationFailure,
+	scidbNavigationRetryable,
+} from "../extensions/research-tools/databases/scidb-browser.js";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // The mocked fetch handlers answer instantly, so the 1500 ms provider gap would
 // only add wall time; the bypass is read per call, after this module loaded.
@@ -405,4 +416,51 @@ test("only transient CDP navigation failures get the F5 retry", () => {
 		assert.equal(scidbNavigationRetryable(code), false, code);
 	}
 	assert.equal(scidbNavigationRetryable(undefined), false);
+});
+
+test("SciDB browser defaults to silent --headless=new, suppresses crash-restore bubbles, and sanitizes Crashed profile prefs", () => {
+	const prevHeadless = process.env.KATIP_SCIDB_BROWSER_HEADLESS;
+	const prevIdle = process.env.KATIP_SCIDB_BROWSER_IDLE_MS;
+	try {
+		delete process.env.KATIP_SCIDB_BROWSER_HEADLESS;
+		delete process.env.KATIP_SCIDB_BROWSER_IDLE_MS;
+		assert.equal(scidbBrowserHeadless(), true);
+		assert.equal(scidbBrowserIdleCloseMs(), SCIDB_BROWSER_IDLE_CLOSE_MS);
+
+		const headlessArgs = buildChromeLaunchArgs({ port: 9222, profile: "/tmp/p", headless: true });
+		assert.ok(headlessArgs.includes("--headless=new"));
+		assert.ok(headlessArgs.includes("--disable-session-crashed-bubble"));
+		assert.ok(headlessArgs.includes("--hide-crash-restore-bubble"));
+		assert.ok(headlessArgs.includes("--noerrdialogs"));
+
+		process.env.KATIP_SCIDB_BROWSER_HEADLESS = "0";
+		process.env.KATIP_SCIDB_BROWSER_IDLE_MS = "0";
+		assert.equal(scidbBrowserHeadless(), false);
+		assert.equal(scidbBrowserIdleCloseMs(), 0);
+
+		const windowedArgs = buildChromeLaunchArgs({ port: 9222, profile: "/tmp/p", headless: false });
+		assert.equal(windowedArgs.includes("--headless=new"), false);
+		assert.ok(windowedArgs.includes("--start-minimized"));
+		assert.ok(windowedArgs.includes("--disable-session-crashed-bubble"));
+
+		const dir = mkdtempSync(join(tmpdir(), "katip-scidb-prefs-"));
+		try {
+			const defaultDir = join(dir, "Default");
+			mkdirSync(defaultDir, { recursive: true });
+			const prefsPath = join(defaultDir, "Preferences");
+			writeFileSync(prefsPath, JSON.stringify({ profile: { exit_type: "Crashed", exited_cleanly: false }, other: 1 }), "utf8");
+			sanitizeChromeProfilePreferences(dir);
+			const updated = JSON.parse(readFileSync(prefsPath, "utf8")) as { profile: { exit_type: string; exited_cleanly: boolean }; other: number };
+			assert.equal(updated.profile.exit_type, "Normal");
+			assert.equal(updated.profile.exited_cleanly, true);
+			assert.equal(updated.other, 1);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	} finally {
+		if (prevHeadless === undefined) delete process.env.KATIP_SCIDB_BROWSER_HEADLESS;
+		else process.env.KATIP_SCIDB_BROWSER_HEADLESS = prevHeadless;
+		if (prevIdle === undefined) delete process.env.KATIP_SCIDB_BROWSER_IDLE_MS;
+		else process.env.KATIP_SCIDB_BROWSER_IDLE_MS = prevIdle;
+	}
 });

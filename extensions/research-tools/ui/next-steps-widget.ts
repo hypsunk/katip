@@ -1,0 +1,429 @@
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+
+import { reapplyBgAfterResets } from "./assistant-card.js";
+import { openSearchableOverlay } from "./overlay-picker.js";
+
+export const NEXT_STEPS_WIDGET_KEY = "katip-next-steps";
+
+export interface NextStepAction {
+	key: string;
+	label: string;
+	description: string;
+	command: string;
+}
+
+export interface NextStepsState {
+	title: string;
+	slug?: string;
+	actions: NextStepAction[];
+}
+
+export type WorkflowOutcome =
+	| { kind: "hizli_yayinla"; slug: string }
+	| { kind: "teslim"; slug: string; hasDocx: boolean }
+	| { kind: "belge_uret"; slug: string; docKind: string; outputPath?: string }
+	| { kind: "tez_baslat"; slug: string }
+	| { kind: "tez_birlestir"; slug: string }
+	| { kind: "scrape"; slug: string }
+	| { kind: "docx"; slug?: string };
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function cleanStr(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function outcomePriority(kind: WorkflowOutcome["kind"]): number {
+	switch (kind) {
+		case "teslim":
+		case "hizli_yayinla":
+		case "tez_birlestir":
+			return 3;
+		case "belge_uret":
+		case "tez_baslat":
+		case "scrape":
+			return 2;
+		case "docx":
+			return 1;
+	}
+}
+
+export function extractWorkflowOutcomeFromToolResult(event: {
+	toolName?: string;
+	input?: unknown;
+	details?: unknown;
+	isError?: boolean;
+}): WorkflowOutcome | undefined {
+	if (event.isError) return undefined;
+	const toolName = cleanStr(event.toolName);
+	if (!toolName) return undefined;
+	const input = asRecord(event.input);
+	const details = asRecord(event.details);
+	if (details && cleanStr(details.error)) return undefined;
+
+	if (toolName === "katip_arastirma") {
+		const islem = cleanStr(input?.islem) ?? cleanStr(details?.islem);
+		const slug = cleanStr(details?.slug) ?? cleanStr(input?.slug);
+		if (!slug) return undefined;
+		if (islem === "hizli_yayinla") return { kind: "hizli_yayinla", slug };
+		if (islem === "teslim") {
+			const docxWritten = Array.isArray(details?.docxWritten) ? details.docxWritten : [];
+			return { kind: "teslim", slug, hasDocx: docxWritten.length > 0 };
+		}
+		if (islem === "belge_uret") {
+			const docKind = cleanStr(details?.docKind) ?? cleanStr(input?.docKind);
+			if (!docKind) return undefined;
+			return { kind: "belge_uret", slug, docKind, outputPath: cleanStr(details?.outputPath) };
+		}
+		return undefined;
+	}
+
+	if (toolName === "katip_tez") {
+		const islem = cleanStr(input?.islem) ?? cleanStr(details?.islem);
+		const slug = cleanStr(details?.slug) ?? cleanStr(input?.slug);
+		if (!slug) return undefined;
+		if (islem === "baslat") return { kind: "tez_baslat", slug };
+		if (islem === "birlestir") return { kind: "tez_birlestir", slug };
+		return undefined;
+	}
+
+	if (toolName === "katip_kaynak_tara") {
+		const slug = cleanStr(details?.slug) ?? cleanStr(input?.slug);
+		return slug ? { kind: "scrape", slug } : undefined;
+	}
+
+	if (toolName === "katip_docx_kaeu" || toolName === "katip_docx_yok_tez" || toolName === "katip_docx_dergipark") {
+		const slug = cleanStr(details?.slug) ?? cleanStr(input?.slug);
+		return { kind: "docx", ...(slug ? { slug } : {}) };
+	}
+
+	return undefined;
+}
+
+function numbered(items: Array<Omit<NextStepAction, "key">>): NextStepAction[] {
+	return items.slice(0, 5).map((item, idx) => ({ key: String(idx + 1), ...item }));
+}
+
+export function buildNextStepActions(outcome: WorkflowOutcome): NextStepsState {
+	switch (outcome.kind) {
+		case "hizli_yayinla":
+			return {
+				title: `SONRAKİ ADIMLAR · ${outcome.slug}`,
+				slug: outcome.slug,
+				actions: numbered([
+					{
+						label: "Word (DOCX) üret",
+						description: "Raporu KAEÜ/YÖK/DergiPark Word belgesine dönüştürür",
+						command: `/docx ${outcome.slug}`,
+					},
+					{
+						label: "Derin araştırma",
+						description: "Aynı envanteri koruyup paralel ajanlarla derinleştirir",
+						command: `/derinarastir ${outcome.slug}`,
+					},
+					{
+						label: "Sistematik derleme",
+						description: "Aynı envanteri PRISMA/sistematik derlemeye taşır",
+						command: `/literatur ${outcome.slug}`,
+					},
+					{
+						label: "Makale taslağı",
+						description: "Hızlı tarama bulgularını akademik makale taslağına döker",
+						command: `/taslak ${outcome.slug}`,
+					},
+				]),
+			};
+		case "teslim": {
+			const list: Array<Omit<NextStepAction, "key">> = [];
+			if (!outcome.hasDocx) {
+				list.push({
+					label: "Word (DOCX) üret",
+					description: "Yayınlanan raporu KAEÜ/YÖK/DergiPark Word dosyasına çevirir",
+					command: `/docx ${outcome.slug}`,
+				});
+			}
+			list.push(
+				{
+					label: "Makale taslağı",
+					description: "Doğrulanmış literatür bulgularından dergi makalesi taslağı yazar",
+					command: `/taslak ${outcome.slug}`,
+				},
+				{
+					label: "Tez başlat",
+					description: "Bu literatürü tohum alarak çok bölümlü tez kurar",
+					command: `/tez baslat ${outcome.slug} --literatur ${outcome.slug}`,
+				},
+				{
+					label: "Çıktıları incele",
+					description: "Rapor, kaynak kökeni ve DOCX dosyalarını açar",
+					command: "/ciktilar",
+				},
+			);
+			return { title: `SONRAKİ ADIMLAR · ${outcome.slug}`, slug: outcome.slug, actions: numbered(list) };
+		}
+		case "belge_uret": {
+			const s = outcome.slug;
+			const byKind: Record<string, Array<Omit<NextStepAction, "key">>> = {
+				oneri: [
+					{ label: "Tez başlat", description: "Öneriyi tohum alarak çok bölümlü tez alanı kurar", command: `/tez baslat ${s} --oneri ${s}` },
+					{ label: "Literatür tara", description: "Öneri konusundaki kanıt tabanını sistematik inceler", command: `/literatur ${s}` },
+					{ label: "Word (DOCX) üret", description: "Tez önerisini Word belgesi olarak dışa aktarır", command: `/docx ${s}` },
+				],
+				taslak: [
+					{ label: "Hakem incelemesi", description: "Olası hakem itirazlarını ve zayıf noktaları çıkarır", command: `/incele ${outcome.outputPath ?? `papers/${s}.md`}` },
+					{ label: "Word (DOCX) üret", description: "Makale taslağını DergiPark/KAEÜ Word biçimine çevirir", command: `/docx ${s}` },
+					{ label: "Kaynakları doğrula", description: "Taslaktaki DOI ve atıf bütünlüğünü denetler", command: "/kaynak dogrula" },
+				],
+				incele: [
+					{ label: "Taslağı revize et", description: "İnceleme bulgularına göre makale taslağını günceller", command: `/taslak ${s}` },
+					{ label: "Tez durumu", description: "İnceleme notlarını tez bölümlerine yansıtmak için durumu açar", command: `/tez durum ${s}` },
+					{ label: "Çıktıları incele", description: "İnceleme raporunu ve ilgili taslak dosyalarını listeler", command: "/ciktilar" },
+				],
+				ozet: [
+					{ label: "Karşılaştır", description: "Özetlenen kaynakları uzlaşı ve güven matrisinde kıyaslar", command: `/karsilastir ${s}` },
+					{ label: "Makale taslağı", description: "Özetlenen kanıtları akademik metin taslağına aktarır", command: `/taslak ${s}` },
+					{ label: "Kaynakları doğrula", description: "Kütüphaneye eklenen kaynağın DOI bütünlüğünü denetler", command: "/kaynak dogrula" },
+				],
+				karsilastir: [
+					{ label: "Makale taslağı", description: "Karşılaştırma matrisini ilgili çalışma/tartışma bölümüne döker", command: `/taslak ${s}` },
+					{ label: "Word (DOCX) üret", description: "Karşılaştırma raporunu Word belgesi olarak dışa aktarır", command: `/docx ${s}` },
+					{ label: "Tez durumu", description: "Karşılaştırma bulgularını tez bölümlerine bağlar", command: `/tez durum ${s}` },
+				],
+				denetle: [
+					{ label: "Tekrarlama planı", description: "Denetlenen makale ve kod için tekrarlama protokolü hazırlar", command: `/tekrarla ${s}` },
+					{ label: "Hakem incelemesi", description: "Kod-iddia uyumsuzluklarını eleştirel rapora dönüştürür", command: `/incele ${outcome.outputPath ?? `outputs/${s}-audit.md`}` },
+					{ label: "Makale taslağı", description: "Denetim bulgularını değerlendirme makalesine döker", command: `/taslak ${s}` },
+				],
+				tekrarla: [
+					{ label: "Deneyi çalıştır", description: "Tekrarlama planı üzerine ölçütlü hipotez deneyi kurar", command: `/deney ${s}` },
+					{ label: "Makale taslağı", description: "Tekrarlama protokolü ve bulgularını taslağa aktarır", command: `/taslak ${s}` },
+				],
+				tarif: [
+					{ label: "Tekrarlama planı", description: "Çıkarılan tarifi çalıştırılabilir tekrarlama planına dönüştürür", command: `/tekrarla ${s}` },
+					{ label: "Derin araştırma", description: "Tarif edilen yöntem/veri kümesi için derin tarama yapar", command: `/derinarastir ${s}` },
+				],
+			};
+			const list = byKind[outcome.docKind] ?? [
+				{ label: "Word (DOCX) üret", description: "Üretilen belgeyi Word dosyasına dönüştürür", command: `/docx ${s}` },
+				{ label: "Çıktıları incele", description: "Üretilen belge ve kaynak kökeni dosyalarını açar", command: "/ciktilar" },
+			];
+			return { title: `SONRAKİ ADIMLAR · ${s}`, slug: s, actions: numbered(list) };
+		}
+		case "tez_baslat":
+			return {
+				title: `SONRAKİ ADIMLAR · ${outcome.slug}`,
+				slug: outcome.slug,
+				actions: numbered([
+					{ label: "Tez durumu", description: "Bölüm taslaklarını ve sözcük sayılarını gösterir", command: `/tez durum ${outcome.slug}` },
+					{ label: "Tezi birleştir", description: "Bölümleri tekil kaynakça ve DOI denetimiyle birleştirir", command: `/tez birlestir ${outcome.slug} --dogrula` },
+					{ label: "Kaynakları doğrula", description: "Tez kütüphanesindeki DOI ve geri çekilme durumunu denetler", command: "/kaynak dogrula" },
+				]),
+			};
+		case "tez_birlestir":
+			return {
+				title: `SONRAKİ ADIMLAR · ${outcome.slug}`,
+				slug: outcome.slug,
+				actions: numbered([
+					{ label: "Tez DOCX üret", description: "Birleştirilmiş tezi KAEÜ/YÖK şablonunda Word'e çevirir", command: `/docx ${outcome.slug} --tez` },
+					{ label: "Kaynakları doğrula", description: "Birleştirilmiş kaynakçada DOI ve bütünlük denetimi yapar", command: "/kaynak dogrula" },
+					{ label: "Çıktıları incele", description: "Birleştirilen tez ve kaynak kökeni dosyalarını açar", command: "/ciktilar" },
+				]),
+			};
+		case "scrape":
+			return {
+				title: `SONRAKİ ADIMLAR · ${outcome.slug}`,
+				slug: outcome.slug,
+				actions: numbered([
+					{ label: "Hızlı sentez", description: "Taranan kaynak havuzunu okuyup Türkçe sentez raporu yazar", command: `/arastir ${outcome.slug}` },
+					{ label: "Sistematik derleme", description: "Toplanan kayıtları sistematik literatür derlemesine taşır", command: `/literatur ${outcome.slug}` },
+					{ label: "Kaynakları doğrula", description: "Kütüphaneye aktarılan DOI'leri bütünlük denetiminden geçirir", command: "/kaynak dogrula" },
+					{ label: "Çıktıları incele", description: "CSV, BibTeX, CSL-JSON ve tarama raporunu listeler", command: "/ciktilar" },
+				]),
+			};
+		case "docx":
+			return {
+				title: outcome.slug ? `SONRAKİ ADIMLAR · ${outcome.slug}` : "SONRAKİ ADIMLAR",
+				...(outcome.slug ? { slug: outcome.slug } : {}),
+				actions: numbered([
+					{ label: "Çıktıları incele", description: "Üretilen Word (.docx) ve rapor dosyalarını listeler", command: "/ciktilar" },
+					{ label: "DOCX ayarları", description: "Varsayılan tez profili, atıf stili veya otomatik üretimi değiştirir", command: "/docx ayar" },
+				]),
+			};
+	}
+}
+
+function renderBentoLine(theme: Theme, width: number, content: string): string {
+	const safeW = Math.max(8, Math.floor(width));
+	const innerW = Math.max(1, safeW - 3);
+	const rail = theme.fg("success", "▌");
+	const hasBg = typeof theme.bg === "function";
+	const bgAnsi = typeof theme.getBgAnsi === "function" ? theme.getBgAnsi("toolSuccessBg") : "";
+	const fitted = visibleWidth(content) > innerW
+		? truncateToWidth(content, innerW, innerW <= 1 ? "" : "…")
+		: content;
+	const rightPad = " ".repeat(Math.max(0, innerW - visibleWidth(fitted)));
+	const body = reapplyBgAfterResets(`${rail} ${fitted}${rightPad} `, bgAnsi);
+	const line = hasBg ? theme.bg("toolSuccessBg", body) : body;
+	return visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line;
+}
+
+export function renderNextStepsWidgetLines(state: NextStepsState, theme: Theme, width: number): string[] {
+	const safeW = Math.max(12, Math.floor(width));
+	const innerW = Math.max(1, safeW - 3);
+	const hint = `Alt+1..${state.actions.length} · /sonraki · kapat: /sonraki kapat`;
+	const headerLeft = theme.fg("success", theme.bold(`◆ ${state.title}`));
+	const headerRight = theme.fg("dim", hint);
+	let headerContent = headerLeft;
+	if (visibleWidth(headerLeft) + visibleWidth(headerRight) + 2 <= innerW) {
+		const gap = " ".repeat(innerW - visibleWidth(headerLeft) - visibleWidth(headerRight));
+		headerContent = `${headerLeft}${gap}${headerRight}`;
+	} else if (innerW >= 44) {
+		const shortHint = theme.fg("dim", `Alt+1..${state.actions.length} · /sonraki`);
+		if (visibleWidth(headerLeft) + visibleWidth(shortHint) + 2 <= innerW) {
+			const gap = " ".repeat(innerW - visibleWidth(headerLeft) - visibleWidth(shortHint));
+			headerContent = `${headerLeft}${gap}${shortHint}`;
+		}
+	}
+
+	const labelColW = Math.min(20, Math.max(12, ...state.actions.map((a) => visibleWidth(a.label))));
+	const lines = [renderBentoLine(theme, safeW, headerContent)];
+
+	for (const action of state.actions) {
+		const badge = theme.fg("accent", theme.bold(`[${action.key}]`));
+		const labelText = visibleWidth(action.label) > labelColW
+			? truncateToWidth(action.label, labelColW, "…")
+			: `${action.label}${" ".repeat(labelColW - visibleWidth(action.label))}`;
+		const label = theme.fg("text", theme.bold(labelText));
+		const cmd = theme.fg("success", action.command);
+		const prefixW = visibleWidth(badge) + 1 + visibleWidth(label);
+		const cmdW = visibleWidth(cmd);
+		const descBudget = innerW - prefixW - cmdW - 5;
+
+		let row: string;
+		if (descBudget >= 18) {
+			const clippedDesc = visibleWidth(action.description) > descBudget
+				? truncateToWidth(action.description, descBudget, "…")
+				: action.description;
+			const desc = theme.fg("muted", `— ${clippedDesc}`);
+			const usedW = prefixW + 1 + visibleWidth(desc) + cmdW;
+			const gap = " ".repeat(Math.max(2, innerW - usedW));
+			row = `${badge} ${label} ${desc}${gap}${cmd}`;
+		} else {
+			const usedW = prefixW + cmdW;
+			const gap = " ".repeat(Math.max(2, innerW - usedW));
+			row = `${badge} ${label}${gap}${cmd}`;
+		}
+		lines.push(renderBentoLine(theme, safeW, row));
+	}
+
+	return lines;
+}
+
+export function registerNextStepsWidget(pi: ExtensionAPI): void {
+	let pendingOutcome: WorkflowOutcome | undefined;
+	let activeState: NextStepsState | undefined;
+
+	const clearWidget = (ctx?: ExtensionContext): void => {
+		activeState = undefined;
+		ctx?.ui?.setWidget?.(NEXT_STEPS_WIDGET_KEY, undefined);
+	};
+
+	const applyAction = (action: NextStepAction, ctx: ExtensionContext): void => {
+		clearWidget(ctx);
+		ctx.ui.setEditorText(action.command);
+		ctx.ui.notify(`Sonraki adım düzenleyiciye yerleştirildi: ${action.command} (Enter ile çalıştırın)`, "info");
+	};
+
+	pi.on("agent_start", (_event, ctx) => {
+		pendingOutcome = undefined;
+		clearWidget(ctx);
+	});
+
+	pi.on("input", (_event, ctx) => {
+		clearWidget(ctx);
+		return { action: "continue" as const };
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		pendingOutcome = undefined;
+		clearWidget(ctx);
+	});
+
+	pi.on("tool_result", (event) => {
+		const outcome = extractWorkflowOutcomeFromToolResult(event);
+		if (!outcome) return undefined;
+		if (!pendingOutcome || outcomePriority(outcome.kind) >= outcomePriority(pendingOutcome.kind)) {
+			pendingOutcome = outcome;
+		}
+		return undefined;
+	});
+
+	pi.on("agent_end", (_event, ctx) => {
+		if (!pendingOutcome) return;
+		const outcome = pendingOutcome;
+		pendingOutcome = undefined;
+		if (!ctx.hasUI) return;
+		const state = buildNextStepActions(outcome);
+		activeState = state;
+		ctx.ui.setWidget(
+			NEXT_STEPS_WIDGET_KEY,
+			(_tui, theme) => ({
+				invalidate() {},
+				render: (width: number) => renderNextStepsWidgetLines(state, theme, width),
+			}),
+			{ placement: "aboveEditor" },
+		);
+	});
+
+	const shortcuts = ["alt+1", "alt+2", "alt+3", "alt+4", "alt+5"] as const;
+	shortcuts.forEach((shortcutKey, idx) => {
+		const keyNum = idx + 1;
+		pi.registerShortcut(shortcutKey, {
+			description: `Sonraki Adımlar çubuğundan ${keyNum}. seçeneği düzenleyiciye yerleştirir`,
+			handler: (ctx) => {
+				const action = activeState?.actions[idx];
+				if (!action) return;
+				applyAction(action, ctx);
+			},
+		});
+	});
+
+	pi.registerCommand("sonraki", {
+		description: "Tamamlanan iş akışının önerilen sonraki adımlarını seçer veya çubuğu kapatır.",
+		handler: async (args, ctx) => {
+			const trimmed = (args ?? "").trim().toLowerCase();
+			if (trimmed === "kapat" || trimmed === "temizle" || trimmed === "gizle") {
+				clearWidget(ctx);
+				ctx.ui.notify("Sonraki adımlar çubuğu kapatıldı.", "info");
+				return;
+			}
+			if (!activeState || activeState.actions.length === 0) {
+				ctx.ui.notify("Etkin bir sonraki adım önerisi yok. Önce bir iş akışı çalıştırın (/arastir, /literatur, /taslak vb.).", "info");
+				return;
+			}
+			if (/^[1-5]$/.test(trimmed)) {
+				const chosen = activeState.actions[Number(trimmed) - 1];
+				if (chosen) {
+					applyAction(chosen, ctx);
+					return;
+				}
+			}
+			const chosen = await openSearchableOverlay<NextStepAction>(ctx, {
+				title: activeState.title,
+				placeholder: "Adım ara veya ok tuşlarıyla seçin...",
+				items: activeState.actions.map((action) => ({
+					value: action,
+					label: `[${action.key}] ${action.label}  ${action.command}`,
+					description: action.description,
+					category: "Sonraki Adımlar",
+				})),
+			});
+			if (chosen) applyAction(chosen, ctx);
+		},
+	});
+}

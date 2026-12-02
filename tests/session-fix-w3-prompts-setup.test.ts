@@ -139,10 +139,10 @@ describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version 
 			packages?: Record<string, { version?: string }>;
 		};
 		const version = pkg.version;
-		const katipVersionRe = /^\d+\.\d+\.\d+(?:-dev\d{3})?$/;
-		assert.match(version, katipVersionRe, `expected X.Y.Z or X.Y.Z-devNNN version, got ${version}`);
-		assert.match("0.6.5", katipVersionRe, "stable SemVer release must be accepted");
-		assert.match("0.6.6-dev001", katipVersionRe, "dev prerelease must be accepted");
+		const katipVersionRe = /^\d+\.\d+\.\d+$/;
+		assert.match(version, katipVersionRe, `expected stable X.Y.Z SemVer version (no -devNNN), got ${version}`);
+		assert.match("0.6.8", katipVersionRe, "stable SemVer release must be accepted");
+		assert.doesNotMatch("0.6.8-dev001", katipVersionRe, "dev prerelease must be rejected under direct SemVer policy");
 		assert.doesNotMatch("0.6.5-001", katipVersionRe, "numeric leading-zero prerelease must be rejected");
 		assert.doesNotMatch("0.6.5-dev.001", katipVersionRe, "dotted leading-zero prerelease must be rejected");
 		assert.equal(lock.version, version, "package-lock.json root version must match package.json");

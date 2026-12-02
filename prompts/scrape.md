@@ -41,4 +41,4 @@ Dört kısa sorgu üret; her sorguyu **2–4 çekirdek kavram sözcüğü** ile 
 
 ## Adım 4: Kısa teslim yanıtı
 
-Yalnızca toplanan tekil kayıt sayısını, kütüphaneye eklenen/güncellenen kayıt sayısını, varsa belirgin engelleri (`blocked` vb.), üretilen dosyaların (`.md`, `.provenance.md` ve varsa `.bib`, `.json`, `.csv`) mutlak `file:///...` bağlantılarını ve sonraki adım olarak `/tez`, `/taslak` veya aynı slug ile `/derinarastir` devrini belirt. Rapor metnini sohbete kopyalama.
+Yalnızca toplanan tekil kayıt sayısını, kütüphaneye eklenen/güncellenen kayıt sayısını, varsa belirgin engelleri (`blocked` vb.) ve üretilen dosyaların (`.md`, `.provenance.md` ve varsa `.bib`, `.json`, `.csv`) mutlak `file:///...` bağlantılarını paylaş. Rapor metnini sohbete kopyalama; sonraki adım geçiş seçenekleri (`/arastir`, `/literatur`, `/derinarastir`, `/taslak`, `/tez`) KATIP arayüzündeki Sonraki Adımlar çubuğunda otomatik sunulduğundan sohbet yanıtının sonuna komut listesi yazma.

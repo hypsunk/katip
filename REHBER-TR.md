@@ -87,8 +87,8 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 ### Çalıştırma Kapıları ve İngilizce Komutlar
 
 - `/tekrarla` kullanıcı ortam seçmeden paket kurmaz; `/deney` plan ve ölçüm komutu onaylanmadan döngüyü başlatmaz.
-- Pi'ye ait `/model`, `/thinking`, `/settings`, `/login`, `/logout`, `/import`, `/export`, `/compact`, `/hotkeys`, `/new`, `/quit` komutları ve `katip alpha ...` alt komutları İngilizce kalır.
-- **Sade `/` menüsü ve kademeli yardım:** Varsayılan `/` tamamlama listesi 15 KATIP iş akışını (`scrape`, `deney`, `tekrarla`, `tarif`, `denetle`, `gunluk` dâhil) ve temel Pi komutlarını gösterir; `/skill:*` girdileri, `docparser:doctor`, `docx-ayar` takma adı ve 13 geliştirici Pi yerleşiği gizlenir (komutlar silinmez; `/yardim --tumu` tümünü listeler). Terminalde `katip yardim` kısa akademik yardım sunar; `katip yardim --tumu` (veya `--gelismis`) `katip gunluk`, `alpha` ve dahili `arastirma` motoru dâhil tam kataloğu gösterir.
+- Pi'ye ait `/model`, `/thinking`, `/settings`, `/login`, `/logout`, `/import`, `/export`, `/compact`, `/session`, `/resume`, `/hotkeys`, `/new`, `/quit` komutları ve `katip alpha ...` alt komutları İngilizce kalır.
+- **Sade `/` menüsü ve kademeli yardım:** Varsayılan `/` tamamlama listesi 15 KATIP iş akışını (`scrape`, `deney`, `tekrarla`, `tarif`, `denetle`, `gunluk` dâhil) ve temel Pi komutlarını gösterir; `/skill:*` girdileri, `docparser:doctor`, `docx-ayar` takma adı ve 11 geliştirici Pi yerleşiği gizlenir (komutlar silinmez; `/yardim --tumu` tümünü listeler). Terminalde `katip yardim` kısa akademik yardım sunar; `katip yardim --tumu` (veya `--gelismis`) `katip gunluk`, `alpha` ve dahili `arastirma` motoru dâhil tam kataloğu gösterir.
 
 ---
 
@@ -149,7 +149,7 @@ Tarayıcı açılamayan ortamlarda (CI veya arayüzsüz sunucular) elle çerez y
 | --- | --- |
 | `KATIP_SCIDB_BROWSER=0` | Otomatik tarayıcıyı kapatır; yalnızca `ANNAS_ARCHIVE_COOKIE` kullanır |
 | `KATIP_CHROME_PATH` | Chrome/Edge çalıştırılabilir dosyasının tam yolu |
-| `KATIP_SCIDB_BROWSER_HEADLESS=1` | Headless tarayıcı dener (DDoS-Guard çoğunlukla engeller) |
+| `KATIP_SCIDB_BROWSER_HEADLESS=0` | Varsayılan sessiz `--headless=new` yerine simge durumuna küçültülmüş tarayıcı penceresi kullanır (`KATIP_SCIDB_BROWSER_IDLE_MS` ile boşta kapanma süresi ayarlanabilir; varsayılan `15000` ms) |
 
 ---
 

@@ -38,6 +38,7 @@ export const extensionCommandSpecs = [
 	{ name: "yardim", args: "", section: "Proje ve Oturum", description: "KATIP komutlarını gruplar halinde gösterir ve seçilen komutu düzenleyiciye yerleştirir.", publicDocs: true },
 	{ name: "baslat", args: "", section: "Proje ve Oturum", description: "Araştırma projesi için AGENTS.md dosyasını ve oturum günlüğü klasörlerini hazırlar.", publicDocs: true },
 	{ name: "ciktilar", args: "", section: "Proje ve Oturum", description: "Tüm araştırma çıktılarını (papers, outputs, experiments, notes) gösterir.", publicDocs: true },
+	{ name: "sonraki", args: "[1-5|kapat]", section: "Proje ve Oturum", description: "Tamamlanan iş akışının önerilen sonraki adımlarını açıklamalarıyla seçer veya çubuğu kapatır.", publicDocs: true },
 	{ name: "hizmet-katmani", args: "", section: "Proje ve Oturum", description: "Desteklenen modeller için sağlayıcının hizmet katmanı tercihini gösterir veya ayarlar.", publicDocs: true },
 	{ name: "araclar", args: "", section: "Proje ve Oturum", description: "Araştırma araçlarını kaynakları ve parametre özetleriyle gösterir.", publicDocs: true },
 	{ name: "kurulum", args: "", section: "Proje ve Oturum", description: "Model sağlayıcılarını, araştırma erişimini ve isteğe bağlı bileşenleri yapılandırır.", publicDocs: true },

@@ -173,7 +173,7 @@ describe("wave 2 W2-C: research engine chain bridges", () => {
 		}
 	});
 
-	it("handleQuickScanPublish saves to library by default (opt-out), honors saveToLibrary: false, and emits /docx hint", () => {
+	it("handleQuickScanPublish saves to library by default (opt-out), honors saveToLibrary: false, and delegates next-step options to KATIP UI", () => {
 		const ws = makeTempWorkspace("katip-w2c-qs-");
 		try {
 			const slug = "qs-zincir";
@@ -190,7 +190,7 @@ describe("wave 2 W2-C: research engine chain bridges", () => {
 			assert.equal(optOut.ok, true, optOut.text);
 			assert.equal("librarySavedCount" in optOut.details, false);
 			assert.equal(existsSync(join(ws, DEFAULT_REFERENCE_LIBRARY_RELATIVE)), false);
-			assert.match(optOut.text, /\/docx qs-zincir/);
+			assert.match(optOut.text, /KATIP arayüzü bunları otomatik gösterir/);
 
 			const defaultOn = handleQuickScanPublish({ workspaceRoot, workspace: ws, slug, judgment });
 			assert.equal(defaultOn.ok, true, defaultOn.text);

@@ -21,7 +21,7 @@ const slashItems = (names: string[]): Item[] => names.map((name) => ({ value: na
 
 test("KATIP command config hides the chosen package command groups without personal or removed entries", () => {
 	const hidden = hiddenCommandNames(process.cwd());
-	assert.equal(hidden.size, 46);
+	assert.equal(hidden.size, 44);
 	for (const name of [
 		"subagents",
 		"subagents-doctor",
@@ -62,6 +62,8 @@ test("KATIP command config hides the chosen package command groups without perso
 		"login",
 		"logout",
 		"settings",
+		"session",
+		"resume",
 	]) {
 		assert.equal(hidden.has(name), false, `${name} yanlışlıkla gizli`);
 	}

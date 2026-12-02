@@ -23,11 +23,13 @@ import { registerLocalLinks } from "./research-tools/ui/local-links.js";
 import { registerKatipMarkdownPolish } from "./research-tools/ui/markdown-polish.js";
 import { registerMagpieProvider } from "./research-tools/providers/magpie.js";
 import { registerModelErrorHint } from "./research-tools/ui/model-error-hint.js";
+import { registerNextStepsWidget } from "./research-tools/ui/next-steps-widget.js";
 import { registerInitCommand, registerOutputsCommand } from "./research-tools/commands/project.js";
 import { registerServiceTierControls } from "./research-tools/ui/service-tier.js";
 import { registerSetupCommand } from "./research-tools/commands/setup-command.js";
 import { installKatipStatusLine } from "./research-tools/ui/statusline.js";
 import { registerScienceDatabaseTools } from "./research-tools/databases/science-databases.js";
+import { closeScidbBrowser } from "./research-tools/databases/scidb-browser.js";
 import { registerSearchCommand } from "./research-tools/commands/search-command.js";
 import { registerResearchCommand } from "./research-tools/commands/research-command.js";
 import { registerReferenceCommand } from "./research-tools/commands/reference-command.js";
@@ -65,6 +67,9 @@ export default function researchTools(pi: ExtensionAPI): void {
 		}
 		await installKatipHeader(pi, ctx, cache);
 	});
+	pi.on("session_shutdown", () => {
+		void closeScidbBrowser();
+	});
 
 	registerAlphaTools(pi);
 	registerBatchDiscoveryTool(pi);
@@ -81,6 +86,7 @@ export default function researchTools(pi: ExtensionAPI): void {
 	registerLocalLinks(pi);
 	registerMagpieProvider(pi);
 	registerModelErrorHint(pi);
+	registerNextStepsWidget(pi);
 	registerOutputsCommand(pi);
 	registerServiceTierControls(pi);
 	registerSetupCommand(pi);

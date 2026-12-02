@@ -344,8 +344,7 @@ export function handleQuickScanPublish(input: {
 			`- Rapor: ${targets.finalTarget.relative} (${finalUri})`,
 			`- Kaynak kökeni: ${targets.provenanceTarget.relative} (${provenanceUri})`,
 			`- Ham kayıt: ${rendered.stats.rawCount} · Tekil çalışma: ${rendered.stats.uniqueCount} · Eşik üstü (≥85): ${rendered.stats.passingCount} · Listelenen: ${rendered.stats.displayedCount} · Tam metin okunan: ${rendered.stats.fullTextCount ?? reconciled.verifiedFullTextIds.length}`,
-			`- DOCX dışa aktarma: \`/docx ${slug}\` veya \`katip docx uret ${slug}\``,
-			`Son yanıtında kullanıcıya yalnızca başlık listesi vermek yerine sorusunu doğrudan, anlaşılır ve akıcı Türkçeyle açıkla; okunan çalışmalardan elde edilen somut bulguları, koşulları ve sınırlılıkları özetle.`,
+			`Son yanıtında kullanıcıya yalnızca başlık listesi vermek yerine sorusunu doğrudan, anlaşılır ve akıcı Türkçeyle açıkla; okunan çalışmalardan elde edilen somut bulguları, koşulları ve sınırlılıkları özetle. Sona "/docx ...", "/derinarastir ..." veya "/literatur ..." gibi sonraki adım komut listesi ekleme; KATIP arayüzü bunları otomatik gösterir.`,
 		];
 		if (reconciled.warning) lines.push(`- Tam metin doğrulama uyarısı: ${reconciled.warning}`);
 		if (bibPath) lines.push(`- BibTeX: ${bibPath}`);

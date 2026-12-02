@@ -18,4 +18,4 @@ Gereksinimler:
 - Eksik kodu, uyumsuzlukları, belirsiz varsayılan değerleri ve tekrarlama risklerini açıkça belirt.
 - Tam olarak bir denetim belgesini `katip_arastirma` (`islem: "belge_uret"`, `docKind: "denetle"`, `payload: { schemaVersion: 1, title, paperRef, repoRef, summary, checks, missingCode, unclearDefaults, reproductionRisks, sources }`) ile `outputs/<slug>-audit.md` dosyasına kaydet.
 - Makale ve depo URL'lerini içeren bir `Kaynaklar` bölümüyle bitir.
-- Teslim sonunda `outputs/<slug>-audit.md` bulguları için sonraki somut adımları paylaş: işaretlenen iddiaları ve uyumsuzlukları deneysel olarak sınamak için `/tekrarla <makale>`, eleştirel hakem incelemesi için `/incele outputs/<slug>-audit.md` veya bulguları taslağa yansıtmak için `/taslak <slug>`.
+- Teslim sonrası `outputs/<slug>-audit.md` için geçiş seçenekleri (`/tekrarla <makale>`, `/incele outputs/<slug>-audit.md`, `/taslak <slug>`) KATIP arayüzündeki Sonraki Adımlar çubuğunda otomatik sunulur; sohbet yanıtının sonuna ayrıca komut listesi yazma.

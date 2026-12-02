@@ -7,7 +7,7 @@
 // tekrarlanmaz, ortak HTTP katmanından gelir.
 
 import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
-import { createRequestPacer } from "./request-pacer.js";
+import { pacingDisabled } from "./request-pacer.js";
 
 export const EUROPE_PMC_REST_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest";
 export const EUROPE_PMC_DOCS = "https://europepmc.org/RestfulWebService";
@@ -19,29 +19,107 @@ const DEFAULT_RETRY_DELAY_MS = 2_000;
 // yakmak olur; istek hata olarak bırakılır ve bekleme süresi hatada bildirilir.
 const MAX_SERVER_RETRY_MS = 10_000;
 const MAX_ATTEMPTS = 2;
-const MIN_GAP_MS = 200;
+const DEFAULT_MIN_GAP_MS = 150;
+const DEFAULT_MAX_CONCURRENT = 3;
 const RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
 const NO_EXTRA_STATUSES: ReadonlySet<number> = new Set<number>();
 
 let timeoutMs = DEFAULT_TIMEOUT_MS;
 let retryDelayMs = DEFAULT_RETRY_DELAY_MS;
+let minGapMs = DEFAULT_MIN_GAP_MS;
+let maxConcurrent = DEFAULT_MAX_CONCURRENT;
 
 // Testler gerçek zaman aşımını ve 2 saniyelik beklemeyi beklemesin diye dar bir
 // ayar kapısı; üretimde çağrılmaz.
-export function setEuropePmcTransportForTests(options: { retryDelayMs?: number; timeoutMs?: number }): void {
+export function setEuropePmcTransportForTests(options: {
+	retryDelayMs?: number;
+	timeoutMs?: number;
+	minGapMs?: number;
+	maxConcurrent?: number;
+}): void {
 	timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 	retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+	minGapMs = options.minGapMs ?? DEFAULT_MIN_GAP_MS;
+	maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
 }
-
-const europePmcPacer = createRequestPacer();
 
 type Failure = { error: unknown; retryable: boolean; waitMs: number };
 type Outcome<T> = { failure: Failure } | { value: T };
 
-function sleep(ms: number): Promise<void> {
-	const pending = Promise.withResolvers<void>();
-	setTimeout(pending.resolve, ms);
-	return pending.promise;
+let inFlight = 0;
+const slotWaiters: Array<() => void> = [];
+let dispatchChain: Promise<void> = Promise.resolve();
+let lastDispatchedAt = Number.NEGATIVE_INFINITY;
+
+function abortErrorFor(signal: AbortSignal): unknown {
+	return signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (ms <= 0) return Promise.resolve();
+	if (signal?.aborted) return Promise.reject(abortErrorFor(signal));
+	return new Promise((resolve, reject) => {
+		const onAbort = (): void => {
+			clearTimeout(timer);
+			reject(abortErrorFor(signal!));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		(timer as { unref?: () => void }).unref?.();
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+async function acquireSlot(signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) throw abortErrorFor(signal);
+	if (inFlight < maxConcurrent) {
+		inFlight += 1;
+		return;
+	}
+	await new Promise<void>((resolve, reject) => {
+		let settled = false;
+		const wake = (): void => {
+			if (settled) return;
+			settled = true;
+			signal?.removeEventListener("abort", onAbort);
+			inFlight += 1;
+			resolve();
+		};
+		const onAbort = (): void => {
+			if (settled) return;
+			settled = true;
+			const idx = slotWaiters.indexOf(wake);
+			if (idx >= 0) slotWaiters.splice(idx, 1);
+			reject(abortErrorFor(signal!));
+		};
+		slotWaiters.push(wake);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+function releaseSlot(): void {
+	inFlight = Math.max(0, inFlight - 1);
+	while (inFlight < maxConcurrent && slotWaiters.length > 0) {
+		const next = slotWaiters.shift();
+		next?.();
+	}
+}
+
+// Yalnızca ardışık istek başlangıçları arasına kısa bir aralık koyar; HTTP
+// gövde okumasını ve retry beklemesini kilitlemez (head-of-line bloklamasını önler).
+async function paceDispatch(signal?: AbortSignal): Promise<void> {
+	if (pacingDisabled() || minGapMs <= 0) return;
+	if (signal?.aborted) throw abortErrorFor(signal);
+	const ticket = dispatchChain.then(async () => {
+		if (pacingDisabled() || minGapMs <= 0) return;
+		const wait = lastDispatchedAt + minGapMs - Date.now();
+		if (wait > 0) await sleep(wait, signal);
+		lastDispatchedAt = Date.now();
+	});
+	dispatchChain = ticket.catch(() => {});
+	await ticket;
 }
 
 function recordValue(value: unknown): Record<string, unknown> {
@@ -109,8 +187,9 @@ async function attempt<T>(
 	}
 }
 
-// En fazla iki deneme. Bekleme kuyruğun içinde yapılır: aksi hâlde aynı anda
-// bekleyen kardeş çağrılar servise birlikte yüklenir.
+// En fazla iki deneme. Eşzamanlılık havuzu (en fazla 3 istek) ve başlangıç
+// aralığı korunur; retry beklemesi sırasında slot serbest bırakılır ki kardeş
+// kanallar (europepmc/biorxiv/medrxiv) tek yavaş çağrı yüzünden bloklanmasın.
 async function send<T>(
 	url: URL,
 	accept: string,
@@ -118,19 +197,24 @@ async function send<T>(
 	acceptStatuses: ReadonlySet<number> = NO_EXTRA_STATUSES,
 	init: { method?: "GET" | "POST"; contentType?: string; body?: string; signal?: AbortSignal } = {},
 ): Promise<T> {
-	return europePmcPacer(MIN_GAP_MS, async () => {
-		let failure: Failure | undefined;
-		for (let attemptIndex = 1; attemptIndex <= MAX_ATTEMPTS; attemptIndex += 1) {
-			const outcome = await attempt(url, accept, acceptStatuses, read, init);
-			if ("value" in outcome) return outcome.value;
-			failure = outcome.failure;
-			// Çağıran iptal ettiyse kalan denemeyi beklemek boşuna zaman kaybıdır.
-			if (init.signal?.aborted) break;
-			if (!failure.retryable || attemptIndex === MAX_ATTEMPTS) break;
-			await sleep(failure.waitMs);
+	let failure: Failure | undefined;
+	for (let attemptIndex = 1; attemptIndex <= MAX_ATTEMPTS; attemptIndex += 1) {
+		if (init.signal?.aborted) throw abortErrorFor(init.signal);
+		await acquireSlot(init.signal);
+		let outcome: Outcome<T>;
+		try {
+			await paceDispatch(init.signal);
+			outcome = await attempt(url, accept, acceptStatuses, read, init);
+		} finally {
+			releaseSlot();
 		}
-		throw failure!.error;
-	});
+		if ("value" in outcome) return outcome.value;
+		failure = outcome.failure;
+		if (init.signal?.aborted) break;
+		if (!failure.retryable || attemptIndex === MAX_ATTEMPTS) break;
+		await sleep(failure.waitMs, init.signal);
+	}
+	throw failure!.error;
 }
 
 const NOT_FOUND_STATUSES: ReadonlySet<number> = new Set([404]);

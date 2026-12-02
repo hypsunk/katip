@@ -3,7 +3,7 @@
 **Generated:** 2026-11-28 · **Branch:** main
 
 ## GENEL BAKIŞ
-KATIP (`@hypsunk/katip` 0.6.7), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
+KATIP (`@hypsunk/katip` 0.6.8), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
 
 ## YAPI
 ```text
@@ -35,11 +35,9 @@ Sembol/refs tablosu ve modül sınırları: `src/AGENTS.md`; öne çıkanlar: `m
 - Kod kuralları ve modül sınırları: `src/AGENTS.md`.
 - Depo çıktı/adlandırma/kaynak kuralları: aşağıdaki **Ajanlar sözleşmesi**.
 - `dist/` elle düzenlenmez; `npm run build` üretir.
-- **Sürümleme Kuralı (Dev / Ön Sürüm Önergesi):**
-  - Küçük/artımlı her kod, CI, betik, yapılandırma veya doküman değişikliğinde sürüm numarası `X.Y.(Z+1)-devNNN` biçiminde 3 haneli sıfır dolgulu dev sayacıyla 1 artırılır (`0.6.5-dev001` → `0.6.5-dev002` → … → `0.6.5-dev999`).
-  - Neden `-devNNN`: SemVer 2.0.0 ve npm, salt sayısal ön eklerde başındaki sıfırları (`0.6.4-001` veya `0.6.4-dev.001`) geçersiz sayıp reddeder; `-dev001` tek alfasayısal belirteç olduğu için %100 geçerlidir ve bir sonraki yama numarası (`0.6.5-dev001 > 0.6.4`) npm sürüm sıralamasını korur.
-  - Kararlı sürüme geçileceğinde (yalnızca kullanıcı istediğinde) `-devNNN` soneki kaldırılır (`0.6.5`), sonraki küçük değişiklikte `0.6.6-dev001` başlatılır.
-  - Sürüm artırılırken `package.json`, `package-lock.json` (`npm install --package-lock-only`), `AGENTS.md` ve `README.md` sürüm rozeti/üst bilgisi birlikte senkronize edilir. Dev sürüm npm'e basılacaksa `--tag dev` (veya `--tag next`) kullanılmalıdır.
+- **Sürümleme Kuralı (Doğrudan Kararlı SemVer):**
+  - Her kod, CI, betik, yapılandırma veya doküman değişikliğinde sürüm numarası doğrudan kararlı SemVer yama sürümü olarak 1 artırılır (`0.6.7` → `0.6.8` → `0.6.9` → …). `-devNNN` ön sürüm soneki kullanılmaz.
+  - Sürüm artırılırken `package.json`, `package-lock.json` (`npm install --package-lock-only`), `AGENTS.md`, `README.md` ve `RELEASES.md` birlikte senkronize edilir.
 
 ## KOMUTLAR
 ```bash

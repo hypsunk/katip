@@ -4,11 +4,12 @@
 // page is fetched from inside the user's own Chrome/Edge through the DevTools
 // protocol instead of asking anyone to copy cookies by hand.
 //
-// One browser instance is reused for the whole process and keeps its profile in
-// `~/.katip/.state/scidb-browser`, so the check is paid once and later reads cost
-// a single in-page `fetch`.
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+// One browser instance is reused during active SciDB reads (keeping its profile
+// in `~/.katip/.state/scidb-browser`), runs silently in `--headless=new` by
+// default without stealing focus or showing crash-restore popups, and closes
+// gracefully via CDP `Browser.close` once SciDB work goes idle or fails.
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -27,8 +28,10 @@ export class ScidbBrowserError extends Error {
 
 const READY_BUDGET_MS = 60_000;
 export const SCIDB_NETWORK_ERROR_BUDGET_MS = 8_000;
+export const SCIDB_BROWSER_IDLE_CLOSE_MS = 15_000;
 const CALL_TIMEOUT_MS = 120_000;
 const LAUNCH_BUDGET_MS = 20_000;
+const GRACEFUL_CLOSE_BUDGET_MS = 2_000;
 const POLL_MS = 400;
 
 // KATIP_SCIDB_BROWSER_DEBUG=1 prints stage timings on stderr; the site changes its
@@ -72,6 +75,60 @@ export function scidbBrowserEnabled(): boolean {
 	// The node:test runner marks its children; a test that mocks a challenge must
 	// not start a real browser (it would stall the suite for a minute).
 	return !process.env.NODE_TEST_CONTEXT;
+}
+
+export function scidbBrowserHeadless(): boolean {
+	return readDatabaseEnv("KATIP_SCIDB_BROWSER_HEADLESS") !== "0";
+}
+
+export function scidbBrowserIdleCloseMs(): number {
+	const raw = readDatabaseEnv("KATIP_SCIDB_BROWSER_IDLE_MS")?.trim();
+	if (!raw) return SCIDB_BROWSER_IDLE_CLOSE_MS;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : SCIDB_BROWSER_IDLE_CLOSE_MS;
+}
+
+export function buildChromeLaunchArgs(options: { port: number; profile: string; headless: boolean }): string[] {
+	return [
+		...(options.headless
+			? ["--headless=new", "--window-size=1280,900"]
+			: ["--window-position=-32000,-32000", "--window-size=1280,900", "--start-minimized"]),
+		`--remote-debugging-port=${options.port}`,
+		`--user-data-dir=${options.profile}`,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-session-crashed-bubble",
+		"--hide-crash-restore-bubble",
+		"--noerrdialogs",
+		"--disable-infobars",
+		"--disable-extensions",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
+		"--disable-sync",
+		"--metrics-recording-only",
+		"about:blank",
+	];
+}
+
+// Clear Chrome's "Crashed" marker before launching so a previously killed
+// browser never pops the "Restore pages?" dialog onto the user's screen.
+export function sanitizeChromeProfilePreferences(profileDir: string): void {
+	const prefsPath = join(profileDir, "Default", "Preferences");
+	if (!existsSync(prefsPath)) return;
+	try {
+		const parsed = JSON.parse(readFileSync(prefsPath, "utf8")) as Record<string, unknown>;
+		const profileObj =
+			parsed.profile && typeof parsed.profile === "object" && !Array.isArray(parsed.profile)
+				? (parsed.profile as Record<string, unknown>)
+				: {};
+		if (profileObj.exit_type === "Normal" && profileObj.exited_cleanly === true) return;
+		profileObj.exit_type = "Normal";
+		profileObj.exited_cleanly = true;
+		parsed.profile = profileObj;
+		writeFileSync(prefsPath, JSON.stringify(parsed), "utf8");
+	} catch {
+		// Unreadable or partially written Preferences: never block browser launch.
+	}
 }
 
 export function resolveChromePath(env: NodeJS.ProcessEnv = process.env, exists = existsSync): string | undefined {
@@ -161,10 +218,128 @@ function connect(webSocketDebuggerUrl: string): Promise<CdpSocket> {
 	return promise;
 }
 
-type Session = { child?: ChildProcess; port: number };
+type Session = { child?: ChildProcess; port: number; profile: string };
 
 let session: Promise<Session> | undefined;
+let activeSession: Session | undefined;
 let ready = false;
+let activeCalls = 0;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+let exitHooksInstalled = false;
+
+function clearIdleTimer(): void {
+	if (idleTimer !== undefined) {
+		clearTimeout(idleTimer);
+		idleTimer = undefined;
+	}
+}
+
+function killProcessTreeSync(child: ChildProcess | undefined): void {
+	const pid = child?.pid;
+	if (!pid) return;
+	try {
+		if (process.platform === "win32") {
+			spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 3000 });
+		} else {
+			child.kill("SIGTERM");
+		}
+	} catch {
+		// Process already exited.
+	}
+}
+
+function installExitHooks(): void {
+	if (exitHooksInstalled) return;
+	exitHooksInstalled = true;
+	process.once("beforeExit", () => {
+		void closeScidbBrowser();
+	});
+	process.once("exit", () => {
+		clearIdleTimer();
+		const current = activeSession;
+		activeSession = undefined;
+		session = undefined;
+		ready = false;
+		if (current?.child) {
+			killProcessTreeSync(current.child);
+			sanitizeChromeProfilePreferences(current.profile);
+		}
+	});
+}
+
+async function readBrowserWsUrl(port: number): Promise<string | undefined> {
+	try {
+		const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
+		if (!response.ok) return undefined;
+		const info = (await response.json()) as { webSocketDebuggerUrl?: unknown };
+		return typeof info.webSocketDebuggerUrl === "string" ? info.webSocketDebuggerUrl : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function closeSessionGracefully(target: Session): Promise<void> {
+	const wsUrl = await readBrowserWsUrl(target.port);
+	if (wsUrl) {
+		try {
+			const socket = await connect(wsUrl);
+			try {
+				await Promise.race([socket.send("Browser.close"), sleep(1500)]);
+			} finally {
+				socket.close();
+			}
+		} catch {
+			// Fall back to process-tree termination below if still alive.
+		}
+	}
+	const deadline = Date.now() + GRACEFUL_CLOSE_BUDGET_MS;
+	while (Date.now() < deadline) {
+		if (!(await portAlive(target.port))) break;
+		await sleep(150);
+	}
+	if (await portAlive(target.port)) {
+		killProcessTreeSync(target.child);
+	}
+	sanitizeChromeProfilePreferences(target.profile);
+}
+
+export async function closeScidbBrowser(): Promise<void> {
+	clearIdleTimer();
+	const pending = session;
+	const snapshot = activeSession;
+	session = undefined;
+	activeSession = undefined;
+	ready = false;
+
+	let target = snapshot;
+	if (!target && pending) {
+		try {
+			target = await pending;
+		} catch {
+			return;
+		}
+	}
+	if (!target) return;
+	debug(`tarayıcı kapatılıyor (port ${target.port})`);
+	await closeSessionGracefully(target);
+}
+
+function scheduleIdleClose(): void {
+	clearIdleTimer();
+	if (activeCalls > 0 || (!session && !activeSession)) return;
+	const delayMs = scidbBrowserIdleCloseMs();
+	if (delayMs <= 0) {
+		void closeScidbBrowser();
+		return;
+	}
+	idleTimer = setTimeout(() => {
+		idleTimer = undefined;
+		if (activeCalls === 0) {
+			void closeScidbBrowser();
+		}
+	}, delayMs);
+	idleTimer.unref?.();
+}
 
 function readPort(portFile: string): number {
 	if (!existsSync(portFile)) return 0;
@@ -208,55 +383,52 @@ async function launch(): Promise<Session> {
 	mkdirSync(profile, { recursive: true });
 	const portFile = join(profile, "DevToolsActivePort");
 
-	// A browser left over from an earlier run already holds the profile; Chrome
-	// would hand the new launch to it and exit, so reuse it when it still answers.
+	// A browser left over from an earlier run already holds the profile; reuse it
+	// only if it still answers, and otherwise clear stale crash/port artifacts.
 	const existing = readPort(portFile);
-	if (existing && (await portAlive(existing))) return { port: existing };
+	if (existing && (await portAlive(existing))) {
+		const reused: Session = { port: existing, profile };
+		activeSession = reused;
+		installExitHooks();
+		return reused;
+	}
+	if (existsSync(portFile)) {
+		try {
+			rmSync(portFile, { force: true });
+		} catch {
+			// Non-fatal stale port file.
+		}
+	}
+	sanitizeChromeProfilePreferences(profile);
 
-	const headless = readDatabaseEnv("KATIP_SCIDB_BROWSER_HEADLESS") === "1";
+	const headless = scidbBrowserHeadless();
 	const port = await freePort();
 	// The first load happens through the command line, not through DevTools: a
 	// CDP-initiated navigation is what DDoS-Guard answers with "Sorry, we could
 	// not verify". From then on only in-page fetches are used.
-	const child = spawn(
-		chrome,
-		[
-			...(headless ? ["--headless=new"] : ["--window-position=-32000,-32000", "--window-size=1280,900"]),
-			`--remote-debugging-port=${port}`,
-			`--user-data-dir=${profile}`,
-			"--no-first-run",
-			"--no-default-browser-check",
-			"--disable-extensions",
-			"--disable-backgrounding-occluded-windows",
-			"--disable-renderer-backgrounding",
-			"about:blank",
-		],
-		{ stdio: "ignore" },
-	);
+	const child = spawn(chrome, buildChromeLaunchArgs({ port, profile, headless }), {
+		stdio: "ignore",
+		windowsHide: true,
+	});
 	child.on("error", () => {
 		// Surfaced through the launch timeout instead of an unhandled event.
 	});
-	// Detached and unreferenced so a one-shot `katip -p` run can exit; the exit
-	// hook still closes the browser on the normal path.
+	// Unreferenced so a one-shot `katip -p` run can exit; graceful idle/exit
+	// hooks still close Chrome cleanly without leaving background windows open.
 	child.unref();
-	process.once("exit", () => {
-		try {
-			child.kill();
-		} catch {
-			// Already gone.
-		}
-	});
+	installExitHooks();
 
 	const deadline = Date.now() + LAUNCH_BUDGET_MS;
 	while (Date.now() < deadline) {
 		await sleep(POLL_MS);
-		if (await portAlive(port)) return { child, port };
+		if (await portAlive(port)) {
+			const launched: Session = { child, port, profile };
+			activeSession = launched;
+			return launched;
+		}
 	}
-	try {
-		child.kill();
-	} catch {
-		// Already gone.
-	}
+	killProcessTreeSync(child);
+	sanitizeChromeProfilePreferences(profile);
 	throw new ScidbBrowserError(`Tarayıcı ${LAUNCH_BUDGET_MS / 1000} saniye içinde açılmadı.`);
 }
 
@@ -489,13 +661,29 @@ async function readPage(url: string): Promise<ScidbBrowserPage> {
 }
 
 export async function fetchScidbViaBrowser(url: string): Promise<ScidbBrowserPage> {
+	activeCalls += 1;
+	clearIdleTimer();
 	const timeout = Promise.withResolvers<never>();
 	const timer = setTimeout(() => timeout.reject(new ScidbBrowserError("Tarayıcı isteği zaman aşımına uğradı.")), CALL_TIMEOUT_MS);
 	const task = queue.then(() => readPage(url));
 	queue = task.catch(() => undefined);
+	let closeImmediately = false;
 	try {
 		return await Promise.race([task, timeout.promise]);
+	} catch (error) {
+		if (isScidbBrowserNetworkError(error)) {
+			closeImmediately = true;
+		}
+		throw error;
 	} finally {
 		clearTimeout(timer);
+		activeCalls = Math.max(0, activeCalls - 1);
+		if (activeCalls === 0) {
+			if (closeImmediately) {
+				void closeScidbBrowser();
+			} else {
+				scheduleIdleClose();
+			}
+		}
 	}
 }
