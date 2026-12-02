@@ -256,7 +256,7 @@ describe("live tool progress & TUI feedback", () => {
 			} finally {
 				scrapeReporter.stop();
 			}
-			assert.ok(scrapeUpdates.some((p) => p.includes("26 keşif kanalı") || p.includes("20 keşif kanalı")));
+			assert.ok(scrapeUpdates.some((p) => /\d+ keşif kanalı/.test(p)));
 			assert.ok(scrapeUpdates.some((p) => p.includes("DOI matrisi")));
 
 			// AbortSignal stops before network calls

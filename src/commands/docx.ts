@@ -15,6 +15,7 @@ import { parseKatipWorkspace } from "../docx/parser.js";
 import { formatPreflightReportTurkish } from "../docx/preflight.js";
 import { listBuiltinDocxProfiles, loadDocxProfile } from "../docx/profiles.js";
 import { detectDocxEngines, exportLiteraturDocx } from "../docx/registry.js";
+import { resolveWorkspaceDocxArtifacts } from "../docx/report-paths.js";
 import {
 	expandFormatToPlugins,
 	formatDocxExportLabel,
@@ -161,12 +162,24 @@ function collectSourcesForVerification(
 	inventoryRelPath: string | undefined,
 ): ReferenceIntegrityInput[] {
 	const root = resolveWorkspaceRoot(workspace);
+	const readInventoryItems = (absPath: string): ReferenceIntegrityInput[] => {
+		if (!existsSync(absPath)) return [];
+		const inv = readJsonFile(absPath) as { sources?: ReferenceIntegrityInput[]; records?: ReferenceIntegrityInput[] };
+		return Array.isArray(inv.sources) && inv.sources.length > 0 ? inv.sources : Array.isArray(inv.records) ? inv.records : [];
+	};
 	if (inventoryRelPath) {
-		const invAbs = resolve(root, inventoryRelPath);
-		if (existsSync(invAbs)) {
-			const inv = readJsonFile(invAbs) as { sources?: ReferenceIntegrityInput[]; records?: ReferenceIntegrityInput[] };
-			const items = Array.isArray(inv.sources) && inv.sources.length > 0 ? inv.sources : Array.isArray(inv.records) ? inv.records : [];
-			if (items.length > 0) return items;
+		const items = readInventoryItems(resolve(root, inventoryRelPath));
+		if (items.length > 0) return items;
+	}
+	if (slug) {
+		try {
+			const artifacts = resolveWorkspaceDocxArtifacts(root, slug, { reportPath });
+			if (artifacts.inventory.endsWith("-tez-inventory.json")) {
+				const items = readInventoryItems(artifacts.inventory);
+				if (items.length > 0) return items;
+			}
+		} catch {
+			// Aşağıdaki parseKatipWorkspace / kütüphane yoluna düş.
 		}
 	}
 	try {
@@ -438,6 +451,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 			};
 			const runResult = await exportLiteraturDocx(exportOptions);
 
+			let preflightStrictFailed = false;
 			for (const item of runResult.results) {
 				const sizeKb = (item.validation.sizeBytes / 1024).toFixed(1);
 				writeLine(
@@ -451,10 +465,18 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 				if (item.blindReviewPath) {
 					writeLine(`  Kör hakemlik kopyası: ${item.blindReviewPath}`);
 				}
+				const preflightErrorSet = new Set(item.preflight?.errors ?? []);
 				if (item.preflight) {
 					writeLine(formatPreflightReportTurkish(item.preflight));
+					if (parsed.preflight && parsed.strict && !item.preflight.ok) {
+						preflightStrictFailed = true;
+					}
+					for (const pfErr of item.preflight.errors) {
+						writeError(`Ön kontrol hatası (${item.pluginId}): ${pfErr}`);
+					}
 				}
 				for (const warning of item.warnings ?? []) {
+					if (preflightErrorSet.has(warning)) continue;
 					writeError(`Uyarı (${item.pluginId}): ${warning}`);
 				}
 			}
@@ -462,7 +484,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 				writeError(`${err.pluginId} hatası: ${err.error}`);
 			}
 
-			return runResult.errors.length > 0 ? 1 : 0;
+			return runResult.errors.length > 0 || preflightStrictFailed ? 1 : 0;
 		} catch (error) {
 			writeError(`DOCX üretim hatası: ${error instanceof Error ? error.message : String(error)}`);
 			return 1;

@@ -1,4 +1,4 @@
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import {
 	formatBibliography,
@@ -6,6 +6,7 @@ import {
 	normalizeCslLocale,
 } from "../../scripts/lib/research/csl-formatter.mjs";
 import { parseKatipWorkspace } from "./parser.js";
+import { assertSafeDocxSlug } from "./report-paths.js";
 import {
 	checkDergiparkRuntime,
 	exportDergiparkDocx,
@@ -123,6 +124,15 @@ export async function exportLiteraturDocx(
 	const targetOutDir = options.outDir
 		? resolve(workspaceRoot, options.outDir)
 		: join(workspaceRoot, "outputs");
+	const safeSlug = assertSafeDocxSlug(ir.slug);
+	const resolveSafeOutputPath = (fileName: string): string => {
+		const candidate = resolve(targetOutDir, fileName);
+		const rel = relative(targetOutDir, candidate);
+		if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+			throw new Error(`DOCX çıktı yolu hedef dizin dışına çıkamaz: ${fileName}`);
+		}
+		return candidate;
+	};
 
 	const results: DocxPluginExportResult[] = [];
 	const errors: Array<{ pluginId: DocxPluginId; error: string }> = [];
@@ -145,7 +155,7 @@ export async function exportLiteraturDocx(
 					locale,
 					...(kaeuBib ? { formattedBibliography: kaeuBib } : {}),
 				};
-				const outPath = join(targetOutDir, `${ir.slug}-kaeu.docx`);
+				const outPath = resolveSafeOutputPath(`${safeSlug}-kaeu.docx`);
 				const res = await exportKaeuDocx({
 					ir: kaeuIr,
 					outPath,
@@ -163,7 +173,7 @@ export async function exportLiteraturDocx(
 				}
 				results.push(res);
 			} else if (pluginId === "yok-tez") {
-				const outPath = join(targetOutDir, `${ir.slug}-yok-tez.docx`);
+				const outPath = resolveSafeOutputPath(`${safeSlug}-yok-tez.docx`);
 				const res = await exportYokTezDocx({
 					ir,
 					outPath,
@@ -180,8 +190,8 @@ export async function exportLiteraturDocx(
 				}
 				results.push(res);
 			} else if (pluginId === "dergipark") {
-				const outPath = join(targetOutDir, `${ir.slug}-dergipark.docx`);
-				const prismaImgPath = join(targetOutDir, `${ir.slug}-prisma.png`);
+				const outPath = resolveSafeOutputPath(`${safeSlug}-dergipark.docx`);
+				const prismaImgPath = resolveSafeOutputPath(`${safeSlug}-prisma.png`);
 				const res = await exportDergiparkDocx({
 					ir,
 					outPath,

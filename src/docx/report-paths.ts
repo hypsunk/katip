@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 
 import { resolveQuickScanPaths } from "./quick-scan-adapter.js";
 import type { DocxWorkspacePaths } from "./types.js";
@@ -9,7 +9,29 @@ export interface ResolveDocxReportPathOptions {
 	preferThesis?: boolean;
 }
 
-const HELPER_SUFFIX_RE = /-(?:guncel(?:-\d+)?|tez|oneri|comparison|hizli(?:-\d+)?)$/iu;
+const HELPER_SUFFIX_RE = /-(?:guncel(?:-\d+)?|tez|oneri|comparison|hizli(?:-\d+)?|scrape(?:-\d+)?)$/iu;
+const SAFE_DOCX_SLUG_RE = /^[\p{L}\p{N}][\p{L}\p{N}._-]{0,127}$/u;
+
+function isInsideDir(baseDir: string, candidatePath: string): boolean {
+	const rel = relative(resolve(baseDir), resolve(candidatePath));
+	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/** DOCX slug parametresini path traversal ve geçersiz yol karakterlerine karşı doğrular. */
+export function assertSafeDocxSlug(slug: string): string {
+	const trimmed = slug.trim();
+	if (
+		!trimmed
+		|| trimmed.includes("/")
+		|| trimmed.includes("\\")
+		|| trimmed.includes("..")
+		|| trimmed.includes("\0")
+		|| !SAFE_DOCX_SLUG_RE.test(trimmed)
+	) {
+		throw new Error(`Geçersiz DOCX çalışma adı (slug): "${slug}". Yol ayırıcı (/ veya \\) ve ".." kullanılamaz.`);
+	}
+	return trimmed;
+}
 
 function firstExisting(candidates: string[]): string {
 	const unique = [...new Set(candidates)];
@@ -20,25 +42,28 @@ function firstExisting(candidates: string[]): string {
 export function getDocxReportCandidates(slug: string, options: { preferThesis?: boolean } = {}): string[] {
 	const trimmed = slug.trim();
 	if (!trimmed) return [];
+	const safe = assertSafeDocxSlug(trimmed);
 	if (options.preferThesis) {
 		return [
-			`outputs/${trimmed}-tez.md`,
-			`outputs/${trimmed}.md`,
-			`outputs/${trimmed}-guncel.md`,
-			`papers/${trimmed}.md`,
-			`outputs/${trimmed}-hizli.md`,
-			`outputs/${trimmed}-oneri.md`,
-			`outputs/${trimmed}-comparison.md`,
+			`outputs/${safe}-tez.md`,
+			`outputs/${safe}.md`,
+			`outputs/${safe}-guncel.md`,
+			`papers/${safe}.md`,
+			`outputs/${safe}-hizli.md`,
+			`outputs/${safe}-oneri.md`,
+			`outputs/${safe}-comparison.md`,
+			`outputs/${safe}-scrape.md`,
 		];
 	}
 	return [
-		`outputs/${trimmed}.md`,
-		`outputs/${trimmed}-guncel.md`,
-		`outputs/${trimmed}-tez.md`,
-		`papers/${trimmed}.md`,
-		`outputs/${trimmed}-hizli.md`,
-		`outputs/${trimmed}-oneri.md`,
-		`outputs/${trimmed}-comparison.md`,
+		`outputs/${safe}.md`,
+		`outputs/${safe}-guncel.md`,
+		`outputs/${safe}-tez.md`,
+		`papers/${safe}.md`,
+		`outputs/${safe}-hizli.md`,
+		`outputs/${safe}-oneri.md`,
+		`outputs/${safe}-comparison.md`,
+		`outputs/${safe}-scrape.md`,
 	];
 }
 
@@ -55,7 +80,10 @@ export function tryResolveDocxReportPath(
 	}
 	const candidates = getDocxReportCandidates(slug, options);
 	for (const rel of candidates) {
-		const abs = join(root, rel);
+		const abs = resolve(root, rel);
+		if (!isInsideDir(root, abs)) {
+			throw new Error(`DOCX rapor yolu çalışma alanı dışına çıkamaz: ${rel}`);
+		}
 		if (existsSync(abs)) return abs;
 	}
 	return null;

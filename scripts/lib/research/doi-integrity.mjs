@@ -8,6 +8,8 @@ import { validateEntryJournal } from "./journal-validation.mjs";
 import { formatIntegrityReportMarkdown, verifyDoiLessReference, verifyDoiMetadataMatch } from "./reference-hallucination.mjs";
 
 export const CROSSREF_BASE = "https://api.crossref.org";
+export const DATACITE_BASE = "https://api.datacite.org";
+export const OPENALEX_BASE = "https://api.openalex.org";
 export const CROSSREF_USER_AGENT = "katip/1.0";
 export const EUROPE_PMC_REST_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest";
 export const RETRACTION_WATCH_URL = "https://gitlab.com/crossref/retraction-watch-data/-/raw/main/retraction_watch.csv";
@@ -18,6 +20,8 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
 export const EUROPE_PMC_INTEGRITY_TIMEOUT_MS = 8_000;
 export const CROSSREF_BATCH_CHUNK_SIZE = 40;
 export const CROSSREF_BATCH_CONCURRENCY = 2;
+export const DATACITE_CONCURRENCY = 3;
+export const OPENALEX_DOI_CHUNK_SIZE = 25;
 export const EUROPE_PMC_BATCH_CHUNK_SIZE = 25;
 export const NON_CROSSREF_DOI_PREFIXES = Object.freeze([
 	"10.48550/arxiv.", "10.5281/zenodo.", "10.6084/", "10.17605/", "10.13140/",
@@ -254,6 +258,101 @@ export async function fetchCrossrefBatch(dois, options = {}) {
 		const record = recordValue(item);
 		const key = stringValue(record.DOI)?.toLowerCase();
 		if (key) map.set(key, record);
+	}
+	return map;
+}
+
+function convertDataCiteToCrossrefMessage(data, fallbackDoi) {
+	const root = recordValue(data);
+	const attrs = recordValue(root.attributes);
+	const doi = stringValue(attrs.doi) ?? stringValue(root.id) ?? fallbackDoi;
+	const titles = arrayValue(attrs.titles).map((t) => stringValue(recordValue(t).title)).filter(Boolean);
+	const authors = arrayValue(attrs.creators).map((c) => {
+		const cr = recordValue(c);
+		const family = stringValue(cr.familyName);
+		const given = stringValue(cr.givenName);
+		if (family) return { family, ...(given ? { given } : {}) };
+		const name = stringValue(cr.name);
+		return name ? { name } : undefined;
+	}).filter(Boolean);
+	const year = typeof attrs.publicationYear === "number" && Number.isFinite(attrs.publicationYear) ? attrs.publicationYear : undefined;
+	const containerTitle = stringValue(recordValue(attrs.container).title) ?? stringValue(attrs.publisher);
+	return {
+		...(doi ? { DOI: doi } : {}),
+		...(titles.length ? { title: titles } : {}),
+		...(authors.length ? { author: authors } : {}),
+		...(year !== undefined ? { issued: { "date-parts": [[year]] } } : {}),
+		...(containerTitle ? { "container-title": [containerTitle] } : {}),
+	};
+}
+
+/** DataCite `/dois/<doi>` tekil DOI kaydını getirir; 404 için undefined döner. */
+export async function fetchDataCiteDoiRecord(doi, options = {}) {
+	const url = new URL(`${DATACITE_BASE}/dois/${doi.split("/").map(encodeURIComponent).join("/")}`);
+	options.endpoints?.push(url.toString());
+	try {
+		const payload = await fetchJson(url, {
+			fetchFn: options.fetchFn,
+			timeoutMs: options.timeoutMs,
+			signal: options.signal,
+			headers: crossrefHeaders(stringValue(options.mailto)),
+		});
+		const data = recordValue(payload).data;
+		return data && typeof data === "object" ? convertDataCiteToCrossrefMessage(data, doi) : undefined;
+	} catch (error) {
+		if (isHttpStatus(error, 404)) return undefined;
+		throw new Error(`DataCite kaydı alınamadı (${doi}). ${errMsg(error)}`);
+	}
+}
+
+function convertOpenAlexWorkToCrossrefMessage(work) {
+	const rec = recordValue(work);
+	const doi = normalizeIntegrityDoi(rec.doi);
+	const title = stringValue(rec.title) ?? stringValue(rec.display_name);
+	const authors = arrayValue(rec.authorships).map((a) => {
+		const name = stringValue(recordValue(recordValue(a).author).display_name);
+		if (!name) return undefined;
+		const parts = name.split(/\s+/);
+		return parts.length > 1 ? { family: parts[parts.length - 1], given: parts.slice(0, -1).join(" ") } : { name };
+	}).filter(Boolean);
+	const year = typeof rec.publication_year === "number" && Number.isFinite(rec.publication_year) ? rec.publication_year : undefined;
+	const venue = stringValue(recordValue(recordValue(rec.primary_location).source).display_name);
+	return {
+		...(doi ? { DOI: doi } : {}),
+		...(title ? { title: [title] } : {}),
+		...(authors.length ? { author: authors } : {}),
+		...(year !== undefined ? { issued: { "date-parts": [[year]] } } : {}),
+		...(venue ? { "container-title": [venue] } : {}),
+	};
+}
+
+/** OpenAlex `/works?filter=doi:...` toplu yedek DOI sorgusu (Crossref hata/429 durumunda). */
+export async function fetchOpenAlexDoiBatch(dois, options = {}) {
+	const map = new Map();
+	if (!dois.length) return map;
+	const mailto = stringValue(options.mailto);
+	const apiKey = stringValue(options.openAlexApiKey) ?? stringValue(process.env.OPENALEX_API_KEY);
+	for (const chunk of chunkArray(dois, OPENALEX_DOI_CHUNK_SIZE)) {
+		const url = new URL(`${OPENALEX_BASE}/works`);
+		url.search = new URLSearchParams({
+			filter: `doi:${chunk.map((d) => `https://doi.org/${d}`).join("|")}`,
+			"per-page": String(Math.max(chunk.length, 25)),
+			select: "doi,title,display_name,publication_year,authorships,primary_location",
+			...(mailto ? { mailto } : {}),
+			...(apiKey ? { api_key: apiKey } : {}),
+		}).toString();
+		options.endpoints?.push(url.toString());
+		const payload = await fetchJson(url, {
+			fetchFn: options.fetchFn,
+			timeoutMs: options.timeoutMs,
+			signal: options.signal,
+			headers: crossrefHeaders(mailto),
+		});
+		for (const work of arrayValue(recordValue(payload).results)) {
+			const msg = convertOpenAlexWorkToCrossrefMessage(work);
+			const key = stringValue(msg.DOI)?.toLowerCase();
+			if (key) map.set(key, msg);
+		}
 	}
 	return map;
 }
@@ -532,16 +631,21 @@ function mapToLibraryStatus(builtStatus, offlineOnly, crossrefState) {
 	return crossrefState === "found" ? "verified" : crossrefState === "not_found" ? "not_found" : "unverified";
 }
 
-function buildReferenceReason(status, offlineOnly, crossrefState, rwLoaded) {
-	if (status === "not_found") return "DOI Crossref kayıtlarında bulunamadı (olası uydurma veya hatalı DOI).";
+function buildReferenceReason(status, offlineOnly, crossrefState, rwLoaded, registry = "crossref") {
+	if (status === "not_found") {
+		return registry === "datacite"
+			? "DOI DataCite kayıtlarında bulunamadı (olası uydurma veya hatalı DOI)."
+			: "DOI Crossref kayıtlarında bulunamadı (olası uydurma veya hatalı DOI).";
+	}
 	if (crossrefState === "skipped" && status === "unverified") {
 		return rwLoaded
 			? "DataCite/arXiv öneki Crossref taramasından atlandı; yerel Retraction Watch önbelleğinde eşleşme yok."
 			: "DataCite/arXiv öneki Crossref taramasından atlandı (Crossref dizininde yer almaz).";
 	}
 	if (crossrefState === "error") {
-		if (status === "retracted" || status === "concern" || status === "corrected") return "Crossref erişilemedi; yerel Retraction Watch önbelleği ile eşleşti.";
-		return rwLoaded ? "Crossref erişilemedi; yerel Retraction Watch önbelleğinde eşleşme yok." : "Crossref erişilemedi ve Retraction Watch önbelleği yüklü değil.";
+		const sourceLabel = registry === "datacite" ? "DataCite" : "Crossref";
+		if (status === "retracted" || status === "concern" || status === "corrected") return `${sourceLabel} erişilemedi; yerel Retraction Watch önbelleği ile eşleşti.`;
+		return rwLoaded ? `${sourceLabel} erişilemedi; yerel Retraction Watch önbelleğinde eşleşme yok.` : `${sourceLabel} erişilemedi ve Retraction Watch önbelleği yüklü değil.`;
 	}
 	if (offlineOnly && status === "unverified") {
 		return rwLoaded ? "Çevrimdışı kipte Retraction Watch eşleşmesi yok; Crossref doğrulanmadı." : "Çevrimdışı kipte doğrulama yapılamadı (Retraction Watch önbelleği yok).";
@@ -609,24 +713,47 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 
 	if (!offlineOnly) {
 		const crossrefDois = [];
+		const dataCiteDois = [];
 		for (const doi of uniqueDois) {
-			if (isNonCrossrefDoiPrefix(doi)) crossrefMap.set(doi, { state: "skipped" });
+			if (isNonCrossrefDoiPrefix(doi)) dataCiteDois.push(doi);
 			else crossrefDois.push(doi);
 		}
 		const europePmcDois = checkEuropePmc ? uniqueDois.filter((doi) => shouldQueryEuropePmcForDoi(doi, entriesByDoi.get(doi) ?? [], biomedicalDoiSet)) : [];
 		const doiLessItems = checkDoiLess ? prepared.filter((item) => !item.doi && item.title) : [];
 
-		const totalNetworkItems = crossrefDois.length + doiLessItems.length;
+		const totalNetworkItems = crossrefDois.length + dataCiteDois.length + doiLessItems.length;
 		let completedNetworkItems = 0;
 		const tickProgress = (current) => { completedNetworkItems += 1; onProgress?.({ completed: Math.min(completedNetworkItems, totalNetworkItems), total: totalNetworkItems, current }); };
+
+		const tryOpenAlexFallback = async (failedDois, originalError) => {
+			let openAlexMap = new Map();
+			try {
+				openAlexMap = await fetchOpenAlexDoiBatch(failedDois, { fetchFn, mailto, timeoutMs, signal });
+			} catch {
+				// OpenAlex yedeği başarısız olursa Crossref hatasını koru.
+			}
+			for (const doi of failedDois) {
+				const oaMsg = openAlexMap.get(doi);
+				if (oaMsg) {
+					crossrefMap.set(doi, { state: "found", message: oaMsg, registry: "openalex" });
+				} else {
+					crossrefErrors += 1;
+					crossrefMap.set(doi, { state: "error", error: originalError, registry: "crossref" });
+				}
+			}
+		};
 
 		const runCrossref = async () => {
 			if (!crossrefDois.length) return;
 			if (crossrefDois.length === 1) {
 				throwIfAborted();
 				const doi = crossrefDois[0];
-				try { const message = await fetchCrossrefMessage(doi, { fetchFn, mailto, timeoutMs, pacer: options.pacer, signal }); crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" }); }
-				catch (error) { crossrefErrors += 1; crossrefMap.set(doi, { state: "error", error: errMsg(error) }); }
+				try {
+					const message = await fetchCrossrefMessage(doi, { fetchFn, mailto, timeoutMs, pacer: options.pacer, signal });
+					crossrefMap.set(doi, message ? { state: "found", message, registry: "crossref" } : { state: "not_found", registry: "crossref" });
+				} catch (error) {
+					await tryOpenAlexFallback([doi], errMsg(error));
+				}
 				tickProgress(doi);
 				return;
 			}
@@ -634,11 +761,29 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 				throwIfAborted();
 				try {
 					const batchMap = await fetchCrossrefBatch(chunk, { fetchFn, mailto, timeoutMs, pacer: options.pacer, signal });
-					for (const doi of chunk) { const message = batchMap.get(doi); crossrefMap.set(doi, message ? { state: "found", message } : { state: "not_found" }); tickProgress(doi); }
+					for (const doi of chunk) {
+						const message = batchMap.get(doi);
+						crossrefMap.set(doi, message ? { state: "found", message, registry: "crossref" } : { state: "not_found", registry: "crossref" });
+						tickProgress(doi);
+					}
 				} catch (error) {
-					const msg = errMsg(error);
-					for (const doi of chunk) { crossrefErrors += 1; crossrefMap.set(doi, { state: "error", error: msg }); tickProgress(doi); }
+					await tryOpenAlexFallback(chunk, errMsg(error));
+					for (const doi of chunk) tickProgress(doi);
 				}
+			});
+		};
+
+		const runDataCite = async () => {
+			if (!dataCiteDois.length) return;
+			await runWithConcurrency(dataCiteDois, DATACITE_CONCURRENCY, async (doi) => {
+				throwIfAborted();
+				try {
+					const message = await fetchDataCiteDoiRecord(doi, { fetchFn, mailto, timeoutMs, signal });
+					crossrefMap.set(doi, message ? { state: "found", message, registry: "datacite" } : { state: "not_found", registry: "datacite" });
+				} catch (error) {
+					crossrefMap.set(doi, { state: "error", error: errMsg(error), registry: "datacite" });
+				}
+				tickProgress(doi);
 			});
 		};
 
@@ -666,7 +811,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 			});
 		};
 
-		await Promise.all([runCrossref(), runEuropePmc(), runDoiLess()]);
+		await Promise.all([runCrossref(), runDataCite(), runEuropePmc(), runDoiLess()]);
 		if (crossrefErrors > 0) {
 			notes.push(rw.loaded
 				? `Crossref erişim hatası nedeniyle ${crossrefErrors} DOI için yerel Retraction Watch önbelleğine düşüldü.`
@@ -739,7 +884,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 			}
 		}
 		let status = mapToLibraryStatus(effectiveBuiltStatus, offlineOnly, cr?.state);
-		let reason = buildReferenceReason(status, offlineOnly, cr?.state, rw.loaded);
+		let reason = buildReferenceReason(status, offlineOnly, cr?.state, rw.loaded, cr?.registry);
 		let metadataMatch;
 		if (checkMetadataMatch && cr?.state === "found" && cr.message) {
 			const matchRes = verifyDoiMetadataMatch(item.entry, cr.message);
@@ -750,7 +895,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 						status = "metadata_mismatch";
 						reason = matchRes.reason;
 					} else {
-						notices.push({ type: "metadata_mismatch", label: matchRes.reason, source: "crossref" });
+						notices.push({ type: "metadata_mismatch", label: matchRes.reason, source: cr.registry ?? "crossref" });
 					}
 				}
 			}
@@ -768,7 +913,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		}
 		summary[summaryKey[status]] += 1;
 		const sourcesChecked = [
-			...(!offlineOnly && cr && cr.state !== "error" && cr.state !== "skipped" ? ["crossref"] : []),
+			...(!offlineOnly && cr && cr.state !== "error" && cr.state !== "skipped" ? [cr.registry ?? "crossref"] : []),
 			...(rw.loaded ? ["retraction-watch"] : []),
 			...(!offlineOnly && checkEuropePmc && epmc?.state === "ok" ? ["europepmc"] : []),
 		];

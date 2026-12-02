@@ -781,9 +781,10 @@ async function runMain(input: {
 	}
 
 	const workflowCommandNames = new Set(readPromptSpecs(appRoot).filter((s) => s.topLevelCli).map((s) => s.name));
+	const effectiveCommand = resume ? resume.workflow : command;
 	const resumeRest = resume ? ["--devam", resume.slug] : rest;
-	const workflowRest = appendWorkflowFlagPositionals(command, resumeRest, values);
-	const promptOptions = resolvePiPromptOptions(command, workflowRest, values.prompt, workflowCommandNames);
+	const workflowRest = appendWorkflowFlagPositionals(effectiveCommand, resumeRest, values);
+	const promptOptions = resolvePiPromptOptions(effectiveCommand, workflowRest, values.prompt, workflowCommandNames);
 	const promptGiven = Boolean(promptOptions.oneShotPrompt || promptOptions.initialPrompt);
 	const currentModelSpec = getCurrentModelSpec(katipSettingsPath);
 	const interactiveTerminal = Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -860,11 +861,11 @@ async function runMain(input: {
 		...(values["no-session"] ? ["--no-session"] : []),
 	];
 	let preLaunchNotice: string | undefined;
-	if (command && workflowCommandNames.has(command) && mode !== "rpc" && mode !== "json" && process.stdout.isTTY) {
+	if (effectiveCommand && workflowCommandNames.has(effectiveCommand) && mode !== "rpc" && mode !== "json" && process.stdout.isTTY) {
 		const effectiveSpec = explicitModelSpec ?? getCurrentModelSpec(katipSettingsPath);
 		const providerId = effectiveSpec?.split("/")[0] ?? "";
 		if (effectiveSpec && await isLocalModelProvider(katipAuthPath, providerId)) {
-			preLaunchNotice = buildLocalModelWorkflowNotice(effectiveSpec, command);
+			preLaunchNotice = buildLocalModelWorkflowNotice(effectiveSpec, effectiveCommand);
 		}
 	}
 	if (process.platform === "win32" && mode !== "rpc" && mode !== "json" && process.stdout.isTTY) {

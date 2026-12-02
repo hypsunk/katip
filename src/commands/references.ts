@@ -8,6 +8,7 @@ import {
 } from "../../scripts/lib/research/doi-integrity.mjs";
 import { verifySourcesGate } from "../../scripts/lib/research/verify-gate.mjs";
 import { withCliSpinner } from "../ui/cli-spinner.js";
+import { formatBibliography } from "../../scripts/lib/research/csl-formatter.mjs";
 import {
 	DEFAULT_REFERENCE_LIBRARY_RELATIVE,
 	formatReferenceEntry,
@@ -191,8 +192,20 @@ export async function handleReferencesCommand(input: ReferencesCommandInput): Pr
 			}
 			writeLine(`Toplam ${library.entries.length} kaynak (${target}):`);
 			const fmtOptions = parsed.style || parsed.locale ? { style: parsed.style, locale: parsed.locale } : undefined;
-			for (const entry of library.entries) {
-				writeLine(`- [@${entry.citekey}] ${formatReferenceEntry(entry, fmtOptions)}`);
+			if (parsed.style && parsed.style !== "numeric") {
+				const bib = formatBibliography(library.entries, { style: parsed.style, locale: parsed.locale, nosort: true });
+				const textById = new Map(bib.entries.map((item) => [item.id.toLowerCase(), item.text]));
+				library.entries.forEach((entry, idx) => {
+					const rendered =
+						textById.get(String(entry.citekey ?? "").toLowerCase())
+						?? bib.entries[idx]?.text
+						?? formatReferenceEntry(entry, fmtOptions);
+					writeLine(`- [@${entry.citekey}] ${rendered}`);
+				});
+			} else {
+				for (const entry of library.entries) {
+					writeLine(`- [@${entry.citekey}] ${formatReferenceEntry(entry, fmtOptions)}`);
+				}
 			}
 			return 0;
 		}

@@ -29,7 +29,7 @@ const MANIFEST_STRINGS = [
 	"author", "advisor", "university", "institute", "department", "degree",
 	"ethicsStatement", "conflictStatement", "authorContributions", "abstractTr", "abstractEn",
 ];
-const MERGE_FIELDS = ["citekey", "year", "venue", "volume", "issue", "pages", "pmid", "pmcid"];
+const MERGE_FIELDS = ["citekey", "year", "venue", "volume", "issue", "pages", "pmid", "pmcid", "type"];
 const INTEGRITY_RANK = { unknown: 0, unverified: 1, verified: 2, corrected: 3, concern: 4, not_found: 5, retracted: 6 };
 const cleanIntegrity = (v) => cleanOpt(v)?.toLowerCase();
 function pickIntegrity(existing, incoming) {
@@ -52,7 +52,11 @@ const parseAuthors = (raw) => {
 };
 
 function requireSlug(raw) {
-	const slug = normalizeResearchSlug(String(raw ?? ""));
+	const rawStr = String(raw ?? "").trim();
+	if (!rawStr || rawStr.includes("/") || rawStr.includes("\\") || rawStr.includes("..") || rawStr.includes("\0")) {
+		throw new ResearchError("E_THESIS_SLUG_INVALID", `Geçersiz tez çalışma adı (slug): ${String(raw ?? "")}`);
+	}
+	const slug = normalizeResearchSlug(rawStr);
 	if (!slug) throw new ResearchError("E_THESIS_SLUG_INVALID", `Geçersiz tez çalışma adı (slug): ${String(raw ?? "")}`);
 	return slug;
 }
@@ -104,8 +108,13 @@ function parseBibliographyItem(rawText) {
 	const doi = normalizeDoi(doiHit?.[1]) ?? null;
 	const urls = [...text.matchAll(/https?:\/\/[^\s<>)\]]+/giu)].map((m) => m[0].replace(/[.,;)\]]+$/u, ""));
 	const url = urls.find((u) => !/^https?:\/\/(?:dx\.)?doi\.org\//iu.test(u)) ?? urls[0] ?? (doi ? `https://doi.org/${doi}` : null);
-	const clean = text.replace(/https?:\/\/[^\s<>)\]]+/giu, " ").replace(/\bdoi\s*:\s*\S+/giu, " ").replace(/\s+/gu, " ").trim();
-	const yearHit = /\((\d{4})[a-z]?\)/iu.exec(clean) ?? /\b((?:19|20)\d{2})\b/u.exec(clean);
+	const clean = text
+		.replace(/\s*\(bütünlük\s*:[^)]*\)\s*/giu, " ")
+		.replace(/https?:\/\/[^\s<>)\]]+/giu, " ")
+		.replace(/\bdoi\s*:\s*\S+/giu, " ")
+		.replace(/\s+/gu, " ")
+		.trim();
+	const yearHit = /\((\d{4})[a-z]?\)/iu.exec(clean) ?? /,\s*((?:19|20)\d{2})\.?\s*$/u.exec(clean) ?? /\b((?:19|20)\d{2})\b/u.exec(clean);
 	const year = yearHit ? Number.parseInt(yearHit[1], 10) : null;
 	let [title, authors, venue] = ["", [], null];
 	if (text.includes(" — ")) {
@@ -122,7 +131,17 @@ function parseBibliographyItem(rawText) {
 			const dot = /(?<=[.!?])\s+/u.exec(after);
 			title = (dot ? after.slice(0, dot.index) : after).replace(/[.]+$/u, "").replace(/^["“*]+|["”*]+$/gu, "").trim();
 			venue = dot ? (cleanOpt(after.slice(dot.index + dot[0].length).replace(/[.]+$/u, "")) ?? null) : null;
-		} else title = clean.replace(/[.,;]+$/u, "").trim();
+		} else {
+			// Quick-scan format: "Author [ve ark.]. Title. Venue, YYYY."
+			const qs = /^(.+?(?:\s+(?:ve ark\.|vd\.|et al\.))?)\.\s+(.+?)\.\s+([^.]+?),\s*(?:19|20)\d{2}\.?\s*$/u.exec(clean);
+			if (qs) {
+				authors = parseAuthors(qs[1].replace(/\s+(?:ve ark\.|vd\.|et al\.)$/iu, ""));
+				title = qs[2].replace(/[.]+$/u, "").trim();
+				venue = cleanOpt(qs[3]) ?? null;
+			} else {
+				title = clean.replace(/[.,;]+$/u, "").trim();
+			}
+		}
 	}
 	return { title: title || text, authors, year, venue, doi, url, rawText: text, fromLibrary: false };
 }
@@ -159,13 +178,15 @@ function extractLocalBibliography(markdown) {
 function createGlobalSourceRegistry(enrichPool = []) {
 	const sources = [];
 	const [byDoi, byUrl, byTitle, byRaw] = [new Map(), new Map(), new Map(), new Map()];
-	const [enrichByDoi, enrichByTitle] = [new Map(), new Map()];
+	const [enrichByDoi, enrichByTitle, enrichByUrl] = [new Map(), new Map(), new Map()];
 	for (const item of enrichPool) {
 		if (!item || typeof item !== "object") continue;
 		const d = normalizeDoi(item.doi);
 		const t = normalizeTitle(item.title);
+		const u = normalizeUrl(item.url);
 		if (d && !enrichByDoi.has(d)) enrichByDoi.set(d, item);
 		if (t && !enrichByTitle.has(t)) enrichByTitle.set(t, item);
+		if (u && !enrichByUrl.has(u)) enrichByUrl.set(u, item);
 	}
 	const normRaw = (v) => cleanOpt(v)?.toLowerCase().replace(/\s+/gu, " ");
 	const indexRecord = (rec, idx) => {
@@ -177,9 +198,18 @@ function createGlobalSourceRegistry(enrichPool = []) {
 
 	function register(rawCand) {
 		const rawDoi = normalizeDoi(rawCand.doi) ?? null;
-		const extra = (rawDoi ? enrichByDoi.get(rawDoi) : undefined) ?? enrichByTitle.get(normalizeTitle(rawCand.title));
+		const extra = (rawDoi ? enrichByDoi.get(rawDoi) : undefined)
+			?? enrichByUrl.get(normalizeUrl(rawCand.url))
+			?? enrichByTitle.get(normalizeTitle(rawCand.title));
 		const cand = extra ? { ...rawCand } : rawCand;
 		if (extra) {
+			const extraAuthors = Array.isArray(extra.authors) ? extra.authors.filter((a) => typeof a === "string" && a.trim()) : [];
+			if (extraAuthors.length > 0 && (!Array.isArray(cand.authors) || cand.authors.length === 0 || !cand.fromLibrary)) {
+				cand.authors = [...extraAuthors];
+			}
+			if (cleanOpt(extra.title) && (!cand.fromLibrary || !cleanOpt(cand.title) || cand.title === cand.rawText || /\(bütünlük\s*:/iu.test(cand.title ?? ""))) {
+				cand.title = extra.title.trim();
+			}
 			for (const f of [...MERGE_FIELDS, "doi", "url"]) if (!cand[f] && extra[f]) cand[f] = extra[f];
 			cand.integrity = pickIntegrity(cand.integrity, extra.integrity);
 		}
@@ -209,6 +239,7 @@ function createGlobalSourceRegistry(enrichPool = []) {
 			year: typeof cand.year === "number" ? cand.year : null,
 			venue: cleanOpt(cand.venue) ?? null, volume: cleanOpt(cand.volume) ?? null, issue: cleanOpt(cand.issue) ?? null,
 			pages: cleanOpt(cand.pages) ?? null, doi, url, pmid: cleanOpt(cand.pmid) ?? null, pmcid: cleanOpt(cand.pmcid) ?? null,
+			type: cleanOpt(cand.type) ?? null,
 			integrity: pickIntegrity(null, cand.integrity) ?? "unknown",
 			rawText: cleanOpt(cand.rawText) ?? null, fromLibrary: Boolean(cand.fromLibrary),
 		};
@@ -287,6 +318,22 @@ function rewriteNumericCitations(markdown, localToGlobal, cslCtx = null) {
 			let any = false;
 			const mapped = segs.map((s) => { const r = remapSegment(s, localToGlobal); any ||= r.changed; return r.text; });
 			return any ? `[${mapped.join("; ")}]` : full;
+		});
+		// Quick-scan (#1, #2) parenthetical citations → global numeric or author-date
+		work = work.replace(/\((#\d+(?:\s*,\s*#\d+)*)\)/gu, (full, inner) => {
+			const nums = [...inner.matchAll(/#(\d+)/gu)].map((m) => Number.parseInt(m[1], 10));
+			const globals = [];
+			const seen = new Set();
+			for (const n of nums) {
+				const g = localToGlobal.get(n);
+				if (g !== undefined && !seen.has(g)) { seen.add(g); globals.push(g); }
+			}
+			if (globals.length === 0) return full;
+			if (authorDate) {
+				const records = globals.map((g) => cslCtx.sources[g - 1]).filter(Boolean);
+				return records.length > 0 ? formatCitationCluster(records, { style: cslCtx.style, locale: cslCtx.locale }) : full;
+			}
+			return `[${globals.join(", ")}]`;
 		});
 		for (let i = masked.length - 1; i >= 0; i -= 1) work = work.replace(`\u0000M${i}\u0000`, () => masked[i]);
 		return work;
@@ -493,9 +540,13 @@ export function initThesisWorkspace(input) {
 		const method = [["Yöntem Planı", proposalSeed.method], ["Etik Kurul ve KVKK Kontrol Listesi", proposalSeed.ethicsSection]]
 			.filter(([, v]) => v).map(([h, v]) => `## ${h}\n\n${v}`).join("\n\n");
 		const bibBlock = proposalSeed.bibliography ? `\n\n## Kaynakça\n\n${proposalSeed.bibliography}` : "";
+		const hasNumCite = (text) => Boolean(text && /\[\d+(?:\s*[-–,;]\s*\d+)*\]/u.test(text));
 		if (intro) chapterSeeds.set("bolum-01-giris.md", `${intro}${bibBlock}`);
-		if (proposalSeed.literatureGap) chapterSeeds.set("bolum-02-literatur.md", `## Literatür Boşluğu\n\n${proposalSeed.literatureGap}`);
-		if (method) chapterSeeds.set("bolum-03-yontem.md", `${method}${!intro ? bibBlock : ""}`);
+		if (proposalSeed.literatureGap) {
+			const gapText = `## Literatür Boşluğu\n\n${proposalSeed.literatureGap}`;
+			chapterSeeds.set("bolum-02-literatur.md", `${gapText}${hasNumCite(proposalSeed.literatureGap) ? bibBlock : ""}`);
+		}
+		if (method) chapterSeeds.set("bolum-03-yontem.md", `${method}${(!intro || hasNumCite(method)) ? bibBlock : ""}`);
 		if (proposalSeed.bibliographyRecords.length > 0) {
 			upsertRecordsToLibrary({ workspace: root, records: proposalSeed.bibliographyRecords, libraryPath: input.libraryPath });
 		}

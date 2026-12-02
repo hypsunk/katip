@@ -16,6 +16,30 @@ const TITLE_STOPWORDS = new Set([
 ]);
 const AUTHOR_SUFFIXES = new Set(["jr", "sr", "ii", "iii", "iv", "phd", "md", "dr", "prof"]);
 const PLACEHOLDER_TITLES = new Set(["(başlıksız kayıt)", "untitled", "no title"]);
+const LOCAL_INSTITUTIONAL_HOSTS = new Set([
+	"search.trdizin.gov.tr", "trdizin.gov.tr", "dergipark.org.tr", "tez.yok.gov.tr",
+	"acikbilim.yok.gov.tr", "yok.gov.tr", "harman.ulakbim.gov.tr", "hdl.handle.net",
+	"unesdoc.unesco.org", "education.ec.europa.eu", "eur-lex.europa.eu", "oecd.org", "who.int", "worldbank.org",
+]);
+const LOCAL_INSTITUTIONAL_HOST_SUFFIXES = [".gov.tr", ".edu.tr", ".europa.eu", ".trdizin.gov.tr", ".dergipark.org.tr", ".yok.gov.tr"];
+const LOCAL_INSTITUTIONAL_VENUE_RE = /\b(?:tr\s*dizin|dergipark|y[oö]k\s*tez|ulakb[iİı]m\s*harman|resm[iî]\s*gazete|t[uü][iİı]k)\b/iu;
+
+function isLocalOrInstitutionalReference(entry) {
+	const rec = recordValue(entry);
+	for (const rawUrl of [stringValue(rec.url), stringValue(rec.publisherUrl)]) {
+		if (!rawUrl) continue;
+		try {
+			const host = new URL(rawUrl).hostname.toLowerCase();
+			if (LOCAL_INSTITUTIONAL_HOSTS.has(host) || LOCAL_INSTITUTIONAL_HOST_SUFFIXES.some((s) => host.endsWith(s))) {
+				return true;
+			}
+		} catch {
+			// Geçersiz URL yoksayılır.
+		}
+	}
+	const venue = stringValue(rec.venue) ?? stringValue(rec.journal);
+	return Boolean(venue && LOCAL_INSTITUTIONAL_VENUE_RE.test(venue));
+}
 
 const recordValue = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 const arrayValue = (v) => (Array.isArray(v) ? v : []);
@@ -547,6 +571,14 @@ export async function verifyDoiLessReference(entry, options = {}) {
 	}
 
 	if (sourcesChecked.length > 0) {
+		if (isLocalOrInstitutionalReference(entry)) {
+			return {
+				status: "unverified",
+				suspectedHallucination: false,
+				sourcesChecked,
+				reason: "Yerel/kurumsal dizin veya resmî kurum kaynağı Crossref/OpenAlex kayıtlarında bulunamadı; manuel doğrulama önerilir.",
+			};
+		}
 		return {
 			status: "not_found",
 			suspectedHallucination: true,

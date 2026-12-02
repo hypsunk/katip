@@ -160,17 +160,30 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	const trSyn = cleanStr(input.turkishSynonym);
 	const enSyn = cleanStr(input.englishSynonym);
 	const resolvedChannels = resolveDiscoveryChannels(input.channels);
-	const channelPlan = input.domainHint && !resolvedChannels.explicit
+	const effectiveDomainHint = input.domainHint ?? "auto";
+	const channelPlan = !resolvedChannels.explicit
 		? resolveDiscoveryChannelPlan({
 			requestedChannels: resolvedChannels.valid as ScienceDatabaseSource[],
 			explicitChannels: false,
-			domainHint: input.domainHint,
+			domainHint: effectiveDomainHint,
 			topic: cleanStr(input.topic) ?? undefined,
 			englishQuery: enDirect,
 			turkishDirect: trDirect,
 		})
 		: null;
-	const discoveryChannels: string[] = channelPlan ? [...channelPlan.activeChannels] : resolvedChannels.valid;
+	const skippedByEnv: Array<{ channel: string; reason: string }> = [];
+	const discoveryChannels: string[] = (channelPlan ? [...channelPlan.activeChannels] : resolvedChannels.valid).filter((ch) => {
+		if (resolvedChannels.explicit) return true;
+		if (ch === "lens" && !readResearchEnvValue("LENS_API_KEY", workspaceRoot)) {
+			skippedByEnv.push({ channel: ch, reason: "çağrı yapılmadı: LENS_API_KEY tanımlı değil" });
+			return false;
+		}
+		if (ch === "dimensions" && !readResearchEnvValue("DIMENSIONS_API_KEY", workspaceRoot)) {
+			skippedByEnv.push({ channel: ch, reason: "çağrı yapılmadı: DIMENSIONS_API_KEY tanımlı değil" });
+			return false;
+		}
+		return true;
+	});
 	const maxPages = clampMaxPages(input.maxPages);
 	const exportFormats = resolveExportFormats(input.exportFormats);
 	const styleLabel = input.citationStyle ? (STYLE_LABEL_MAP[input.citationStyle] ?? input.citationStyle.toUpperCase()) : "APA 7";
@@ -188,6 +201,18 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		provenanceRows.push({
 			stage: "keşif", source: "channels", language: "—", query: resolvedChannels.unknown.join(", "),
 			status: "n/a", returned: null, reason: `Tanınmayan keşif kanalları atlandı: ${resolvedChannels.unknown.join(", ")}`,
+		});
+	}
+	for (const skipped of channelPlan?.skippedChannels ?? []) {
+		provenanceRows.push({
+			stage: "keşif", source: skipped.channel, language: "—", query: enDirect,
+			status: "n/a", returned: null, reason: `çağrı yapılmadı: ${skipped.reason}`,
+		});
+	}
+	for (const skipped of skippedByEnv) {
+		provenanceRows.push({
+			stage: "keşif", source: skipped.channel, language: "—", query: enDirect,
+			status: "n/a", returned: null, reason: skipped.reason,
 		});
 	}
 	for (const v of rawVariants) {

@@ -12,7 +12,7 @@ export interface ChannelReceipt {
 	source: string;
 	query: string;
 	results: number | null;
-	status: "ok" | "empty" | "error";
+	status: "ok" | "empty" | "error" | "blocked";
 	channels: string[];
 	effectiveSources?: string[];
 	toolCallId?: string;
@@ -30,7 +30,7 @@ export declare function recordChannelReceipt(input: {
 	source: string;
 	query?: string;
 	results?: number | null;
-	status: "ok" | "empty" | "error";
+	status: "ok" | "empty" | "error" | "blocked";
 	channels?: string[];
 	effectiveSources?: string[];
 	toolCallId?: string;
@@ -49,6 +49,7 @@ export declare function summarizeChannelReceipts(receipts: ChannelReceipt[]): {
 	topicChannels: string[];
 	web: boolean;
 	erroredChannels: string[];
+	blockedChannels: string[];
 	receipts: number;
 };
 

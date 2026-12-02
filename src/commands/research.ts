@@ -154,7 +154,7 @@ export function validateResumeRequest(input: {
 	mode?: string;
 	sessionFlags: boolean;
 }): ResumeRequest {
-	if (input.workflow !== "derinarastir" && input.workflow !== "literatur") {
+	if (input.workflow !== undefined && input.workflow !== "derinarastir" && input.workflow !== "literatur") {
 		throw new Error("--devam yalnız /derinarastir ve /literatur için kullanılabilir.");
 	}
 	const slug = input.slug ?? "";
@@ -175,7 +175,16 @@ export function validateResumeRequest(input: {
 	}
 	try {
 		const context = resumeRun({ workspace: input.workspace, slug });
-		return { workflow: input.workflow, slug: context.state.slug };
+		const stateWorkflow = context.state.workflow;
+		if (stateWorkflow !== "derinarastir" && stateWorkflow !== "literatur") {
+			throw new Error(`"${slug}" koşusunun iş akışı (${String(stateWorkflow)}) --devam ile sürdürülemez.`);
+		}
+		if (input.workflow !== undefined && stateWorkflow !== input.workflow) {
+			throw new Error(
+				`"${slug}" koşusu "${stateWorkflow}" iş akışına ait; devam etmek için \`katip ${stateWorkflow} --devam ${slug}\` kullanın.`,
+			);
+		}
+		return { workflow: stateWorkflow, slug: context.state.slug };
 	} catch (error) {
 		if (error instanceof ResearchError) {
 			throw new Error(`${error.code}: ${error.message}`);
@@ -447,14 +456,25 @@ function formatRunStatusHuman(status: Record<string, unknown>): string {
 }
 
 function formatChannelSummaryHuman(slug: string, summary: Record<string, unknown>): string {
-	const lines = [`Kanal Özeti (${slug}):`];
+	const receipts = typeof summary.receipts === "number" ? summary.receipts : typeof summary.totalReceipts === "number" ? summary.totalReceipts : 0;
+	const web = summary.web === true;
+	const lines = [
+		`Kanal Özeti (${slug}):`,
+		`  Toplam makbuz: ${receipts} · Web araması: ${web ? "var" : "yok"}`,
+	];
 	const channels = Array.isArray(summary.channels) ? summary.channels : [];
 	if (channels.length > 0) {
-		for (const item of channels as Array<Record<string, unknown>>) {
-			lines.push(`  - ${String(item.channel ?? "?")}: ${String(item.status ?? "?")} (${String(item.results ?? 0)} kayıt)`);
+		if (channels.every((item) => typeof item === "string")) {
+			lines.push(`  Başarılı/boş kanallar (${channels.length}): ${(channels as string[]).join(", ")}`);
+		} else {
+			for (const item of channels as Array<Record<string, unknown>>) {
+				lines.push(`  - ${String(item.channel ?? "?")}: ${String(item.status ?? "?")} (${String(item.results ?? 0)} kayıt)`);
+			}
 		}
-	} else {
-		lines.push(`  Toplam makbuz: ${String(summary.totalReceipts ?? 0)}`);
+	}
+	const topicChannels = Array.isArray(summary.topicChannels) ? (summary.topicChannels as string[]) : [];
+	if (topicChannels.length > 0) {
+		lines.push(`  Konu kanalları (${topicChannels.length}): ${topicChannels.join(", ")}`);
 	}
 	const errored = Array.isArray(summary.erroredChannels) ? summary.erroredChannels : [];
 	const blocked = Array.isArray(summary.blockedChannels) ? summary.blockedChannels : [];
@@ -648,7 +668,7 @@ async function runRunCommand(input: {
 			),
 		);
 		for (const line of lines) {
-			writeLine(line);
+			process.stderr.write(`${line}\n`);
 		}
 		for (const warning of [...libraryWarnings, ...docxWarnings]) {
 			process.stderr.write(`${warning}\n`);

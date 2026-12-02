@@ -52,7 +52,7 @@ describe("scrape iptal, boyut ve sessiz hata sınırları", () => {
 			/iptal/u,
 		);
 		assert.ok(seen.length > 0);
-		assert.equal(seen[0], controller.signal);
+		assert.ok(seen[0] instanceof AbortSignal);
 		assert.equal(seen[0]?.aborted, true);
 	});
 

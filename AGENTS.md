@@ -3,7 +3,7 @@
 **Generated:** 2026-11-28 · **Branch:** main
 
 ## GENEL BAKIŞ
-KATIP (`@hypsunk/katip` 0.6.9), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
+KATIP (`@hypsunk/katip` 0.7.0), Pi üzerinde çalışan Türkçe arayüzlü bir yapay zekâ araştırma CLI'ıdır. Node >=22.22, ESM/NodeNext, strict TypeScript; 15 skill, 15 istem iş akışı ve iki Pi uzantısı içerir.
 
 ## YAPI
 ```text
@@ -36,7 +36,7 @@ Sembol/refs tablosu ve modül sınırları: `src/AGENTS.md`; öne çıkanlar: `m
 - Depo çıktı/adlandırma/kaynak kuralları: aşağıdaki **Ajanlar sözleşmesi**.
 - `dist/` elle düzenlenmez; `npm run build` üretir.
 - **Sürümleme Kuralı (Doğrudan Kararlı SemVer):**
-  - Her kod, CI, betik, yapılandırma veya doküman değişikliğinde sürüm numarası doğrudan kararlı SemVer yama sürümü olarak 1 artırılır (`0.6.7` → `0.6.8` → `0.6.9` → …). `-devNNN` ön sürüm soneki kullanılmaz.
+  - Her kod, CI, betik, yapılandırma veya doküman değişikliğinde sürüm numarası doğrudan kararlı sürüm olarak 1 artırılır; `x.x.9` sonrasında yama `0`'lanarak bir üst sürüme geçilir (`0.6.8` → `0.6.9` → `0.7.0`, `0.9.9` → `1.0.0`). `-devNNN` ön sürüm soneki kullanılmaz.
   - Sürüm artırılırken `package.json`, `package-lock.json` (`npm install --package-lock-only`), `AGENTS.md`, `README.md` ve `RELEASES.md` birlikte senkronize edilir.
 
 ## KOMUTLAR

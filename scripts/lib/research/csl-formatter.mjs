@@ -168,11 +168,26 @@ export function parseCslAuthorName(raw) {
 	return family && given ? { family, given } : { literal: text };
 }
 
+const PREPRINT_VENUE_RE =
+	/(biorxiv|medrxiv|arxiv|chemrxiv|eartharxiv|osf|psyarxiv|socarxiv|research\s*square|ssrn|preprints\.org)/u;
+
 function inferCslType(record) {
 	const rawType = cleanString(record?.type)?.toLowerCase() ?? "";
+	const venue = cleanString(record?.venue ?? record?.journal ?? record?.["container-title"])?.toLowerCase() ?? "";
+	const hasJournalContext = Boolean(venue || cleanString(record?.volume) || cleanString(record?.issue ?? record?.number) || cleanString(record?.page ?? record?.pages));
+
+	// BibTeX `@article` and OpenAlex `article`/`review` represent journal articles,
+	// whereas CSL `article` is a generic/preprint article and CSL `review` is a book review.
+	if (rawType === "article") {
+		if (record?.isPreprint === true || PREPRINT_VENUE_RE.test(venue)) return "article";
+		return hasJournalContext ? "article-journal" : "article";
+	}
+	if (rawType === "review" && !cleanString(record?.["reviewed-title"])) {
+		if (record?.isPreprint === true || PREPRINT_VENUE_RE.test(venue)) return "article";
+		return "article-journal";
+	}
 	if (rawType && VALID_CSL_TYPES.has(rawType)) return rawType;
 
-	const venue = cleanString(record?.venue ?? record?.journal ?? record?.["container-title"])?.toLowerCase() ?? "";
 	if (rawType) {
 		if (/(inproceedings|proceedings|conference|symposium|workshop|meeting\s*paper|speech)/u.test(rawType)) return "paper-conference";
 		if (/(thesis|dissertation|yüksek lisans|doktora|tez)/u.test(rawType)) return "thesis";
@@ -187,7 +202,7 @@ function inferCslType(record) {
 	}
 	if (venue) {
 		if (/(proceedings|conference|symposium|workshop|kongre|sempozyum|konferans)/u.test(venue)) return "paper-conference";
-		if (/(biorxiv|medrxiv|arxiv|osf|psyarxiv|socarxiv)/u.test(venue)) return "article";
+		if (PREPRINT_VENUE_RE.test(venue)) return "article";
 		if (/(yök\s*tez|yoktez)/u.test(venue)) return "thesis";
 		if (/(clinicaltrials)/u.test(venue)) return "report";
 		if (/(zenodo|datacite)/u.test(venue)) return "document";
@@ -271,7 +286,8 @@ export function recordToCslItem(record, id) {
 	const issue = cleanString(rec.issue ?? rec.number);
 	if (issue) item.issue = issue;
 
-	const page = cleanString(rec.page ?? rec.pages);
+	const rawPage = cleanString(rec.page ?? rec.pages);
+	const page = rawPage ? rawPage.replace(/--+/gu, "\u2013").replace(/^([^\s\u2013-]+)[\u2013-]\1$/u, "$1") : null;
 	if (page) item.page = page;
 
 	const rawDoi = cleanString(rec.DOI ?? rec.doi) ?? (rec.doiUrl ? normalizeDoi(rec.doiUrl) : null);

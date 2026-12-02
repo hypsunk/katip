@@ -149,13 +149,13 @@ export function registerServiceTierControls(pi: ExtensionAPI): void {
 			const settingsPath = resolveKatipSettingsPath();
 			const requested = parseRequestedTier(args);
 
-			if (requested === undefined && !args.trim()) {
-				if (!ctx.hasUI) {
-					ctx.ui.notify(getConfiguredServiceTier(settingsPath) ?? "ayarlanmadı", "info");
+			if ((requested === undefined && !args.trim()) || args.trim().toLowerCase() === "durum") {
+				const isRpcMode = process.argv.includes("--mode") && process.argv.includes("rpc");
+				const current = getConfiguredServiceTier(settingsPath);
+				if (!ctx.hasUI || isRpcMode || args.trim().toLowerCase() === "durum") {
+					ctx.ui.notify(current ? `Mevcut hizmet katmanı: ${current}` : "Mevcut hizmet katmanı: ayarlanmadı", "info");
 					return;
 				}
-
-				const current = getConfiguredServiceTier(settingsPath);
 				let selected: KatipServiceTier | null | undefined;
 				if (typeof ctx.ui?.custom === "function") {
 					selected = await openSearchableOverlay<KatipServiceTier | null>(ctx as unknown as ExtensionContext, {

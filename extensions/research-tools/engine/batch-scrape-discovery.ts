@@ -121,27 +121,24 @@ async function invokeWithTimeout(
 	if (parentSignal?.aborted) {
 		throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	}
-	const timeoutController = new AbortController();
-	const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
-	timer.unref?.();
-	const effectiveSignal = parentSignal ?? timeoutController.signal;
+	const channelSignal = composeChannelSignal(parentSignal, timeoutMs);
+	const abortErr = () =>
+		parentSignal?.aborted
+			? new Error("İşlem kullanıcı tarafından iptal edildi.")
+			: new Error(`${params.source} kanalı zaman aşımına uğradı (${Math.round(timeoutMs / 1000)} sn).`);
+	if (channelSignal.aborted) throw abortErr();
 	return await new Promise<Record<string, unknown>>((resolve, reject) => {
 		let settled = false;
 		const finish = (fn: () => void) => {
 			if (settled) return;
 			settled = true;
-			clearTimeout(timer);
-			parentSignal?.removeEventListener("abort", onParentAbort);
-			timeoutController.signal.removeEventListener("abort", onTimeoutAbort);
+			channelSignal.removeEventListener("abort", onAbort);
 			fn();
 		};
-		const onParentAbort = () => finish(() => reject(new Error("İşlem kullanıcı tarafından iptal edildi.")));
-		const onTimeoutAbort = () =>
-			finish(() => reject(new Error(`${params.source} kanalı zaman aşımına uğradı (${Math.round(timeoutMs / 1000)} sn).`)));
-		parentSignal?.addEventListener("abort", onParentAbort, { once: true });
-		timeoutController.signal.addEventListener("abort", onTimeoutAbort, { once: true });
+		const onAbort = () => finish(() => reject(abortErr()));
+		channelSignal.addEventListener("abort", onAbort, { once: true });
 		Promise.resolve()
-			.then(() => searchFn({ ...params, signal: effectiveSignal }))
+			.then(() => searchFn({ ...params, signal: channelSignal }))
 			.then((res) => finish(() => resolve(res)), (err) => finish(() => reject(err)));
 	});
 }
@@ -173,7 +170,7 @@ export async function runScrapeDiscoveryJobs(input: {
 	const discoveryTotal = plannedJobs.length;
 	let discoveryDone = 0;
 
-	const emitReceipt = (channel: string, query: string, count: number, status: "ok" | "empty" | "error", error?: string) => {
+	const emitReceipt = (channel: string, query: string, count: number, status: "ok" | "empty" | "error" | "blocked", error?: string) => {
 		try {
 			recordChannelReceipt({
 				workspace: workspaceRoot,
@@ -211,7 +208,7 @@ export async function runScrapeDiscoveryJobs(input: {
 				stage: "keşif", source: channel, effectiveSource, language: lang, query: label,
 				status: "blocked", returned: null, reason: reason.slice(0, 160),
 			});
-			emitReceipt(channel, label, 0, "error", reason.slice(0, 140));
+			emitReceipt(channel, label, 0, "blocked", reason.slice(0, 140));
 			return { blocked: true, hitsCount: 0, rawHitsCount: 0, hasMore: false };
 		}
 		const hits = Array.isArray(res.results) ? res.results : [];

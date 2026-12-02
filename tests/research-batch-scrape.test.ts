@@ -138,6 +138,8 @@ describe("research batch scrape (/scrape)", () => {
 					turkishSynonym: "MİGREN TEDAVİSİ",
 					englishDirect: "migraine treatments",
 					englishSynonym: "migraine therapy",
+					domainHint: "general",
+					channels: [...SCRAPE_EXTENDED_DISCOVERY_CHANNELS],
 				},
 				{ searchFn: mockSearch, unpaywallEmail: null, date: "2026-11-21" },
 			);

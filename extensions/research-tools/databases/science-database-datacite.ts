@@ -529,7 +529,9 @@ export async function searchDataCite(params: DataCiteSearchParams): Promise<Reco
 	}
 	url.searchParams.set("page[size]", String(pageSize));
 	url.searchParams.set("page[number]", String(pageNumber));
-	url.searchParams.set("sort", sort === "pub_date" ? "-published" : "relevance");
+	if (sort === "pub_date") {
+		url.searchParams.set("sort", "-published");
+	}
 
 	const payload = await fetchDataCiteJson(url, { signal: params.signal });
 	const results = arrayValue(payload?.data).map((item) => normalizeDataCiteRecord(item, abstractChars));

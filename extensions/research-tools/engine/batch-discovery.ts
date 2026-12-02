@@ -749,7 +749,10 @@ export function registerBatchDiscoveryTool(pi: ExtensionAPI): void {
 				const activeTools = typeof (pi as { getActiveTools?: unknown }).getActiveTools === "function"
 					? (pi as { getActiveTools: () => string[] }).getActiveTools()
 					: undefined;
-				if (!(Array.isArray(activeTools) && activeTools.includes("web_search")) && typeof ctx.executeTool === "function") {
+				const allToolNames = typeof (pi as { getAllTools?: unknown }).getAllTools === "function"
+					? (pi as { getAllTools: () => Array<string | { name?: string }> }).getAllTools().map((t) => (typeof t === "string" ? t : t?.name ?? ""))
+					: undefined;
+				if (!(Array.isArray(activeTools) && activeTools.includes("web_search")) && (!allToolNames || allToolNames.includes("web_enable")) && typeof ctx.executeTool === "function") {
 					await ctx.executeTool("web_enable", {}).catch(() => undefined);
 				}
 				const result = await runBatchDiscovery(

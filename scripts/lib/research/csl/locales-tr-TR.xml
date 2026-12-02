@@ -52,7 +52,7 @@
     <term name="et-al">vd.</term>
     <term name="film">film</term>
     <term name="forthcoming">gelecek</term>
-    <term name="from">gönderen</term>
+    <term name="from">adresinden</term>
     <term name="henceforth">bundan sonra</term>
     <term name="ibid">a.g.e.</term>
     <term name="in">içinde</term>
@@ -79,7 +79,7 @@
       <single>atıf</single>
       <multiple>atıflar</multiple>
     </term>
-    <term name="retrieved">geliş tarihi</term>
+    <term name="retrieved">erişim</term>
     <term name="review-of">gözden geçirme</term>
     <term name="scale">ölçek</term>
     <term name="special-issue">özel sayı</term>

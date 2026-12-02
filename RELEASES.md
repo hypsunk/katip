@@ -4,6 +4,17 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.7.0 — 2026-12-03
+
+Canlı uçtan uca denetimde saptanan 15 hata (`BUG-01`–`BUG-15`) giderildi:
+
+- **Güvenlik ve yol sınırı (`BUG-01`):** `assertSafeDocxSlug` ve `resolveSafeOutputPath` (`src/docx/report-paths.ts`, `src/docx/registry.ts`) ile `thesis-assembler.mjs` (`requireSlug`) artık `../`, `/` ve `\` içeren slug'ları sessizce dönüştürmek veya çalışma alanı dışına yazmak yerine açık hatayla reddeder.
+- **Tez birleştirici ve hızlı-tarama/öneri kaynakça uyumu (`BUG-02`):** `thesis-assembler.mjs` `(bütünlük: ...)` etiketlerini temizler, hızlı-tarama `Author [ve ark.]. Title. Venue, YYYY.` satırlarını ve `(#1, #2)` atıflarını ayrıştırıp dönüştürür, URL üzerinden zenginleştirme ve `bolum-02`/`bolum-03` kaynakça bağlama yapar; `render-auxiliary.mjs` `sources` kayıtlarında isteğe bağlı `authors`/`year`/`doi`/`venue` alanlarını destekler.
+- **DOCX kaynakça ayrıştırma, envanter doğrulama ve ön kontrol (`BUG-03`, `BUG-07`, `BUG-15`):** `parseMarkdownToIr` kaynakça bölümünde tek satır sonuyla ayrılan girdileri tek paragrafta birleştirmez; `katip docx uret --dogrula` `-tez-inventory.json` kaynaklarını da doğrular; `--on-kontrol` YÖK Tez/KAEÜ biçimlerinde DergiPark kör hakemlik başlığı basmaz ve `--kati` ile birlikte kullanıldığında hata durumunda çıkış kodu `1` döndürür; `outputs/<slug>-scrape.md` DOCX aday listesine eklendi.
+- **CSL biçimleme, Türkçe yerel ayar ve atıf konumları (`BUG-04`, `BUG-08`):** `article`/`review` türleri CSL `article-journal` ile doğru eşleşir, sayfa aralıkları (`--` → `–`, `X-X` → `X`) normalleştirilir; `locales-tr-TR.xml` içindeki `gönderen`/`geliş tarihi` çeviri hataları `adresinden`/`erişim` olarak düzeltildi; `katip kaynak liste` IEEE/Vancouver stillerinde ardışık numaralandırır ve `katip kaynak coz` önek/sayfa konumlarını (`[@key, s. 438]`) 5 stilde de korur.
+- **Devam etme, kanal durumu ve JSON çıktı saflığı (`BUG-05`, `BUG-06`, `BUG-14`):** `katip --devam <slug>` koşunun iş akışını otomatik çözer, açık uyuşmazlığı reddeder; `katip arastirma kanal_durum --insan` gerçek makbuz şemasını okur; `katip arastirma teslim` düz metin DOCX satırlarını `stderr`'e yönlendirerek `stdout` JSON saflığını korur.
+- **Keşif motoru, DOI doğrulama, Pi RPC ve model listesi (`BUG-09`, `BUG-10`, `BUG-11`, `BUG-12`, `BUG-13`):** DataCite `sort=relevance` zaman aşımı, `invokeWithTimeout` gerçek sinyal iptali, `blocked` makbuz statüsü, ChemRxiv Cloudflare engel algılama, varsayılan `domainHint: "auto"` + anahtarsız `lens`/`dimensions` atlama, araç etkinleştirme koruması (`web_enable`/`subagents_enable`), DataCite API + OpenAlex 429 yedeği + yerel/kurumsal dizin (`TR Dizin`/`DergiPark`/`YÖK Tez`) `unverified` ayrımı, `/docx durum`/`/docx profiller`/`/hizmet-katmani` RPC desteği ve `katip model liste` sağlayıcı gruplaması eklendi.
+
 ## v0.6.9 — 2026-12-03
 
 Üç kapsamlı denetim raporundaki 69 maddenin (`S1–S20` `/scrape` boru hattı, `U1–U25` CLI/TUI arayüz ergonomisi, `W1–W24` iş akışı ve komutlar arası geçişler) tamamı tek tutarlı sürümde birleştirildi:

@@ -676,9 +676,14 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 		getArgumentCompletions: (prefix) => getDocxArgumentCompletions(prefix, activeCwd ?? process.cwd()),
 		handler: async (args, ctx) => {
 			if (ctx?.cwd) activeCwd = ctx.cwd;
-			const ayarMatch = /^ayar(?:\s+([\s\S]*))?$/iu.exec(args.trim());
+			const trimmedArgs = args.trim();
+			const ayarMatch = /^ayar(?:\s+([\s\S]*))?$/iu.exec(trimmedArgs);
 			if (ayarMatch) {
 				await handleDocxSettingsCommand(pi, ayarMatch[1] ?? "", ctx);
+				return;
+			}
+			if (/^(?:durum|profiller)$/iu.test(trimmedArgs)) {
+				await handleDocxSettingsCommand(pi, trimmedArgs, ctx);
 				return;
 			}
 

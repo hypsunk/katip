@@ -303,11 +303,39 @@ function normalizeChemRxivItem(raw: unknown, abstractChars: number): Record<stri
 	};
 }
 
+function isCloudflareChallenge(status: number, headers: Headers, body: string): boolean {
+	if (headers.get("cf-mitigated")?.toLowerCase() === "challenge") return true;
+	if (status !== 403 && status !== 503) return false;
+	const lower = body.toLowerCase();
+	return (
+		lower.includes("just a moment...") ||
+		lower.includes("cf-chl") ||
+		lower.includes("/cdn-cgi/challenge-platform") ||
+		lower.includes("cloudflare")
+	);
+}
+
+function chemRxivBlockedEnvelope(query: string, mode: string, endpoint: string, reason: string): Record<string, unknown> {
+	return {
+		schema: "katip.scienceDatabaseSearch.v1",
+		source: "chemrxiv",
+		mode,
+		query,
+		blocked: true,
+		status: "blocked",
+		totalCount: 0,
+		returned: 0,
+		results: [],
+		note: `ChemRxiv otomatik erişimi engelledi (${reason}); tarayıcı dışı API erişimi geçici olarak kapalı.`,
+		provenance: { docs: CHEMRXIV_DOCS, endpoints: [endpoint] },
+	};
+}
+
 async function fetchChemRxivJson(
 	url: URL,
 	allowNotFound: boolean,
 	signal?: AbortSignal,
-): Promise<{ payload?: Record<string, unknown>; status: number }> {
+): Promise<{ payload?: Record<string, unknown>; status: number; blocked?: true; blockedReason?: string }> {
 	if (signal?.aborted) throw abortError(signal);
 	const headers: Record<string, string> = {
 		accept: "application/json",
@@ -327,7 +355,11 @@ async function fetchChemRxivJson(
 		}
 		if (!response.ok) {
 			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-			await response.body?.cancel();
+			const errText = response.status === 403 || response.status === 503 ? await response.text().catch(() => "") : "";
+			if (!errText) await response.body?.cancel();
+			if (isCloudflareChallenge(response.status, response.headers, errText)) {
+				return { status: response.status, blocked: true, blockedReason: `HTTP ${response.status} Cloudflare bot doğrulaması` };
+			}
 			if (response.status === 429 && attempt === 0) {
 				const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
 				if (wait <= MAX_RETRY_MS) {
@@ -351,6 +383,9 @@ async function fetchChemRxivJson(
 			const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 			const trimmed = text.trimStart();
 			if (contentType.includes("html") || trimmed.startsWith("<")) {
+				if (isCloudflareChallenge(403, response.headers, text)) {
+					return { status: response.status, blocked: true, blockedReason: `HTTP ${response.status} Cloudflare bot doğrulaması` };
+				}
 				throw new ScienceDatabaseRequestError(
 					`ChemRxiv JSON yerine HTML yanıtı döndürdü (HTTP ${response.status}).`,
 					response.status,
@@ -385,6 +420,7 @@ export async function searchChemRxiv(params: ChemRxivSearchParams): Promise<Reco
 			? new URL(`${CHEMRXIV_ITEMS_URL}/doi/${doiPath(parsed.doi)}`)
 			: new URL(`${CHEMRXIV_ITEMS_URL}/${encodeURIComponent(parsed.itemId)}`);
 		const fetched = await fetchChemRxivJson(url, true, params.signal);
+		if (fetched.blocked) return chemRxivBlockedEnvelope(raw, parsed.mode, url.toString(), fetched.blockedReason ?? "HTTP 403");
 		if (fetched.status === 404) {
 			return {
 				schema: "katip.scienceDatabaseSearch.v1",
@@ -423,6 +459,7 @@ export async function searchChemRxiv(params: ChemRxivSearchParams): Promise<Reco
 	if (parsed.dateTo) url.searchParams.set("searchDateTo", parsed.dateTo);
 
 	const fetched = await fetchChemRxivJson(url, false, params.signal);
+	if (fetched.blocked) return chemRxivBlockedEnvelope(parsed.query, "search", url.toString(), fetched.blockedReason ?? "HTTP 403");
 	const payload = fetched.payload ?? {};
 	const hits = arrayValue(payload.itemHits);
 	const results = hits

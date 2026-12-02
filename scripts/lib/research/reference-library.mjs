@@ -116,6 +116,22 @@ function splitBibtexAuthors(raw) {
 	return parts.map(decodeLatex).filter(Boolean);
 }
 
+const BIBTEX_TO_CSL_TYPE = {
+	article: "article-journal",
+	inproceedings: "paper-conference",
+	conference: "paper-conference",
+	proceedings: "paper-conference",
+	phdthesis: "thesis",
+	mastersthesis: "thesis",
+	incollection: "chapter",
+	inbook: "chapter",
+	techreport: "report",
+};
+
+function normalizeBibtexPages(raw) {
+	if (!raw) return null;
+	return decodeLatex(raw).replace(/--+/gu, "\u2013").replace(/^([^\s\u2013-]+)[\u2013-]\1$/u, "$1");
+}
 function skipWs(text, pos) {
 	WS_COMMENT_RE.lastIndex = pos;
 	return pos + (WS_COMMENT_RE.exec(text)?.[0].length ?? 0);
@@ -485,18 +501,36 @@ function findBibSectionBounds(lines) {
 	return start === -1 ? null : { start, end: lines.length };
 }
 
+function extractCitationAffixes(item) {
+	const raw = item.seg ?? "";
+	const match = item.match;
+	if (!match || typeof match.index !== "number") return { prefix: "", suffix: "" };
+	const prefix = raw.slice(0, match.index).trim();
+	const suffix = raw.slice(match.index + match[0].length).trim();
+	return { prefix, suffix };
+}
+
+function attachAffixes(coreText, prefix, suffix) {
+	const pre = prefix ? `${prefix} ` : "";
+	const suf = suffix ? (/^[,;:.]/u.test(suffix) ? suffix : ` ${suffix}`) : "";
+	return `${pre}${coreText}${suf}`;
+}
+
 function formatResolvedBracket(items, resolveKey, formatOpts) {
 	const { style, locale, citekeyToIndex } = formatOpts;
-	const parts = [], resolvedEntries = [], unresolvedSegs = [], seenIndices = new Set();
-	let anyResolved = false, allResolved = true;
+	const parts = [], resolvedItems = [], unresolvedSegs = [], seenKeys = new Set();
+	let anyResolved = false, allResolved = true, hasAffix = false;
 	for (const item of items) {
 		const hit = resolveKey(item.match[1]);
+		const { prefix, suffix } = extractCitationAffixes(item);
+		if (prefix || suffix) hasAffix = true;
 		if (hit !== null) {
 			anyResolved = true;
-			if (!seenIndices.has(hit.index)) {
-				seenIndices.add(hit.index);
-				parts.push(String(hit.index));
-				resolvedEntries.push(hit.entry);
+			const dedupeKey = `${hit.index}|${prefix}|${suffix}`;
+			if (!seenKeys.has(dedupeKey)) {
+				seenKeys.add(dedupeKey);
+				parts.push(attachAffixes(String(hit.index), prefix, suffix));
+				resolvedItems.push({ index: hit.index, entry: hit.entry, prefix, suffix });
 			}
 		} else {
 			allResolved = false;
@@ -505,14 +539,36 @@ function formatResolvedBracket(items, resolveKey, formatOpts) {
 		}
 	}
 	if (!anyResolved) return null;
-	if (style === "numeric") return allResolved ? `[${parts.join(", ")}]` : `[${parts.join("; ")}]`;
-	if (style === "ieee" || style === "vancouver") {
-		return allResolved
-			? formatCitationCluster(resolvedEntries, { style, locale, indexMap: citekeyToIndex })
-			: `[${parts.join("; ")}]`;
+	if (style === "numeric") {
+		if (!allResolved || hasAffix) return `[${parts.join("; ")}]`;
+		return `[${parts.join(", ")}]`;
 	}
-	const formatted = formatCitationCluster(resolvedEntries, { style, locale });
-	return allResolved ? formatted : `${formatted}; [${unresolvedSegs.join("; ")}]`;
+	const resolvedEntries = resolvedItems.map((r) => r.entry);
+	if (!hasAffix) {
+		if (style === "ieee" || style === "vancouver") {
+			return allResolved
+				? formatCitationCluster(resolvedEntries, { style, locale, indexMap: citekeyToIndex })
+				: `[${parts.join("; ")}]`;
+		}
+		const formatted = formatCitationCluster(resolvedEntries, { style, locale });
+		return allResolved ? formatted : `${formatted}; [${unresolvedSegs.join("; ")}]`;
+	}
+	if (style === "ieee") {
+		const rendered = resolvedItems.map(({ index, prefix, suffix }) => `[${attachAffixes(String(index), prefix, suffix)}]`);
+		return allResolved ? rendered.join(", ") : `${rendered.join(", ")}; [${unresolvedSegs.join("; ")}]`;
+	}
+	if (style === "vancouver") {
+		const rendered = resolvedItems.map(({ index, prefix, suffix }) => attachAffixes(String(index), prefix, suffix));
+		const core = `(${rendered.join("; ")})`;
+		return allResolved ? core : `${core}; [${unresolvedSegs.join("; ")}]`;
+	}
+	const innerParts = resolvedItems.map(({ entry, prefix, suffix }) => {
+		const single = formatCitationCluster([entry], { style, locale });
+		const unwrapped = single.startsWith("(") && single.endsWith(")") ? single.slice(1, -1) : single;
+		return attachAffixes(unwrapped, prefix, suffix);
+	});
+	const combined = `(${innerParts.join("; ")})`;
+	return allResolved ? combined : `${combined}; [${unresolvedSegs.join("; ")}]`;
 }
 
 function replaceCitekeysInLine(line, resolveKey, formatOpts) {

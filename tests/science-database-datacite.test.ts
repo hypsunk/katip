@@ -92,7 +92,7 @@ test("searchDataCite supports topic search, resource-type-id filtering, paginati
 
 	await searchDataCite({ query: "neural simulator type=Preprint,Report", sort: "relevance" });
 	assert.equal(requestedUrls[1]?.searchParams.get("resource-type-id"), "preprint,report");
-	assert.equal(requestedUrls[1]?.searchParams.get("sort"), "relevance");
+	assert.equal(requestedUrls[1]?.searchParams.get("sort"), null);
 });
 
 test("searchDataCite normalizes single DOI lookup metadata, handles special chars, and maps 404 to not_found", async () => {

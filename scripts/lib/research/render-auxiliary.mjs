@@ -21,6 +21,10 @@ const SOURCE_LINK_SCHEMA = Type.Object(
 	{
 		title: Type.String({ minLength: 1, maxLength: 500 }),
 		url: Type.String({ minLength: 1, maxLength: 2048 }),
+		authors: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 30 })),
+		year: Type.Optional(Type.Integer({ minimum: 1400, maximum: 2100 })),
+		doi: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
+		venue: Type.Optional(Type.String({ minLength: 1, maxLength: 400 })),
 	},
 	{ additionalProperties: false },
 );

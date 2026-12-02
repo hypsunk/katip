@@ -186,7 +186,7 @@ export function resolveDiscoveryChannelPlan<T extends string = ScienceDatabaseSo
 			skippedChannels.push({ channel, reason: "konu alanı dışı (klinik çalışmalar)" });
 			continue;
 		}
-		if (id === "osf" && !hasSocialOrBehavioral && (hasPureClinicalPharma || hasPureHardwareCs || hasEngineering)) {
+		if ((id === "osf" || id === "psyarxiv" || id === "socarxiv") && !hasSocialOrBehavioral && (hasPureClinicalPharma || hasPureHardwareCs || hasEngineering)) {
 			skippedChannels.push({ channel, reason: "konu alanı dışı (sosyal/davranışsal ve açık bilim ön baskıları)" });
 			continue;
 		}

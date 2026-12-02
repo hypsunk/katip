@@ -352,7 +352,7 @@ describe("resolveCitekeysInMarkdown & formatReferenceEntry", () => {
 
 		const res = resolveCitekeysInMarkdown(md, library);
 		assert.ok(res.markdown.includes("İlk bulgu [1] ve karşılaştırma [1, 2] olarak raporlandı."));
-		assert.ok(res.markdown.includes("Büyük-küçük harf duyarsız [1] ve ön ekli [2]."));
+		assert.ok(res.markdown.includes("Büyük-küçük harf duyarsız [1] ve ön ekli [bkz. 2, s. 5]."));
 		assert.ok(res.markdown.includes("Bilinmeyen kaynaklar [@missing2020] ve tekrar [@missing2020] korunur."));
 		assert.ok(res.markdown.includes("Satır içi kod `[@alpha2024]` ve çift ``[@beta2023]`` dokunulmaz."));
 		assert.ok(res.markdown.includes("[örnek](https://example.com/[@notcite])"));

@@ -504,18 +504,22 @@ export async function printModelList(settingsPath: string, authPath: string): Pr
 		return;
 	}
 
-	let lastProvider: string | undefined;
+	const grouped = new Map<string, string[]>();
 	for (const spec of status.availableModels) {
 		const [provider] = spec.split("/", 1);
-		if (provider !== lastProvider) {
-			lastProvider = provider;
-			printSection(provider);
+		const bucket = grouped.get(provider);
+		if (bucket) bucket.push(spec);
+		else grouped.set(provider, [spec]);
+	}
+	for (const [provider, specs] of grouped) {
+		printSection(provider);
+		for (const spec of specs) {
+			const markers = [
+				spec === status.current ? "geçerli" : undefined,
+				spec === status.recommended ? "önerilen" : undefined,
+			].filter(Boolean);
+			printInfo(`${spec}${markers.length > 0 ? ` (${markers.join(", ")})` : ""}`);
 		}
-		const markers = [
-			spec === status.current ? "geçerli" : undefined,
-			spec === status.recommended ? "önerilen" : undefined,
-		].filter(Boolean);
-		printInfo(`${spec}${markers.length > 0 ? ` (${markers.join(", ")})` : ""}`);
 	}
 }
 

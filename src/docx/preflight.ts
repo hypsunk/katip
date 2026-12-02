@@ -15,6 +15,7 @@ export interface StripDocxMetadataResult { stripped: string[]; }
 export interface DergiparkPreflightCheck { id: string; label: string; status: PreflightCheckStatus; message: string; details?: string[]; }
 
 export interface DergiparkPreflightReport {
+	kind?: "dergipark" | "yok-tez";
 	ok: boolean; readyForBlindReview: boolean; blindReviewRequested: boolean;
 	checks: DergiparkPreflightCheck[]; errors: string[]; warnings: string[]; summary: string;
 }
@@ -377,6 +378,7 @@ export function runDergiparkPreflight(
 	const readyForBlindReview = leakages.length === 0;
 
 	return {
+		kind: "dergipark",
 		ok: errors.length === 0,
 		readyForBlindReview,
 		blindReviewRequested: blindReview,
@@ -613,6 +615,7 @@ export function runYokTezPreflight(ir: DocxIr, profile?: DocxProfile): DocxPrefl
 	const passCount = checks.filter((c) => c.status === "pass").length;
 	const profileTag = profile?.id ? ` (${profile.id})` : "";
 	return {
+		kind: "yok-tez",
 		ok: errors.length === 0,
 		readyForBlindReview: false,
 		blindReviewRequested: false,
@@ -623,14 +626,21 @@ export function runYokTezPreflight(ir: DocxIr, profile?: DocxProfile): DocxPrefl
 	};
 }
 
-/** DergiPark ön kontrol raporunu CLI çıktısı için okunaklı Türkçe metne biçimlendirir. */
+/** DergiPark veya YÖK Tez ön kontrol raporunu CLI çıktısı için okunaklı Türkçe metne biçimlendirir. */
 export function formatPreflightReportTurkish(report: DergiparkPreflightReport): string {
 	const tag: Record<PreflightCheckStatus, string> = { pass: "[GEÇTİ]", warn: "[UYARI]", fail: "[HATA]" };
-	const lines: string[] = [
-		"DergiPark Gönderim Öncesi Kontrol Raporu",
-		`Genel Durum: ${report.ok ? "UYGUN" : "ENGEL VAR"} | Kör Hakemlik: ${report.readyForBlindReview ? "Hazır" : "Sızıntı Var"}`,
-		"",
-	];
+	const isYokTez = report.kind === "yok-tez" || /^YÖK Tez ön kontrol/iu.test(report.summary ?? "");
+	const lines: string[] = isYokTez
+		? [
+			"YÖK Tez Ön Kontrol Raporu",
+			`Genel Durum: ${report.ok ? "UYGUN" : "ENGEL VAR"}`,
+			"",
+		]
+		: [
+			"DergiPark Gönderim Öncesi Kontrol Raporu",
+			`Genel Durum: ${report.ok ? "UYGUN" : "ENGEL VAR"} | Kör Hakemlik: ${report.readyForBlindReview ? "Hazır" : "Sızıntı Var"}`,
+			"",
+		];
 	for (const check of report.checks) {
 		lines.push(`${tag[check.status]} ${check.label}: ${check.message}`);
 		for (const detail of check.details ?? []) lines.push(`  - ${detail}`);

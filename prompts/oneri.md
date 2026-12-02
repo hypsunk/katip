@@ -35,7 +35,7 @@ Aşağıdaki akademik bileşenlerin her birini somut, ölçülebilir ve denetlen
 
 - `slug`: Adım 1'de türetilen slug
 - `docKind`: `"oneri"`
-- `payload`: `{ schemaVersion: 1, title, degreeLevel, date?, problemStatement, purposeAndSignificance, researchQuestions, hypothesesOrAssumptions, literatureGapSummary, methodologyPlan, ethicsAndKvkkChecklist: { ethicsApprovalRequired, kvkkScope, informedConsentPlan, dataRetentionPlan, notes? }, timeline: [{ phase, period, deliverable }], expectedContributions, limitations, sources: [{ title, url }] }`
+- `payload`: `{ schemaVersion: 1, title, degreeLevel, date?, problemStatement, purposeAndSignificance, researchQuestions, hypothesesOrAssumptions, literatureGapSummary, methodologyPlan, ethicsAndKvkkChecklist: { ethicsApprovalRequired, kvkkScope, informedConsentPlan, dataRetentionPlan, notes? }, timeline: [{ phase, period, deliverable }], expectedContributions, limitations, sources: [{ title, url, authors?, year?, doi?, venue? }] }`
 
 Motor şema ve yapısal linter denetimini tamamlayıp şu dosyaları yazar:
 - `outputs/<slug>-oneri.md`

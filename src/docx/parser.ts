@@ -184,8 +184,9 @@ function isTableSeparator(line: string): boolean {
 	return cells.every((cell) => /^:?-{3,}:?$/u.test(cell));
 }
 
-function parseBlocks(lines: string[]): DocxBlock[] {
+function parseBlocks(lines: string[], options: { preserveSingleLineParagraphs?: boolean } = {}): DocxBlock[] {
 	const blocks: DocxBlock[] = [];
+	const preserveLineItems = options.preserveSingleLineParagraphs === true;
 	let i = 0;
 
 	while (i < lines.length) {
@@ -270,10 +271,11 @@ function parseBlocks(lines: string[]): DocxBlock[] {
 			continue;
 		}
 
-		// Paragraph (collect consecutive non-empty, non-block lines)
+		// Paragraph (collect consecutive non-empty, non-block lines; bibliography keeps 1 line per entry unless indented)
 		const paraLines: string[] = [];
 		while (i < lines.length) {
-			const cur = lines[i].trim();
+			const rawLine = lines[i];
+			const cur = rawLine.trim();
 			if (
 				cur.length === 0 ||
 				cur.startsWith("#") ||
@@ -283,6 +285,9 @@ function parseBlocks(lines: string[]): DocxBlock[] {
 				/^\d+\.\s+/u.test(cur) ||
 				isFigureOrCaptionStart(cur)
 			) {
+				break;
+			}
+			if (preserveLineItems && paraLines.length > 0 && !/^\s{2,}\S/u.test(rawLine)) {
 				break;
 			}
 			paraLines.push(cur);
@@ -314,10 +319,11 @@ function parseMarkdownStructure(markdown: string): {
 
 	const flushSection = () => {
 		if (!currentSection) return;
+		const isBib = BIBLIOGRAPHY_TITLE_RE.test(currentSection.title.trim());
 		sections.push({
 			level: currentSection.level,
 			title: currentSection.title,
-			blocks: parseBlocks(currentSection.rawLines),
+			blocks: parseBlocks(currentSection.rawLines, { preserveSingleLineParagraphs: isBib }),
 		});
 		currentSection = null;
 	};
@@ -711,7 +717,9 @@ export function parseKatipWorkspace(options: ParseKatipWorkspaceOptions): DocxIr
 	const { title, metadata } = parsed;
 	if (parsed.sections.length === 0) {
 		throw new Error(
-			`Markdown raporu hiçbir bölüm başlığı (# veya ##) içermiyor; DOCX üretimi için en az bir bölüm gereklidir: ${paths.final}`,
+			title
+				? `Markdown raporu yalnızca ana başlık (#) içeriyor; DOCX üretimi için en az bir alt bölüm başlığı (##) gereklidir: ${paths.final}`
+				: `Markdown raporu hiçbir bölüm başlığı (# veya ##) içermiyor; DOCX üretimi için en az bir bölüm gereklidir: ${paths.final}`,
 		);
 	}
 	const siblingProvenance = join(dirname(paths.final), `${basename(paths.final, extname(paths.final))}.provenance.md`);

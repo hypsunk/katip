@@ -6,9 +6,23 @@ const SOURCE_LINK_SCHEMA = Type.Object(
 	{
 		title: Type.String({ minLength: 1, maxLength: 500 }),
 		url: Type.String({ minLength: 1, maxLength: 2048 }),
+		authors: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 30 })),
+		year: Type.Optional(Type.Integer({ minimum: 1400, maximum: 2100 })),
+		doi: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
+		venue: Type.Optional(Type.String({ minLength: 1, maxLength: 400 })),
 	},
 	{ additionalProperties: false },
 );
+
+function formatAuxSourceLine(s, idx) {
+	const parts = [s.title.trim()];
+	if (Array.isArray(s.authors) && s.authors.length > 0) parts.push(s.authors.join(", "));
+	if (typeof s.venue === "string" && s.venue.trim()) parts.push(s.venue.trim());
+	if (typeof s.year === "number" && Number.isInteger(s.year)) parts.push(String(s.year));
+	if (typeof s.doi === "string" && s.doi.trim()) parts.push(`doi:${s.doi.trim()}`);
+	parts.push(s.url.trim());
+	return `${idx + 1}. ${parts.join(" — ")}`;
+}
 
 export const TEKRARLA_SCHEMA = Type.Object(
 	{
@@ -204,7 +218,7 @@ export function renderOneri(p, date) {
 		"",
 		"## Kaynakça",
 		"",
-		...p.sources.map((s, idx) => `${idx + 1}. ${s.title.trim()} — ${s.url.trim()}`),
+		...p.sources.map((s, idx) => formatAuxSourceLine(s, idx)),
 		"",
 	];
 	return {

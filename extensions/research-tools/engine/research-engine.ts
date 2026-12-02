@@ -320,9 +320,19 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 			// istekte görünmez. Motor çağrısı bunları açsın; model bir sonraki
 			// istekte web_search/fetch_content ve subagent araçlarını görür.
 			if (ctx.executeTool) {
-				progress.update({ phase: "Araç erişimleri hazırlanıyor" }, { force: true });
-				await ctx.executeTool("web_enable", {}).catch(() => undefined);
-				await ctx.executeTool("subagents_enable", {}).catch(() => undefined);
+				const activeTools = typeof (pi as { getActiveTools?: unknown }).getActiveTools === "function"
+					? (pi as { getActiveTools: () => string[] }).getActiveTools()
+					: undefined;
+				const allToolNames = typeof (pi as { getAllTools?: unknown }).getAllTools === "function"
+					? (pi as { getAllTools: () => Array<string | { name?: string }> }).getAllTools().map((t) => (typeof t === "string" ? t : t?.name ?? ""))
+					: undefined;
+				const needWeb = !(Array.isArray(activeTools) && activeTools.includes("web_search")) && (!allToolNames || allToolNames.includes("web_enable"));
+				const needSubagents = !(Array.isArray(activeTools) && activeTools.includes("subagent")) && (!allToolNames || allToolNames.includes("subagents_enable"));
+				if (needWeb || needSubagents) {
+					progress.update({ phase: "Araç erişimleri hazırlanıyor" }, { force: true });
+					if (needWeb) await ctx.executeTool("web_enable", {}).catch(() => undefined);
+					if (needSubagents) await ctx.executeTool("subagents_enable", {}).catch(() => undefined);
+				}
 			}
 			if (params.islem === "kanal_durum") {
 				progress.update({ phase: "Kanal makbuzları özetleniyor", detail: params.slug }, { force: true });

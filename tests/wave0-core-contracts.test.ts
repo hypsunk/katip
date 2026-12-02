@@ -81,6 +81,7 @@ test("report-paths resolves unified priority order, preferThesis, and helper suf
 			"outputs/klinik-llm-hizli.md",
 			"outputs/klinik-llm-oneri.md",
 			"outputs/klinik-llm-comparison.md",
+			"outputs/klinik-llm-scrape.md",
 		]);
 
 		const oneri = join(dir, "outputs", `${slug}-oneri.md`);
