@@ -42,9 +42,88 @@ const WORKFLOW_SHORT_DESCRIPTIONS: Record<string, string> = {
 	"/deney": "Hipotez dener, ölçüt kanıtı kaydeder",
 	"/taslak": "Bulguları makale taslağına dönüştürür",
 	"/tekrarla": "Makale veya ölçüt için tekrarlama planı",
+	"/oneri": "Problem, yöntem, etik/KVKK tez önerisi",
+	"/tez": "Çok bölümlü tez · durum / birlestir",
 };
 
-const FOOTER_HINT = "Ctrl+O kart aç · Ctrl+T düşünme · /yardim tüm komutlar · /ciktilar son raporlar";
+interface UsageFlowStep {
+	text: string;
+	command?: string;
+}
+
+interface UsageFlowRecipe {
+	label: string;
+	requires: readonly string[];
+	steps: readonly UsageFlowStep[];
+}
+
+const USAGE_FLOW_RECIPES: readonly UsageFlowRecipe[] = [
+	{
+		label: "1. Hızlı Ödev / Seminer",
+		requires: ["arastir", "taslak"],
+		steps: [
+			{ text: "/arastir <konu>", command: "arastir" },
+			{ text: "/taslak <slug>", command: "taslak" },
+			{ text: "/ciktilar (İncele)", command: "ciktilar" },
+			{ text: "/docx <slug>", command: "docx" },
+		],
+	},
+	{
+		label: "2. Hakemli Dergi Makalesi",
+		requires: ["literatur", "taslak", "incele"],
+		steps: [
+			{ text: "/literatur <konu> kip:sistemli", command: "literatur" },
+			{ text: "/taslak", command: "taslak" },
+			{ text: "/incele", command: "incele" },
+			{ text: "/docx <slug> dergipark --kor-hakem", command: "docx" },
+		],
+	},
+	{
+		label: "3. YL / Doktora Tezi",
+		requires: ["oneri", "tez"],
+		steps: [
+			{ text: "/oneri <konu>", command: "oneri" },
+			{ text: "/tez baslat --oneri", command: "tez" },
+			{ text: "/tez <slug>", command: "tez" },
+			{ text: "/kaynak dogrula", command: "kaynak" },
+			{ text: "/tez birlestir", command: "tez" },
+			{ text: "/docx --tez", command: "docx" },
+		],
+	},
+	{
+		label: "4. PDF & Kaynakça Yönetimi",
+		requires: ["ozetle", "karsilastir"],
+		steps: [
+			{ text: "/arama (Kütüphaneye ekle)", command: "arama" },
+			{ text: "/ozetle <pdf>", command: "ozetle" },
+			{ text: "/karsilastir", command: "karsilastir" },
+			{ text: "/kaynak dogrula", command: "kaynak" },
+		],
+	},
+	{
+		label: "5. Kod Denetimi & Deney",
+		requires: ["denetle", "tekrarla", "deney"],
+		steps: [
+			{ text: "/denetle <depo>", command: "denetle" },
+			{ text: "/tekrarla <makale>", command: "tekrarla" },
+			{ text: "/deney <fikir>", command: "deney" },
+			{ text: "/taslak", command: "taslak" },
+		],
+	},
+	{
+		label: "6. Devam & Dosya Yönetimi",
+		requires: ["ciktilar", "arastirma"],
+		steps: [
+			{ text: "/ciktilar (Oku · İncele · DOCX)", command: "ciktilar" },
+			{ text: "/arastirma (kesilen koşuya --devam)", command: "arastirma" },
+			{ text: "/docx ayar", command: "docx" },
+		],
+	},
+];
+
+const WIZARD_TIP_COMMANDS = ["literatur", "ozetle", "kaynak", "docx", "ciktilar"] as const;
+
+const FOOTER_HINT = "Ctrl+O kart aç · Ctrl+T düşünme · /yardim tüm komutlar · /ciktilar eylem merkezi";
 
 function formatHeaderPath(path: string): string {
 	const home = homedir();
@@ -282,6 +361,64 @@ function renderWorkflowCard(
 	return renderBentoCard(theme, cardW, bgToken, railColor, title, body);
 }
 
+function resolveAvailableUsageFlows(loadedCommandNames: ReadonlySet<string>): Array<{ label: string; steps: string[] }> {
+	const out: Array<{ label: string; steps: string[] }> = [];
+	for (const recipe of USAGE_FLOW_RECIPES) {
+		if (!recipe.requires.every((cmd) => loadedCommandNames.has(cmd))) continue;
+		const steps = recipe.steps
+			.filter((step) => !step.command || loadedCommandNames.has(step.command))
+			.map((step) => step.text);
+		if (steps.length >= 2) {
+			out.push({ label: recipe.label, steps });
+		}
+	}
+	return out;
+}
+
+function formatUsageFlowRow(
+	theme: Theme,
+	flow: { label: string; steps: string[] },
+	innerW: number,
+): string {
+	const chain = flow.steps
+		.map((step) => theme.fg("accent", step))
+		.join(theme.fg("dim", " → "));
+	if (innerW < 58) {
+		const shortLabel = flow.label.replace(/^\d+\.\s*/, "");
+		return truncateVisible(`${theme.fg("text", shortLabel)}: ${chain}`, innerW);
+	}
+	const labelW = innerW >= 80 ? 27 : 22;
+	const labelText = theme.fg("text", padRight(flow.label, labelW));
+	const chainW = Math.max(0, innerW - labelW - 1);
+	if (chainW === 0) return labelText;
+	return `${labelText} ${truncateVisible(chain, chainW)}`;
+}
+
+function renderUsageFlowsCard(
+	theme: Theme,
+	cardW: number,
+	flows: ReadonlyArray<{ label: string; steps: string[] }>,
+	loadedCommandNames: ReadonlySet<string>,
+): string[] {
+	if (flows.length === 0) return [];
+	const innerW = Math.max(1, cardW - 3);
+	const body = flows.map((flow) => formatUsageFlowRow(theme, flow, innerW));
+	const wizardCmds = WIZARD_TIP_COMMANDS.filter((name) => loadedCommandNames.has(name)).map((name) => `/${name}`);
+	if (wizardCmds.length > 0) {
+		const cmdList = wizardCmds.join(", ");
+		const tipLine = `${theme.fg("success", "✦ İpucu:")} ${theme.fg("dim", "Bayrak ezberleme — boş")} ${theme.fg("accent", cmdList)} ${theme.fg("dim", "+ Enter sihirbazı açar")}`;
+		body.push(truncateVisible(tipLine, innerW));
+	}
+	return renderBentoCard(
+		theme,
+		cardW,
+		"customMessageBg",
+		"mdLink",
+		"◆ Nasıl Kullanılır? — Uçtan Uca Akademik Akışlar",
+		body,
+	);
+}
+
 function createDimmedTheme(theme: Theme): Theme {
 	return {
 		fg: (_color: Parameters<Theme["fg"]>[0], text: string) => theme.fg("dim", text),
@@ -327,9 +464,12 @@ export function installKatipHeader(
 
 	return cache.agentSummaryPromise.then((agentData) => {
 		const resources = detectSystemResources();
+		const allCommands = pi.getCommands();
+		const loadedCommandNames = new Set(allCommands.map((cmd) => cmd.name));
 		const workflows = getResearchWorkflows(pi);
+		const usageFlows = resolveAvailableUsageFlows(loadedCommandNames);
 		const toolCount = pi.getAllTools().length;
-		const commandCount = pi.getCommands().length;
+		const commandCount = allCommands.length;
 		const agentCount = agentData.agents.length + agentData.chains.length;
 		const agentLabels = agentData.agents.map((name) => AGENT_ROLE_LABELS[name] ?? name);
 		const activitySnapshot = getRecentActivitySummary(ctx);
@@ -577,6 +717,20 @@ export function installKatipHeader(
 						}
 						push("");
 					}
+				}
+
+				const flowCardLines = renderUsageFlowsCard(
+					card3Dimmed ? dimTheme : theme,
+					gridW,
+					usageFlows,
+					loadedCommandNames,
+				);
+				if (flowCardLines.length > 0) {
+					if (isWide) push("");
+					for (const line of flowCardLines) {
+						push(line);
+					}
+					if (!isWide) push("");
 				}
 
 				if (isWide) push("");

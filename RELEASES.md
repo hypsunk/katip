@@ -4,6 +4,14 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.6.7 — 2026-12-02
+
+- **Kararlı sürüm (`v0.6.7`):** `v0.6.7-dev001`–`v0.6.7-dev006` arasındaki tüm geliştirmeleri birleştirir: 38 akademik kaynak (`iascholar`, CORE v3, `chemrxiv`, `eartharxiv`, `psyarxiv`, `socarxiv`, `lens`, `dimensions`, `orcid`, `cited_by`, `journal_check`), 17x–33x hızlandırılmış DOI/ön baskı/ORCID/halüsinasyon/ISSN doğrulaması, isteğe bağlı Scrapling/API web getirme yedeği, P0–P3 komut ergonomisi (sade `/` tamamlama, `/docx ayar`, TUI `/kaynak` ve deterministik `/tez`, katmanlı `katip yardim`, `/ciktilar` ve `/arama` eylem merkezleri, `papers/*.md` DOCX keşfi, kapalı uçsuz iş akışı devirleri) ve TUI anasayfasında genişletilmiş 6 akademik kullanım akışı Bento bandı.
+
+## v0.6.7-dev006 — 2026-12-02
+
+- **TUI anasayfasında genişletilmiş "Uçtan Uca Akademik Akışlar" Bento bandı (Öneri B):** `extensions/research-tools/ui/header.ts` içindeki 2×2 Bento ızgarasının hemen altına aynı `▌` şerit ve tema token'larıyla tam genişlikte **6 akademik kullanım akışı** (1. Hızlı Ödev/Seminer, 2. Hakemli Dergi Makalesi, 3. YL/Doktora Tezi, 4. PDF & Kaynakça Yönetimi, 5. Kod Denetimi & Deney, 6. Devam & Dosya Yönetimi) ve interaktif sihirbaz ipucu satırı eklendi; akışlar yalnızca yüklü komutları gösterir ve tüm terminal genişliklerine sığar. `/oneri` ve `/tez` için kısa kart açıklamaları eklendi.
+
 ## v0.6.7-dev005 — 2026-12-02
 
 - **Sade `/` tamamlama menüsü, kademeli yardım ve `/docx ayar` birleştirme:** `.katip/config/commands.json` ve `extensions/research-tools/ui/command-filter.ts` ile varsayılan `/` tamamlama listesinden `/skill:*` girdileri, `docparser:doctor`, `docx-ayar` takma adı ve 13 geliştirici Pi yerleşiği gizlendi; 15 KATIP araştırma iş akışının tamamı ve temel Pi komutları (`/model`, `/thinking`, `/settings`, `/login`, `/logout`, `/import`, `/export`, `/compact`, `/hotkeys`, `/new`, `/quit`) görünür tutuldu (`/yardim --tumu` tüm gizli komutları da gösterir). `/docx ayar ...` kanonik DOCX ayar alt komutu olarak eklendi (`/docx-ayar` geriye dönük gizli takma ad olarak korunur). Terminalde `katip yardim` kısa akademik özet sunar; `katip yardim --tumu` (veya `--gelismis`) `katip gunluk`, `alpha` ve dahili `arastirma` motoru dâhil tam kataloğu listeler.

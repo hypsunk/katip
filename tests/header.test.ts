@@ -471,3 +471,62 @@ test("installKatipHeader lifecycle handles agent_start, agent_settled, and dispo
 		else delete process.env.TERM;
 	}
 });
+
+test("KATIP header renders expanded Öneri B academic usage flows band below 2x2 Bento and fits all widths", async () => {
+	let headerFactory: HeaderFactory | undefined;
+	const fullCommands = [
+		...ALL_WORKFLOW_COMMANDS,
+		{ source: "prompt", name: "oneri", description: "Tez önerisi" },
+		{ source: "prompt", name: "tez", description: "Çok bölümlü tez" },
+		{ source: "extension", name: "arama", description: "38 veritabanı" },
+		{ source: "extension", name: "kaynak", description: "Referans kütüphanesi" },
+		{ source: "extension", name: "docx", description: "DOCX üret" },
+		{ source: "extension", name: "ciktilar", description: "Çıktılar" },
+		{ source: "extension", name: "arastirma", description: "Araştırma koşuları" },
+	];
+	const pi = {
+		getCommands: () => fullCommands,
+		getAllTools: () => [{ name: "read" }],
+	};
+	const ctx = {
+		hasUI: true,
+		model: { provider: "openai", id: "gpt-5.5" },
+		cwd: process.cwd(),
+		sessionManager: {
+			getBranch: () => [],
+			getSessionName: () => "flows-test",
+			getSessionId: () => "session-flows",
+		},
+		ui: {
+			setHeader: (factory: HeaderFactory) => {
+				headerFactory = factory;
+			},
+		},
+	};
+
+	await installKatipHeader(pi as any, ctx as any, {});
+	assert.ok(headerFactory);
+
+	for (const width of [140, 120, 92, 50]) {
+		const spy = createSpyTheme();
+		const lines = headerFactory(undefined, spy.theme as any).render(width);
+		const plain = stripAnsi(lines.join("\n"));
+
+		for (const line of lines) {
+			assert.ok(
+				visibleWidth(line) <= width,
+				`expected line width ${visibleWidth(line)} <= ${width} at width ${width}: ${stripAnsi(line)}`,
+			);
+		}
+		if (width >= 92) {
+			assert.ok(plain.includes("Uçtan Uca Akademik Akışlar"), `expected usage flows heading at width ${width}`);
+			assert.ok(plain.includes("1. Hızlı Ödev / Seminer"));
+			assert.ok(plain.includes("2. Hakemli Dergi Makalesi"));
+			assert.ok(plain.includes("3. YL / Doktora Tezi"));
+			assert.ok(plain.includes("4. PDF & Kaynakça Yönetimi"));
+			assert.ok(plain.includes("5. Kod Denetimi & Deney"));
+			assert.ok(plain.includes("6. Devam & Dosya Yönetimi"));
+			assert.ok(plain.includes("✦ İpucu:"));
+		}
+	}
+});
