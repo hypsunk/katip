@@ -21,7 +21,7 @@
   <g transform="translate(24, 56)">
     <rect x="0" y="0" width="406" height="114" rx="4" fill="#F4F4F5" stroke="#A1A1AA" stroke-width="1.2"/>
     <text x="18" y="26" class="m" font-size="12" font-weight="700" fill="#16A34A">01 // KEŞİF MOTORU</text>
-    <text x="18" y="52" class="s" font-size="18" font-weight="700" fill="#09090B">28 Akademik Kaynak</text>
+    <text x="18" y="52" class="s" font-size="18" font-weight="700" fill="#09090B">38 Akademik Kaynak</text>
     <text x="18" y="76" class="s" font-size="13.5" fill="#27272A">OpenAlex, PubMed, Europe PMC, TR Dizin, YÖK Tez, DergiPark</text>
     <text x="18" y="98" class="m" font-size="12" fill="#52525B">/arastir · /derinarastir · /literatur · /scrape</text>
   </g>
@@ -47,7 +47,7 @@
     <rect x="0" y="0" width="406" height="114" rx="4" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.2"/>
     <text x="18" y="26" class="m" font-size="12" font-weight="700" fill="#16A34A">03 // KAYNAKÇA &amp; TEZ</text>
     <text x="18" y="52" class="s" font-size="18" font-weight="700" fill="#09090B">Gerçek CSL &amp; Tez Birleştirici</text>
-    <text x="18" y="76" class="s" font-size="13.5" fill="#27272A">APA 7, İSNAD 2, IEEE, Vancouver · Retraction Watch &amp; Crossref</text>
+    <text x="18" y="76" class="s" font-size="13" fill="#27272A">APA 7, İSNAD 2, IEEE, Vancouver · Crossref, DataCite &amp; OpenAlex</text>
     <text x="18" y="98" class="m" font-size="12" fill="#52525B">katip kaynak · katip tez baslat | birlestir</text>
   </g>
 
@@ -58,8 +58,8 @@
   <g transform="translate(470, 192)">
     <rect x="0" y="0" width="406" height="114" rx="4" fill="#F4F4F5" stroke="#16A34A" stroke-width="1.3"/>
     <text x="18" y="26" class="m" font-size="12" font-weight="700" fill="#16A34A">04 // YAYIN TESLİMİ</text>
-    <text x="18" y="52" class="s" font-size="18" font-weight="700" fill="#09090B">YÖK Tez &amp; DergiPark DOCX</text>
+    <text x="18" y="52" class="s" font-size="18" font-weight="700" fill="#09090B">KAEÜ, YÖK Tez &amp; DergiPark DOCX</text>
     <text x="18" y="76" class="s" font-size="13.5" fill="#27272A">5 YAML profili (kaeu, itu, odtu, hacettepe) · --kor-hakem</text>
-    <text x="18" y="98" class="m" font-size="12" fill="#16A34A">katip docx uret --profil kaeu --dogrula</text>
+    <text x="18" y="98" class="m" font-size="12" fill="#16A34A">katip docx uret --bicim kaeu --on-kontrol --dogrula</text>
   </g>
 </svg>

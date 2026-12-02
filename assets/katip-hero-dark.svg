@@ -31,7 +31,7 @@
   <line x1="1" y1="42" x2="899" y2="42" stroke="#27272A" stroke-width="1"/>
   <circle class="dot" cx="26" cy="21" r="4.5" fill="#22C55E"/>
   <text x="42" y="26" class="m" font-size="13" font-weight="700" fill="#FAFAFA">@hypsunk/katip</text>
-  <text x="172" y="26" class="m" font-size="13" fill="#A1A1AA">v0.6.6</text>
+  <text x="172" y="26" class="m" font-size="13" fill="#A1A1AA">v0.7.0</text>
   <text x="874" y="26" text-anchor="end" class="m" font-size="12" fill="#A1A1AA">NODE &gt;=22.22 · MIT · PI_TELEMETRY=0</text>
 
   <!-- Upper Band: Vector KATIP Block Logo + Tagline + Install -->
@@ -71,7 +71,7 @@
     <rect x="276.4" y="116.4" width="18.4" height="12.6" fill="#FAFAFA"/>
   </g>
   <text x="372" y="88" class="s" font-size="21" font-weight="700" fill="#FAFAFA">Türkçe Yapay Zekâ Araştırma CLI'ı</text>
-  <text x="372" y="116" class="s" font-size="14.5" fill="#A1A1AA">28 akademik kaynak · 15 iş akışı · 3 alt-ajan · gerçek CSL · YÖK/DergiPark DOCX</text>
+  <text x="372" y="116" class="s" font-size="14" fill="#A1A1AA">38 akademik kaynak · 15 iş akışı · 3 alt-ajan · CSL · KAEÜ/YÖK/DergiPark DOCX</text>
 
   <!-- Crisp Install Command Bar -->
   <rect x="28" y="150" width="844" height="42" rx="4" fill="#111114" stroke="#27272A" stroke-width="1"/>
@@ -94,15 +94,15 @@
   <!-- Staggered Output Lines (14px Crisp!) -->
   <g class="r1">
     <text x="44" y="294" class="m" font-size="13.5" font-weight="700" fill="#22C55E">[OK]</text>
-    <text x="92" y="294" class="m" font-size="13.5" fill="#D4D4D8">28 kaynak tarandı · OpenAlex, PubMed, TR Dizin, DergiPark, YÖK Tez</text>
+    <text x="92" y="294" class="m" font-size="13.5" fill="#D4D4D8">26 keşif kanalı tarandı · OpenAlex, PubMed, TR Dizin, DergiPark, YÖK Tez</text>
   </g>
   <g class="r2">
     <text x="44" y="322" class="m" font-size="13.5" font-weight="700" fill="#22C55E">[OK]</text>
-    <text x="92" y="322" class="m" font-size="13.5" fill="#D4D4D8">PRISMA 2020 + Crossref/Retraction Watch DOI doğrulandı (0 geri çekilen)</text>
+    <text x="92" y="322" class="m" font-size="13.5" fill="#D4D4D8">PRISMA 2020 + Crossref/DataCite/OpenAlex DOI doğrulandı (0 geri çekilen)</text>
   </g>
   <g class="r3">
     <text x="44" y="350" class="m" font-size="13.5" font-weight="700" fill="#22C55E">[OK]</text>
-    <text x="92" y="350" class="m" font-size="13.5" font-weight="600" fill="#FAFAFA">outputs/klinik-llm-yok-tez.docx · dergipark.docx · .provenance.md hazır</text>
+    <text x="92" y="350" class="m" font-size="13.5" font-weight="600" fill="#FAFAFA">outputs/klinik-llm-kaeu.docx · dergipark.docx · .provenance.md hazır</text>
   </g>
 
   <line x1="28" y1="368" x2="872" y2="368" stroke="#27272A" stroke-width="1"/>

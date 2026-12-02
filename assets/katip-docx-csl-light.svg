@@ -10,13 +10,13 @@
 
   <rect x="1" y="1" width="898" height="390" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.2"/>
   <line x1="1" y1="38" x2="899" y2="38" stroke="#D4D4D8" stroke-width="1"/>
-  <text x="24" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#52525B">DOCX &amp; CSL // YÖK TEZ, DERGİPARK VE GERÇEK ATIF MOTORU</text>
+  <text x="24" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#52525B">DOCX &amp; CSL // KAEÜ, YÖK TEZ, DERGİPARK VE GERÇEK ATIF MOTORU</text>
   <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#16A34A">OOXML SEQ/REF</text>
 
   <!-- Left: YÖK Tez -->
   <g transform="translate(24, 56)">
     <rect x="0" y="0" width="416" height="252" rx="4" fill="#F4F4F5" stroke="#A1A1AA" stroke-width="1.2"/>
-    <text x="18" y="30" class="s" font-size="18" font-weight="700" fill="#09090B">YÖK Tez DOCX</text>
+    <text x="18" y="30" class="s" font-size="18" font-weight="700" fill="#09090B">KAEÜ &amp; YÖK Tez DOCX</text>
     <rect x="240" y="12" width="160" height="24" rx="4" fill="#DCFCE7" stroke="#86EFAC"/>
     <text x="320" y="28.5" text-anchor="middle" class="m" font-size="11.5" font-weight="700" fill="#166534">Saf Node.js · 0 Python</text>
     <line x1="18" y1="46" x2="398" y2="46" stroke="#D4D4D8" stroke-width="1"/>
@@ -44,7 +44,7 @@
     <text x="18" y="198" class="s" font-size="13.5" fill="#27272A">• Roma / Arapça sayfa numaralandırma ve kenar ölçüsü</text>
 
     <rect class="ok" x="18" y="212" width="380" height="28" rx="4" fill="#DCFCE7" stroke="#86EFAC"/>
-    <text x="30" y="231" class="m" font-size="12.5" font-weight="700" fill="#166534">[OK] katip docx uret --tez --profil kaeu --dogrula</text>
+    <text x="30" y="231" class="m" font-size="12.5" font-weight="700" fill="#166534">[OK] katip docx uret --tez --bicim kaeu --dogrula</text>
   </g>
 
   <!-- Right: DergiPark & PRISMA -->
@@ -74,8 +74,8 @@
     <text x="343" y="120" text-anchor="middle" class="m" font-size="13.5" font-weight="700" fill="#166534">n = 24</text>
 
     <text x="18" y="156" class="s" font-size="13.5" fill="#27272A">• --kor-hakem: yazar, kurum, ORCID &amp; XML temizliği</text>
-    <text x="18" y="178" class="s" font-size="13.5" fill="#27272A">• --on-kontrol: etik kurul, çıkar çatışması, katkı beyanı</text>
-    <text x="18" y="200" class="s" font-size="13.5" fill="#27272A">• both kipinde PRISMA PNG çıktısını YÖK tezine gömer</text>
+    <text x="18" y="178" class="s" font-size="13.5" fill="#27272A">• --on-kontrol (--kati): YÖK/DergiPark ön kontrol kapısı</text>
+    <text x="18" y="200" class="s" font-size="13.5" fill="#27272A">• both/all kipinde PRISMA PNG çıktısını teze gömer</text>
 
     <rect x="18" y="212" width="380" height="28" rx="4" fill="#FFFFFF" stroke="#D4D4D8"/>
     <text x="30" y="231" class="m" font-size="12.5" fill="#09090B">$ katip docx uret --bicim dergipark --kor-hakem</text>

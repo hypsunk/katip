@@ -36,7 +36,7 @@
     <text x="128" y="104" class="s" font-size="13" fill="#A1A1AA">Koşu paneli, denetim &amp; teslim</text>
 
     <text x="24" y="138" class="m" font-size="13.5" font-weight="700" fill="#FAFAFA">/arama</text>
-    <text x="128" y="138" class="s" font-size="13" fill="#A1A1AA">28 kaynakta doğrudan sorgu</text>
+    <text x="128" y="138" class="s" font-size="13" fill="#A1A1AA">38 kaynakta doğrudan sorgu</text>
 
     <text x="24" y="172" class="m" font-size="13.5" font-weight="700" fill="#A1A1AA">/araclar</text>
     <text x="128" y="172" class="s" font-size="13" fill="#71717A">Etkin Pi araçlarını listele</text>
@@ -48,7 +48,7 @@
     <rect class="cur" x="76" y="207" width="8" height="16" fill="#22C55E"/>
     <text x="388" y="220" text-anchor="end" class="m" font-size="11.5" fill="#A1A1AA">Tab · Enter</text>
 
-    <text x="16" y="260" class="m" font-size="11.5" fill="#A1A1AA">↑↓ gezin · /yardim · /kurulum · /docx-ayar</text>
+    <text x="16" y="260" class="m" font-size="11" fill="#A1A1AA">↑↓ gezin · /sonraki · /ciktilar · /kaynak · /docx ayar</text>
   </g>
 
   <!-- Right: 3 Subagents -->
@@ -68,7 +68,7 @@
     <!-- 3 Agent Boxes -->
     <rect x="16" y="96" width="122" height="96" rx="4" fill="#09090B" stroke="#27272A"/>
     <text x="77" y="120" text-anchor="middle" class="m" font-size="12.5" font-weight="700" fill="#22C55E">researcher</text>
-    <text x="77" y="144" text-anchor="middle" class="s" font-size="12.5" fill="#D4D4D8">28 kaynak</text>
+    <text x="77" y="144" text-anchor="middle" class="s" font-size="12.5" fill="#D4D4D8">38 kaynak</text>
     <text x="77" y="164" text-anchor="middle" class="s" font-size="12.5" fill="#A1A1AA">PDF &amp; tarama</text>
 
     <rect x="147" y="96" width="122" height="96" rx="4" fill="#09090B" stroke="#3F3F46"/>
