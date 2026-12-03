@@ -358,14 +358,17 @@ describe("Lane 4 audit fixes — identity, references, integrity, linter, render
 		assert.equal(integrity.results[0]?.status, "verified");
 		assert.notEqual(integrity.results[0]?.status, "not_found");
 
-		// BUG-WRT-19b: sanitize absolute home dir path in offline Retraction Watch error note
-		const rw = await loadRetractionWatch({
-			offlineOnly: true,
-			cachePath: "C:\\Users\\alice_secret\\.katip\\cache\\retraction-watch.csv",
-		});
-		assert.ok(rw.note);
-		assert.equal(rw.note.includes("alice_secret"), false);
-		assert.match(rw.note, /~\//);
+		// BUG-WRT-19b: sanitize Windows, Linux & macOS absolute home dir paths regardless of host OS
+		for (const samplePath of [
+			"C:\\Users\\alice_secret\\.katip\\cache\\retraction-watch.csv",
+			"/home/alice_secret/.katip/cache/retraction-watch.csv",
+			"/Users/alice_secret/.katip/cache/retraction-watch.csv",
+		]) {
+			const rw = await loadRetractionWatch({ offlineOnly: true, cachePath: samplePath });
+			assert.ok(rw.note, `expected offline note for ${samplePath}`);
+			assert.equal(rw.note.includes("alice_secret"), false, `leaked username for ${samplePath}: ${rw.note}`);
+			assert.match(rw.note, /~\/\.katip\/cache\/retraction-watch\.csv/);
+		}
 	});
 
 	it("BUG-WRT-05, BUG-LAB-07 & BUG-DEEP-05: deduplicates doi.org/arXiv/local/missing-year library records and collects scoped/synthesis published records", () => {

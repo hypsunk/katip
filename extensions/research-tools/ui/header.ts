@@ -128,6 +128,24 @@ const USAGE_FLOW_RECIPES: readonly UsageFlowRecipe[] = [
 const WIZARD_TIP_COMMANDS = ["literatur", "ozetle", "kaynak", "docx", "ciktilar"] as const;
 
 const FOOTER_HINT = "Ctrl+O kart aç · Ctrl+T düşünme · /yardim tüm komutlar · /ciktilar eylem merkezi";
+const PREFERRED_STARTER_COMMANDS = ["arastir", "scrape", "yardim"] as const;
+
+function resolveStarterCommands(loadedCommandNames: ReadonlySet<string>): string[] {
+	const hasCmd = (name: string): boolean => loadedCommandNames.has(name) || loadedCommandNames.has(`/${name}`);
+	const preferred = PREFERRED_STARTER_COMMANDS.filter(hasCmd).map((name) => `/${name}`);
+	if (preferred.length > 0) return preferred;
+	return Array.from(loadedCommandNames)
+		.map((name) => name.trim().replace(/^\/+/u, ""))
+		.filter(Boolean)
+		.slice(0, 3)
+		.map((name) => `/${name}`);
+}
+
+function formatStarterSentence(starters: readonly string[]): string {
+	if (starters.length === 0) return "Temiz çalışma alanı";
+	if (starters.length === 1) return `Temiz çalışma alanı · ${starters[0]} ile başla`;
+	return `Temiz çalışma alanı · ${starters.slice(0, -1).join(", ")} veya ${starters.at(-1)} ile başla`;
+}
 
 function formatHeaderPath(path: string): string {
 	const home = homedir();
@@ -641,8 +659,9 @@ export function installKatipHeader(
 				const sysSummary = sysParts.join(" · ");
 				const agentsSummary = agentLabels.length > 0 ? agentLabels.join(" · ") : "Araştırmacı · Hakem · Doğrulayıcı";
 				const ws = summarizeWorkspaceLive(ctx.cwd);
+				const starterCommands = resolveStarterCommands(loadedCommandNames);
 				const wsSummary = ws.isEmpty
-					? "Temiz çalışma alanı · /arastir, /scrape veya /yardim ile başla"
+					? formatStarterSentence(starterCommands)
 					: `${ws.resumableRuns} koşu · ${ws.outputFiles} çıktı · ${ws.libraryCount} kaynak · DOCX: ${ws.docxLabel}`;
 
 				if (heightMode === "compact") {
@@ -700,9 +719,9 @@ export function installKatipHeader(
 					formatLabeledRow(sessionTheme, "çalışma", ws.isEmpty ? "yeni proje" : `${ws.resumableRuns} koşu · ${ws.outputFiles} çıktı`, sessionInnerW, "text"),
 					formatLabeledRow(sessionTheme, "kütüphane", `${ws.libraryCount} kaynak · DOCX: ${ws.docxLabel}`, sessionInnerW, "dim"),
 				];
-				if (ws.isEmpty) {
-					sessionBody.push(formatLabeledRow(sessionTheme, "başla", "/arastir · /scrape · /yardim", sessionInnerW, "text"));
-				} else if (activitySnapshot) {
+				if (ws.isEmpty && starterCommands.length > 0) {
+					sessionBody.push(formatLabeledRow(sessionTheme, "başla", starterCommands.join(" · "), sessionInnerW, "text"));
+				} else if (!ws.isEmpty && activitySnapshot) {
 					sessionBody.push(formatLabeledRow(sessionTheme, "son etkinlik", activitySnapshot, sessionInnerW, "dim"));
 				}
 				if (agentData.chains.length > 0 && !ws.isEmpty) {

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -226,39 +229,50 @@ test("KATIP 2x2 Bento header renders all groups, rails, backgrounds, and fits al
 });
 
 test("KATIP Bento header does not invent unloaded workflows when only a subset is returned", async () => {
-	let headerFactory: HeaderFactory | undefined;
-	const subset = ALL_WORKFLOW_COMMANDS.filter((c) => c.name === "arastir" || c.name === "ozetle");
-	const pi = {
-		getCommands: () => subset,
-		getAllTools: () => [],
-	};
-	const ctx = {
-		hasUI: true,
-		model: { provider: "openai", id: "gpt-5.5" },
-		cwd: process.cwd(),
-		sessionManager: {
-			getBranch: () => [],
-			getSessionName: () => "subset-test",
-			getSessionId: () => "session-subset",
-		},
-		ui: {
-			setHeader: (factory: HeaderFactory) => {
-				headerFactory = factory;
+	const emptyWorkspace = mkdtempSync(join(tmpdir(), "katip-header-subset-"));
+	try {
+		let headerFactory: HeaderFactory | undefined;
+		const subset = ALL_WORKFLOW_COMMANDS.filter((c) => c.name === "arastir" || c.name === "ozetle");
+		const pi = {
+			getCommands: () => subset,
+			getAllTools: () => [],
+		};
+		const ctx = {
+			hasUI: true,
+			model: { provider: "openai", id: "gpt-5.5" },
+			cwd: emptyWorkspace,
+			sessionManager: {
+				getBranch: () => [],
+				getSessionName: () => "subset-test",
+				getSessionId: () => "session-subset",
 			},
-		},
-	};
+			ui: {
+				setHeader: (factory: HeaderFactory) => {
+					headerFactory = factory;
+				},
+			},
+		};
 
-	await installKatipHeader(pi as any, ctx as any, {});
-	assert.ok(headerFactory);
+		await installKatipHeader(pi as any, ctx as any, {});
+		assert.ok(headerFactory);
 
-	const spy = createSpyTheme();
-	const lines = headerFactory(undefined, spy.theme as any).render(140);
-	const plain = stripAnsi(lines.join("\n"));
+		const spy = createSpyTheme();
+		const fullPlain = stripAnsi(headerFactory(undefined, spy.theme as any).render(140).join("\n"));
+		const compactPlain = stripAnsi(
+			headerFactory({ terminal: { rows: 20, setTitle: () => {} }, requestRender: () => {} }, spy.theme as any)
+				.render(120)
+				.join("\n"),
+		);
 
-	assert.ok(plain.includes("/arastir"));
-	assert.ok(plain.includes("/ozetle"));
-	for (const absent of ["/derinarastir", "/literatur", "/scrape", "/denetle", "/incele", "/karsilastir", "/deney", "/taslak", "/tekrarla"]) {
-		assert.equal(plain.includes(absent), false, `expected unloaded workflow ${absent} not to be invented`);
+		assert.ok(fullPlain.includes("/arastir"));
+		assert.ok(fullPlain.includes("/ozetle"));
+		assert.ok(compactPlain.includes("/arastir"));
+		for (const absent of ["/derinarastir", "/literatur", "/scrape", "/denetle", "/incele", "/karsilastir", "/deney", "/taslak", "/tekrarla"]) {
+			assert.equal(fullPlain.includes(absent), false, `expected unloaded workflow ${absent} not to be invented (full)`);
+			assert.equal(compactPlain.includes(absent), false, `expected unloaded workflow ${absent} not to be invented (compact)`);
+		}
+	} finally {
+		rmSync(emptyWorkspace, { recursive: true, force: true });
 	}
 });
 

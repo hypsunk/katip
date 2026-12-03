@@ -577,27 +577,39 @@ function readCachedIndex(cachePath) {
 	return index;
 }
 
+const WINDOWS_ROOTED_PATH_RE = /^[A-Za-z]:[\\/]/u;
+
 function sanitizeDisplayCachePath(rawPath) {
 	const normalized = String(rawPath ?? "").replace(/\\/g, "/");
 	const prefixes = [process.env.KATIP_HOME, homedir()]
 		.filter((v) => typeof v === "string" && v.trim().length > 0)
 		.map((v) => resolve(v).replace(/\\/g, "/").replace(/\/+$/g, ""));
+	let out = normalized;
 	for (const prefix of prefixes) {
-		if (normalized.toLowerCase() === prefix.toLowerCase()) return "~";
-		if (normalized.toLowerCase().startsWith(`${prefix.toLowerCase()}/`)) {
-			return `~${normalized.slice(prefix.length)}`;
+		if (out.toLowerCase() === prefix.toLowerCase()) return "~";
+		if (out.toLowerCase().startsWith(`${prefix.toLowerCase()}/`)) {
+			out = `~${out.slice(prefix.length)}`;
+			break;
 		}
 	}
-	return normalized.replace(/^(?:[A-Za-z]:)?\/(?:Users|home)\/[^/]+/i, "~");
+	out = out.replace(/^(?:[A-Za-z]:)?\/(?:Users|home)\/[^/]+/i, "~");
+	return out.replace(/(?<=\/)[A-Za-z]:\/(?:Users|home)\/[^/]+/gi, "~");
 }
 
 /** Retraction Watch CSV önbelleğini yükler; seçeneklere göre çevrimdışı okur veya indirir. */
 export async function loadRetractionWatch(options = {}) {
-	const cachePath = options.cachePath ? resolve(options.cachePath) : defaultRetractionWatchCachePath();
+	const rawCachePath = typeof options.cachePath === "string" ? options.cachePath : undefined;
+	const cachePath = rawCachePath ? resolve(rawCachePath) : defaultRetractionWatchCachePath();
 	if (options.requireOptIn && process.env[RETRACTION_WATCH_ENV] !== "1") return rwOutcome(undefined, cachePath, false);
 	const hasLocal = existsSync(cachePath);
 	if (options.offlineOnly) {
-		return hasLocal ? rwOutcome(readCachedIndex(cachePath), cachePath, true) : rwOutcome(undefined, cachePath, false, `Retraction Watch önbellek dosyası bulunamadı (${sanitizeDisplayCachePath(cachePath)}).`);
+		const isCrossOsRooted = Boolean(
+			rawCachePath
+			&& ((process.platform !== "win32" && WINDOWS_ROOTED_PATH_RE.test(rawCachePath))
+				|| (process.platform === "win32" && rawCachePath.startsWith("/"))),
+		);
+		const displayPath = sanitizeDisplayCachePath(isCrossOsRooted ? rawCachePath : cachePath);
+		return hasLocal ? rwOutcome(readCachedIndex(cachePath), cachePath, true) : rwOutcome(undefined, cachePath, false, `Retraction Watch önbellek dosyası bulunamadı (${displayPath}).`);
 	}
 	const allowDownload = options.allowDownload ?? (process.env[RETRACTION_WATCH_ENV] === "1");
 	if (hasLocal && (!allowDownload || retractionWatchCacheFresh(cachePath))) {
