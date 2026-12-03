@@ -28,9 +28,28 @@ export const STUDY_DESIGN_RANK = {
 
 const OA_SPECIFIC_STATUSES = new Set(["gold", "green", "hybrid", "bronze", "diamond"]);
 
+function decodeBasicEntities(text) {
+	if (!text.includes("&")) return text;
+	return text
+		.replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
+			const cp = Number.parseInt(hex, 16);
+			return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+		})
+		.replace(/&#(\d+);/g, (m, dec) => {
+			const cp = Number.parseInt(dec, 10);
+			return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+		})
+		.replace(/&apos;/gi, "'")
+		.replace(/&quot;/gi, "\"")
+		.replace(/&nbsp;/gi, " ")
+		.replace(/&lt;/gi, "<")
+		.replace(/&gt;/gi, ">")
+		.replace(/&amp;/gi, "&");
+}
+
 export function cleanStr(value) {
 	if (typeof value !== "string") return undefined;
-	const normalized = value.replace(/\s+/gu, " ").trim();
+	const normalized = decodeBasicEntities(value).replace(/\s+/gu, " ").trim();
 	return normalized.length > 0 ? normalized : undefined;
 }
 
@@ -83,6 +102,7 @@ export function isGenericVenue(value) {
 	return (
 		norm === "pmc" ||
 		norm === "pubmed" ||
+		norm === "pubmed central" ||
 		norm === "europe pmc" ||
 		norm === "europepmc" ||
 		norm === "web_search" ||

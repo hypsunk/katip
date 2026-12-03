@@ -28,6 +28,7 @@ export interface CanonicalRecordLike {
 	sources?: string[];
 	effectiveIndexes?: string[];
 	integrity?: string | null;
+	studyDesign?: string | null;
 }
 
 export interface PreRankQueryContext {
@@ -186,8 +187,10 @@ function evaluateRecord(record: CanonicalRecordLike, profile: CompiledQuery): { 
 
 	const titleField = indexDocumentText(record.title);
 	const abstractField = indexDocumentText(record.abstract ?? record.abstractSnippet);
-	const p = { t: 0, aNew: 0, aRep: 0 };
-	const e = { t: 0, aNew: 0, aRep: 0 };
+	const trP = { t: 0, aNew: 0, aRep: 0 };
+	const trE = { t: 0, aNew: 0, aRep: 0 };
+	const enP = { t: 0, aNew: 0, aRep: 0 };
+	const enE = { t: 0, aNew: 0, aRep: 0 };
 	const matchedCore = new Set<string>();
 	const matchedPrimary = new Set<string>();
 	let matchedAcronym = false;
@@ -199,7 +202,7 @@ function evaluateRecord(record: CanonicalRecordLike, profile: CompiledQuery): { 
 		if (!inT && !inA) continue;
 		matchedCore.add(token.folded);
 		if (token.primary) matchedPrimary.add(token.folded);
-		const b = token.primary ? p : e;
+		const b = token.isTurkish ? (token.primary ? trP : trE) : (token.primary ? enP : enE);
 		if (inT) b.t += 1;
 		if (inA && !inT) b.aNew += 1;
 		else if (inA) b.aRep += 1;
@@ -215,11 +218,21 @@ function evaluateRecord(record: CanonicalRecordLike, profile: CompiledQuery): { 
 	if (noisyOnly && profile.coreTokens.length >= 2 && matchedCore.size === 1 && !matchedAcronym) return { score: roundScore(-50 + Math.min(40, metaBonus)), demoted: true, indexCount, citations };
 
 	const expFactor = matchedPrimary.size <= 1 && profile.primaryCoreCount >= 3 ? 0.4 : 0.75;
-	const lexical = p.t * 12 + p.aNew * 4 + p.aRep + (e.t * 12 + e.aNew * 4 + e.aRep) * expFactor + genericScore;
-	const breadth = Math.max(0, p.t - 1) * 4 + Math.max(0, p.t + e.t * expFactor - 1) * 6 + (p.aNew + e.aNew * expFactor) * 1.5;
+	const scoreLang = (lp: { t: number; aNew: number; aRep: number }, le: { t: number; aNew: number; aRep: number }) => {
+		const lex = lp.t * 12 + lp.aNew * 4 + lp.aRep + (le.t * 12 + le.aNew * 4 + le.aRep) * expFactor;
+		const br = Math.max(0, lp.t - 1) * 4 + Math.max(0, lp.t + le.t * expFactor - 1) * 6 + (lp.aNew + le.aNew * expFactor) * 1.5;
+		return lex + br;
+	};
+	const trScore = scoreLang(trP, trE);
+	const enScore = scoreLang(enP, enE);
+	const combinedLexical = Math.max(trScore, enScore) + Math.min(trScore, enScore) * 0.25 + genericScore;
+	const designBonus =
+		matchedCore.size >= 2 && (record.studyDesign === "meta_analysis" || record.studyDesign === "systematic_review" || record.studyDesign === "rct" || record.studyDesign === "clinical_trial")
+			? 4
+			: 0;
 	let phraseBonus = 0;
 	for (const { a, b } of profile.bigrams) phraseBonus += matchesBigram(titleField, a, b) ? 3 : matchesBigram(abstractField, a, b) ? 1 : 0;
-	return { score: roundScore(lexical + breadth + Math.min(6, acronymBonus) + Math.min(6, phraseBonus) + metaBonus), demoted: false, indexCount, citations };
+	return { score: roundScore(combinedLexical + designBonus + Math.min(6, acronymBonus) + Math.min(6, phraseBonus) + metaBonus), demoted: false, indexCount, citations };
 }
 
 /** Tek bir kaydın keşif sorgu bağlamıyla olan deterministik alaka puanını hesaplar. */

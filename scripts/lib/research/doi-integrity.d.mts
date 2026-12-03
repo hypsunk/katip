@@ -2,6 +2,8 @@ import type { EntryJournalValidationResult } from "./journal-validation.mjs";
 import type { DoiMetadataMatchResult } from "./reference-hallucination.mjs";
 
 export declare const CROSSREF_BASE: string;
+export declare const DATACITE_BASE: string;
+export declare const OPENALEX_BASE: string;
 export declare const CROSSREF_USER_AGENT: string;
 export declare const EUROPE_PMC_REST_BASE: string;
 export declare const RETRACTION_WATCH_URL: string;
@@ -228,6 +230,14 @@ export declare function fetchCrossrefMessage(
 export declare function fetchCrossrefBatch(
 	dois: readonly string[],
 	options?: CrossrefFetchOptions,
+): Promise<Map<string, Record<string, unknown>>>;
+export declare function fetchDataCiteDoiRecord(
+	doi: string,
+	options?: CrossrefFetchOptions,
+): Promise<Record<string, unknown> | undefined>;
+export declare function fetchOpenAlexDoiBatch(
+	dois: readonly string[],
+	options?: CrossrefFetchOptions & { openAlexApiKey?: string },
 ): Promise<Map<string, Record<string, unknown>>>;
 export declare function fetchEuropePmcResult(
 	doi: string,

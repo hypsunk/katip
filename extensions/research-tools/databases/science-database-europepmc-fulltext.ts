@@ -7,8 +7,8 @@ import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, fetchEuropeP
 const DEFAULT_LIMIT = 2;
 const MAX_LIMIT = 5;
 const DEADLINE_MS = 40_000;
-const SECTION_TEXT_SNIPPET_CHARS = 1_200;
-const ABSTRACT_SNIPPET_CHARS = 2_000;
+const SECTION_TEXT_SNIPPET_CHARS = 3_000;
+const ABSTRACT_SNIPPET_CHARS = 2_500;
 const MAX_SECTIONS_RETURNED = 10;
 const MAX_CAPTIONS_RETURNED = 8;
 
@@ -269,15 +269,76 @@ function classifySection(title: string | undefined, secType: string | undefined)
 	return "other";
 }
 
+function decodeXmlEntities(text: string): string {
+	return text
+		.replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
+			const cp = Number.parseInt(hex, 16);
+			return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
+		})
+		.replace(/&#(\d+);/g, (_m, dec: string) => {
+			const cp = Number.parseInt(dec, 10);
+			return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
+		})
+		.replace(/&nbsp;/gi, " ")
+		.replace(/&quot;/gi, "\"")
+		.replace(/&apos;/gi, "'")
+		.replace(/&lt;/gi, "<")
+		.replace(/&gt;/gi, ">")
+		.replace(/&amp;/gi, "&");
+}
+
+function stripJatsMarkup(fragment: string, excludedTags: readonly string[] = []): string {
+	let cleaned = fragment;
+	for (const tag of excludedTags) {
+		cleaned = cleaned.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, "gi"), " ");
+	}
+	return decodeXmlEntities(
+		cleaned
+			.replace(/<\/(?:p|title|sec|tr|li|caption|label|def|term)>/gi, " ")
+			.replace(/<[^>]+>/g, "")
+			.replace(/\s+/g, " ")
+			.trim(),
+	);
+}
+
+function extractTopLevelXmlBlocks(xml: string, tagName: string): string[] {
+	const blocks: string[] = [];
+	const tokenRe = new RegExp(`<(\\/?)${tagName}\\b([^>]*?)(\\/?)>`, "gi");
+	let depth = 0;
+	let start = -1;
+	for (const m of xml.matchAll(tokenRe)) {
+		const isClose = m[1] === "/";
+		const isSelfClosing = m[3] === "/";
+		if (isSelfClosing) continue;
+		if (!isClose) {
+			if (depth === 0) start = m.index ?? 0;
+			depth += 1;
+		} else if (depth > 0) {
+			depth -= 1;
+			if (depth === 0 && start >= 0) {
+				blocks.push(xml.slice(start, (m.index ?? 0) + m[0].length));
+				start = -1;
+			}
+		}
+	}
+	return blocks;
+}
+
 function parseJats(xml: string): Record<string, unknown> {
 	const parsed = recordValue(xmlParser.parse(xml));
 	const article = recordValue(parsed.article);
 	const body = recordValue(findFirst(article, "body"));
+	const bodyXml = extractTopLevelXmlBlocks(xml, "body")[0] ?? "";
+	const rawSecBlocks = bodyXml ? extractTopLevelXmlBlocks(bodyXml, "sec") : [];
 	const sectionNodes = arrayValue(body.sec);
 	const sections = sectionNodes.map((section, index) => {
 		const record = recordValue(section);
-		const title = truncateText(nodeText(record.title), 240);
-		const text = nodeText(record, new Set(["fig", "table-wrap", "ref-list"]));
+		const rawBlock = rawSecBlocks[index];
+		const rawTitleMatch = rawBlock ? /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(rawBlock) : null;
+		const title = truncateText(rawTitleMatch ? stripJatsMarkup(rawTitleMatch[1]!) : nodeText(record.title), 240);
+		const text = rawBlock
+			? stripJatsMarkup(rawBlock, ["fig", "table-wrap", "ref-list"])
+			: nodeText(record, new Set(["fig", "table-wrap", "ref-list"]));
 		return {
 			index,
 			title,
@@ -303,10 +364,15 @@ function parseJats(xml: string): Record<string, unknown> {
 			caption: truncateText(nodeText(record.caption), 600),
 		};
 	});
+	const rawAbstractBlock = extractTopLevelXmlBlocks(xml, "abstract")[0];
 	const abstractCandidates = arrayValue(findFirst(article, "abstract"));
-	const abstract = truncateText(nodeText(abstractCandidates[0]), ABSTRACT_SNIPPET_CHARS);
+	const abstract = truncateText(
+		rawAbstractBlock ? stripJatsMarkup(rawAbstractBlock) : nodeText(abstractCandidates[0]),
+		ABSTRACT_SNIPPET_CHARS,
+	);
+	const rawTitleMatch = /<article-title\b[^>]*>([\s\S]*?)<\/article-title>/i.exec(xml);
 	return {
-		title: truncateText(nodeText(findFirst(article, "article-title")), 500),
+		title: truncateText(rawTitleMatch ? stripJatsMarkup(rawTitleMatch[1]!) : nodeText(findFirst(article, "article-title")), 500),
 		abstract,
 		sectionCount: sections.length,
 		sectionInventory: sections.map((section) => ({

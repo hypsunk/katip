@@ -15,7 +15,7 @@ import { readEnvFallbackValue } from "../../../dist/config/env-file.js";
 import { isBiomedicalRecord, isLikelyPdfUrl, type ReconcileRecord } from "./batch-reconcile-abstracts.js";
 
 export const INTEGRITY_BATCH_SIZE = 40;
-const INTEGRITY_CONCURRENCY = 3;
+const INTEGRITY_CONCURRENCY = 2;
 const UNPAYWALL_CONCURRENCY = 3;
 export const SCIDB_STAGE_BUDGET_MS = 15_000;
 const SCIDB_CIRCUIT_BREAKER_THRESHOLD = 3;

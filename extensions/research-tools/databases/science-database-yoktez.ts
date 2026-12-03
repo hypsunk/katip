@@ -238,7 +238,7 @@ export function parseCards(html: string): YokTezCard[] {
 			...(cleanFragment(entry.type) ? { type: cleanFragment(entry.type) } : {}),
 			...(cleanFragment(entry.subject) ? { subject: cleanFragment(entry.subject) } : {}),
 			...(cleanFragment(entry.lang) ? { language: cleanFragment(entry.lang) } : {}),
-			...(cleanFragment(entry.yer) ? { institution: cleanFragment(entry.yer) } : {}),
+			...(cleanFragment(entry.yer)?.replace(/\s*\/\s*$/u, "").trim() ? { institution: cleanFragment(entry.yer)!.replace(/\s*\/\s*$/u, "").trim() } : {}),
 		});
 	}
 	return cards;

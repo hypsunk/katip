@@ -127,9 +127,10 @@ export async function resolveMissingDoisByCitation(input: {
 	let openalexFallbackSolved = 0;
 	let cursor = 0;
 	let budgetExhausted = false;
+	let consecutiveCrossref429 = 0;
 	const newlyResolvedRecords: CanonicalRecord[] = [];
 
-	const workerCount = Math.min(3, Math.max(1, citationCandidates.length));
+	const workerCount = Math.min(2, Math.max(1, citationCandidates.length));
 	const runWorker = async () => {
 		while (cursor < citationCandidates.length) {
 			if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
@@ -160,6 +161,7 @@ export async function resolveMissingDoisByCitation(input: {
 			}
 
 			let solvedByCrossref = false;
+			if (consecutiveCrossref429 < 2) {
 			crossrefTried += 1;
 			input.progress?.setStage("citation_doi", { status: "running", completed: crossrefTried, total: input.totalMissing });
 			input.progress?.update({
@@ -170,6 +172,7 @@ export async function resolveMissingDoisByCitation(input: {
 			});
 			try {
 				const crRes = await input.searchFn({ source: "crossref", query: citationQuery, limit: 3 });
+				consecutiveCrossref429 = 0;
 				const crHits = Array.isArray(crRes.results) ? crRes.results : [];
 				input.logReceipt({
 					source: "crossref",
@@ -222,6 +225,7 @@ export async function resolveMissingDoisByCitation(input: {
 			} catch (error) {
 				crossrefErrors += 1;
 				const message = error instanceof Error ? error.message : String(error);
+				if (/429|hız sınırı|too many requests/iu.test(message)) consecutiveCrossref429 += 1;
 				input.logReceipt({ source: "crossref", query: citationQuery, status: "error", results: 0, error: message });
 				input.queryLog.push({
 					stage: "kimlik",
@@ -232,6 +236,7 @@ export async function resolveMissingDoisByCitation(input: {
 					used: 0,
 					reason: message.slice(0, 140),
 				});
+			}
 			}
 
 			if (solvedByCrossref) continue;
@@ -250,6 +255,7 @@ export async function resolveMissingDoisByCitation(input: {
 					results: oaHits.length,
 				});
 				let matchedHit: Record<string, unknown> | undefined;
+				let matchedWithoutId: Record<string, unknown> | undefined;
 				let matchReason = "künye başlık/yazar/yıl ile uyuşmadı";
 				for (const rawHit of oaHits) {
 					const candidate = asObj(rawHit);
@@ -258,6 +264,9 @@ export async function resolveMissingDoisByCitation(input: {
 						matchedHit = candidate;
 						matchReason = check.reason;
 						break;
+					}
+					if (check.matched && !matchedWithoutId) {
+						matchedWithoutId = candidate;
 					}
 					matchReason = check.reason;
 				}
@@ -279,6 +288,18 @@ export async function resolveMissingDoisByCitation(input: {
 						returned: oaHits.length,
 						used: 1,
 						reason: doi ? `DOI çözüldü (${doi}): ${matchReason}` : `Ek kimlik tamamlandı (DOI yok): ${matchReason}`,
+					});
+				} else if (matchedWithoutId) {
+					fillMissingFromCandidate(record, matchedWithoutId);
+					record.doiResolution = "unresolved";
+					input.queryLog.push({
+						stage: "kimlik",
+						source: "openalex",
+						query: citationQuery,
+						status: "not_found",
+						returned: oaHits.length,
+						used: 0,
+						reason: "eşleşen OpenAlex kaydında DOI/PMID/PMCID bulunmuyor (üstveri güncellendi)",
 					});
 				} else {
 					record.doiResolution = "unresolved";

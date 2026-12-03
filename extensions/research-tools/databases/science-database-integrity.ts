@@ -4,6 +4,7 @@ import {
 	fetchCrossrefMessage,
 	fetchEuropePmcBatch,
 	fetchEuropePmcResult,
+	fetchOpenAlexDoiBatch,
 	loadRetractionWatch,
 	parseDois,
 	type IntegrityStatus,
@@ -142,13 +143,29 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 	const crossrefPromise: Promise<Map<string, Record<string, unknown>>> =
 		crossrefDois.length === 0
 			? Promise.resolve(new Map())
-			: crossrefDois.length === 1
-				? fetchCrossrefMessage(crossrefDois[0]!, { endpoints, mailto, pacer: crossrefPacer }).then((msg) => {
-						const map = new Map<string, Record<string, unknown>>();
-						if (msg) map.set(crossrefDois[0]!.toLowerCase(), msg);
-						return map;
-					})
-				: fetchCrossrefBatch(crossrefDois, { endpoints, mailto, pacer: crossrefPacer });
+			: (crossrefDois.length === 1
+					? fetchCrossrefMessage(crossrefDois[0]!, { endpoints, mailto, pacer: crossrefPacer }).then((msg) => {
+							const map = new Map<string, Record<string, unknown>>();
+							if (msg) map.set(crossrefDois[0]!.toLowerCase(), msg);
+							return map;
+						})
+					: fetchCrossrefBatch(crossrefDois, { endpoints, mailto, pacer: crossrefPacer })
+				).catch(async (crError) => {
+					try {
+						const oaMap = await fetchOpenAlexDoiBatch(crossrefDois, {
+							endpoints,
+							mailto,
+							openAlexApiKey: readDatabaseEnv("OPENALEX_API_KEY"),
+						});
+						if (oaMap.size > 0) {
+							notes.push(`Crossref erişim hatası nedeniyle ${oaMap.size}/${crossrefDois.length} DOI için OpenAlex bütünlük yedeği kullanıldı.`);
+							return oaMap;
+						}
+					} catch {
+						// OpenAlex yedeği de başarısızsa özgün Crossref hatasını bildir.
+					}
+					throw crError;
+				});
 
 	const epmcPromise: Promise<Map<string, Record<string, unknown>>> =
 		epmcDois.length === 0

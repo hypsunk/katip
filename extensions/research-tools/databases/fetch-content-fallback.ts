@@ -82,6 +82,7 @@ const ACADEMIC_HOSTS = new Set([
 	"journals.sagepub.com", "www.nature.com", "www.cambridge.org", "doi.org", "dx.doi.org",
 	"chemrxiv.org", "eartharxiv.org", "osf.io", "api.lens.org", "www.lens.org",
 	"metrics-api.dimensions.ai", "app.dimensions.ai", "pub.orcid.org", "orcid.org",
+	"clinicaltrials.gov", "www.clinicaltrials.gov",
 ]);
 
 const SCRAPLING_FETCH_SCRIPT = [
@@ -127,6 +128,7 @@ export type AcademicIdentifier =
 	| { kind: "ssrn"; id: string; inferredDoi: string }
 	| { kind: "ieee"; id: string }
 	| { kind: "pii"; id: string }
+	| { kind: "clinicaltrials"; id: string }
 	| { kind: "url"; url: string }
 	| { kind: "title"; title: string };
 export type AcademicMetadataRecord = {
@@ -328,6 +330,10 @@ export function extractAcademicIdentifier(rawUrl: string): AcademicIdentifier | 
 		const pii = /\/pii\/([A-Z0-9]+)/i.exec(path)?.[1];
 		if (pii) return { kind: "pii", id: pii.toUpperCase() };
 	}
+	if (host === "clinicaltrials.gov" || host === "www.clinicaltrials.gov") {
+		const nct = /\b(NCT\d{8})\b/i.exec(rawUrl)?.[1];
+		if (nct) return { kind: "clinicaltrials", id: nct.toUpperCase() };
+	}
 	const doiMatch = /(?:^|\/)(?:doi\/(?:abs\/|full\/|pdf\/|epdf\/)?|article\/|chapter\/|book\/)?(10\.\d{4,9}\/[^\s?#]+)/i.exec(path);
 	if (doiMatch?.[1]) {
 		const doi = cleanDoi(doiMatch[1]);
@@ -422,6 +428,54 @@ export async function fetchAcademicApiMetadata(
 		for (const ep of parsed.endpoints) addEndpoint(ep);
 	};
 
+	if (identifier.kind === "clinicaltrials") {
+		const ctUrl = `https://clinicaltrials.gov/api/v2/studies/${encodeURIComponent(identifier.id)}`;
+		const study = await fetchJsonWithTimeout(ctUrl, fetchApi, {}, options.signal);
+		const ps = asRecord(study?.protocolSection);
+		const ident = asRecord(ps?.identificationModule);
+		const statusMod = asRecord(ps?.statusModule);
+		const designMod = asRecord(ps?.designModule);
+		const descMod = asRecord(ps?.descriptionModule);
+		const sponsorMod = asRecord(ps?.sponsorCollaboratorsModule);
+		const armsMod = asRecord(ps?.armsInterventionsModule);
+		const outcomesMod = asRecord(ps?.outcomesModule);
+		const title = stringField(ident, "officialTitle") ?? stringField(ident, "briefTitle");
+		if (title) {
+			addEndpoint(ctUrl);
+			const leadSponsor = stringField(asRecord(sponsorMod?.leadSponsor), "name");
+			const status = stringField(statusMod, "overallStatus");
+			const startDate = stringField(asRecord(statusMod?.startDateStruct), "date");
+			const yearMatch = startDate ? /\b(19|20)\d{2}\b/.exec(startDate) : null;
+			const enrollment = asRecord(designMod?.enrollmentInfo);
+			const enrollCount = numberField(enrollment, "count");
+			const enrollType = stringField(enrollment, "type");
+			const phases = Array.isArray(designMod?.phases) ? designMod.phases.filter((p): p is string => typeof p === "string") : [];
+			const interventions = Array.isArray(armsMod?.interventions)
+				? armsMod.interventions.map((i) => stringField(asRecord(i), "name")).filter((v): v is string => Boolean(v)).slice(0, 6)
+				: [];
+			const primaryOutcomes = Array.isArray(outcomesMod?.primaryOutcomes)
+				? outcomesMod.primaryOutcomes.map((o) => stringField(asRecord(o), "measure")).filter((v): v is string => Boolean(v)).slice(0, 4)
+				: [];
+			const parts = [
+				`NCT: ${identifier.id}${status ? ` · Durum: ${status}` : ""}${phases.length ? ` · Faz: ${phases.join(", ")}` : ""}${enrollCount !== undefined ? ` · Örneklem: ${enrollCount}${enrollType ? ` (${enrollType})` : ""}` : ""}`,
+				interventions.length ? `Müdahaleler: ${interventions.join("; ")}` : "",
+				primaryOutcomes.length ? `Birincil Sonlanımlar: ${primaryOutcomes.join("; ")}` : "",
+				stringField(descMod, "briefSummary") ?? "",
+				stringField(descMod, "detailedDescription") ?? "",
+				study?.hasResults === true ? "Not: ClinicalTrials.gov kaydında çalışma sonuçları paylaşılmış." : "Not: ClinicalTrials.gov kaydında sonuç verisi paylaşılmamış.",
+			].filter(Boolean);
+			return {
+				title,
+				authors: leadSponsor ? [leadSponsor] : [],
+				venue: "ClinicalTrials.gov",
+				year: yearMatch ? Number(yearMatch[0]) : undefined,
+				abstract: parts.join("\n\n"),
+				endpoints,
+			};
+		}
+		return undefined;
+	}
+
 	const initialDoi = identifier.kind === "doi" ? identifier.doi : identifier.kind === "ssrn" ? identifier.inferredDoi : undefined;
 	if (initialDoi) await tryOpenAlex(`https://api.openalex.org/works/https://doi.org/${encodeURIComponent(initialDoi)}`);
 	if (!merged && identifier.kind === "ssrn") {
@@ -430,6 +484,30 @@ export async function fetchAcademicApiMetadata(
 		await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(`https://ieeexplore.ieee.org/document/${identifier.id}`)}&per-page=1`);
 	} else if (!merged && identifier.kind === "pii") {
 		await tryOpenAlex(`https://api.openalex.org/works?filter=ids.pii:${encodeURIComponent(identifier.id)}&per-page=1`);
+		if (!merged) {
+			const mailto = readEnv("CROSSREF_MAILTO") ?? readEnv("UNPAYWALL_EMAIL");
+			const ua = mailto ? `KATIP/0.7 (mailto:${mailto})` : "KATIP/0.7 (https://github.com/hypsunk/katip)";
+			const crAltUrl = `https://api.crossref.org/works?filter=alternative-id:${encodeURIComponent(identifier.id)}&rows=1`;
+			const crPayload = await fetchJsonWithTimeout(crAltUrl, fetchApi, { "user-agent": ua }, options.signal);
+			const crItem = asRecord((Array.isArray(asRecord(crPayload?.message)?.items) ? (asRecord(crPayload?.message)!.items as unknown[])[0] : undefined));
+			const crDoi = stringField(crItem, "DOI");
+			if (crItem && crDoi) {
+				addEndpoint(crAltUrl);
+				const titles = Array.isArray(crItem.title) ? crItem.title : [];
+				const crTitle = typeof titles[0] === "string" && titles[0].trim() ? titles[0].trim() : undefined;
+				const crAuthors = (Array.isArray(crItem.author) ? crItem.author : [])
+					.map((a) => [stringField(asRecord(a), "given"), stringField(asRecord(a), "family")].filter(Boolean).join(" ").trim())
+					.filter(Boolean).slice(0, 12);
+				const rawAbs = stringField(crItem, "abstract");
+				const container = Array.isArray(crItem["container-title"]) ? crItem["container-title"] : [];
+				const crVenue = typeof container[0] === "string" && container[0].trim() ? container[0].trim() : undefined;
+				const dateParts = Array.isArray(asRecord(crItem.issued)?.["date-parts"]) ? (asRecord(crItem.issued)!["date-parts"] as unknown[])[0] : undefined;
+				const crYear = Array.isArray(dateParts) && typeof dateParts[0] === "number" ? dateParts[0] : undefined;
+				if (crTitle) {
+					merged = { title: crTitle, authors: crAuthors, venue: crVenue, year: crYear, doi: crDoi, abstract: rawAbs ? stripHtmlToText(rawAbs) : undefined, endpoints };
+				}
+			}
+		}
 		if (!merged) await tryOpenAlex(`https://api.openalex.org/works?search=${encodeURIComponent(identifier.id)}&per-page=1`);
 	} else if (!merged && identifier.kind === "url") {
 		await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(identifier.url)}&per-page=1`);
@@ -509,6 +587,44 @@ export async function fetchAcademicApiMetadata(
 					doi: activeDoi,
 					abstract: epmcAbs ? stripHtmlToText(epmcAbs) : undefined,
 					oaPdfUrl: pdfUrl,
+					endpoints,
+				};
+			}
+		}
+	}
+
+	if (activeDoi && (!merged || !merged.abstract)) {
+		const s2Key = readEnv("SEMANTIC_SCHOLAR_API_KEY");
+		const s2Url = `https://api.semanticscholar.org/graph/v1/paper/DOI:${encodeURIComponent(activeDoi)}?fields=title,abstract,year,venue,authors,openAccessPdf`;
+		const s2Headers: Record<string, string> = s2Key ? { "x-api-key": s2Key } : {};
+		const s2 = await fetchJsonWithTimeout(s2Url, fetchApi, s2Headers, options.signal);
+		if (s2 && (stringField(s2, "title") || stringField(s2, "abstract"))) {
+			addEndpoint(s2Url);
+			const s2Abs = stringField(s2, "abstract");
+			const s2Pdf = stringField(asRecord(s2.openAccessPdf), "url");
+			const s2Authors = (Array.isArray(s2.authors) ? s2.authors : [])
+				.map((a) => stringField(asRecord(a), "name"))
+				.filter((n): n is string => Boolean(n))
+				.slice(0, 12);
+			if (merged) {
+				merged = {
+					...merged,
+					abstract: merged.abstract ?? s2Abs,
+					oaPdfUrl: merged.oaPdfUrl ?? s2Pdf,
+					venue: merged.venue ?? stringField(s2, "venue"),
+					year: merged.year ?? numberField(s2, "year"),
+					authors: merged.authors.length ? merged.authors : s2Authors,
+					endpoints,
+				};
+			} else if (stringField(s2, "title")) {
+				merged = {
+					title: stringField(s2, "title")!,
+					authors: s2Authors,
+					venue: stringField(s2, "venue"),
+					year: numberField(s2, "year"),
+					doi: activeDoi,
+					abstract: s2Abs,
+					oaPdfUrl: s2Pdf,
 					endpoints,
 				};
 			}

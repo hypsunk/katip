@@ -259,6 +259,17 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 	displayed.forEach((record, index) => {
 		rowByRecordId.set(record.recordId, index + 1);
 	});
+	const sanitizeInlineRecordIds = (text) =>
+		String(text ?? "")
+			.replace(/\(((?:19|20)\d{2})\/(R\d+)\)/gu, (_m, year, id) => (byId.has(id) ? `(${year})` : _m))
+			.replace(/\((R\d+)\)/gu, (_m, id) => {
+				const rowNum = rowByRecordId.get(id);
+				return rowNum ? `(#${rowNum})` : _m;
+			})
+			.replace(/\b(R\d+)(['’][a-zçğıöşü]+)?\b/gu, (_m, id, suffix = "") => {
+				const rowNum = rowByRecordId.get(id);
+				return rowNum ? `#${rowNum}${suffix}` : _m;
+			});
 
 	const supportingNote =
 		supportingRecords.length > 0
@@ -287,7 +298,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 			}
 			const refs = formatRecordRefs(theme.recordIds, rowByRecordId);
 			const refSuffix = refs.length > 0 ? ` (${refs.join(", ")})` : "";
-			lines.push(`${theme.explanation.trim()}${refSuffix}`, "");
+			lines.push(`${sanitizeInlineRecordIds(theme.explanation.trim())}${refSuffix}`, "");
 		}
 	}
 
@@ -303,7 +314,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 			if (takeaway.weakEvidence) flags.push("kanıt zayıf");
 			const refSuffix = refs.length > 0 ? ` (${refs.join(", ")})` : "";
 			const flagSuffix = flags.length > 0 ? ` — _${flags.join(", ")}_` : "";
-			lines.push(`${index + 1}. ${takeaway.text.trim()}${refSuffix}${flagSuffix}`, "");
+			lines.push(`${index + 1}. ${sanitizeInlineRecordIds(takeaway.text.trim())}${refSuffix}${flagSuffix}`, "");
 		});
 	}
 
@@ -444,18 +455,26 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 		}
 	}
 
-	const userLimits = valid.limitations.map((item) => item.trim()).filter(Boolean);
+	const userLimits = valid.limitations.map((item) => sanitizeInlineRecordIds(item.trim())).filter(Boolean);
 	const userMentionsFullText = userLimits.some((l) => /tam metin|full[- ]?text|lite tarama/iu.test(l));
 	const userMentionsUnpaywall = userLimits.some((l) => /unpaywall/iu.test(l));
 	const userMentionsSciDb = userLimits.some((l) => /scidb/iu.test(l));
 	const autoLimits = [];
 	if (fullTextIds.length > 0) {
 		if (!userMentionsFullText) {
-			const labels = fullTextIds.map((id) => {
-				const rowNum = rowByRecordId.get(id);
-				return rowNum ? `#${rowNum}` : id;
-			});
-			autoLimits.push(`Hızlı tarama: ${labels.join(", ")} tam metinden, kalan kayıtlar özet ve üstveriden değerlendirildi.`);
+			const labels = fullTextIds
+				.map((id) => {
+					const rowNum = rowByRecordId.get(id);
+					if (rowNum) return `#${rowNum}`;
+					const rec = byId.get(id);
+					if (!rec) return null;
+					const author = formatAuthorsShort(rec.authors);
+					return rec.year ? `${author} (${rec.year})` : author;
+				})
+				.filter(Boolean);
+			if (labels.length > 0) {
+				autoLimits.push(`Hızlı tarama: ${labels.join(", ")} tam metinden, kalan kayıtlar özet ve üstveriden değerlendirildi.`);
+			}
 		}
 	} else if (!userMentionsFullText) {
 		autoLimits.push("Bu taramada tam metin incelenmedi; değerlendirmeler kaynak özetleri ve üstveriye dayanmaktadır.");

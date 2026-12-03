@@ -139,7 +139,7 @@ function extractVenue(row) {
 	const journalObj = asObj(row.journal);
 	const sourceObj = asObj(row.source);
 	const repoObj = asObj(row.repository);
-	return (
+	const raw =
 		cleanStr(row.venue) ??
 		cleanStr(row.journalTitle) ??
 		(typeof row.journal === "string"
@@ -151,8 +151,8 @@ function extractVenue(row) {
 		cleanStr(row.institution) ??
 		(typeof row.repository === "string" ? cleanStr(row.repository) : cleanStr(repoObj.name)) ??
 		cleanStr(asObj(row.organization).fullName) ??
-		(cleanStr(row.nctId) ? "ClinicalTrials.gov" : null)
-	);
+		(cleanStr(row.nctId) ? "ClinicalTrials.gov" : null);
+	return raw ? raw.replace(/\s*\/\s*$/u, "").trim() || null : null;
 }
 
 function extractOpenAccessPdf(row) {

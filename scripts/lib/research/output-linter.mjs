@@ -82,14 +82,27 @@ function findUncitedNumericClaims(sections) {
 	const hits = [];
 	for (const sec of sections) {
 		if (SKIP_NUMERIC_LINT_SECTIONS.test(sec.title.trim())) continue;
+		let inStudyCard = false;
 		for (const rawLine of sec.lines) {
 			if (splitTableCells(rawLine) !== null) continue;
 			const trimmed = rawLine.trim();
-			if (!trimmed || /^#{1,6}\s+/u.test(trimmed)) continue;
+			if (!trimmed) continue;
+			if (/^#{1,6}\s+/u.test(trimmed)) {
+				inStudyCard = /^###\s+#\d+\b/u.test(trimmed);
+				continue;
+			}
+			if (inStudyCard) continue;
 			const clean = trimmed
 				.replace(/`[^`]*`/gu, " ")
 				.replace(/\[([^\]]*)\]\([^)]*\)/gu, "$1")
 				.replace(/https?:\/\/\S+/giu, " ");
+			// Paragraf veya madde sonunda kaynak göndermesi varsa (ör. `... (#2, #1)` veya `... (#1) — _kanıt: orta_`),
+			// paragraf düzeyindeki atıf aynı paragraftaki sayısal bulguları kapsar.
+			const paragraphHasTrailingCitation = new RegExp(
+				`${CITATION_ANCHOR_RE.source}(?:\\s*[.!?]?|\\s*—\\s*_[^_]+_)?\\s*$`,
+				"u",
+			).test(clean);
+			if (paragraphHasTrailingCitation) continue;
 			const sentences = splitProseSentences(clean);
 			for (const sentence of sentences) {
 				const match = NUMERIC_CLAIM_RE.exec(sentence);
@@ -393,10 +406,14 @@ export function lintRenderedReport(markdown, options = {}) {
 	} else {
 		errors.push(...consistency.errors);
 	}
+	const filteredConsistencyWarnings =
+		options.requireCitations === false
+			? consistency.warnings.filter((w) => w.code !== "W_CONSISTENCY_ORPHAN_REFERENCE")
+			: consistency.warnings;
 	if (options.strictConsistency) {
-		errors.push(...consistency.warnings);
+		errors.push(...filteredConsistencyWarnings);
 	} else {
-		warnings.push(...consistency.warnings);
+		warnings.push(...filteredConsistencyWarnings);
 	}
 
 	return {

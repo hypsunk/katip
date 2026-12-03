@@ -317,12 +317,14 @@ function convertOpenAlexWorkToCrossrefMessage(work) {
 	}).filter(Boolean);
 	const year = typeof rec.publication_year === "number" && Number.isFinite(rec.publication_year) ? rec.publication_year : undefined;
 	const venue = stringValue(recordValue(recordValue(rec.primary_location).source).display_name);
+	const isRetracted = rec.is_retracted === true;
 	return {
 		...(doi ? { DOI: doi } : {}),
 		...(title ? { title: [title] } : {}),
 		...(authors.length ? { author: authors } : {}),
 		...(year !== undefined ? { issued: { "date-parts": [[year]] } } : {}),
 		...(venue ? { "container-title": [venue] } : {}),
+		...(isRetracted ? { "updated-by": [{ type: "retraction", label: "Retracted (OpenAlex)", source: "openalex" }] } : {}),
 	};
 }
 
@@ -337,7 +339,7 @@ export async function fetchOpenAlexDoiBatch(dois, options = {}) {
 		url.search = new URLSearchParams({
 			filter: `doi:${chunk.map((d) => `https://doi.org/${d}`).join("|")}`,
 			"per-page": String(Math.max(chunk.length, 25)),
-			select: "doi,title,display_name,publication_year,authorships,primary_location",
+			select: "doi,title,display_name,publication_year,authorships,primary_location,is_retracted",
 			...(mailto ? { mailto } : {}),
 			...(apiKey ? { api_key: apiKey } : {}),
 		}).toString();

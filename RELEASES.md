@@ -4,6 +4,16 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.7.1 — 2026-12-03
+
+Canlı `/arastir` oturumu (`01a23909`) denetiminde saptanan 8 uçtan uca hata giderildi:
+
+- **`fetch_content` Katman 2 akademik API onarımları (`fetch-content-fallback.ts`):** `clinicaltrials.gov/study/NCT...` JS-rendered sayfaları için doğrudan ClinicalTrials.gov REST API v2 desteği eklendi; ScienceDirect PII (`S...`) kayıtları için Crossref `alternative-id` çözümlemesi ve Elsevier/WAF engelli DOI'lerin eksik özetleri için Semantic Scholar özet yedeği eklendi.
+- **Crossref HTTP 429 direnci ve OpenAlex bütünlük yedeği (`science-database-integrity.ts`, `doi-integrity.mjs`, `batch-reconcile-access.ts`, `batch-reconcile-citation.ts`):** `checkIntegrity` Crossref 429/erişim hatasında OpenAlex toplu DOI (`is_retracted` dâhil) yedeğine düşer; bütünlük eşzamanlılığı 2'ye, künye arama işçi sayısı 2'ye indirilerek ardışık 429'da Crossref atlanır; DOI'siz %100 eşleşen OpenAlex kayıtları üstveriyi günceller ve çelişkili günlük mesajı üretmez.
+- **Europe PMC JATS tam metin kelime sırası ve parça boyutu (`science-database-europepmc-fulltext.ts`):** `<italic>`/`<bold>` gibi satır içi etiketlerin başlık/özet/bölüm başına kaymasına yol açan nesne-anahtarlı ayrıştırma yerine sıra koruyan JATS metin çıkarımı eklendi ve bölüm alıntı penceresi `3000` karaktere çıkarıldı.
+- **Hızlı tarama linter, ham `R` kimliği ve veri hijyeni (`output-linter.mjs`, `render-quick-scan.mjs`, `inventory-biblio.mjs`, `inventory.mjs`, `science-database-yoktez.ts`):** Paragraf sonu `(#N)` atıflarında yanlış `W_LINT_UNCITED_NUMERIC` ve `requireCitations: false` kipinde yanlış `W_CONSISTENCY_ORPHAN_REFERENCE` uyarıları giderildi; rapor metnine sızan ham `R133`/`(2024/R62)` kodları temizlendi; `&apos;` HTML varlıkları, YÖK Tez sonundaki `/` karakterleri ve `"PubMed Central"` jenerik yayın yerleri temizlendi.
+- **Çift dilli ön-sıralama dengesi (`batch-discovery-ranker.ts`, `prompts/arastir.md`):** Türkçe + Latince eşanlamlı başlıkların (`sarı kantaron (Hypericum perforatum)`) çift sayımla ilgisiz tezleri klinik ağrı RCT'lerinin önüne geçirmesi dil-bazlı puan birleştirme ve klinik tasarım desteğiyle giderildi.
+
 ## v0.7.0 — 2026-12-03
 
 Canlı uçtan uca denetimde saptanan 15 hata (`BUG-01`–`BUG-15`) giderildi:
