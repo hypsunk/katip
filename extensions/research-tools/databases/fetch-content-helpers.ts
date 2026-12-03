@@ -202,22 +202,359 @@ export function deriveAcademicHtmlFallbackUrl(rawUrl: string): string | undefine
 	return undefined;
 }
 
+const PDF_LIKE_PATH_RE = /(?:\/pdf(?:\/|$)|\.pdf(?:\/content|\/download|\/|$))/i;
+
 export function isRecoverableOctetStream(
 	url: string,
 	error: string,
 	academicHosts: ReadonlySet<string>,
 ): boolean {
-	if (!/^Unsupported content type:\s*application\/octet-stream\b/i.test(error)) return false;
-	if (deriveAcademicHtmlFallbackUrl(url)) return true;
+	if (!/^Unsupported content type:/i.test(error)) return false;
+	const isOctetStream = /^Unsupported content type:\s*(?:application|binary)\/octet-stream\b/i.test(error);
+	if (isOctetStream && deriveAcademicHtmlFallbackUrl(url)) return true;
 	try {
 		const parsed = new URL(url);
 		const host = parsed.hostname.toLowerCase();
 		const path = parsed.pathname.toLowerCase();
-		if (academicHosts.has(host)) return true;
-		return /(?:\/pdf(?:\/|$)|\.pdf$)/i.test(path);
+		if (PDF_LIKE_PATH_RE.test(path)) return true;
+		if (isOctetStream && (academicHosts.has(host) || host === "zenodo.org" || host.endsWith(".zenodo.org"))) return true;
+		return false;
 	} catch {
 		return false;
 	}
+}
+
+const MAX_PAYWALL_LANDING_CHARS = 14_000;
+const STRONG_PAYWALL_LANDING_RE = /\b(?:access through your institution|buy article(?:\s+pdf)?|rent or buy|purchase instant access|purchase pdf|this is a preview of subscription content|check if you have access|log in via an institution|sign in (?:via|through) (?:an |your )?institution|institutional access|subscribe to (?:read|access)|you do not have access to this|full[\s-]text access requires|get access to full text|get full access|access options)\b/gi;
+const SECONDARY_PAYWALL_CUE_RE = /\b(?:similar content(?: being viewed by others)?|reprints and permissions|rights and permissions|buy print|instant pdf download|price includes vat|tax calculation will be finalised|change institution)\b/gi;
+const FULLTEXT_BODY_HEADING_RE = /(?:^|\n)\s*#{1,4}\s+(?:\d+(?:\.\d+)*\.?\s+)?(?:methods?|methodology|materials?\s+and\s+methods?|results?(?:\s+and\s+discussion)?|discussion|experimental(?:\s+setup|\s+results)?|evaluation|experiments?|findings?|implementation|yöntem(?:ler)?|gereç\s+ve\s+yöntem|bulgular|tartışma)\b/imu;
+
+/**
+ * Yayıncı PDF bağlantısından yönlenilen veya Scrapling ile çekilen HTML sayfasının
+ * tam metin yerine ödeme duvarlı özet/giriş sayfası olup olmadığını saptar.
+ */
+export function isPaywalledAbstractLandingPage(markdown: string, rawHtml?: string): boolean {
+	const trimmed = markdown.trim();
+	if (!trimmed || trimmed.length > MAX_PAYWALL_LANDING_CHARS) return false;
+	const strongMatches = new Set<string>();
+	for (const m of trimmed.matchAll(STRONG_PAYWALL_LANDING_RE)) strongMatches.add(m[0]!.toLowerCase());
+	if (strongMatches.size === 0 && rawHtml && rawHtml.length <= 250_000) {
+		for (const m of rawHtml.matchAll(/\b(?:access through your institution|this is a preview of subscription content|buy article pdf)\b/gi)) {
+			strongMatches.add(m[0]!.toLowerCase());
+		}
+	}
+	if (strongMatches.size === 0) return false;
+	const hasBodyHeadings = FULLTEXT_BODY_HEADING_RE.test(trimmed);
+	if (!hasBodyHeadings) return true;
+	const secondaryHits = [...trimmed.matchAll(SECONDARY_PAYWALL_CUE_RE)].length;
+	return trimmed.length < 7_500 && (strongMatches.size >= 2 || secondaryHits >= 2);
+}
+
+const PDF_MAGIC = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]); // %PDF-
+const MAX_DIRECT_PDF_BYTES = 25 * 1024 * 1024;
+const MAX_HTML_BYTES = 2_000_000;
+const MAX_REDIRECT_HOPS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export function hasPdfMagicBytes(bytes: Uint8Array): boolean {
+	if (bytes.length < PDF_MAGIC.length) return false;
+	for (let i = 0; i < PDF_MAGIC.length; i += 1) {
+		if (bytes[i] !== PDF_MAGIC[i]) return false;
+	}
+	return true;
+}
+
+function parseContentLength(headers: Headers): number | undefined {
+	const raw = headers.get("content-length")?.trim();
+	if (!raw) return undefined;
+	const n = Number(raw);
+	return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+/**
+ * Her yönlendirme adımından önce `validateUrl` çalıştırarak `redirect: "manual"`
+ * ile güvenli HTTP GET yürütür; iç/özel IP yönlendirmelerinde asla istek atmaz.
+ */
+async function fetchWithValidatedRedirects(
+	startUrl: string,
+	options: {
+		fetchApi: typeof fetch;
+		headers: Record<string, string>;
+		validateUrl: (u: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>;
+		signal: AbortSignal;
+		maxHops?: number;
+	},
+): Promise<
+	| { ok: true; response: Response; finalUrl: string }
+	| { ok: false; ssrfReason?: string; reason?: string }
+> {
+	const maxHops = options.maxHops ?? MAX_REDIRECT_HOPS;
+	let currentUrl = startUrl;
+	for (let hop = 0; hop <= maxHops; hop += 1) {
+		const check = await options.validateUrl(currentUrl);
+		if (!check.ok) return { ok: false, ssrfReason: check.reason };
+		const resp = await options.fetchApi(currentUrl, {
+			headers: options.headers,
+			redirect: "manual",
+			signal: options.signal,
+		});
+		if (REDIRECT_STATUSES.has(resp.status)) {
+			await resp.body?.cancel().catch(() => {});
+			const location = resp.headers.get("location")?.trim();
+			if (!location) return { ok: false, reason: "redirect_missing_location" };
+			if (hop >= maxHops) return { ok: false, reason: "too_many_redirects" };
+			let nextUrl: string;
+			try {
+				nextUrl = new URL(location, currentUrl).toString();
+			} catch {
+				return { ok: false, reason: "redirect_invalid_url" };
+			}
+			const nextCheck = await options.validateUrl(nextUrl);
+			if (!nextCheck.ok) return { ok: false, ssrfReason: nextCheck.reason };
+			currentUrl = nextUrl;
+			continue;
+		}
+		const finalUrl = resp.url || currentUrl;
+		if (finalUrl !== currentUrl) {
+			const post = await options.validateUrl(finalUrl);
+			if (!post.ok) {
+				await resp.body?.cancel().catch(() => {});
+				return { ok: false, ssrfReason: post.reason };
+			}
+		}
+		return { ok: true, response: resp, finalUrl };
+	}
+	return { ok: false, reason: "too_many_redirects" };
+}
+
+/**
+ * `application/octet-stream` veya hatalı MIME ile sunulan PDF bağlantılarını SSRF
+ * doğrulaması (adım başı `redirect: "manual"`) ve `%PDF-` sihirli bayt kontrolüyle indirir (<= 25 MB).
+ */
+export async function fetchPdfByMagicBytes(
+	rawUrl: string,
+	options: {
+		fetchApi: typeof fetch;
+		userAgent: string;
+		timeoutMs: number;
+		validateUrl: (u: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>;
+		signal?: AbortSignal;
+		maxBytes?: number;
+	},
+): Promise<
+	| { ok: true; status: number; finalUrl: string; contentType: string; bytes: Uint8Array }
+	| { ok: false; ssrfReason?: string; reason?: string }
+> {
+	const maxBytes = options.maxBytes ?? MAX_DIRECT_PDF_BYTES;
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+	(timer as { unref?: () => void }).unref?.();
+	const onAbort = () => controller.abort();
+	options.signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		const fetched = await fetchWithValidatedRedirects(rawUrl, {
+			fetchApi: options.fetchApi,
+			headers: { accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.5", "user-agent": options.userAgent },
+			validateUrl: options.validateUrl,
+			signal: controller.signal,
+		});
+		if (!fetched.ok) return fetched;
+		const { response: resp, finalUrl } = fetched;
+		if (resp.status < 200 || resp.status >= 300) {
+			await resp.body?.cancel().catch(() => {});
+			return { ok: false, reason: `HTTP ${resp.status}` };
+		}
+		const contentLength = parseContentLength(resp.headers);
+		if (contentLength !== undefined && contentLength > maxBytes) {
+			await resp.body?.cancel().catch(() => {});
+			return { ok: false, reason: "size_limit" };
+		}
+		let buf: Uint8Array;
+		if (resp.body && typeof resp.body.getReader === "function") {
+			const reader = resp.body.getReader();
+			const chunks: Uint8Array[] = [];
+			let total = 0;
+			let checkedHeader = false;
+			try {
+				for (;;) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					if (!value || value.byteLength === 0) continue;
+					total += value.byteLength;
+					if (total > maxBytes) {
+						await reader.cancel().catch(() => {});
+						return { ok: false, reason: "size_limit" };
+					}
+					chunks.push(value);
+					if (!checkedHeader && total >= PDF_MAGIC.length) {
+						const probe = new Uint8Array(PDF_MAGIC.length);
+						let filled = 0;
+						for (const c of chunks) {
+							const take = Math.min(c.byteLength, PDF_MAGIC.length - filled);
+							probe.set(c.subarray(0, take), filled);
+							filled += take;
+							if (filled >= PDF_MAGIC.length) break;
+						}
+						if (!hasPdfMagicBytes(probe)) {
+							await reader.cancel().catch(() => {});
+							return { ok: false, reason: "not_pdf" };
+						}
+						checkedHeader = true;
+					}
+				}
+			} finally {
+				reader.releaseLock();
+			}
+			buf = new Uint8Array(total);
+			let pos = 0;
+			for (const c of chunks) {
+				buf.set(c, pos);
+				pos += c.byteLength;
+			}
+		} else {
+			buf = new Uint8Array(await resp.arrayBuffer());
+		}
+		if (buf.byteLength > maxBytes) return { ok: false, reason: "size_limit" };
+		if (!hasPdfMagicBytes(buf)) return { ok: false, reason: "not_pdf" };
+		return { ok: true, status: resp.status, finalUrl, contentType: resp.headers.get("content-type") ?? "application/pdf", bytes: buf };
+	} catch {
+		return { ok: false, reason: "fetch_error" };
+	} finally {
+		clearTimeout(timer);
+		options.signal?.removeEventListener("abort", onAbort);
+	}
+}
+
+export const ARXIV_TABLE_ENRICHMENT_HEADING = "### Ek: arXiv HTML Tabloları (LaTeXML)";
+
+export function isArxivHtmlUrl(rawUrl: string): boolean {
+	try {
+		const parsed = new URL(rawUrl);
+		const host = parsed.hostname.toLowerCase();
+		return (host === "arxiv.org" || host === "export.arxiv.org") && /^\/html\/[^/?#]+/i.test(parsed.pathname);
+	} catch {
+		return false;
+	}
+}
+
+export function needsArxivTableEnrichment(rawUrl: string, content: string): boolean {
+	if (!isArxivHtmlUrl(rawUrl) || content.length < 300) return false;
+	if (content.includes(ARXIV_TABLE_ENRICHMENT_HEADING)) return false;
+	const captionMatches = content.match(/(?:^|\n)\s*(?:\*\*|__)?Table\s+\d+\s*(?:\*\*|__)?\s*[:.]/gim);
+	if (!captionMatches || captionMatches.length === 0) return false;
+	const mdTableSeparators = content.match(/(?:^|\n)\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*(?=\n|$)/g);
+	return (mdTableSeparators?.length ?? 0) < captionMatches.length;
+}
+
+function safeFromCodePoint(code: number, fallback: string): string {
+	if (!Number.isInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+		return fallback;
+	}
+	return String.fromCodePoint(code);
+}
+
+function cleanLatexmlCell(raw: string): string {
+	const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "-", mdash: "—", times: "×", plusmn: "±" };
+	const text = raw
+		.replace(/<(?:script|style|annotation|annotation-xml)\b[^>]*>[\s\S]*?<\/(?:script|style|annotation|annotation-xml)>/gi, "")
+		.replace(/<br\s*\/?>/gi, " ")
+		.replace(/<[^>]+>/g, " ")
+		.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, ent: string) => {
+			const lower = ent.toLowerCase();
+			if (lower in named) return named[lower]!;
+			if (lower.startsWith("#x")) {
+				return safeFromCodePoint(Number.parseInt(lower.slice(2), 16), full);
+			}
+			if (lower.startsWith("#")) {
+				return safeFromCodePoint(Number.parseInt(lower.slice(1), 10), full);
+			}
+			return full;
+		})
+		.replace(/\s+/g, " ")
+		.trim();
+	return text.replace(/\|/g, "\\|");
+}
+
+function renderHtmlTableToMarkdown(tableHtml: string, maxRows: number): string | undefined {
+	if (/\bltx_eqn(?:_table|_row)?\b|\bltx_equation(?:group)?\b/i.test(tableHtml.slice(0, 300))) return undefined;
+	const rows: string[][] = [];
+	const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+	let rm: RegExpExecArray | null;
+	while ((rm = rowRe.exec(tableHtml)) !== null && rows.length < maxRows) {
+		const cells: string[] = [];
+		const cellRe = /<(t[hd])\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+		let cm: RegExpExecArray | null;
+		while ((cm = cellRe.exec(rm[1]!)) !== null && cells.length < 20) {
+			const attrs = cm[2] ?? "";
+			const val = cleanLatexmlCell(cm[3] ?? "");
+			const colspanMatch = /\bcolspan\s*=\s*["']?(\d+)/i.exec(attrs);
+			const span = colspanMatch ? Math.max(1, Math.min(Number(colspanMatch[1]), 6)) : 1;
+			cells.push(val);
+			for (let s = 1; s < span && cells.length < 20; s += 1) cells.push("");
+		}
+		if (cells.some((c) => c.length > 0)) rows.push(cells);
+	}
+	if (rows.length < 2) return undefined;
+	const colCount = Math.min(20, Math.max(...rows.map((r) => r.length)));
+	if (colCount < 2) return undefined;
+	const pad = (row: string[]): string[] => {
+		const out = row.slice(0, colCount);
+		while (out.length < colCount) out.push("");
+		return out;
+	};
+	const header = pad(rows[0]!);
+	const sep = Array.from({ length: colCount }, () => "---");
+	const bodyLines = rows.slice(1).map((r) => `| ${pad(r).join(" | ")} |`);
+	return [`| ${header.join(" | ")} |`, `| ${sep.join(" | ")} |`, ...bodyLines].join("\n");
+}
+
+/**
+ * `arxiv.org/html/...` LaTeXML çıktısından okunabilir metin çıkarımında kaybolan
+ * `<table>` gövdelerini sınırlı ve güvenli biçimde GFM tabloları olarak ayıklar.
+ */
+export function extractLatexmlTablesMarkdown(
+	html: string,
+	options: { maxTables?: number; maxRowsPerTable?: number; maxChars?: number } = {},
+): { count: number; markdown: string } {
+	const maxTables = options.maxTables ?? 12;
+	const maxRowsPerTable = options.maxRowsPerTable ?? 40;
+	const maxChars = options.maxChars ?? 16_000;
+	const blocks: string[] = [];
+	let totalChars = 0;
+
+	const pushBlock = (caption: string | undefined, mdTable: string): boolean => {
+		const block = caption ? `**${caption}**\n\n${mdTable}` : mdTable;
+		if (blocks.length > 0 && totalChars + block.length + 2 > maxChars) return false;
+		const clipped = block.length > maxChars ? `${block.slice(0, maxChars)}\n\n[tablo kısaltıldı]` : block;
+		blocks.push(clipped);
+		totalChars += clipped.length + 2;
+		return blocks.length < maxTables && totalChars < maxChars;
+	};
+
+	const figRe = /<figure\b[^>]*class=["'][^"']*\bltx_table\b[^"']*["'][^>]*>([\s\S]*?)<\/figure>/gi;
+	let fm: RegExpExecArray | null;
+	while ((fm = figRe.exec(html)) !== null) {
+		const inner = fm[1]!;
+		const capMatch = /<figcaption\b[^>]*>([\s\S]*?)<\/figcaption>/i.exec(inner);
+		const caption = capMatch ? cleanLatexmlCell(capMatch[1]!) : undefined;
+		const tblMatch = /<table\b[^>]*>[\s\S]*?<\/table>/i.exec(inner);
+		if (!tblMatch) continue;
+		const md = renderHtmlTableToMarkdown(tblMatch[0]!, maxRowsPerTable);
+		if (!md) continue;
+		if (!pushBlock(caption || undefined, md)) break;
+	}
+
+	if (blocks.length === 0) {
+		const tblRe = /<table\b[^>]*class=["'][^"']*\bltx_tabular\b[^"']*["'][^>]*>[\s\S]*?<\/table>/gi;
+		let tm: RegExpExecArray | null;
+		while ((tm = tblRe.exec(html)) !== null) {
+			const md = renderHtmlTableToMarkdown(tm[0]!, maxRowsPerTable);
+			if (!md) continue;
+			if (!pushBlock(`Tablo ${blocks.length + 1}`, md)) break;
+		}
+	}
+
+	return { count: blocks.length, markdown: blocks.join("\n\n") };
 }
 
 /**
@@ -301,6 +638,44 @@ export function stripPiWebFallbackOptions(errorText: string): { cleaned: string;
 	return { cleaned: summary, stripped: true };
 }
 
+async function readBoundedUtf8Text(resp: Response, maxBytes: number): Promise<string | null> {
+	const contentLength = parseContentLength(resp.headers);
+	if (contentLength !== undefined && contentLength > maxBytes) {
+		await resp.body?.cancel().catch(() => {});
+		return null;
+	}
+	if (resp.body && typeof resp.body.getReader === "function") {
+		const reader = resp.body.getReader();
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value || value.byteLength === 0) continue;
+				total += value.byteLength;
+				if (total > maxBytes) {
+					await reader.cancel().catch(() => {});
+					return null;
+				}
+				chunks.push(value);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+		const merged = new Uint8Array(total);
+		let pos = 0;
+		for (const c of chunks) {
+			merged.set(c, pos);
+			pos += c.byteLength;
+		}
+		return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+	}
+	const buf = new Uint8Array(await resp.arrayBuffer());
+	if (buf.byteLength > maxBytes) return null;
+	return new TextDecoder("utf-8", { fatal: false }).decode(buf);
+}
+
 export async function fetchNormalizedHtmlPage(
 	htmlUrl: string,
 	options: {
@@ -309,40 +684,38 @@ export async function fetchNormalizedHtmlPage(
 		timeoutMs: number;
 		validateUrl: (rawUrl: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>;
 		signal?: AbortSignal;
+		maxBytes?: number;
 	},
 ): Promise<
 	| { ok: true; status: number; finalUrl: string; contentType: string; cfMitigated: string; body: string }
-	| { ok: false; ssrfReason?: string }
+	| { ok: false; ssrfReason?: string; reason?: string }
 > {
-	const pre = await options.validateUrl(htmlUrl);
-	if (!pre.ok) return { ok: false, ssrfReason: pre.reason };
+	const maxBytes = options.maxBytes ?? MAX_HTML_BYTES;
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), options.timeoutMs);
 	(timer as { unref?: () => void }).unref?.();
 	const onAbort = () => controller.abort();
 	options.signal?.addEventListener("abort", onAbort, { once: true });
 	try {
-		const resp = await options.fetchApi(htmlUrl, {
+		const fetched = await fetchWithValidatedRedirects(htmlUrl, {
+			fetchApi: options.fetchApi,
 			headers: {
 				accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
 				"user-agent": options.userAgent,
 			},
-			redirect: "follow",
+			validateUrl: options.validateUrl,
 			signal: controller.signal,
 		});
-		const finalUrl = resp.url || htmlUrl;
-		const post = await options.validateUrl(finalUrl);
-		if (!post.ok) {
-			await resp.body?.cancel().catch(() => {});
-			return { ok: false, ssrfReason: post.reason };
-		}
+		if (!fetched.ok) return fetched;
+		const { response: resp, finalUrl } = fetched;
 		const contentType = resp.headers.get("content-type") ?? "";
 		const cfMitigated = resp.headers.get("cf-mitigated") ?? "";
 		if (contentType && !/(?:text\/html|application\/xhtml|text\/plain)/i.test(contentType)) {
 			await resp.body?.cancel().catch(() => {});
 			return { ok: false };
 		}
-		const body = (await resp.text()).slice(0, 2_000_000);
+		const body = await readBoundedUtf8Text(resp, maxBytes);
+		if (body === null) return { ok: false, reason: "size_limit" };
 		return { ok: true, status: resp.status, finalUrl, contentType, cfMitigated, body };
 	} catch {
 		return { ok: false };

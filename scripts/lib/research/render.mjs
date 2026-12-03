@@ -4,6 +4,7 @@
 // çelişkiler, PRISMA akışı, kalite/GRADE kayıtları, kontrol listesi, kaynakça ve
 // kaynak kökeni motor tarafından üretilir. Ajanın serbest Markdown'ı final
 // dosyaya kopyalanmaz.
+import { CHANNEL_LEDGER_RELATIVE } from "./channel-ledger.mjs";
 import { formatBibliography, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
 import { renderCoverageTableMarkdown, renderQueryLogMarkdown } from "./inventory.mjs";
 import { lintRenderedReport } from "./output-linter.mjs";
@@ -357,9 +358,36 @@ function claimBlockMarker(claimIds, citationMap, alreadyCited) {
 	return citationMarker(combined, alreadyCited);
 }
 
+export function normalizePrismaCounts(prisma) {
+	if (!prisma || typeof prisma !== "object") return {};
+	const src = prisma.counts && typeof prisma.counts === "object" && !Array.isArray(prisma.counts) ? prisma.counts : prisma;
+	const pick = (canonical, ...aliases) => {
+		if (src[canonical] !== undefined) return src[canonical];
+		for (const alias of aliases) {
+			if (src[alias] !== undefined) return src[alias];
+		}
+		return undefined;
+	};
+	return {
+		...src,
+		identified: pick("identified", "records_identified"),
+		duplicates: pick("duplicates", "duplicates_removed", "records_removed_before_screening"),
+		screened: pick("screened", "records_screened"),
+		excluded_title_abstract: pick("excluded_title_abstract", "excluded", "records_excluded"),
+		reports_sought: pick("reports_sought", "sought", "reports_sought_for_retrieval"),
+		not_retrieved: pick("not_retrieved", "reports_not_retrieved"),
+		assessed_fulltext: pick("assessed_fulltext", "assessed", "reports_assessed", "reports_assessed_for_eligibility"),
+		excluded_fulltext: pick("excluded_fulltext", "excluded_with_reasons", "reports_excluded"),
+		included_reports: pick("included_reports", "reports_included"),
+		included_studies: pick("included_studies", "studies_included"),
+		awaiting: pick("awaiting", "studies_awaiting_classification"),
+		pending_retrieval: pick("pending_retrieval"),
+	};
+}
+
 function prismaSection(prisma) {
 	if (!prisma) return null;
-	const counts = prisma.counts ?? prisma;
+	const counts = normalizePrismaCounts(prisma);
 	return [
 		["Tanımlanan kayıt", counts.identified],
 		["Tekrar (duplicate)", counts.duplicates],
@@ -517,8 +545,13 @@ export function renderResearchReport(input) {
 		lines.push("_Kanıt paketi yok; bu rapor doğrulanmış kanıt iddiası taşımaz._", "");
 	} else {
 		const summary = input.summary ?? {};
+		const assessments = Array.isArray(input.bundle.assessments) ? input.bundle.assessments : [];
+		const derivedSupports = assessments.filter((item) => item?.assessment === "assessed" && item?.verdict === "supports").length;
+		const derivedContradicts = assessments.filter((item) => item?.assessment === "assessed" && item?.verdict === "contradicts").length;
+		const derivedDoesNotAddress = assessments.filter((item) => item?.assessment === "assessed" && item?.verdict === "does_not_address").length;
+		const derivedUnassessable = assessments.filter((item) => item?.assessment === "unassessable").length;
 		lines.push(
-			`İddia ${summary.claims ?? input.bundle.claims.length} · Destekliyor ${summary.supports ?? 0} · Çelişiyor ${summary.contradicts ?? 0} · Ele almıyor ${summary.doesNotAddress ?? 0} · Değerlendirilemedi ${summary.unassessable ?? 0}`,
+			`İddia ${summary.claims ?? input.bundle.claims.length} · Destekliyor ${summary.supports ?? derivedSupports} · Çelişiyor ${summary.contradicts ?? derivedContradicts} · Ele almıyor ${summary.doesNotAddress ?? derivedDoesNotAddress} · Değerlendirilemedi ${summary.unassessable ?? derivedUnassessable}`,
 			"",
 		);
 		lines.push("| İddia | Ajan hükmü | Kaynak | Pasaj |");
@@ -687,10 +720,18 @@ export function renderResearchReport(input) {
 		workflow: input.workflow,
 		mode: input.mode,
 		topic: input.topic,
+		createdAt: input.createdAt,
+		planPath: input.planPath,
 		steps: input.steps ?? [],
 		artifacts: input.artifacts ?? {},
 		sources,
 		prisma: input.prisma ?? null,
+		quality: input.quality,
+		scopeNotes: input.scopeNotes,
+		inventory: input.inventory,
+		validatedEvidence: input.validatedEvidence,
+		claimsValidatedPath: input.claimsValidatedPath,
+		reviewCommit: input.reviewCommit,
 		channelStats,
 		queryLog: input.queryLog,
 		lintWarnings: lint.warnings,
@@ -715,33 +756,100 @@ export function renderResearchReport(input) {
 	};
 }
 
+function summarizeSourceIntegrity(sources) {
+	const counts = { verified: 0, retracted: 0, flagged: 0, unknown: 0 };
+	for (const source of sources) {
+		const status = String(source?.integrity ?? "unknown").toLowerCase();
+		if (status === "verified" || status === "ok" || status === "valid" || status === "clean") counts.verified += 1;
+		else if (status === "retracted") counts.retracted += 1;
+		else if (status === "unknown" || status === "") counts.unknown += 1;
+		else counts.flagged += 1;
+	}
+	const parts = [`toplam ${sources.length}`, `doğrulanan ${counts.verified}`, `geri çekilmiş ${counts.retracted}`];
+	if (counts.flagged > 0) parts.push(`uyarılı ${counts.flagged}`);
+	parts.push(`bilinmeyen ${counts.unknown}`);
+	return parts.join(", ");
+}
+
 export function renderProvenance(input) {
+	const sources = Array.isArray(input.sources) ? input.sources : [];
+	const steps = Array.isArray(input.steps) ? input.steps : [];
+	const normalizedChannelStats = normalizeChannelStatsForWorkflow(input.channelStats, input.workflow, input.mode);
+	const normalizedPrisma = input.prisma ? normalizePrismaCounts(input.prisma) : null;
 	const lines = [`# Kaynak kökeni — ${input.slug}`, ""];
 	lines.push(`- İş akışı: ${input.workflow}${input.mode ? ` (${input.mode})` : ""}`);
 	if (input.topic) lines.push(`- Konu: ${input.topic}`);
+	const dateValue = input.createdAt ?? steps.at(-1)?.committedAt ?? steps[0]?.committedAt ?? null;
+	if (dateValue) lines.push(`- Tarih: ${dateValue}`);
+	lines.push(`- Komut: /${input.workflow}${input.mode ? ` kip:${input.mode}` : ""}`);
+	if (input.topic) lines.push(`- Soru/kapsam: ${input.topic}`);
+	const planPath = input.planPath ?? input.artifacts?.plan;
+	if (planPath) lines.push(`- Protokol/plan: \`${planPath}\``);
+	const queryLogCount = Array.isArray(input.queryLog) ? input.queryLog.length : 0;
+	const activeChannelCount = Array.isArray(normalizedChannelStats)
+		? normalizedChannelStats.filter((c) => c && c.status && c.status !== "n/a").length
+		: 0;
+	if (queryLogCount > 0 || activeChannelCount > 0) {
+		const parts = [];
+		if (queryLogCount > 0) parts.push(`${queryLogCount} sorgu`);
+		if (activeChannelCount > 0) parts.push(`${activeChannelCount} etkin kanal`);
+		parts.push(`\`${CHANNEL_LEDGER_RELATIVE}\``);
+		lines.push(`- Arama günlüğü: ${parts.join(" · ")}`);
+	}
+	if (input.inventory && typeof input.inventory === "object") {
+		const rawCount = typeof input.inventory.rawCount === "number" ? input.inventory.rawCount : null;
+		const dupCount = typeof input.inventory.duplicates === "number" ? input.inventory.duplicates : null;
+		const uniqueCount = Array.isArray(input.inventory.records) ? input.inventory.records.length : null;
+		const parts = [];
+		if (rawCount !== null) parts.push(`ham ${rawCount}`);
+		if (dupCount !== null) parts.push(`tekrar ${dupCount}`);
+		if (uniqueCount !== null) parts.push(`tekil ${uniqueCount}`);
+		if (parts.length > 0) lines.push(`- Tekilleştirme: ${parts.join(", ")}`);
+	} else if (normalizedPrisma && (normalizedPrisma.identified !== undefined || normalizedPrisma.duplicates !== undefined)) {
+		lines.push(`- Tekilleştirme: tanımlanan ${normalizedPrisma.identified ?? "—"}, tekrar ${normalizedPrisma.duplicates ?? "—"}`);
+	}
+	if (normalizedPrisma) {
+		lines.push(
+			`- Tarama: taranan ${normalizedPrisma.screened ?? "—"}, başlık/özet dışlanan ${normalizedPrisma.excluded_title_abstract ?? "—"}, tam metin değerlendirilen ${normalizedPrisma.assessed_fulltext ?? "—"}, dahil rapor ${normalizedPrisma.included_reports ?? "—"}`,
+		);
+	}
+	if (Array.isArray(input.quality) && input.quality.length > 0) {
+		const tools = [...new Set(input.quality.map((q) => q?.tool).filter(Boolean))];
+		lines.push(`- Kalite değerlendirmesi: ${input.quality.length} kayıt${tools.length > 0 ? ` (${tools.join(", ")})` : ""}`);
+	}
+	lines.push(`- Bütünlük: ${summarizeSourceIntegrity(sources)}`);
+	if (Array.isArray(input.scopeNotes) && input.scopeNotes.length > 0) {
+		lines.push(`- Doyma/durdurma: ${input.scopeNotes.join(" | ")}`);
+	}
+	const verdictParts = [];
+	if (input.validatedEvidence?.verdict) verdictParts.push(`kanıt: ${input.validatedEvidence.verdict}`);
+	if (input.reviewCommit?.review?.decision) verdictParts.push(`inceleme: ${input.reviewCommit.review.decision}`);
+	const verifyRef = input.claimsValidatedPath ?? input.artifacts?.verification;
+	if (verifyRef) verdictParts.push(`\`${verifyRef}\``);
+	if (verdictParts.length > 0) lines.push(`- Verification: ${verdictParts.join(" · ")}`);
+	lines.push(`- Rapor: \`${input.artifacts?.final ?? `outputs/${input.slug}.md`}\``);
 	lines.push("");
 	lines.push("## Commit zinciri", "");
-	if ((input.steps ?? []).length === 0) {
+	if (steps.length === 0) {
 		lines.push("_Commit kaydı yok._", "");
 	} else {
-		for (const step of input.steps) lines.push(`- ${step.id}: \`${step.commitHash}\` (${step.commitPath})`);
+		for (const step of steps) lines.push(`- ${step.id}: \`${step.commitHash}\` (${step.commitPath})`);
 		lines.push("");
 	}
 	lines.push("## Kaynaklar", "");
-	if ((input.sources ?? []).length === 0) {
+	if (sources.length === 0) {
 		lines.push("_Kaynak yok._", "");
 	} else {
-		for (const source of input.sources) {
+		for (const source of sources) {
 			lines.push(`- ${source.id}: ${source.title}${source.url ? ` — ${source.url}` : " (yerel)"} · bütünlük: ${source.integrity ?? "unknown"}`);
 		}
 		lines.push("");
 	}
-	const normalizedChannelStats = normalizeChannelStatsForWorkflow(input.channelStats, input.workflow, input.mode);
 	if (Array.isArray(normalizedChannelStats) && normalizedChannelStats.length > 0) {
 		lines.push("## Kapsam Özeti", "", renderCoverageTableMarkdown(normalizedChannelStats), "");
 	}
-	if (input.prisma) {
-		lines.push("## PRISMA sayıları", "", `\`${JSON.stringify(input.prisma.counts ?? input.prisma)}\``, "");
+	if (normalizedPrisma) {
+		lines.push("## PRISMA sayıları", "", `\`${JSON.stringify(normalizedPrisma)}\``, "");
 	}
 	if (Array.isArray(input.lintWarnings) && input.lintWarnings.length > 0) {
 		lines.push("## Kalite ve Üslup Notları", "");

@@ -11,6 +11,7 @@ import { ResearchError, checkRun, readChannelReceipts, readRun, runStatus, summa
 import { formatAttemptLabel, formatWebSearchLabel, labelStageTr, labelStatusTr } from "../ui/labels-tr.js";
 import { sendKatipReport } from "../ui/message-renderers.js";
 import { openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
+import { canUseTuiOverlay } from "../ui/tui-guard.js";
 import { collectResearchRunItems, openResearchInspectorOverlayItem, type ResearchRunInspectorItem } from "../ui/research-inspector.js";
 
 const USAGE = "Kullanım: /arastirma [panel] · /arastirma liste · /arastirma durum <slug> · /arastirma kontrol <slug> · /arastirma kanal_durum <slug>. Diğer alt komutlar (kanit, asama, teslim) araç veya kabuktadır.";
@@ -129,13 +130,53 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 					ctx.ui.notify(`Eksik ya da fazla argüman.\n${USAGE}`, "warning");
 					return;
 				}
-				if (typeof ctx.ui.custom !== "function") {
-					ctx.ui.notify(USAGE, "info");
-					return;
-				}
 				const items = collectResearchRunItems(ctx.cwd);
 				if (items.length === 0) {
 					ctx.ui.notify("Bu çalışma alanında kayıtlı araştırma koşusu yok.", "info");
+					return;
+				}
+				if (!canUseTuiOverlay(ctx)) {
+					if (ctx.hasUI !== false && typeof ctx.ui.select === "function") {
+						const options = items.map((item) => ({
+							item,
+							label: item.kind === "thesis"
+								? `${item.slug} [tez] — ${item.thesisTitle ?? item.slug}`
+								: `${item.slug} — ${item.workflow}${item.mode ? `(${item.mode})` : ""} · ${labelStatusTr(item.status)} · ${labelStageTr(item.stage)}`,
+						}));
+						const selected = await ctx.ui.select(
+							`Araştırma Koşuları (${items.length})`,
+							options.map((o) => o.label),
+						);
+						if (!selected) return;
+						const matched = options.find((o) => o.label === selected)?.item;
+						if (!matched) return;
+						const cmd = matched.kind === "thesis" ? `/tez durum ${matched.slug}` : `/arastirma durum ${matched.slug}`;
+						if (typeof ctx.ui.setEditorText === "function") {
+							ctx.ui.setEditorText(cmd);
+							ctx.ui.notify(`${cmd} düzenleyiciye yerleştirildi.`, "info");
+							return;
+						}
+						if (matched.kind !== "thesis") {
+							try {
+								sendKatipReport(pi, ctx, { title: `Koşu Durumu: ${matched.slug}`, content: formatRunStatus(runStatus({ workspace: ctx.cwd, slug: matched.slug })), forceCard: true });
+							} catch (error) {
+								const message = error instanceof ResearchError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
+								ctx.ui.notify(message, "error");
+							}
+						}
+						return;
+					}
+					const rows = items.map((item) =>
+						item.kind === "thesis"
+							? `- ${item.slug} [tez]: ${item.thesisTitle ?? item.slug}`
+							: `- ${item.slug}: ${item.workflow}${item.mode ? `(${item.mode})` : ""} · ${labelStatusTr(item.status)} · ${labelStageTr(item.stage)}`,
+					);
+					sendKatipReport(pi, ctx, {
+						title: "Araştırma Koşuları",
+						count: rows.length,
+						lines: [...rows, "", USAGE],
+						forceCard: true,
+					});
 					return;
 				}
 				const rawPicked = await openResearchInspectorOverlayItem(ctx);
@@ -167,7 +208,7 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 					if (chosen) ctx.ui.setEditorText?.(chosen);
 					return;
 				}
-				if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
+				if (canUseTuiOverlay(ctx)) {
 					let status: ReturnType<typeof runStatus> | undefined;
 					try {
 						status = runStatus({ workspace: ctx.cwd, slug: picked.slug });
@@ -237,7 +278,7 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 					ctx.ui.notify("Bu çalışma alanında kayıtlı araştırma koşusu yok.", "info");
 					return;
 				}
-				if (typeof ctx.ui.custom === "function") {
+				if (canUseTuiOverlay(ctx)) {
 					slug = await openSearchableOverlay<string>(ctx, {
 						title: `/arastirma ${subcommand} — Koşu Seçin`,
 						placeholder: "Slug veya durum filtrele...",
@@ -255,7 +296,7 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 						label: `${item.slug} — ${item.workflow}${item.mode ? `(${item.mode})` : ""} · ${labelStatusTr(item.status)}`,
 						slug: item.slug,
 					}));
-					const selected = await ctx.ui.select(`/${subcommand} için araştırma koşusu seçin`, options.map((o) => o.label));
+					const selected = await ctx.ui.select(`/arastirma ${subcommand} için araştırma koşusu seçin`, options.map((o) => o.label));
 					if (!selected) return;
 					slug = options.find((o) => o.label === selected)?.slug ?? selected.split(" — ")[0];
 				}

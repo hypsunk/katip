@@ -29,7 +29,40 @@ const MANIFEST_STRINGS = [
 	"author", "advisor", "university", "institute", "department", "degree",
 	"ethicsStatement", "conflictStatement", "authorContributions", "abstractTr", "abstractEn",
 ];
-const MERGE_FIELDS = ["citekey", "year", "venue", "volume", "issue", "pages", "pmid", "pmcid", "type"];
+const OPTIONAL_PUB_FIELDS = ["publisher", "publisherPlace", "genre", "edition"];
+const MERGE_FIELDS = ["citekey", "year", "venue", "volume", "issue", "pages", "pmid", "pmcid", "type", ...OPTIONAL_PUB_FIELDS];
+const BUILTIN_THESIS_PROFILES = ["kaeu", "yok-varsayilan", "itu", "odtu", "hacettepe"];
+const BUILTIN_THESIS_PROFILE_SET = new Set(BUILTIN_THESIS_PROFILES);
+const BUILTIN_THESIS_PROFILE_ALIASES = new Map([
+	["kaeu-sbe", "kaeu"],
+	["ahievran", "kaeu"],
+	["ahi-evran", "kaeu"],
+	["kirsehir", "kaeu"],
+]);
+const THESIS_PROFILE_FILE_EXT_RE = /\.(?:ya?ml|json)$/iu;
+
+function validateThesisProfile(workspaceRoot, rawProfile) {
+	const trimmed = rawProfile.trim();
+	const lower = trimmed.toLowerCase();
+	if (BUILTIN_THESIS_PROFILE_SET.has(lower)) return lower;
+	const aliased = BUILTIN_THESIS_PROFILE_ALIASES.get(lower);
+	if (aliased) return aliased;
+	if (THESIS_PROFILE_FILE_EXT_RE.test(trimmed)) {
+		const target = wsPath(workspaceRoot, trimmed, "tez profil dosyası");
+		if (existsSync(target.absolute)) return trimmed;
+		throw new ResearchError(
+			"E_THESIS_PROFILE_INVALID",
+			`Tez profil dosyası bulunamadı: "${trimmed}". Yerleşik profiller: ${BUILTIN_THESIS_PROFILES.join(", ")}.`,
+		);
+	}
+	const hint = lower === "yok-tez"
+		? " Not: \"yok-tez\" bir DOCX çıktı biçimidir; genel YÖK tez profili için \"yok-varsayilan\" kullanın."
+		: "";
+	throw new ResearchError(
+		"E_THESIS_PROFILE_INVALID",
+		`Geçersiz tez profili "${trimmed}". Geçerli yerleşik profiller: ${BUILTIN_THESIS_PROFILES.join(", ")} (veya çalışma alanı içinde var olan bir .yml/.yaml/.json dosya yolu).${hint}`,
+	);
+}
 const INTEGRITY_RANK = { unknown: 0, unverified: 1, verified: 2, corrected: 3, concern: 4, not_found: 5, retracted: 6 };
 const cleanIntegrity = (v) => cleanOpt(v)?.toLowerCase();
 function pickIntegrity(existing, incoming) {
@@ -243,6 +276,10 @@ function createGlobalSourceRegistry(enrichPool = []) {
 			integrity: pickIntegrity(null, cand.integrity) ?? "unknown",
 			rawText: cleanOpt(cand.rawText) ?? null, fromLibrary: Boolean(cand.fromLibrary),
 		};
+		for (const f of OPTIONAL_PUB_FIELDS) {
+			const val = cleanOpt(cand[f]);
+			if (val) rec[f] = val;
+		}
 		sources.push(rec);
 		indexRecord(rec, sources.length);
 		return sources.length;
@@ -503,9 +540,16 @@ export function initThesisWorkspace(input) {
 
 	const chapterSeeds = new Map();
 	const proposalSlug = cleanOpt(input.fromProposalSlug) ? requireSlug(input.fromProposalSlug) : undefined;
-	const propPath = proposalSlug ? wsPath(root, join("outputs", `${proposalSlug}-oneri.md`), "tez önerisi").absolute : undefined;
+	const propPrimary = proposalSlug ? wsPath(root, join("outputs", `${proposalSlug}-oneri.md`), "tez önerisi").absolute : undefined;
+	const propFallback = proposalSlug && proposalSlug.toLowerCase().endsWith("-oneri")
+		? wsPath(root, join("outputs", `${proposalSlug}.md`), "tez önerisi").absolute
+		: undefined;
+	const propPath = propPrimary && existsSync(propPrimary)
+		? propPrimary
+		: (propFallback && existsSync(propFallback) ? propFallback : propPrimary);
 	if (proposalSlug && (!propPath || !existsSync(propPath))) {
-		throw new ResearchError("E_SEED_MISSING", `Tez önerisi bulunamadı: outputs/${proposalSlug}-oneri.md`);
+		const expected = propFallback ? `outputs/${proposalSlug}.md (veya outputs/${proposalSlug}-oneri.md)` : `outputs/${proposalSlug}-oneri.md`;
+		throw new ResearchError("E_SEED_MISSING", `Tez önerisi bulunamadı: ${expected}`);
 	}
 	const proposalSeed = propPath && existsSync(propPath) ? parseProposalMarkdown(readTextFile(propPath)) : null;
 
@@ -577,7 +621,7 @@ export function initThesisWorkspace(input) {
 	if (literatureSlug) manifest.sourceLiteratureSlug = literatureSlug;
 	if (cleanOpt(input.citationStyle)) manifest.citationStyle = normalizeCitationStyle(input.citationStyle);
 	if (cleanOpt(input.locale)) manifest.locale = normalizeCslLocale(input.locale);
-	if (cleanOpt(input.profile)) manifest.profile = input.profile.trim();
+	if (cleanOpt(input.profile)) manifest.profile = validateThesisProfile(root, input.profile);
 	if (Array.isArray(input.keywordsTr) && input.keywordsTr.length) manifest.keywordsTr = input.keywordsTr;
 	if (Array.isArray(input.keywordsEn) && input.keywordsEn.length) manifest.keywordsEn = input.keywordsEn;
 
@@ -710,12 +754,19 @@ export function assembleThesis({ workspace, slug, libraryPath, outPath, citation
 			return `${i + 1}. ${r.title}${meta ? ` (${meta})` : ""}`;
 		}), ""] : []),
 	];
-	const invSources = registry.sources.map((r, i) => ({
-		recordId: `R${i + 1}`, index: i + 1, citekey: r.citekey ?? `ref${i + 1}`,
-		title: r.title, authors: r.authors, year: r.year, venue: r.venue,
-		volume: r.volume, issue: r.issue, pages: r.pages,
-		doi: r.doi, url: r.url, pmid: r.pmid, pmcid: r.pmcid, integrity: r.integrity ?? "unknown",
-	}));
+	const invSources = registry.sources.map((r, i) => {
+		const out = {
+			recordId: `R${i + 1}`, index: i + 1, citekey: r.citekey ?? `ref${i + 1}`,
+			title: r.title, authors: r.authors, year: r.year, venue: r.venue,
+			volume: r.volume, issue: r.issue, pages: r.pages,
+			doi: r.doi, url: r.url, pmid: r.pmid, pmcid: r.pmcid, integrity: r.integrity ?? "unknown",
+		};
+		if (r.type) out.type = r.type;
+		for (const f of OPTIONAL_PUB_FIELDS) {
+			if (r[f]) out[f] = r[f];
+		}
+		return out;
+	});
 	const manifestProfile = cleanOpt(manifest.profile);
 	writeFileAtomicSync(outputTarget.absolute, finalMarkdown);
 	writeFileAtomicSync(provenanceTarget.absolute, `${prov.join("\n").trimEnd()}\n`);

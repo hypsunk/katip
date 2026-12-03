@@ -241,7 +241,10 @@ export function registerSetupCommand(pi: ExtensionAPI, overrides: SetupCommandDe
 			"Model sağlayıcılarını, araştırma erişimini ve isteğe bağlı bileşenleri yapılandırır.",
 		handler: async (args, ctx) => {
 			if (args.trim()) {
-				ctx.ui.notify("Kullanım: /kurulum", "info");
+				ctx.ui.notify(
+					"Kullanım: /kurulum — alt argüman desteklenmez. DOCX ayarları için /docx-ayar, terminalde yeniden yapılandırma veya tanı için `katip kurulum`, `katip kurulum onizleme` ya da `katip tani` çalıştırın.",
+					"info",
+				);
 				return;
 			}
 			if (ctx.mode !== "tui" || !process.stdin.isTTY || !process.stdout.isTTY) {

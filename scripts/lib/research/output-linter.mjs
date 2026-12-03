@@ -8,7 +8,7 @@ import { checkDocumentConsistency } from "./consistency-check.mjs";
 
 const PLACEHOLDER_BRACKET_RE = /\[(konu|tarih|slug|baslik|başlık|kaynak|yazar|neden|deger|değer|ozet|özet|kip)\]/iu;
 const TBD_RE = /\bTBD\b/u;
-const TODO_RE = /\bTODO\b(?!\s*:\s*run experiment\b)/iu;
+const TODO_RE = /\bTODO\b(?!\s*:\s*(?:run experiment|deney(?:i|ler|sel)?\b|ölçüm\b|çalıştır\b|hesapla\b|doğrula\b|tekrarla\b))/iu;
 
 const OVERCLAIM_PATTERNS = [
 	/(?<![\p{L}\p{N}_])tüm literatür tarandı(?![\p{L}\p{N}_])/iu,
@@ -36,7 +36,7 @@ const ENGLISH_STANDARD_HEADINGS = new Set([
 	"open questions",
 ]);
 
-const SKIP_NUMERIC_LINT_SECTIONS = /^(?:kaynakça|kaynaklar|references|kapsam tablosu|kimlik ve erişim günlüğü|sonuç listesi|kanıt karşılaştırma matrisi|program kontrolü)/iu;
+const SKIP_NUMERIC_LINT_SECTIONS = /^(?:kaynakça|kaynaklar|references|kapsam tablosu|kimlik ve erişim günlüğü|sonuç listesi|kanıt karşılaştırma matrisi|program kontrolü|uygulama önerileri|pratik öneriler|sınırlılıklar|sınırlamalar|hipotezler|varsayımlar|yöntem planı|zaman çizelgesi|etik kurul)/iu;
 const NUMERIC_CLAIM_RE = /(?:(?:\d+(?:[.,]\d+)?\s*%)|(?:%\s*\d+(?:[.,]\d+)?)|\bp\s*[<>=≤≥]\s*(?:0?[.,]\d+|\d+(?:[.,]\d+)?)|\bn\s*=\s*\d+)/iu;
 const AUTHOR_DATE_ITEM_SRC =
 	"(?:(?:[bB]kz\\.|[kK]rş\\.|[cC]f\\.|[sS]ee|[öÖ]rn\\.)\\s+)?" +
@@ -177,13 +177,33 @@ function parseSections(prose) {
 	return sections;
 }
 
+function collectSectionsWithFencedContent(markdown) {
+	const hasFence = new Set();
+	let currentIdx = -1;
+	let inFence = false;
+	for (const line of markdown.split(/\r?\n/u)) {
+		if (/^\s*```/u.test(line) || /^\s*~~~/u.test(line)) {
+			inFence = !inFence;
+			continue;
+		}
+		if (inFence) {
+			if (currentIdx >= 0 && line.trim().length > 0) hasFence.add(currentIdx);
+			continue;
+		}
+		if (/^##\s+.+?\s*$/u.test(line)) currentIdx += 1;
+	}
+	return hasFence;
+}
+
 function extractBodyCitationNumbers(proseWithoutRefs) {
 	// Markdown bağlantı hedeflerini ve link etiketlerini ([metin](url)) çıkar ki
 	// örneğin [10] yanlışlıkla sayısal atıf sanılmasın; [1], [1, 2], [1; çelişki: 2] yakalansın.
 	const scrubbed = proseWithoutRefs.replace(/\[[^\]]*\]\([^)]*\)/gu, " ");
 	const numbers = new Set();
-	for (const match of scrubbed.matchAll(/\[([0-9][0-9,\s;çelişki:]*)\]/giu)) {
-		for (const numMatch of match[1].matchAll(/\b(\d+)\b/gu)) {
+	for (const match of scrubbed.matchAll(/(?<![\p{L}\p{N}_$])\[([0-9][0-9,\s;çelişki:]*)\](?![\p{L}\p{N}_])/giu)) {
+		const inner = match[1];
+		if (/\d,\d/u.test(inner) && inner.includes(";")) continue;
+		for (const numMatch of inner.matchAll(/\b(\d+)\b/gu)) {
 			const num = Number.parseInt(numMatch[1], 10);
 			if (num > 0) numbers.add(num);
 		}
@@ -238,6 +258,7 @@ export function lintRenderedReport(markdown, options = {}) {
 
 	const prose = stripFencedCode(markdown);
 	const sections = parseSections(prose);
+	const sectionsWithFence = collectSectionsWithFencedContent(markdown);
 	const headingTitles = sections.map((sec) => sec.title);
 	const headingLower = headingTitles.map((title) => title.toLowerCase());
 
@@ -361,23 +382,27 @@ export function lintRenderedReport(markdown, options = {}) {
 		}
 	}
 
-	for (const hit of findUncitedNumericClaims(sections)) {
-		warnings.push({
-			code: "W_LINT_UNCITED_NUMERIC",
-			message: `"## ${hit.section}" bölümünde atıfsız sayısal ifade (${hit.token}): [N] veya (#N) kaynak göndermesi ekleyin.`,
-		});
+	if (options.requireCitations !== false) {
+		for (const hit of findUncitedNumericClaims(sections)) {
+			warnings.push({
+				code: "W_LINT_UNCITED_NUMERIC",
+				message: `"## ${hit.section}" bölümünde atıfsız sayısal ifade (${hit.token}): [N] veya (#N) kaynak göndermesi ekleyin.`,
+			});
+		}
 	}
 
 	const minSentences = options.minSectionSentences ?? 1;
-	for (const section of sections) {
+	for (const [secIdx, section] of sections.entries()) {
 		const body = section.lines.join("\n").trim();
-		if (!body) {
+		const hasFencedBlock = sectionsWithFence.has(secIdx);
+		if (!body && !hasFencedBlock) {
 			errors.push({
 				code: "E_LINT_EMPTY_SECTION",
 				message: `"## ${section.title}" bölümü boş.`,
 			});
 			continue;
 		}
+		if (!body && hasFencedBlock) continue;
 		if (minSentences > 1 && !/^(kapsam|kimlik|sonuç listesi|kaynakça|sınırlamalar|program kontrolü)/iu.test(section.title)) {
 			const sentences = body.split(/[.!?]+(?:\s|$)/u).filter((item) => item.trim().length > 0).length;
 			if (sentences < minSentences) {
@@ -397,8 +422,9 @@ export function lintRenderedReport(markdown, options = {}) {
 		knownCitekeys: options.knownCitekeys,
 		expectedCitationCount: options.expectedCitationCount,
 	});
-	if (isScrapeMode) {
-		// Harici makale özetlerindeki [42] veya [1-5] benzeri sayılar scrape raporunu çökertmemeli.
+	const allowExternalNumericRefs = isScrapeMode || options.mode === "ozet";
+	if (allowExternalNumericRefs) {
+		// Harici makale özetlerindeki veya tek kaynaklı /ozetle çıktılarındaki [42] / [3] sayıları yayını çökertmemeli.
 		for (const err of consistency.errors) {
 			if (err.code === "E_CONSISTENCY_UNDEFINED_CITATION") warnings.push(err);
 			else errors.push(err);

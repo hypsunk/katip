@@ -103,6 +103,41 @@ export async function exportLiteraturDocx(
 		slug: options.slug,
 		reportPath: options.reportPath,
 	});
+	if (options.thesisMode) ir.thesisMode = true;
+	if (options.integrityReport) {
+		ir.integrityReport = options.integrityReport;
+		const items = Array.isArray(options.integrityReport.results) ? options.integrityReport.results : [];
+		if (items.length > 0) {
+			const byDoi = new Map<string, string>();
+			const byKey = new Map<string, string>();
+			const byUrl = new Map<string, string>();
+			const byTitle = new Map<string, string>();
+			const mapStatus = (item: { status?: string; integrity?: string }): string | undefined => {
+				const raw = (item.integrity ?? item.status ?? "").trim().toLowerCase();
+				if (!raw) return undefined;
+				if (raw === "verified" || raw === "ok" || raw === "clean") return "clean";
+				if (raw === "unverified") return "unknown";
+				return raw;
+			};
+			for (const entry of items) {
+				const st = mapStatus(entry);
+				if (!st) continue;
+				if (entry.doi) byDoi.set(entry.doi.trim().toLowerCase().replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, ""), st);
+				if (entry.citekey) byKey.set(entry.citekey.trim().toLowerCase(), st);
+				if (entry.url) byUrl.set(entry.url.trim().toLowerCase(), st);
+				if (entry.title) byTitle.set(entry.title.trim().toLowerCase(), st);
+			}
+			for (const src of ir.sources) {
+				const normDoi = src.doi?.trim().toLowerCase().replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "");
+				const hit =
+					(normDoi ? byDoi.get(normDoi) : undefined) ??
+					(src.citekey ? byKey.get(src.citekey.trim().toLowerCase()) : undefined) ??
+					(src.url ? byUrl.get(src.url.trim().toLowerCase()) : undefined) ??
+					(src.title ? byTitle.get(src.title.trim().toLowerCase()) : undefined);
+				if (hit) src.integrity = hit;
+			}
+		}
+	}
 
 	const loadedProfile = loadDocxProfile({
 		profile: options.profile,
@@ -173,12 +208,33 @@ export async function exportLiteraturDocx(
 				}
 				results.push(res);
 			} else if (pluginId === "yok-tez") {
+				const useGenericYok = loadedProfile.templateMode === "kaeu" && !options.explicitProfile;
+				const yokProfile = useGenericYok
+					? loadDocxProfile({
+							profile: "yok-varsayilan",
+							appRoot: options.appRoot,
+							workspace: workspaceRoot,
+						})
+					: loadedProfile;
+				const yokStyle = normalizeCitationStyle(
+					options.citationStyle ?? yokProfile.citationStyle ?? "apa",
+				);
+				const yokBib =
+					yokStyle !== citationStyle
+						? buildFormattedBibliography(ir.sources, yokStyle, locale)
+						: ir.formattedBibliography;
+				const yokIr: DocxIr =
+					yokStyle !== citationStyle
+						? { ...ir, citationStyle: yokStyle, locale, ...(yokBib ? { formattedBibliography: yokBib } : {}) }
+						: ir;
 				const outPath = resolveSafeOutputPath(`${safeSlug}-yok-tez.docx`);
 				const res = await exportYokTezDocx({
-					ir,
+					ir: yokIr,
 					outPath,
-					profile: loadedProfile,
-					citationStyle,
+					profile: yokProfile,
+					explicitProfile: Boolean(options.explicitProfile),
+					thesisMode: Boolean(options.thesisMode || ir.thesisMode),
+					citationStyle: yokStyle,
 					locale,
 					workspace: workspaceRoot,
 					preflight: options.preflight,

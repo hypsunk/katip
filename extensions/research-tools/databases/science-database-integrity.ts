@@ -128,9 +128,10 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 	const endpoints: string[] = [];
 	const mailto = resolveCrossrefMailto();
 	const crossrefDois = selected.filter((doi) => !isDataCiteOrArxivDoi(doi));
-	const skippedCrossrefCount = selected.length - crossrefDois.length;
-	if (skippedCrossrefCount > 0) {
-		notes.push(`${skippedCrossrefCount} DataCite/arXiv DOI için Crossref atlandı (Retraction Watch/OpenAlex kullanılır).`);
+	const nonCrossrefDois = selected.filter((doi) => isDataCiteOrArxivDoi(doi));
+	const openAlexApiKey = readDatabaseEnv("OPENALEX_API_KEY");
+	if (nonCrossrefDois.length > 0) {
+		notes.push(`${nonCrossrefDois.length} DataCite/arXiv DOI için Crossref atlandı (OpenAlex/Retraction Watch kullanılır).`);
 	}
 	const bioSet = normalizeBiomedicalSet(params.biomedicalDois);
 	const epmcDois = bioSet === undefined ? selected : selected.filter((doi) => bioSet.has(doi.toLowerCase()));
@@ -139,6 +140,7 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 			? params.europePmcTimeoutMs
 			: EUROPE_PMC_SOFT_TIMEOUT_MS;
 	let epmcTimedOut = false;
+	let nonCrossrefOpenAlexError: unknown;
 
 	const crossrefPromise: Promise<Map<string, Record<string, unknown>>> =
 		crossrefDois.length === 0
@@ -151,21 +153,55 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 						})
 					: fetchCrossrefBatch(crossrefDois, { endpoints, mailto, pacer: crossrefPacer })
 				).catch(async (crError) => {
+					let oaReturnedEmpty = false;
+					let oaFailure: unknown;
 					try {
 						const oaMap = await fetchOpenAlexDoiBatch(crossrefDois, {
 							endpoints,
 							mailto,
-							openAlexApiKey: readDatabaseEnv("OPENALEX_API_KEY"),
+							openAlexApiKey,
 						});
 						if (oaMap.size > 0) {
 							notes.push(`Crossref erişim hatası nedeniyle ${oaMap.size}/${crossrefDois.length} DOI için OpenAlex bütünlük yedeği kullanıldı.`);
 							return oaMap;
 						}
-					} catch {
-						// OpenAlex yedeği de başarısızsa özgün Crossref hatasını bildir.
+						oaReturnedEmpty = true;
+					} catch (error) {
+						oaFailure = error;
+					}
+					const crMsg = crError instanceof Error ? crError.message : String(crError);
+					if (oaReturnedEmpty) {
+						throw new Error(
+							`Crossref erişim hatası (${crMsg}); OpenAlex yedeğinde de istenen DOI'ler için kayıt bulunamadı (${crossrefDois.join(", ")}). DOI mevcut olmayabilir veya Crossref geçici hız sınırı uyguluyor olabilir.`,
+						);
+					}
+					if (oaFailure) {
+						const oaMsg = oaFailure instanceof Error ? oaFailure.message : String(oaFailure);
+						throw new Error(`${crMsg} OpenAlex yedeği de başarısız oldu: ${oaMsg}`);
 					}
 					throw crError;
 				});
+
+	const nonCrossrefPromise: Promise<Map<string, Record<string, unknown>>> =
+		nonCrossrefDois.length === 0
+			? Promise.resolve(new Map())
+			: fetchOpenAlexDoiBatch(nonCrossrefDois, {
+					endpoints,
+					mailto,
+					openAlexApiKey,
+				})
+					.then((oaMap) => {
+						if (oaMap.size > 0) {
+							notes.push(`${oaMap.size}/${nonCrossrefDois.length} DataCite/arXiv DOI için OpenAlex bütünlük kaydı kullanıldı.`);
+						}
+						return oaMap;
+					})
+					.catch((oaError) => {
+						nonCrossrefOpenAlexError = oaError;
+						const oaMsg = oaError instanceof Error ? oaError.message : String(oaError);
+						notes.push(`DataCite/arXiv DOI'leri için OpenAlex bütünlük sorgusu başarısız oldu (${oaMsg}).`);
+						return new Map<string, Record<string, unknown>>();
+					});
 
 	const epmcPromise: Promise<Map<string, Record<string, unknown>>> =
 		epmcDois.length === 0
@@ -200,24 +236,30 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 						},
 					);
 
-	const [crossrefMap, europePmcMap] = await Promise.all([crossrefPromise, epmcPromise]);
+	const [crossrefMap, nonCrossrefMap, europePmcMap] = await Promise.all([crossrefPromise, nonCrossrefPromise, epmcPromise]);
 	if (epmcTimedOut) {
-		notes.push("Europe PMC bütünlük sorgusu zaman aşımına uğradı; Crossref/Retraction Watch sonucu kullanıldı.");
+		notes.push("Europe PMC bütünlük sorgusu zaman aşımına uğradı; Crossref/OpenAlex/Retraction Watch sonucu kullanıldı.");
 	}
+	const primaryMap = new Map<string, Record<string, unknown>>([...nonCrossrefMap, ...crossrefMap]);
 
 	const results: Record<string, unknown>[] = [];
 	const notFound: string[] = [];
 	for (const doi of selected) {
 		const key = doi.toLowerCase();
-		const { found, result } = buildDoiIntegrityResult(doi, crossrefMap.get(key), europePmcMap.get(key), rw.index);
+		const { found, result } = buildDoiIntegrityResult(doi, primaryMap.get(key), europePmcMap.get(key), rw.index);
 		results.push(result);
 		if (!found) notFound.push(doi);
 	}
-	if (!params.allowAllUnknown && (crossrefDois.length > 0 || epmcDois.length > 0) && results.every((result) => result.status === "unknown")) {
+	if (!params.allowAllUnknown && (crossrefDois.length > 0 || nonCrossrefDois.length > 0 || epmcDois.length > 0) && results.every((result) => result.status === "unknown")) {
+		if (crossrefDois.length === 0 && nonCrossrefOpenAlexError) {
+			const oaMsg = nonCrossrefOpenAlexError instanceof Error ? nonCrossrefOpenAlexError.message : String(nonCrossrefOpenAlexError);
+			throw new Error(`DataCite/arXiv DOI'leri için OpenAlex bütünlük sorgusu başarısız oldu (${selected.join(", ")}): ${oaMsg}`);
+		}
 		throw new Error(`Verilen DOI'ler için hiçbir kayıt bulunamadı: ${selected.join(", ")}. DOI'lerin doğru yazıldığını kontrol edin.`);
 	}
 
 	const note = notes.join(" ");
+	const usedOpenAlex = nonCrossrefDois.length > 0 || endpoints.some((ep) => ep.includes("api.openalex.org"));
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: "integrity",
@@ -227,7 +269,9 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 		returned: results.length,
 		results,
 		provenance: {
-			docs: "https://www.crossref.org/documentation/retrieve-metadata/rest-api/ ve https://europepmc.org/RestfulWebService",
+			docs: usedOpenAlex
+				? "https://www.crossref.org/documentation/retrieve-metadata/rest-api/, https://docs.openalex.org/ ve https://europepmc.org/RestfulWebService"
+				: "https://www.crossref.org/documentation/retrieve-metadata/rest-api/ ve https://europepmc.org/RestfulWebService",
 			endpoints,
 			...(note ? { note } : {}),
 		},

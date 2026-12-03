@@ -1,5 +1,5 @@
 import { readDatabaseEnv } from "./database-env.js";
-import { requestSignal } from "./science-database-http.js";
+import { parseRetryAfterMs, requestSignal } from "./science-database-http.js";
 import { copyrightFromPubmedXml, parseFullTextXml, parsePubmedArticles } from "./science-database-pubmed-parsers.js";
 import { withNcbiRateLimit } from "./ncbi-rate-limit.js";
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, fetchEuropePmcText } from "./science-database-europepmc-http.js";
@@ -103,11 +103,37 @@ function prune<T extends Record<string, unknown>>(record: T): Record<string, unk
 // so clearing it earlier would leave a stalled body hanging forever.
 // Pacing keeps one process under NCBI's limit, but subagents run in their own
 // processes and an IP can be shared, so a 429 is retried once after a pause.
-const NCBI_RETRY_MS = 1500;
+const NCBI_MAX_RETRIES = 3;
+const NCBI_RETRY_BASE_MS = 1_000;
+const NCBI_RETRY_MAX_MS = 10_000;
+
+let ncbiRetryBaseMs = NCBI_RETRY_BASE_MS;
+
+/** Test seam: shorten 429 backoff base delay so retry tests finish quickly. */
+export function setRetryBaseDelayForTests(ms?: number): void {
+	ncbiRetryBaseMs = typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? ms : NCBI_RETRY_BASE_MS;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return Promise.resolve(false);
+	if (ms <= 0) return Promise.resolve(true);
+	const { promise, resolve } = Promise.withResolvers<boolean>();
+	const onAbort = () => {
+		clearTimeout(timer);
+		resolve(false);
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		resolve(true);
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
+	return promise;
+}
 
 async function send<T>(url: URL, accept: string, read: (response: Response) => Promise<T>, signal?: AbortSignal): Promise<T> {
 	for (let attempt = 0; ; attempt += 1) {
-		const result = await withNcbiRateLimit(url, async (): Promise<{ retry: true } | { value: T }> => {
+		if (signal?.aborted) break;
+		const result = await withNcbiRateLimit(url, async (): Promise<{ retry: true; waitMs: number } | { value: T }> => {
 			const response = await fetch(url, {
 				headers: {
 					accept,
@@ -115,14 +141,18 @@ async function send<T>(url: URL, accept: string, read: (response: Response) => P
 				},
 				signal: requestSignal(signal, requestTimeoutMs),
 			});
-			if (response.status === 429 && attempt === 0) return { retry: true };
+			if (response.status === 429 && attempt < NCBI_MAX_RETRIES) {
+				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+				void response.body?.cancel?.().catch(() => {});
+				const expDelay = ncbiRetryBaseMs * (2 ** attempt);
+				const waitMs = Math.min(NCBI_RETRY_MAX_MS, retryAfterMs !== undefined ? retryAfterMs : expDelay);
+				return { retry: true, waitMs };
+			}
 			return { value: await read(response) };
 		});
 		if ("value" in result) return result.value;
-		if (signal?.aborted) break;
-		const retryPause = Promise.withResolvers<void>();
-		setTimeout(retryPause.resolve, NCBI_RETRY_MS);
-		await retryPause.promise;
+		const completed = await sleepAbortable(result.waitMs, signal);
+		if (!completed) break;
 	}
 	throw new Error("PubMed isteği iptal edildi.");
 }
@@ -131,18 +161,18 @@ function assertOk(response: Response): void {
 	if (!response.ok) throw new Error(`PubMed isteği başarısız: ${response.status} ${response.statusText}`);
 }
 
-async function fetchJson(url: URL): Promise<Record<string, unknown>> {
+async function fetchJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	return send(url, "application/json", async (response) => {
 		assertOk(response);
 		return recordValue(await response.json());
-	});
+	}, signal);
 }
 
-async function fetchText(url: URL, accept = "application/xml,text/xml,text/plain,*/*"): Promise<string> {
+async function fetchText(url: URL, accept = "application/xml,text/xml,text/plain,*/*", signal?: AbortSignal): Promise<string> {
 	return send(url, accept, async (response) => {
 		assertOk(response);
 		return response.text();
-	});
+	}, signal);
 }
 
 function queryOptions(query: string): QueryOptions {
@@ -253,7 +283,7 @@ async function searchArticles(params: PubMedSearchParams, rawQuery?: string): Pr
 		...(maxdate ? { maxdate } : {}),
 		...ncbiIdentityParams(),
 	}).toString();
-	const search = await fetchJson(searchUrl);
+	const search = await fetchJson(searchUrl, params.signal);
 	const esearch = recordValue(search.esearchresult);
 	const ids = listValue(esearch.idlist)
 		.map((id) => stringValue(id))
@@ -281,7 +311,7 @@ async function searchArticles(params: PubMedSearchParams, rawQuery?: string): Pr
 		...ncbiIdentityParams(),
 	}).toString();
 	endpoints.push(scrubEndpoint(summaryUrl.toString()));
-	const summary = await fetchJson(summaryUrl);
+	const summary = await fetchJson(summaryUrl, params.signal);
 	const result = recordValue(summary.result);
 	const results = ids.flatMap((id) => {
 		const doc = recordValue(result[id]);
@@ -324,7 +354,7 @@ async function fetchArticleMetadata(params: PubMedSearchParams): Promise<Record<
 		retmode: "xml",
 		...ncbiIdentityParams(),
 	}).toString();
-	const xml = await fetchText(url);
+	const xml = await fetchText(url, undefined, params.signal);
 	const results = parsePubmedArticles(xml);
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
@@ -351,7 +381,7 @@ async function convertArticleIds(params: PubMedSearchParams): Promise<Record<str
 		idtype: idType,
 		...pmcIdentityParams(),
 	}).toString();
-	const payload = await fetchJson(url);
+	const payload = await fetchJson(url, params.signal);
 	const records = listValue(payload.records).map((item) => {
 		const record = recordValue(item);
 		return prune({
@@ -394,7 +424,7 @@ async function relatedArticles(params: PubMedSearchParams): Promise<Record<strin
 		linkname: linkType,
 		...ncbiIdentityParams(),
 	}).toString();
-	const payload = await fetchJson(url);
+	const payload = await fetchJson(url, params.signal);
 	const linksets = listValue(payload.linksets).map((item) => {
 		const linkset = recordValue(item);
 		return {
@@ -508,7 +538,7 @@ async function copyrightStatus(params: PubMedSearchParams): Promise<Record<strin
 		...pmcIdentityParams(),
 	}).toString();
 	endpoints.push(scrubEndpoint(idconvUrl.toString()));
-	const idconv = await fetchJson(idconvUrl);
+	const idconv = await fetchJson(idconvUrl, params.signal);
 	const idMap = new Map<string, Record<string, unknown>>();
 	for (const item of listValue(idconv.records)) {
 		const record = recordValue(item);
@@ -523,7 +553,7 @@ async function copyrightStatus(params: PubMedSearchParams): Promise<Record<strin
 		...ncbiIdentityParams(),
 	}).toString();
 	endpoints.push(scrubEndpoint(efetchUrl.toString()));
-	const pubmedXml = await fetchText(efetchUrl);
+	const pubmedXml = await fetchText(efetchUrl, undefined, params.signal);
 	const pubmedCopyright = copyrightFromPubmedXml(pubmedXml);
 	const results: Record<string, unknown>[] = [];
 	for (const pmid of pmids.slice(0, MAX_LIMIT)) {
@@ -626,7 +656,7 @@ async function citationLookup(params: PubMedSearchParams): Promise<Record<string
 		bdata: citations.slice(0, MAX_LIMIT).map(citationLine).join("\n"),
 		...ncbiIdentityParams(),
 	}).toString();
-	const text = await fetchText(url, "text/plain,*/*");
+	const text = await fetchText(url, "text/plain,*/*", params.signal);
 	const lines = text.trim().split(/\r?\n/).filter(Boolean);
 	const results = citations.map((citation, index) => {
 		const parts = (lines[index] ?? "").split("|");

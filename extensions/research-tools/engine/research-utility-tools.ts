@@ -171,45 +171,80 @@ export function handleChunkDocument(input: {
 		const chunks: Array<{ index: number; path: string; labels: string[]; chars: number; sha256: string }> = [];
 		let currentText = "";
 		let currentLabels: string[] = [];
+		let lastTail = "";
 
-		const flushChunk = () => {
-			if (!currentText.trim()) return;
+		const emitChunk = (raw: string, labels: string[]): string => {
+			const cleaned = raw.trim();
+			if (!cleaned) return "";
+			const bounded = cleaned.length > maxChars ? cleaned.slice(0, maxChars).trimEnd() : cleaned;
+			if (!bounded) return "";
 			const idx = chunks.length + 1;
 			const rel = join("outputs", ".drafts", `${slug}-chunks`, `chunk-${String(idx).padStart(3, "0")}.txt`).replace(/\\/gu, "/");
 			const target = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: rel, label: "parça dosyası" });
-			writeFileAtomicSync(target.absolute, `${currentText.trim()}\n`);
+			writeFileAtomicSync(target.absolute, `${bounded}\n`);
 			chunks.push({
 				index: idx,
 				path: target.relative,
-				labels: [...new Set(currentLabels)],
-				chars: currentText.trim().length,
-				sha256: sha256(currentText.trim()),
+				labels: [...new Set(labels)],
+				chars: bounded.length,
+				sha256: sha256(bounded),
 			});
-			const tail = overlap > 0 && currentText.length > overlap ? currentText.slice(-overlap) : "";
-			currentText = tail;
+			if (overlap <= 0) return "";
+			return bounded.length > overlap ? bounded.slice(-overlap).trimStart() : bounded;
+		};
+
+		const flushChunk = () => {
+			if (!currentText.trim()) {
+				currentText = "";
+				currentLabels = [];
+				return;
+			}
+			lastTail = emitChunk(currentText, currentLabels);
+			currentText = "";
 			currentLabels = [];
 		};
 
 		for (const unit of units) {
-			const block = `[${unit.label}]\n${unit.text}`;
+			const block = `[${unit.label}]\n${unit.text}`.trim();
+			if (!block) continue;
 			if (block.length > maxChars) {
 				flushChunk();
 				let offset = 0;
+				if (lastTail) {
+					const prefix = `${lastTail}\n\n`;
+					const firstBudget = maxChars - prefix.length;
+					if (firstBudget > 0) {
+						const firstPart = block.slice(0, firstBudget);
+						lastTail = emitChunk(`${prefix}${firstPart}`, [unit.label]);
+						offset = firstBudget > overlap ? firstBudget - overlap : firstBudget;
+					} else {
+						lastTail = "";
+					}
+				}
 				while (offset < block.length) {
-					const slice = block.slice(offset, offset + maxChars);
-					currentText = slice;
-					currentLabels = [unit.label];
-					flushChunk();
+					const end = Math.min(block.length, offset + maxChars);
+					const slice = block.slice(offset, end);
+					lastTail = emitChunk(slice, [unit.label]);
+					if (end >= block.length) break;
 					offset += Math.max(1, maxChars - overlap);
 				}
-				currentText = "";
-				currentLabels = [];
 				continue;
 			}
 			if (currentText.length > 0 && currentText.length + block.length + 2 > maxChars) {
 				flushChunk();
 			}
-			currentText = currentText ? `${currentText}\n\n${block}` : block;
+			if (!currentText && lastTail) {
+				const availForTail = maxChars - block.length - 2;
+				if (availForTail > 0) {
+					const fitTail = lastTail.length <= availForTail ? lastTail : lastTail.slice(-availForTail).trimStart();
+					currentText = fitTail ? `${fitTail}\n\n${block}` : block;
+				} else {
+					currentText = block;
+				}
+				lastTail = "";
+			} else {
+				currentText = currentText ? `${currentText}\n\n${block}` : block;
+			}
 			currentLabels.push(unit.label);
 		}
 		flushChunk();
@@ -245,12 +280,14 @@ export function handleRecordExperiment(input: {
 	const hypothesis = typeof exp.hypothesis === "string" ? exp.hypothesis.trim() : "";
 	const metricName = typeof exp.metricName === "string" ? exp.metricName.trim() : "";
 	const direction = exp.direction === "lower" ? "lower" : exp.direction === "higher" ? "higher" : null;
-	const decision = exp.decision === "keep" || exp.decision === "discard" || exp.decision === "crash" ? exp.decision : null;
+	const decision = exp.decision === "baseline" || exp.decision === "keep" || exp.decision === "discard" || exp.decision === "crash"
+		? exp.decision
+		: null;
 	const command = typeof exp.command === "string" ? exp.command.trim() : "";
 	if (!Number.isInteger(iteration) || iteration < 0 || !Number.isFinite(metricValue) || !hypothesis || !metricName || !direction || !decision || !command) {
 		return {
 			ok: false,
-			text: "experiment nesnesi şu zorunlu alanları taşımalı: iteration (int>=0), hypothesis, metricName, metricValue (sayı), direction (higher|lower), decision (keep|discard|crash), command.",
+			text: "experiment nesnesi şu zorunlu alanları taşımalı: iteration (int>=0), hypothesis, metricName, metricValue (sayı), direction (higher|lower), decision (baseline|keep|discard|crash), command.",
 			details: { error: "E_EXPERIMENT_INVALID" },
 		};
 	}
@@ -273,10 +310,32 @@ export function handleRecordExperiment(input: {
 			}
 		}
 
-		const baselineVal = typeof exp.baselineValue === "number" && Number.isFinite(exp.baselineValue)
-			? exp.baselineValue
-			: existingEntries.find((e) => typeof e.metricValue === "number")?.metricValue as number | undefined
-				?? metricValue;
+		const sameMetricEntries = existingEntries.filter((e) => e.metricName === metricName);
+		const baselinePool = sameMetricEntries.length > 0 ? sameMetricEntries : existingEntries;
+		const establishedBaselineEntry =
+			baselinePool.find((e) => e.iteration === 0 && typeof e.metricValue === "number" && Number.isFinite(e.metricValue))
+			?? baselinePool.find((e) => e.decision === "baseline" && typeof e.metricValue === "number" && Number.isFinite(e.metricValue))
+			?? baselinePool.find((e) => typeof e.baselineValue === "number" && Number.isFinite(e.baselineValue))
+			?? baselinePool.find((e) => typeof e.metricValue === "number" && Number.isFinite(e.metricValue));
+		const establishedBaseline = establishedBaselineEntry
+			? (typeof establishedBaselineEntry.metricValue === "number" && (establishedBaselineEntry.iteration === 0 || establishedBaselineEntry.decision === "baseline")
+				? establishedBaselineEntry.metricValue
+				: typeof establishedBaselineEntry.baselineValue === "number"
+					? establishedBaselineEntry.baselineValue
+					: (establishedBaselineEntry.metricValue as number))
+			: undefined;
+		const callerBaseline = typeof exp.baselineValue === "number" && Number.isFinite(exp.baselineValue) ? exp.baselineValue : undefined;
+		const allowReset = exp.resetBaseline === true || (establishedBaseline === undefined && (iteration === 0 || decision === "baseline"));
+		const baselineVal = establishedBaseline !== undefined && !allowReset
+			? establishedBaseline
+			: (callerBaseline ?? metricValue);
+		const warnings: string[] = [];
+		if (establishedBaseline !== undefined && !allowReset && callerBaseline !== undefined && Math.abs(callerBaseline - establishedBaseline) > 1e-9) {
+			warnings.push(`Baz değer yerleşik 0. yineleme bazına (${establishedBaseline}) kilitlendi; gelen ${callerBaseline} yok sayıldı (sıfırlamak için resetBaseline: true kullanın).`);
+		}
+		if (existingEntries.some((e) => e.iteration === iteration)) {
+			warnings.push(`Yineleme #${iteration} defterde daha önce kaydedilmiş.`);
+		}
 		const deltaFromBaseline = Number((metricValue - baselineVal).toFixed(6));
 
 		const entry = {
@@ -308,9 +367,10 @@ export function handleRecordExperiment(input: {
 				return `| ${String(e.iteration)} | ${String(e.hypothesis).replace(/\|/gu, "\\|")} | ${String(e.metricName)} | ${String(e.metricValue)} | ${d} | ${String(e.decision)} |`;
 			}),
 		];
+		const warningBlock = warnings.length > 0 ? `\n\nUyarı: ${warnings.join(" ")}` : "";
 		return {
 			ok: true,
-			text: `Deney #${iteration} kaydedildi (${target.relative}).\n\n${tableLines.join("\n")}`,
+			text: `Deney #${iteration} kaydedildi (${target.relative}).${warningBlock}\n\n${tableLines.join("\n")}`,
 			details: { ledgerPath: target.relative, entry, totalExperiments: allEntries.length },
 		};
 	} catch (error) {

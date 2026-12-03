@@ -265,11 +265,20 @@ export function recordToCslItem(record, id) {
 	const accessed = extractAccessed(rec);
 	if (accessed) item.accessed = accessed;
 
+	const PUBLISHER_PRIMARY_TYPES = new Set(["thesis", "book", "report"]);
 	const containerTitle = cleanString(rec["container-title"] ?? rec.venue ?? rec.journal ?? rec["collection-title"]);
-	if (containerTitle) item["container-title"] = containerTitle;
-
 	const publisher = cleanString(rec.publisher);
-	if (publisher) item.publisher = publisher;
+	if (PUBLISHER_PRIMARY_TYPES.has(item.type)) {
+		const resolvedPublisher = publisher ?? containerTitle;
+		if (resolvedPublisher) item.publisher = resolvedPublisher;
+		const explicitContainer = cleanString(rec["container-title"] ?? rec["collection-title"]);
+		if (explicitContainer && explicitContainer !== resolvedPublisher) {
+			item["container-title"] = explicitContainer;
+		}
+	} else {
+		if (containerTitle) item["container-title"] = containerTitle;
+		if (publisher) item.publisher = publisher;
+	}
 
 	const publisherPlace = cleanString(rec["publisher-place"] ?? rec.publisherPlace);
 	if (publisherPlace) item["publisher-place"] = publisherPlace;

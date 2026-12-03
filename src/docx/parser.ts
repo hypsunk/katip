@@ -18,6 +18,7 @@ import type {
 	DocxMetadata,
 	DocxPrismaCounts,
 	DocxSection,
+	DocxThesisMeta,
 	DocxSource,
 } from "./types.js";
 
@@ -42,6 +43,16 @@ interface RawInventoryRecord {
 	url?: unknown;
 	integrity?: unknown;
 	sources?: unknown;
+	type?: unknown;
+	genre?: unknown;
+	publisher?: unknown;
+	publisherPlace?: unknown;
+	"publisher-place"?: unknown;
+	edition?: unknown;
+	volume?: unknown;
+	issue?: unknown;
+	pages?: unknown;
+	page?: unknown;
 }
 
 interface RawInventoryFile {
@@ -561,6 +572,19 @@ function matchPoolSource(entry: DocxSource, explicitRecordId: string | null, poo
 }
 
 function mergeEnrichedSource(parsed: DocxSource, matched: DocxSource): DocxSource {
+	const optStr = (a?: string | null, b?: string | null): string | undefined => {
+		const va = typeof a === "string" && a.trim() ? a.trim() : undefined;
+		const vb = typeof b === "string" && b.trim() ? b.trim() : undefined;
+		return va ?? vb;
+	};
+	const type = optStr(matched.type, parsed.type);
+	const genre = optStr(matched.genre, parsed.genre);
+	const publisher = optStr(matched.publisher, parsed.publisher);
+	const publisherPlace = optStr(matched.publisherPlace, parsed.publisherPlace);
+	const edition = optStr(matched.edition, parsed.edition);
+	const volume = optStr(matched.volume, parsed.volume);
+	const issue = optStr(matched.issue, parsed.issue);
+	const pages = optStr(matched.pages, parsed.pages);
 	return {
 		index: parsed.index, id: matched.id || parsed.id, citekey: parsed.citekey,
 		title: parsed.title.trim() ? (matched.title.trim() || parsed.title) : "",
@@ -572,6 +596,14 @@ function mergeEnrichedSource(parsed: DocxSource, matched: DocxSource): DocxSourc
 		url: matched.url?.trim() ? matched.url : parsed.url,
 		integrity: matched.integrity && matched.integrity !== "unknown" ? matched.integrity : parsed.integrity,
 		channel: matched.channel ?? parsed.channel,
+		...(type ? { type } : {}),
+		...(genre ? { genre } : {}),
+		...(publisher ? { publisher } : {}),
+		...(publisherPlace ? { publisherPlace } : {}),
+		...(edition ? { edition } : {}),
+		...(volume ? { volume } : {}),
+		...(issue ? { issue } : {}),
+		...(pages ? { pages } : {}),
 	};
 }
 
@@ -605,11 +637,19 @@ function parseAuthorName(raw: string): DocxCslAuthor | null {
 
 function buildCslEntry(source: DocxSource): DocxCslEntry {
 	const venueLower = (source.venue ?? "").toLowerCase();
-	let type = "article-journal";
-	if (venueLower.includes("tez") || venueLower.includes("thesis") || venueLower.includes("dissertation")) {
-		type = "thesis";
-	} else if (source.arxivId && !source.doi) {
-		type = "article";
+	const explicitType = typeof source.type === "string" && source.type.trim() ? source.type.trim().toLowerCase() : "";
+	let type = explicitType || "article-journal";
+	if (!explicitType) {
+		if (
+			source.genre?.trim() ||
+			venueLower.includes("tez") ||
+			venueLower.includes("thesis") ||
+			venueLower.includes("dissertation")
+		) {
+			type = "thesis";
+		} else if (source.arxivId && !source.doi) {
+			type = "article";
+		}
 	}
 
 	const entry: DocxCslEntry = {
@@ -623,7 +663,21 @@ function buildCslEntry(source: DocxSource): DocxCslEntry {
 		.filter((author): author is DocxCslAuthor => author !== null);
 	if (parsedAuthors.length > 0) entry.author = parsedAuthors;
 	if (source.year) entry.issued = { "date-parts": [[Number(source.year)]] };
-	if (source.venue) entry["container-title"] = source.venue;
+	const publisherPrimary = type === "thesis" || type === "book" || type === "report";
+	const explicitPublisher = typeof source.publisher === "string" && source.publisher.trim() ? source.publisher.trim() : undefined;
+	if (publisherPrimary) {
+		const resolvedPub = explicitPublisher ?? (source.venue?.trim() || undefined);
+		if (resolvedPub) entry.publisher = resolvedPub;
+	} else {
+		if (source.venue) entry["container-title"] = source.venue;
+		if (explicitPublisher) entry.publisher = explicitPublisher;
+	}
+	if (source.publisherPlace?.trim()) entry["publisher-place"] = source.publisherPlace.trim();
+	if (source.genre?.trim()) entry.genre = source.genre.trim();
+	if (source.edition?.trim()) entry.edition = source.edition.trim();
+	if (source.volume?.trim()) entry.volume = source.volume.trim();
+	if (source.issue?.trim()) entry.issue = source.issue.trim();
+	if (source.pages?.trim()) entry.page = source.pages.trim();
 	if (source.doi) entry.DOI = source.doi;
 	if (source.url) entry.URL = source.url;
 
@@ -632,6 +686,14 @@ function buildCslEntry(source: DocxSource): DocxCslEntry {
 
 function mapInventoryRecordToSource(rec: RawInventoryRecord, idx: number): DocxSource {
 	const yearNum = typeof rec.year === "number" ? rec.year : null;
+	const type = nonEmptyStr(rec.type);
+	const genre = nonEmptyStr(rec.genre);
+	const publisher = nonEmptyStr(rec.publisher);
+	const publisherPlace = nonEmptyStr(rec.publisherPlace) ?? nonEmptyStr(rec["publisher-place"]);
+	const edition = nonEmptyStr(rec.edition);
+	const volume = nonEmptyStr(rec.volume);
+	const issue = nonEmptyStr(rec.issue);
+	const pages = nonEmptyStr(rec.pages) ?? nonEmptyStr(rec.page);
 	return {
 		index: idx + 1,
 		id: nonEmptyStr(rec.recordId) ?? `R${idx + 1}`,
@@ -650,6 +712,14 @@ function mapInventoryRecordToSource(rec: RawInventoryRecord, idx: number): DocxS
 		channel: Array.isArray(rec.sources)
 			? rec.sources.filter((s): s is string => typeof s === "string").join(", ") || null
 			: null,
+		...(type ? { type } : {}),
+		...(genre ? { genre } : {}),
+		...(publisher ? { publisher } : {}),
+		...(publisherPlace ? { publisherPlace } : {}),
+		...(edition ? { edition } : {}),
+		...(volume ? { volume } : {}),
+		...(issue ? { issue } : {}),
+		...(pages ? { pages } : {}),
 	};
 }
 
@@ -666,6 +736,14 @@ function resolveLibraryCitekeys(workspaceRoot: string, markdown: string, baseCou
 		year: typeof entry.year === "number" ? entry.year : null,
 		venue: entry.venue ?? null, doi: entry.doi ?? null, arxivId: null, pmid: entry.pmid ?? null, url: entry.url ?? null,
 		integrity: "unknown", channel: "kaynak-kutuphanesi",
+		...(entry.type ? { type: entry.type } : {}),
+		...(entry.genre ? { genre: entry.genre } : {}),
+		...(entry.publisher ? { publisher: entry.publisher } : {}),
+		...(entry.publisherPlace ? { publisherPlace: entry.publisherPlace } : {}),
+		...(entry.edition ? { edition: entry.edition } : {}),
+		...(entry.volume ? { volume: entry.volume } : {}),
+		...(entry.issue ? { issue: entry.issue } : {}),
+		...(entry.pages ? { pages: entry.pages } : {}),
 	}));
 	return { markdown: resolved.markdown, sources };
 }
@@ -737,7 +815,7 @@ export function parseKatipWorkspace(options: ParseKatipWorkspaceOptions): DocxIr
 	const enKeywordsRe = /^(?:\*\*)?keywords(?::\*\*|\*\*:|:)\s*(.+)$/iu;
 	const trBase = extractAbstractAndKeywords(
 		sections,
-		/^(yönetici özeti|özet)$/iu,
+		/^(yönetici özeti|özet|öz)$/iu,
 		trKeywordsRe,
 	);
 	const { abstract: abstractTr, keywords: keywordsTr } =
@@ -753,8 +831,48 @@ export function parseKatipWorkspace(options: ParseKatipWorkspaceOptions): DocxIr
 	const { figures, tables } = assignFigureAndTableNumbers(sections, Boolean(prisma));
 	const cslJson = sources.map(buildCslEntry);
 
+	const finalBase = basename(paths.final);
+	const thesisSlugCandidate = /-tez\.md$/iu.test(finalBase)
+		? finalBase.replace(/-tez\.md$/iu, "")
+		: slug.replace(/-tez$/iu, "");
+	const manifestPath = thesisSlugCandidate
+		? join(workspaceRoot, "outputs", ".tez", thesisSlugCandidate, "tez.json")
+		: "";
+	let thesisMeta: DocxThesisMeta | undefined;
+	let isThesisDoc = /-tez\.md$/iu.test(finalBase) || /^(?:tez|thesis)$/iu.test(metadata.isAkisi ?? "");
+	if (manifestPath && /-tez\.md$/iu.test(finalBase) && existsSync(manifestPath)) {
+		try {
+			const rawManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+			const pick = (key: string): string | undefined =>
+				typeof rawManifest[key] === "string" && rawManifest[key].trim() ? rawManifest[key].trim() : undefined;
+			const meta: DocxThesisMeta = {
+				...(pick("university") ? { university: pick("university") } : {}),
+				...(pick("institute") ? { institute: pick("institute") } : {}),
+				...(pick("department") ? { department: pick("department") } : {}),
+				...(pick("degree") ? { degree: pick("degree") } : {}),
+				...(pick("author") ? { author: pick("author") } : {}),
+				...(pick("advisor") ? { advisor: pick("advisor") } : {}),
+				...(pick("date") ? { date: pick("date") } : {}),
+			};
+			if (Object.keys(meta).length > 0) thesisMeta = meta;
+			if (meta.author && !metadata.yazar) metadata.yazar = meta.author;
+			if (meta.advisor && !metadata.danisman) metadata.danisman = meta.advisor;
+			if (meta.degree && !metadata.derece) metadata.derece = meta.degree;
+			if (!metadata.kurum) {
+				const combinedInst = [meta.university, meta.institute, meta.department].filter(Boolean).join(" / ");
+				if (combinedInst) metadata.kurum = combinedInst;
+			}
+			isThesisDoc = true;
+		} catch {
+			// Bozuk tez.json ayrıştırmayı durdurmaz; Markdown üstverisi kullanılır.
+		}
+	}
+
 	return {
-		slug, title, metadata, abstractTr, keywordsTr, abstractEn, keywordsEn,
+		slug, title, metadata,
+		...(isThesisDoc ? { thesisMode: true } : {}),
+		...(thesisMeta ? { thesisMeta } : {}),
+		abstractTr, keywordsTr, abstractEn, keywordsEn,
 		sections, figures, tables, prisma, sources, cslJson,
 		markdownRaw, provenanceRaw, verificationRaw, paths,
 	};

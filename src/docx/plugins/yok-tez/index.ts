@@ -15,19 +15,21 @@ import type { DocxIr, DocxPluginExportResult, DocxSection } from "../../types.js
 import {
 	buildCalloutBox, buildCslBibliographyParagraphs, buildFigureParagraphs, buildRunningHeader,
 	buildSectionFooter, buildStyledTable, collectCaptionsAndTargets, createBodyParagraph,
-	createCenteredHeading, createYokTheme, findPrismaImageIfPresent, getVerdictColors,
-	makeSimpleCell, parseInlineRuns, parseProvenanceSummary, parseVerificationSummary,
+	createCenteredHeading, createYokTheme, findPrismaImageIfPresent, formatIntegrityCountsLine, getVerdictColors,
+	makeSimpleCell, parseInlineRuns, parseProvenanceSummary, parseVerificationSummary, stripLeadingHeadingNumber,
 	type FigureCaptionInfo, type ProvenanceSummary, type TableCaptionInfo,
 	type VerificationSummary, type YokTheme,
 } from "./helpers.js";
 import { exportKaeuDocx } from "./kaeu.js";
 
-const SKIP_BODY_SECTION_RE = /^(yönetici özeti|özet|abstract|kaynakça|program kontrolü)$/iu;
+const SKIP_BODY_SECTION_RE = /^(yönetici özeti|özet|öz|abstract|kaynakça|program kontrolü)$/iu;
 
 export interface ExportYokTezDocxOptions {
 	ir: DocxIr;
 	outPath: string;
 	profile?: DocxProfile;
+	explicitProfile?: boolean;
+	thesisMode?: boolean;
 	citationStyle?: string;
 	locale?: string;
 	appRoot?: string;
@@ -35,19 +37,59 @@ export interface ExportYokTezDocxOptions {
 	preflight?: boolean;
 }
 
-function buildCoverSection(ir: DocxIr, verificationInfo: VerificationSummary, theme: YokTheme): ISectionOptions {
+function isThesisDocument(ir: DocxIr, thesisModeOption?: boolean): boolean {
+	return Boolean(
+		thesisModeOption ||
+		ir.thesisMode ||
+		ir.thesisMeta ||
+		/^(?:tez|thesis)$/iu.test((ir.metadata?.isAkisi ?? "").trim()) ||
+		(ir.metadata?.derece && ir.metadata.derece.trim().length > 0),
+	);
+}
+
+function formatDegreeLabel(raw: string | undefined): string {
+	const cleaned = raw?.trim();
+	if (!cleaned) return "Lisansüstü Tez Çalışması";
+	return /(?:tezi|thesis)$/iu.test(cleaned) ? cleaned : `${cleaned} Tezi`;
+}
+
+function buildCoverSection(
+	ir: DocxIr,
+	verificationInfo: VerificationSummary,
+	theme: YokTheme,
+	isThesis: boolean,
+): ISectionOptions {
 	const badgeColors = getVerdictColors(verificationInfo.verdict, theme);
 	const colLeft = Math.round(theme.twips.portraitUsableWidthTwip * 0.34);
 	const colRight = theme.twips.portraitUsableWidthTwip - colLeft;
-	const metaRows: Array<[string, string]> = [
-		...(ir.metadata?.yazar ? ([["Yazar", ir.metadata.yazar]] as Array<[string, string]>) : []),
-		...(ir.metadata?.danisman ? ([["Danışman", ir.metadata.danisman]] as Array<[string, string]>) : []),
-		...(ir.metadata?.kurum ? ([["Kurum", ir.metadata.kurum]] as Array<[string, string]>) : []),
-		["Çalışma Slug", ir.slug],
-		["İş Akışı / Kip", ir.metadata?.isAkisi ?? "literatur"],
-		["Tarama Profili", ir.metadata?.profil ?? "Standart"],
-		["Kaynak / PRISMA", `${ir.sources.length} dahil edilen çalışma${ir.prisma?.identified ? ` (${ir.prisma.identified} tanımlanan kayıt)` : ""}`],
-	];
+	const kurumParts = (ir.metadata?.kurum ?? "").split(/\s*\/\s*/u).map((s) => s.trim()).filter(Boolean);
+	const university = ir.thesisMeta?.university || kurumParts[0] || "";
+	const institute = ir.thesisMeta?.institute || kurumParts[1] || "";
+	const department = ir.thesisMeta?.department || kurumParts[2] || "";
+	const author = ir.metadata?.yazar || ir.thesisMeta?.author;
+	const advisor = ir.metadata?.danisman || ir.thesisMeta?.advisor;
+	const institutionFull = ir.metadata?.kurum || [university, institute, department].filter(Boolean).join(" / ");
+	const degreeLabel = formatDegreeLabel(ir.thesisMeta?.degree || ir.metadata?.derece);
+	const dateLabel = ir.thesisMeta?.date || new Date().toISOString().slice(0, 10);
+
+	const metaRows: Array<[string, string]> = isThesis
+		? [
+				...(author ? ([["Yazar", author]] as Array<[string, string]>) : []),
+				...(advisor ? ([["Danışman", advisor]] as Array<[string, string]>) : []),
+				...(institutionFull ? ([["Kurum", institutionFull]] as Array<[string, string]>) : []),
+				["Belge Türü", degreeLabel],
+				["Tez Profili", theme.profile.name],
+				["Kaynak Sayısı", `${ir.sources.length} kaynak`],
+			]
+		: [
+				...(author ? ([["Yazar", author]] as Array<[string, string]>) : []),
+				...(advisor ? ([["Danışman", advisor]] as Array<[string, string]>) : []),
+				...(institutionFull ? ([["Kurum", institutionFull]] as Array<[string, string]>) : []),
+				["Çalışma Slug", ir.slug],
+				["İş Akışı / Kip", ir.metadata?.isAkisi ?? "literatur"],
+				["Tarama Profili", ir.metadata?.profil ?? "Standart"],
+				["Kaynak / PRISMA", `${ir.sources.length} dahil edilen çalışma${ir.prisma?.identified ? ` (${ir.prisma.identified} tanımlanan kayıt)` : ""}`],
+			];
 
 	const verdictText = `${verificationInfo.verdict}${verificationInfo.claimSummary ? ` (${verificationInfo.claimSummary})` : ""}`;
 	const coverTableRows = [
@@ -73,6 +115,21 @@ function buildCoverSection(ir: DocxIr, verificationInfo: VerificationSummary, th
 	const run = (text: string, size: number, opts: { bold?: boolean; italics?: boolean; color?: string } = {}) =>
 		new TextRun({ text, font: theme.fontBody, size, bold: opts.bold, italics: opts.italics, color: opts.color ?? theme.colors.muted });
 
+	const topBanner = isThesis
+		? (university ? university.toLocaleUpperCase("tr-TR") : theme.profile.institution.toLocaleUpperCase("tr-TR"))
+		: "KATIP AKADEMİK ARAŞTIRMA SENTEZİ";
+	const subtitleBanner = isThesis
+		? ([institute, department].filter(Boolean).join(" · ") || theme.profile.subtitle)
+		: theme.profile.subtitle;
+	const underTitle = isThesis
+		? degreeLabel
+		: (ir.metadata?.isAkisi
+			? `İş Akışı: ${ir.metadata.isAkisi}${ir.metadata.profil ? ` · Profil: ${ir.metadata.profil}` : ""}`
+			: "Otomatik Literatür Taraması ve Kanıt Sentezi");
+	const bottomFooter = isThesis
+		? `Tarih: ${dateLabel} · ${university || theme.profile.institution}`
+		: `Hazırlanma Tarihi: ${dateLabel} · KATIP Doğrulanabilir Literatür Çıktısı`;
+
 	return {
 		properties: {
 			type: SectionType.NEXT_PAGE,
@@ -83,16 +140,16 @@ function buildCoverSection(ir: DocxIr, verificationInfo: VerificationSummary, th
 			},
 		},
 		children: [
-			new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 400, after: 120 }, border: { bottom: { style: BorderStyle.DOUBLE, size: 8, color: theme.colors.navy, space: 8 } }, children: [run("KATIP AKADEMİK ARAŞTIRMA SENTEZİ", theme.twips.bodySizeHalfPt, { bold: true, color: theme.colors.navy })] }),
-			new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 120, after: 800 }, children: [run(theme.profile.subtitle, 22, { italics: true })] }),
-			new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 400, after: 280 }, children: [run(ir.title || "Literatür Taraması Raporu", 36, { bold: true, color: theme.colors.navy })] }),
+			new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 400, after: 120 }, border: { bottom: { style: BorderStyle.DOUBLE, size: 8, color: theme.colors.navy, space: 8 } }, children: [run(topBanner, theme.twips.bodySizeHalfPt, { bold: true, color: theme.colors.navy })] }),
+			new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 120, after: 800 }, children: [run(subtitleBanner, 22, { italics: true })] }),
+			new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 400, after: 280 }, children: [run(ir.title || (isThesis ? "Tez Çalışması" : "Literatür Taraması Raporu"), 36, { bold: true, color: theme.colors.navy })] }),
 			new Paragraph({
 				alignment: AlignmentType.CENTER,
 				spacing: { before: 0, after: 700 },
-				children: [run(ir.metadata?.isAkisi ? `İş Akışı: ${ir.metadata.isAkisi}${ir.metadata.profil ? ` · Profil: ${ir.metadata.profil}` : ""}` : "Otomatik Literatür Taraması ve Kanıt Sentezi", theme.twips.bodySizeHalfPt, { italics: true })],
+				children: [run(underTitle, theme.twips.bodySizeHalfPt, { italics: true })],
 			}),
 			new Table({ width: { size: theme.twips.portraitUsableWidthTwip, type: WidthType.DXA }, columnWidths: [colLeft, colRight], rows: coverTableRows }),
-			new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 1400, after: 0 }, children: [run(`Hazırlanma Tarihi: ${new Date().toISOString().slice(0, 10)} · KATIP Doğrulanabilir Literatür Çıktısı`, 20)] }),
+			new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 1400, after: 0 }, children: [run(bottomFooter, 20)] }),
 		],
 	};
 }
@@ -142,7 +199,11 @@ function buildFrontMatterSection(
 			children.push(createCenteredHeading("ABSTRACT", theme, { heading: HeadingLevel.HEADING_1, pageBreakBefore }));
 			const enParas = ir.abstractEn ? ir.abstractEn.split(/\n{2,}/u).map((p) => p.trim()).filter(Boolean) : buildFallbackEnglishAbstract(ir);
 			for (const para of enParas) children.push(createBodyParagraph(para, theme));
-			const enKeywords = ir.keywordsEn.length > 0 ? ir.keywordsEn.join(", ") : "large language models, Turkish academic literature, summarization, retrieval-augmented verification";
+			const enKeywords = ir.keywordsEn.length > 0
+				? ir.keywordsEn.join(", ")
+				: (isThesisDocument(ir)
+					? "graduate thesis, academic research, evidence synthesis"
+					: "literature review, evidence synthesis, academic research");
 			children.push(buildKeywordParagraph("Keywords: ", enKeywords, theme));
 			isFirstItem = false;
 		} else if (item === "toc") {
@@ -200,7 +261,7 @@ function buildAppendixChildren(verificationInfo: VerificationSummary, provenance
 		`Motor Hükmü: ${verificationInfo.verdict}`,
 		verificationInfo.sourceSummary ? `Kapsam: ${verificationInfo.sourceSummary}` : null,
 		verificationInfo.claimSummary ? `İddia Dağılımı: ${verificationInfo.claimSummary}` : null,
-		`Kaynak Bütünlüğü: ${provenanceInfo.integrityCounts.clean} clean, ${provenanceInfo.integrityCounts.unknown} unknown`,
+		formatIntegrityCountsLine(provenanceInfo.integrityCounts),
 	].filter((line): line is string => Boolean(line));
 
 	for (const line of summaryLines) children.push(bullet(line, 22));
@@ -258,6 +319,7 @@ function buildMainBodySections(
 	let sectionNum = 0;
 
 	bodySections.forEach((sec) => {
+		const cleanTitle = stripLeadingHeadingNumber(sec.title);
 		let prefix: string;
 		let subHeadingLevel: (typeof HeadingLevel)[keyof typeof HeadingLevel];
 		if (hasChapters && sec.level === 1) {
@@ -270,7 +332,7 @@ function buildMainBodySections(
 				pageBreakBefore: chapterNum > 1,
 				keepNext: true,
 				spacing: { before: 260, after: 140, line: theme.twips.lineTwip, lineRule: LineRuleType.AUTO },
-				children: [new TextRun({ text: `${prefix}. ${sec.title}`, font: theme.fontBody, size: theme.twips.heading1SizeHalfPt, bold: true, color: theme.colors.navy })],
+				children: [new TextRun({ text: `${prefix}. ${cleanTitle}`, font: theme.fontBody, size: theme.twips.heading1SizeHalfPt, bold: true, color: theme.colors.navy })],
 			}));
 		} else if (hasChapters) {
 			sectionNum += 1;
@@ -280,7 +342,7 @@ function buildMainBodySections(
 				heading: HeadingLevel.HEADING_2,
 				keepNext: true,
 				spacing: { before: 200, after: 100, line: theme.twips.lineTwip, lineRule: LineRuleType.AUTO },
-				children: [new TextRun({ text: `${prefix}. ${sec.title}`, font: theme.fontBody, size: theme.twips.heading2SizeHalfPt, bold: true, color: theme.colors.navy })],
+				children: [new TextRun({ text: `${prefix}. ${cleanTitle}`, font: theme.fontBody, size: theme.twips.heading2SizeHalfPt, bold: true, color: theme.colors.navy })],
 			}));
 		} else {
 			chapterNum += 1;
@@ -290,7 +352,7 @@ function buildMainBodySections(
 				heading: HeadingLevel.HEADING_1,
 				keepNext: true,
 				spacing: { before: 260, after: 140, line: theme.twips.lineTwip, lineRule: LineRuleType.AUTO },
-				children: [new TextRun({ text: `${prefix}. ${sec.title}`, font: theme.fontBody, size: theme.twips.heading1SizeHalfPt, bold: true, color: theme.colors.navy })],
+				children: [new TextRun({ text: `${prefix}. ${cleanTitle}`, font: theme.fontBody, size: theme.twips.heading1SizeHalfPt, bold: true, color: theme.colors.navy })],
 			}));
 		}
 		let subCounter = 0;
@@ -298,11 +360,12 @@ function buildMainBodySections(
 			if (block.type === "subheading") {
 				subCounter += 1;
 				const isH3 = subHeadingLevel === HeadingLevel.HEADING_3;
+				const cleanSub = stripLeadingHeadingNumber(block.text);
 				currentPortraitChildren.push(new Paragraph({
 					heading: subHeadingLevel,
 					keepNext: true,
 					spacing: { before: isH3 ? 160 : 200, after: isH3 ? 80 : 100, line: theme.twips.lineTwip, lineRule: LineRuleType.AUTO },
-					children: [new TextRun({ text: `${prefix}.${subCounter}. ${block.text}`, font: theme.fontBody, size: isH3 ? theme.twips.heading3SizeHalfPt : theme.twips.heading2SizeHalfPt, bold: true, italics: isH3, color: theme.colors.navy })],
+					children: [new TextRun({ text: `${prefix}.${subCounter}. ${cleanSub}`, font: theme.fontBody, size: isH3 ? theme.twips.heading3SizeHalfPt : theme.twips.heading2SizeHalfPt, bold: true, italics: isH3, color: theme.colors.navy })],
 				}));
 			} else if (block.type === "paragraph") {
 				currentPortraitChildren.push(createBodyParagraph(block.text, theme, {}, targets));
@@ -384,7 +447,12 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 	if (!outPath) throw new Error("exportYokTezDocx: 'outPath' parametresi zorunludur.");
 
 	const defaultAppRoot = options.appRoot ?? resolve(import.meta.dirname, "..", "..", "..", "..");
-	const activeProfile = options.profile ?? loadDocxProfile({ appRoot: defaultAppRoot });
+	const requestedProfile = options.profile ?? loadDocxProfile({ appRoot: defaultAppRoot });
+	const useKaeuTemplate = requestedProfile.templateMode === "kaeu" && options.explicitProfile === true;
+	const activeProfile =
+		requestedProfile.templateMode === "kaeu" && !useKaeuTemplate
+			? loadDocxProfile({ profile: "yok-varsayilan", appRoot: defaultAppRoot })
+			: requestedProfile;
 	const activeCitationStyle = normalizeCitationStyle(options.citationStyle ?? ir.citationStyle ?? activeProfile.citationStyle ?? "apa");
 	const activeLocale = normalizeCslLocale(options.locale ?? "tr-TR");
 	const preflightReport = options.preflight ? runYokTezPreflight(ir, activeProfile) : undefined;
@@ -397,7 +465,7 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 			...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
 		};
 	};
-	if (activeProfile.templateMode === "kaeu") {
+	if (useKaeuTemplate) {
 		return attachPreflight(await exportKaeuDocx({
 			...options,
 			profile: activeProfile,
@@ -406,16 +474,17 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 		}));
 	}
 	const theme = createYokTheme(activeProfile);
+	const isThesis = isThesisDocument(ir, options.thesisMode);
 
 	const bodySections = (ir.sections ?? []).filter((s) => !SKIP_BODY_SECTION_RE.test(s.title));
 	const { tableCaptions, figureCaptions, targets } = collectCaptionsAndTargets(ir, bodySections);
-	const verificationInfo = parseVerificationSummary(ir.verificationRaw);
-	const provenanceInfo = parseProvenanceSummary(ir.provenanceRaw);
+	const verificationInfo = parseVerificationSummary(ir.verificationRaw, ir.integrityReport);
+	const provenanceInfo = parseProvenanceSummary(ir.provenanceRaw, ir.sources, ir.integrityReport);
 
 	const resolvedOut = resolve(outPath);
 	const sections: ISectionOptions[] = [];
 	if (activeProfile.frontMatterOrder.includes("cover")) {
-		sections.push(buildCoverSection(ir, verificationInfo, theme));
+		sections.push(buildCoverSection(ir, verificationInfo, theme, isThesis));
 	}
 	const frontMatter = buildFrontMatterSection(ir, tableCaptions, figureCaptions, theme);
 	if (frontMatter) sections.push(frontMatter);

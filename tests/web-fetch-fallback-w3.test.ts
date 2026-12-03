@@ -138,7 +138,7 @@ test("hook skips SSRF errors, 404/410, policy errors, non-readable modes, PDF st
 		{ entry: { url: "https://example.org/paper.pdf", title: "Paper", content: "PDF extracted to C:\\Temp\\pi-web-pdf\\sec26.md", error: null } },
 		{ entry: { url: "https://pubmed.ncbi.nlm.nih.gov/37000000/", title: "PubMed", content: "PubMed kaydı — özet", error: null, contentScope: "abstract" } },
 		{ entry: { url: "https://link.springer.com/article/10.1007/s10462-022-10246-w", title: "", content: "", error: "HTTP 403: Forbidden" }, input: { mode: "extract" } },
-		{ entry: { url: "https://link.springer.com/article/10.1007/s10462-022-10246-w", title: "", content: "", error: "HTTP 403: Forbidden" }, input: { mode: "answer" } },
+		{ entry: { url: "https://link.springer.com/article/10.1007/s10462-022-10246-w", title: "Answer", content: "Kısa ve hatasız yanıt.", error: null }, input: { mode: "answer" } },
 	];
 
 	for (const item of skipCases) {
@@ -147,6 +147,16 @@ test("hook skips SSRF errors, 404/410, policy errors, non-readable modes, PDF st
 	}
 	assert.equal(scraplingCalls, 0);
 	assert.equal(apiCalls, 0);
+
+	// BUG-DEEP-10: mode="answer" errors do invoke fallback recovery.
+	await run(
+		makeEvent(
+			[{ url: "https://link.springer.com/article/10.1007/s10462-022-10246-w", title: "", content: "", error: "HTTP 403: Forbidden" }],
+			{ mode: "answer" },
+		),
+	);
+	assert.equal(scraplingCalls, 1);
+	assert.ok(apiCalls >= 1);
 });
 
 test("post-redirect SSRF check rejects private redirect target and deletes temp PDF", async () => {

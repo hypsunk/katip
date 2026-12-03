@@ -90,6 +90,14 @@ export interface DocxSource {
 	url: string | null;
 	integrity: string;
 	channel: string | null;
+	type?: string | null;
+	genre?: string | null;
+	publisher?: string | null;
+	publisherPlace?: string | null;
+	edition?: string | null;
+	volume?: string | null;
+	issue?: string | null;
+	pages?: string | null;
 }
 
 export interface DocxPrismaCounts {
@@ -137,6 +145,13 @@ export interface DocxCslEntry {
 	author?: DocxCslAuthor[];
 	issued?: { "date-parts": [[number]] };
 	"container-title"?: string;
+	publisher?: string;
+	"publisher-place"?: string;
+	genre?: string;
+	edition?: string;
+	volume?: string;
+	issue?: string;
+	page?: string;
 	DOI?: string;
 	URL?: string;
 }
@@ -148,10 +163,52 @@ export interface DocxWorkspacePaths {
 	inventory: string;
 }
 
+export interface DocxThesisMeta {
+	university?: string;
+	institute?: string;
+	department?: string;
+	degree?: string;
+	author?: string;
+	advisor?: string;
+	date?: string;
+}
+
+export interface DocxIntegrityReportSummary {
+	total?: number;
+	verified?: number;
+	retracted?: number;
+	concern?: number;
+	corrected?: number;
+	notFound?: number;
+	unverified?: number;
+	metadataMismatch?: number;
+	journalWarnings?: number;
+}
+
+export interface DocxIntegrityReportItem {
+	citekey?: string;
+	doi?: string;
+	url?: string;
+	title?: string;
+	status?: string;
+	integrity?: string;
+	suspectedHallucination?: boolean;
+}
+
+export interface DocxIntegrityReport {
+	summary?: DocxIntegrityReportSummary;
+	results?: DocxIntegrityReportItem[];
+	notes?: string[];
+	retractionWatchLoaded?: boolean;
+}
+
 export interface DocxIr {
 	slug: string;
 	title: string;
 	metadata: DocxMetadata;
+	thesisMode?: boolean;
+	thesisMeta?: DocxThesisMeta;
+	integrityReport?: DocxIntegrityReport;
 	abstractTr: string | null;
 	keywordsTr: string[];
 	abstractEn: string | null;
@@ -202,6 +259,9 @@ export interface ExportLiteraturDocxOptions {
 	outDir?: string;
 	appRoot: string;
 	profile?: string;
+	explicitProfile?: boolean;
+	thesisMode?: boolean;
+	integrityReport?: DocxIntegrityReport;
 	citationStyle?: string;
 	locale?: string;
 	blindReview?: boolean;

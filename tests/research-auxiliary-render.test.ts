@@ -145,7 +145,7 @@ describe("research auxiliary document renderer", () => {
 			}
 			if (kind === "taslak") assert.equal(res.defaultOutputPath, "papers/test-taslak.md");
 			if (kind === "oneri") {
-				assert.equal(res.defaultOutputPath, "outputs/test-oneri-oneri.md");
+				assert.equal(res.defaultOutputPath, "outputs/test-oneri.md");
 				assert.match(res.markdown, /- \*\*Düzey:\*\* Yüksek Lisans/);
 			}
 		}

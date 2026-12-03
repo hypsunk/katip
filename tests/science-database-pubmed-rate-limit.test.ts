@@ -3,7 +3,7 @@ import { afterEach, test } from "node:test";
 
 import { registerScienceDatabaseTools } from "../extensions/research-tools/databases/science-databases.js";
 import { resetNcbiRateLimitForTests, withNcbiRateLimit } from "../extensions/research-tools/databases/ncbi-rate-limit.js";
-import { setRequestTimeoutForTests } from "../extensions/research-tools/databases/science-database-pubmed.js";
+import { setRequestTimeoutForTests, setRetryBaseDelayForTests } from "../extensions/research-tools/databases/science-database-pubmed.js";
 
 type Tool = {
 	execute: (toolCallId: string, params: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; details: unknown }>;
@@ -19,6 +19,7 @@ afterEach(() => {
 	else process.env.NCBI_API_KEY = originalApiKey;
 	resetNcbiRateLimitForTests();
 	setRequestTimeoutForTests(0);
+	setRetryBaseDelayForTests(undefined);
 });
 
 function registerTools(): Map<string, Tool> {
@@ -168,8 +169,9 @@ test("the request timeout covers the response body, not just the headers", async
 	assert.equal(outcome, "aborted", "the stalled body was never aborted within the request budget");
 });
 
-test("a PubMed 429 is retried once, and a second 429 is reported", async () => {
+test("a PubMed 429 is retried with bounded exponential backoff (up to 3 retries), then reported", async () => {
 	process.env.NCBI_API_KEY = "test-key";
+	setRetryBaseDelayForTests(5);
 	let calls = 0;
 	globalThis.fetch = (async () => {
 		calls += 1;
@@ -185,7 +187,7 @@ test("a PubMed 429 is retried once, and a second 429 is reported", async () => {
 		return new Response("", { status: 429, statusText: "Too Many Requests" });
 	}) as typeof fetch;
 	await assert.rejects(
-		registerTools().get("katip_science_database_search")!.execute("pm-429-twice", { source: "pubmed", query: "crispr" }),
+		registerTools().get("katip_science_database_search")!.execute("pm-429-exhausted", { source: "pubmed", query: "crispr" }),
 	);
-	assert.equal(calls, 2);
+	assert.equal(calls, 4);
 });

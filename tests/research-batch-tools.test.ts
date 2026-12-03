@@ -167,7 +167,7 @@ describe("research batch tools", () => {
 			const receipts = readChannelReceipts({ workspace, slug: "uyku-ve-hafiza", since: result.inventory.createdAt });
 			assert.ok(receipts.length >= 20);
 			assert.ok(receipts.some((r) => r.source === "core" && r.status === "error"));
-			assert.ok(receipts.some((r) => r.source === "dblp" && r.status === "error" && r.error?.includes("Anubis PoW")));
+			assert.ok(receipts.some((r) => r.source === "dblp" && r.status === "blocked" && r.error?.includes("Anubis PoW")));
 
 			// Also verify non-duplicate Turkish synonym executes a 3rd query per Turkish channel
 			const callsWithSynonym: ScienceDatabaseSearchParams[] = [];

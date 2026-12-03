@@ -83,8 +83,12 @@ function formatStudyBadges(record, summary) {
 	return badges;
 }
 
+function stripInlineHtmlTags(value) {
+	return value.replace(/<\/?[a-z][a-z0-9]*(?:\s[^<>]*)?\/?>/giu, "");
+}
+
 function escapeCell(value) {
-	return String(value ?? "")
+	return stripInlineHtmlTags(String(value ?? ""))
 		.replace(/\r?\n/gu, " ")
 		.replace(/\s+/gu, " ")
 		.replace(/\|/gu, "\\|")
@@ -129,11 +133,18 @@ function formatIntegrityBadge(record) {
 }
 
 function collectFullTextIds(valid, byId) {
+	const explicitAbstractOnly = new Set();
+	if (Array.isArray(valid?.summaries)) {
+		for (const summary of valid.summaries) {
+			const id = typeof summary?.recordId === "string" ? summary.recordId.trim() : "";
+			if (summary?.readingDepth === "abstract_only" && id) explicitAbstractOnly.add(id);
+		}
+	}
 	const ids = new Set();
 	if (Array.isArray(valid?.readFullTextIds)) {
 		for (const rawId of valid.readFullTextIds) {
 			const id = typeof rawId === "string" ? rawId.trim() : "";
-			if (id && byId.has(id)) ids.add(id);
+			if (id && byId.has(id) && !explicitAbstractOnly.has(id)) ids.add(id);
 		}
 	}
 	if (Array.isArray(valid?.summaries)) {
@@ -376,7 +387,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 				? summary.keyFindings.map((f) => f.trim()).filter(Boolean).slice(0, 2).join("; ")
 				: "";
 			const findingCol = dir && findings ? `${dir}: ${findings}` : (dir || findings || "—");
-			const isFullText = fullTextSet.has(summary.recordId) || summary.readingDepth === "full_text";
+			const isFullText = summary.readingDepth !== "abstract_only" && (fullTextSet.has(summary.recordId) || summary.readingDepth === "full_text");
 			const depthCol = isFullText ? "Tam metin" : "Özet ve üstveri";
 			lines.push(
 				`| ${escapeCell(studyCol)} | ${escapeCell(designCol)} | ${escapeCell(sampleCol)} | ${escapeCell(findingCol)} | ${escapeCell(depthCol)} |`,
@@ -392,7 +403,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 		for (const record of passingAll) {
 			const rowNum = rowByRecordId.get(record.recordId);
 			const summary = summaryById.get(record.recordId);
-			const isFullText = fullTextSet.has(record.recordId) || summary?.readingDepth === "full_text";
+			const isFullText = summary?.readingDepth !== "abstract_only" && (fullTextSet.has(record.recordId) || summary?.readingDepth === "full_text");
 			const badges = formatStudyBadges(record, summary);
 			const badgeSuffix = badges.length > 0 ? ` ${badges.join(" ")}` : "";
 			lines.push(`### #${rowNum} — ${escapeCell(record.title)}${badgeSuffix}`, "");
@@ -463,6 +474,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 	if (fullTextIds.length > 0) {
 		if (!userMentionsFullText) {
 			const labels = fullTextIds
+				.filter((id) => (scoreById.size > 0 ? scoreById.has(id) : rowByRecordId.has(id)))
 				.map((id) => {
 					const rowNum = rowByRecordId.get(id);
 					if (rowNum) return `#${rowNum}`;
@@ -557,10 +569,13 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 	const activeStyle = citationStyle ? normalizeCitationStyle(citationStyle, "numeric") : "numeric";
 	const activeLocale = normalizeCslLocale(locale);
 
-	if (displayed.length === 0) {
+	const scoredDisplayed = displayed.filter((record) => scoreById.has(record.recordId));
+	const bibRecords = scoredDisplayed.length > 0 ? scoredDisplayed : displayed;
+
+	if (bibRecords.length === 0) {
 		lines.push("_Kayıtlı kaynak yok._", "");
 	} else if (activeStyle === "numeric") {
-		for (const record of displayed) {
+		for (const record of bibRecords) {
 			const rowNum = rowByRecordId.get(record.recordId);
 			const link = record.doiUrl ?? record.url ?? (record.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${record.pmid}/` : "URL yok");
 			const authorText = formatAuthorsShort(record.authors);
@@ -579,15 +594,16 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 		lines.push("");
 	} else {
 		const formatted = formatBibliography(
-			displayed.map((record, idx) => ({
+			bibRecords.map((record, idx) => ({
 				...record,
+				title: stripInlineHtmlTags(String(record.title ?? "")),
 				id: `__bib_${idx + 1}`,
 				citekey: undefined,
 				"citation-key": undefined,
 			})),
 			{ style: activeStyle, locale: activeLocale, nosort: true },
 		);
-		displayed.forEach((record, idx) => {
+		bibRecords.forEach((record, idx) => {
 			const rowNum = rowByRecordId.get(record.recordId) ?? idx + 1;
 			const refText = formatted.entries[idx]?.text || escapeCell(record.title);
 			const prefix = activeStyle === "ieee" || activeStyle === "vancouver" ? "" : `${rowNum}. `;

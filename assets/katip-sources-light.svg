@@ -10,7 +10,7 @@
   <line x1="1" y1="38" x2="899" y2="38" stroke="#D4D4D8" stroke-width="1"/>
   <circle class="dot" cx="24" cy="19" r="4" fill="#16A34A"/>
   <text x="38" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#52525B">38 AKADEMİK KAYNAK // BİRLEŞİK ARAMA VE KANIT KATMANI</text>
-  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#52525B">/arama [kaynak]</text>
+  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#52525B">v0.8.0 · /arama [kaynak]</text>
 
   <!-- Card 1: Küresel İndeksler (9) -->
   <g transform="translate(24, 54)">
@@ -50,8 +50,8 @@
     <text x="245" y="57.5" text-anchor="middle" class="m" font-size="12" font-weight="700" fill="#166534">DergiPark</text>
     <rect x="300" y="40" width="74" height="26" rx="4" fill="#DCFCE7" stroke="#86EFAC" stroke-width="1"/>
     <text x="337" y="57.5" text-anchor="middle" class="m" font-size="12" font-weight="700" fill="#166534">Harman</text>
-    <text x="16" y="100" class="s" font-size="13" fill="#27272A">Yerel tezler, ulusal hakemli dergiler ve açık arşivler</text>
-    <text x="16" y="122" class="s" font-size="12.5" fill="#52525B">DOI'siz yerel/kurumsal dizinlerde yanlış halüsinasyon yok</text>
+    <text x="16" y="100" class="s" font-size="12" fill="#27272A">Yerel tezler, ulusal hakemli dergiler ve açık arşivler</text>
+    <text x="16" y="122" class="s" font-size="11.8" fill="#52525B">DOI'siz yerel/kurumsal dizinlerde yanlış halüsinasyon yok</text>
   </g>
 
   <!-- Card 3: Biyomedikal & Ön Baskı (10) -->

@@ -71,12 +71,15 @@ function looksLikeBotShell(content: string): boolean {
 }
 
 /** Kayıt yoksa, hata taşıyorsa, gövde boş/kısaysa ya da tarayıcı doğrulama kabuğuysa onarım gerekir. */
-function needsRepair(entry: FetchEntry | undefined): boolean {
+function needsRepair(entry: FetchEntry | undefined, mode?: string, eventIsError?: boolean): boolean {
 	if (!entry) return true;
 	if (stringField(entry, "error")) return true;
 	const content = typeof entry.content === "string" ? entry.content : "";
-	if (content.length < MIN_HEALTHY_CONTENT_CHARS) return true;
-	return looksLikeBotShell(content);
+	if (looksLikeBotShell(content)) return true;
+	if (mode === "answer") {
+		return Boolean(eventIsError && content.length < MIN_HEALTHY_CONTENT_CHARS);
+	}
+	return content.length < MIN_HEALTHY_CONTENT_CHARS;
 }
 
 function authorLine(value: unknown): string | undefined {
@@ -280,7 +283,7 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 		if (event.toolName !== "fetch_content") return undefined;
 		const input = asRecord(event.input) ?? {};
 		const mode = typeof input.mode === "string" ? input.mode : undefined;
-		if (mode !== undefined && mode !== "readable") return undefined;
+		if (mode !== undefined && mode !== "readable" && mode !== "answer") return undefined;
 
 		const inputUrls = collectInputUrls(input);
 		const structured = asRecord(event.structuredContent);
@@ -309,10 +312,11 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 		});
 		if (pubmedIndexes.length === 0 && pmcIndexes.length === 0) return undefined;
 
-		const repairPubMedIndexes = pubmedIndexes.filter((item) => needsRepair(entries[item.index])).map((item) => item.index);
-		const repairPmcItems = pmcIndexes.filter((item) => needsRepair(entries[item.index]));
+		const repairPubMedIndexes = pubmedIndexes.filter((item) => needsRepair(entries[item.index], mode, event.isError)).map((item) => item.index);
+		const repairPmcItems = pmcIndexes.filter((item) => needsRepair(entries[item.index], mode, event.isError));
 		if (repairPubMedIndexes.length === 0 && repairPmcItems.length === 0) {
-			// Sağlıklı uzun sayfa: API çağrısı yok, yalnız PubMed kapsamı işaretlenir.
+			// Sağlıklı answer yanıtı veya uzun sayfa: API çağrısı yok; readable kipinde PubMed kapsamı işaretlenir.
+			if (mode === "answer") return undefined;
 			if (pubmedIndexes.length === 0 || pubmedIndexes.every((item) => stringField(entries[item.index], "contentScope") === "abstract")) return undefined;
 			for (const item of pubmedIndexes) entries[item.index] = { ...entries[item.index]!, contentScope: "abstract" };
 			return { structuredContent: { ...(structured ?? {}), urls: entries } as ToolResultEventResult["structuredContent"] };

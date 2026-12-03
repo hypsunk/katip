@@ -6,6 +6,7 @@ import { truncateToWidth, type TuiMouseEvent, type TuiMouseEventResult, visibleW
 
 import { reapplyBgAfterResets } from "./assistant-card.js";
 import { openSearchableOverlay } from "./overlay-picker.js";
+import { canUseTuiOverlay } from "./tui-guard.js";
 
 export const NEXT_STEPS_WIDGET_KEY = "katip-next-steps";
 
@@ -26,7 +27,7 @@ export type WorkflowOutcome =
 	| { kind: "hizli_yayinla"; slug: string }
 	| { kind: "teslim"; slug: string; hasDocx: boolean }
 	| { kind: "belge_uret"; slug: string; docKind: string; outputPath?: string }
-	| { kind: "deney_kaydet"; slug: string }
+	| { kind: "deney_kaydet"; slug?: string; ledgerPath?: string }
 	| { kind: "tez_baslat"; slug: string }
 	| { kind: "tez_birlestir"; slug: string }
 	| { kind: "scrape"; slug: string; savedToLibrary?: boolean }
@@ -34,10 +35,21 @@ export type WorkflowOutcome =
 	| { kind: "fix_issues"; slug?: string; summary: string; command: string };
 
 type PublishHandler = (ctx: ExtensionContext, outcome: WorkflowOutcome) => void;
-let activePublisher: PublishHandler | undefined;
+const NEXT_STEPS_PUBLISHER_SYMBOL = Symbol.for("katip.nextStepsPublisher");
+type GlobalWithNextStepsPublisher = typeof globalThis & {
+	[NEXT_STEPS_PUBLISHER_SYMBOL]?: PublishHandler;
+};
+
+function getGlobalPublisher(): PublishHandler | undefined {
+	return (globalThis as GlobalWithNextStepsPublisher)[NEXT_STEPS_PUBLISHER_SYMBOL];
+}
+
+function setGlobalPublisher(handler: PublishHandler | undefined): void {
+	(globalThis as GlobalWithNextStepsPublisher)[NEXT_STEPS_PUBLISHER_SYMBOL] = handler;
+}
 
 export function publishNextSteps(ctx: ExtensionContext, outcome: WorkflowOutcome): void {
-	activePublisher?.(ctx, outcome);
+	getGlobalPublisher()?.(ctx, outcome);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -84,6 +96,16 @@ export function extractWorkflowOutcomeFromToolResult(event: {
 	if (toolName === "katip_arastirma") {
 		const islem = cleanStr(input?.islem) ?? cleanStr(details?.islem);
 		const slug = cleanStr(details?.slug) ?? cleanStr(input?.slug);
+		if (islem === "deney_kaydet") {
+			const entry = asRecord(details?.entry);
+			const derivedSlug = slug ?? cleanStr(entry?.slug);
+			const ledgerPath = cleanStr(details?.ledgerPath) ?? cleanStr(input?.ledgerPath);
+			return {
+				kind: "deney_kaydet",
+				...(derivedSlug ? { slug: derivedSlug } : {}),
+				...(ledgerPath ? { ledgerPath } : {}),
+			};
+		}
 		if (!slug) return undefined;
 		if (islem === "hizli_yayinla") return { kind: "hizli_yayinla", slug };
 		if (islem === "teslim") {
@@ -95,7 +117,6 @@ export function extractWorkflowOutcomeFromToolResult(event: {
 			if (!docKind) return undefined;
 			return { kind: "belge_uret", slug, docKind, outputPath: cleanStr(details?.outputPath) };
 		}
-		if (islem === "deney_kaydet") return { kind: "deney_kaydet", slug };
 		return undefined;
 	}
 
@@ -168,16 +189,31 @@ export function buildNextStepActions(outcome: WorkflowOutcome, cwd?: string): Ne
 			);
 			return { title: `SONRAKİ ADIMLAR · ${outcome.slug}`, slug: outcome.slug, actions: numbered(list) };
 		}
-		case "deney_kaydet":
+		case "deney_kaydet": {
+			const s = outcome.slug;
+			const ledgerNote = outcome.ledgerPath ? ` (${outcome.ledgerPath})` : "";
 			return {
-				title: `SONRAKİ ADIMLAR · ${outcome.slug}`,
-				slug: outcome.slug,
+				title: s ? `SONRAKİ ADIMLAR · ${s}` : "SONRAKİ ADIMLAR · deney",
+				...(s ? { slug: s } : {}),
 				actions: numbered([
-					{ label: "Makale taslağı", description: "Deney bulgularını ve ölçütleri akademik taslağa aktarır", command: `/taslak ${outcome.slug}` },
-					{ label: "Hakem incelemesi", description: "Deney tasarımındaki olası zayıflıkları denetler", command: `/incele outputs/${outcome.slug}.md` },
-					{ label: "Çıktıları incele", description: "Deney günlüklerini ve çıktı dosyalarını açar", command: "/ciktilar" },
+					{
+						label: "Makale taslağı",
+						description: `Deney bulgularını ve ölçütleri akademik taslağa aktarır${ledgerNote}`,
+						command: s ? `/taslak ${s}` : "/taslak ",
+					},
+					{
+						label: "Oturum günlüğü",
+						description: "Deney yinelemelerini ve sonraki adımları notes/ altına kaydeder",
+						command: s ? `/gunluk ${s}` : "/gunluk",
+					},
+					{
+						label: "Çıktıları incele",
+						description: "Deney günlüklerini ve üretilen çıktı dosyalarını açar",
+						command: "/ciktilar",
+					},
 				]),
 			};
+		}
 		case "belge_uret": {
 			const s = outcome.slug;
 			const docxCmd = outcome.outputPath ? `/docx --rapor ${outcome.outputPath}` : `/docx ${s}`;
@@ -365,6 +401,7 @@ export function registerNextStepsWidget(pi: ExtensionAPI): void {
 					if (event.type !== "click" || event.button !== "left") return undefined;
 					if (event.y === 0 && event.x >= Math.max(0, event.width - 5)) {
 						clearWidget(ctx);
+						lastState = undefined;
 						return { handled: true };
 					}
 					const action = state.actions[event.y - 1];
@@ -379,9 +416,10 @@ export function registerNextStepsWidget(pi: ExtensionAPI): void {
 		);
 	};
 
-	activePublisher = (ctx, outcome) => {
+	const publisher: PublishHandler = (ctx, outcome) => {
 		showState(ctx, buildNextStepActions(outcome, ctx.cwd));
 	};
+	setGlobalPublisher(publisher);
 
 	pi.on("agent_start", (_event, ctx) => {
 		pendingOutcome = undefined;
@@ -395,7 +433,11 @@ export function registerNextStepsWidget(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		pendingOutcome = undefined;
+		lastState = undefined;
 		clearWidget(ctx);
+		if (getGlobalPublisher() === publisher) {
+			setGlobalPublisher(undefined);
+		}
 	});
 
 	pi.on("tool_result", (event) => {
@@ -433,6 +475,7 @@ export function registerNextStepsWidget(pi: ExtensionAPI): void {
 			const trimmed = (args ?? "").trim().toLowerCase();
 			if (trimmed === "kapat" || trimmed === "temizle" || trimmed === "gizle") {
 				clearWidget(ctx);
+				lastState = undefined;
 				ctx.ui.notify("Sonraki adımlar çubuğu kapatıldı.", "info");
 				return;
 			}
@@ -441,23 +484,54 @@ export function registerNextStepsWidget(pi: ExtensionAPI): void {
 				ctx.ui.notify("Etkin bir sonraki adım önerisi yok. Önce bir iş akışı çalıştırın (/arastir, /literatur, /taslak vb.).", "info");
 				return;
 			}
-			if (/^[1-5]$/.test(trimmed)) {
-				const chosen = state.actions[Number(trimmed) - 1];
-				if (chosen) {
-					applyAction(chosen, ctx);
+			if (trimmed.length > 0) {
+				if (/^\d+$/.test(trimmed)) {
+					const num = Number(trimmed);
+					const chosen = num >= 1 && num <= state.actions.length ? state.actions[num - 1] : undefined;
+					if (chosen) {
+						applyAction(chosen, ctx);
+						return;
+					}
+					ctx.ui.notify(
+						`Geçersiz adım numarası: "${trimmed}". Geçerli aralık: 1–${state.actions.length} (veya "kapat").`,
+						"warning",
+					);
 					return;
 				}
+				ctx.ui.notify(
+					`Geçersiz /sonraki argümanı: "${trimmed}". Kullanım: /sonraki [1–${state.actions.length}|kapat]`,
+					"warning",
+				);
+				return;
 			}
-			const chosen = await openSearchableOverlay<NextStepAction>(ctx, {
-				title: state.title,
-				placeholder: "Adım ara veya ok tuşlarıyla seçin...",
-				items: state.actions.map((action) => ({
-					value: action,
-					label: `[${action.key}] ${action.label}  ${action.command}`,
-					description: action.description,
-					category: "Sonraki Adımlar",
-				})),
-			});
+			let chosen: NextStepAction | undefined;
+			if (canUseTuiOverlay(ctx)) {
+				chosen = await openSearchableOverlay<NextStepAction>(ctx, {
+					title: state.title,
+					placeholder: "Adım ara veya ok tuşlarıyla seçin...",
+					items: state.actions.map((action) => ({
+						value: action,
+						label: `[${action.key}] ${action.label}  ${action.command}`,
+						description: action.description,
+						category: "Sonraki Adımlar",
+					})),
+				});
+			} else if (ctx.hasUI !== false && typeof ctx.ui?.select === "function") {
+				const labels = state.actions.map(
+					(action) => `[${action.key}] ${action.label} — ${action.command}`,
+				);
+				const picked = await ctx.ui.select(state.title, labels);
+				if (picked) {
+					const idx = labels.indexOf(picked);
+					chosen = idx >= 0 ? state.actions[idx] : undefined;
+				}
+			} else {
+				const summary = state.actions
+					.map((action) => `[${action.key}] ${action.label}: ${action.command}`)
+					.join(" | ");
+				ctx.ui.notify(`${state.title} — ${summary}`, "info");
+				return;
+			}
 			if (chosen) applyAction(chosen, ctx);
 		},
 	});

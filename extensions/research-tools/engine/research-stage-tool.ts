@@ -23,14 +23,28 @@ import {
 	type RunStage,
 	type RunState,
 } from "../../../scripts/lib/research/index.mjs";
+import * as publicationLib from "../../../scripts/lib/research/publication.mjs";
 import { upsertRecordsToLibrary } from "../../../scripts/lib/research/reference-library.mjs";
 import { exportDocxOnPublish, resolveActiveDocxExport } from "../../../dist/docx/settings.js";
 import { APP_ROOT } from "../shared.js";
 import type { ReportToolOutcome } from "./research-report-tool.js";
 import { clearSessionResearchBinding } from "./research-session-state.js";
 
-function normalizeSlug(raw: string | undefined): string {
-	return typeof raw === "string" ? foldSlugText(raw).split("-").filter(Boolean).slice(0, 8).join("-") : "";
+const publicationRuntime = publicationLib as typeof publicationLib & {
+	resolvePublicationLibraryInput?: (workspace: string, state: RunState) => Record<string, unknown>;
+};
+
+export function normalizeSlug(raw: string | undefined): string {
+	if (typeof raw !== "string") return "";
+	const tokens = foldSlugText(raw).split("-").filter(Boolean);
+	if (tokens.length <= 8) return tokens.join("-");
+	const kept = tokens.slice(0, 8);
+	const next = tokens[8];
+	// Tireli teknik kısaltmaların sayısal ekini bölme (ör. glp-1, covid-19, sars-cov-2, gpt-4o).
+	if (next && /^\d{1,3}[a-z]?$/iu.test(next) && /^[a-z]{2,8}$/iu.test(kept[7] ?? "")) {
+		kept.push(next);
+	}
+	return kept.join("-");
 }
 
 function errorOutcome(error: unknown): ReportToolOutcome {
@@ -146,8 +160,12 @@ export async function handlePublishRun(input: {
 		const state = readRun(input.workspace, slug);
 		const warnings: string[] = [];
 
+		const libraryInput = typeof publicationRuntime.resolvePublicationLibraryInput === "function"
+			? publicationRuntime.resolvePublicationLibraryInput(input.workspace, state)
+			: undefined;
+
 		if (input.dogrula) {
-			const records = collectPublishedLibraryRecords(input.workspace, state);
+			const records = collectPublishedLibraryRecords(input.workspace, state, libraryInput as never);
 			if (records.length > 0) {
 				const gate = await verifySourcesGate(records, {
 					strict: Boolean(input.kati),
@@ -169,15 +187,23 @@ export async function handlePublishRun(input: {
 		clearSessionResearchBinding(input.workspace);
 
 		let librarySavedCount: number | undefined;
+		let libraryAdded: number | undefined;
+		let libraryUpdated: number | undefined;
+		let libraryTotal: number | undefined;
 		let libraryPath: string | undefined;
 		if (input.saveToLibrary !== false) {
 			try {
-				const records = collectPublishedLibraryRecords(input.workspace, state);
+				const records = collectPublishedLibraryRecords(input.workspace, state, libraryInput as never);
 				if (records.length > 0) {
 					const libResult = upsertRecordsToLibrary({ workspace: input.workspace, records });
-					librarySavedCount = libResult.added + libResult.updated;
+					libraryAdded = libResult.added;
+					libraryUpdated = libResult.updated;
+					libraryTotal = libResult.total;
+					librarySavedCount = Math.min(records.length, libResult.added + libResult.updated, libResult.total);
 					libraryPath = libResult.libraryPath;
 				} else {
+					libraryAdded = 0;
+					libraryUpdated = 0;
 					librarySavedCount = 0;
 				}
 			} catch (error) {
@@ -209,13 +235,22 @@ export async function handlePublishRun(input: {
 			}
 		}
 
+		const libraryMeta = librarySavedCount !== undefined
+			? {
+					librarySavedCount,
+					...(libraryAdded !== undefined ? { libraryAdded } : {}),
+					...(libraryUpdated !== undefined ? { libraryUpdated } : {}),
+					...(libraryTotal !== undefined ? { libraryTotal } : {}),
+					...(libraryPath ? { libraryPath } : {}),
+				}
+			: {};
 		const payload = {
 			ok: true,
 			digest: result.digest,
 			written: result.written,
 			reused: result.reused,
 			alreadyPublished: result.alreadyPublished,
-			...(librarySavedCount !== undefined ? { librarySavedCount, ...(libraryPath ? { libraryPath } : {}) } : {}),
+			...libraryMeta,
 			...(warnings.length > 0 ? { warnings } : {}),
 			...(docxWritten.length > 0 ? { docxWritten } : {}),
 			...(docxWarnings.length > 0 ? { docxWarnings } : {}),
@@ -227,7 +262,7 @@ export async function handlePublishRun(input: {
 			details: {
 				slug,
 				...result,
-				...(librarySavedCount !== undefined ? { librarySavedCount, ...(libraryPath ? { libraryPath } : {}) } : {}),
+				...libraryMeta,
 				...(warnings.length > 0 ? { warnings } : {}),
 				...(docxWritten.length > 0 ? { docxWritten } : {}),
 				...(docxWarnings.length > 0 ? { docxWarnings } : {}),

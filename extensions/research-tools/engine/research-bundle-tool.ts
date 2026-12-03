@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import { locateQuoteInArtifact } from "../../../scripts/lib/research/bundle-builder.mjs";
-import { EVIDENCE_SOURCES_DIR_SUFFIX, normalizeDoi, resolveWorkspacePath, sha256 } from "../../../scripts/lib/research/index.mjs";
+import { EVIDENCE_SOURCES_DIR_SUFFIX, normalizeDoi, resolveWorkspacePath, resolveWorkspaceRoot, sha256 } from "../../../scripts/lib/research/index.mjs";
+import { isPaywalledAbstractLandingPage } from "../databases/fetch-content-helpers.js";
 
 export {
 	detectFullTextRecordIds,
@@ -32,6 +33,8 @@ export interface CapturedReceipt {
 	url: string | null;
 	title: string;
 	localLabel: string | null;
+	origin?: "tool_output" | "local_file";
+	fileSha256?: string;
 	scope: SnapshotScope;
 	complete: boolean;
 	completenessEvidence: string;
@@ -68,9 +71,23 @@ export interface SnapshotInspection {
 }
 
 const MAX_ARTIFACT_CHARS = 4_000_000;
-const PDF_STUB_RE = /^\s*PDF extracted and saved to:[ \t]*([^\r\n]+)/iu;
+const MAX_LOCAL_FILE_BYTES = 4_000_000;
+const MIN_FULLTEXT_CHARS = 50;
+const SHORT_PAYWALL_THRESHOLD = 1_200;
+const STRONG_PAYWALL_THRESHOLD = 8_000;
+const PDF_STUB_RE = /^\s*(?:PDF extracted (?:and saved )?to:|PDF saved to:|PDF indirildi\s*\([^)]*\):)[ \t]*([^\r\n]+)/iu;
+const BOT_CHALLENGE_RE =
+	/\b(?:making sure you(?:'|&#39;|’)?re not a bot|making sure you are not a bot|verify you are human|just a moment\.{0,3}|checking your browser|browser verification|anubis_challenge|proof of work|bot protection|ddos-guard|attention required!\s*\|\s*cloudflare|client challenge)\b/iu;
+const HTTP_ERROR_STUB_RE =
+	/^(?:(?:http\s*)?(?:400|401|403|404|406|410|429|500|502|503|504)\s*[:\-–]?\s*)?(?:not found|page not found|file not found|404|forbidden|unauthorized|access denied|gone|bad request|service unavailable|too many requests|internal server error|error\s*404|sayfa bulunamadı)\b[.!?\s]*$/iu;
+const STRONG_PAYWALL_CUE_RE =
+	/\b(?:subscription required|login required|institutional access|access through your institution|log in via an institution|buy article(?:\s+pdf)?|rent or buy|purchase access|purchase pdf|purchase instant access|rent this article|preview of subscription content|check if you have access|get access to full text|you do not have access|403 forbidden|401 unauthorized|access denied)\b|(?:ödeme duvarı|erişim engellendi|abonelik gereklidir)/iu;
 const PAYWALL_CUE_RE =
-	/\b(?:paywall|subscribe|subscription required|sign in|log in|login required|institutional access|purchase access|rent this article|access denied|403 forbidden|401 unauthorized|forbidden|cloudflare|just a moment|enable javascript|captcha|ddos-guard|verify you are human|cookie consent)\b|(?:abonelik|üye girişi|oturum aç|erişim engellendi|ödeme duvarı)/iu;
+	/\b(?:paywall|subscribe|subscription required|sign in|log in|login required|institutional access|access through your institution|log in via an institution|buy article(?:\s+pdf)?|rent or buy|purchase access|purchase pdf|purchase instant access|rent this article|preview of subscription content|check if you have access|get access to full text|you do not have access|access options|access denied|403 forbidden|401 unauthorized|forbidden|cloudflare|just a moment|enable javascript|captcha|ddos-guard|verify you are human|making sure you(?:'|&#39;|’)?re not a bot|not a bot|cookie consent)\b|(?:abonelik|üye girişi|oturum aç|erişim engellendi|ödeme duvarı)/iu;
+const BINARY_LOCAL_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|ico|pdf|zip|gz|tar|tgz|7z|rar|bin|exe|dll|so|dylib|wasm|pt|pth|ckpt|safetensors|onnx|gguf|parquet|h5|docx|xlsx|pptx|mp3|mp4|wav|avi|mov|sqlite|db)$/iu;
+const SKIP_LOCAL_RECEIPT_PATH_RE =
+	/(?:^|\/)(?:\.katip-receipts\.jsonl|[^/]+\.sources\/[^/]+\.json|\.git(?:\/|$)|\.env(?:\.[^/]+)?$|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$|[^/]+\.(?:pem|key|p12|pfx)$)/iu;
+const URI_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 const asRecord = (v: unknown): Record<string, unknown> | undefined =>
 	typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
@@ -189,12 +206,47 @@ function captureFetchContent(event: { toolCallId: string; structuredContent?: un
 				continue;
 			}
 		}
-		const isShortPaywalled = !isPdfStub && content.length < 1200 && (status === 401 || status === 403 || PAYWALL_CUE_RE.test(content));
-		if (isPdfStub || isShortPaywalled) {
+		const trimmedContent = content.trim();
+		const isHttpErrorStatus = status !== null && (status === 401 || status === 403 || status === 404 || status === 410 || status === 429 || status >= 500);
+		const isBotChallenge = !isPdfStub && content.length < 25_000 && (BOT_CHALLENGE_RE.test(title) || BOT_CHALLENGE_RE.test(content));
+		const isTinyOrErrorStub = !isPdfStub && (
+			isHttpErrorStatus
+			|| trimmedContent.length < MIN_FULLTEXT_CHARS
+			|| (trimmedContent.length <= 500 && HTTP_ERROR_STUB_RE.test(trimmedContent))
+		);
+		const isShortPaywalled = !isPdfStub && (
+			(content.length < SHORT_PAYWALL_THRESHOLD && PAYWALL_CUE_RE.test(content))
+			|| (content.length < STRONG_PAYWALL_THRESHOLD && STRONG_PAYWALL_CUE_RE.test(content))
+		);
+		const isPaywalledLanding = !isPdfStub && !isHttpErrorStatus && !isBotChallenge && !isTinyOrErrorStub && content.length >= 600 && isPaywalledAbstractLandingPage(content);
+		if (isPaywalledLanding) {
+			receipts.push(makeReceipt(event.toolCallId, "fetch_content", capturedAt, {
+				url, title, localLabel: null, scope: "abstract", complete: false,
+				completenessEvidence: `ödeme duvarlı özet/giriş sayfası (${bounded.text.length} karakter); tam metin değil`,
+				artifact: { kind: "text", text: bounded.text },
+				raw: { url, title: rawTitle, status, paywalled: true, contentScope: "abstract" },
+			}));
+			continue;
+		}
+		if (isPdfStub || isBotChallenge || isTinyOrErrorStub || isShortPaywalled) {
+			const reason = isPdfStub
+				? "PDF geçici dosyaya kaydedildi (yalnızca yol özeti); tam metin henüz okunmadı"
+				: isBotChallenge
+					? `bot/doğrulama engel sayfası (${bounded.text.length} karakter); tam metin değil`
+					: isTinyOrErrorStub
+						? `kısa/hata gövdesi yanıtı (${status ? `HTTP ${status}, ` : ""}${bounded.text.length} karakter); tam metin değil`
+						: `kısa erişim/ödeme duvarı yanıtı (${bounded.text.length} karakter); tam metin değil`;
 			receipts.push(makeReceipt(event.toolCallId, "fetch_content", capturedAt, {
 				url, title, localLabel: null, scope: "snippet", complete: false,
-				completenessEvidence: isPdfStub ? "PDF geçici dosyaya kaydedildi (yalnızca yol özeti); tam metin henüz okunmadı" : `kısa erişim/ödeme duvarı yanıtı (${bounded.text.length} karakter); tam metin değil`,
-				artifact: { kind: "text", text: bounded.text }, raw: { url, title: rawTitle, status, ...(isPdfStub ? { pdfStub: true } : { paywalled: true }) },
+				completenessEvidence: reason,
+				artifact: { kind: "text", text: bounded.text },
+				raw: {
+					url, title: rawTitle, status,
+					...(isPdfStub ? { pdfStub: true } : {}),
+					...(isBotChallenge ? { botChallenge: true } : {}),
+					...(isTinyOrErrorStub ? { errorStub: true } : {}),
+					...(isShortPaywalled ? { paywalled: true } : {}),
+				},
 			}));
 			continue;
 		}
@@ -377,9 +429,144 @@ function captureAlphaGetPaper(
 	})];
 }
 
-export function captureReceipts(event: {
-	toolCallId: string; toolName: string; input?: unknown; details: unknown; structuredContent?: unknown; content?: unknown; isError: boolean;
-}): CapturedReceipt[] {
+function isWithinRealRoot(realRoot: string, realTarget: string): boolean {
+	const left = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+	const right = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+	const rel = relative(left, right);
+	return Boolean(rel) && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function hasBinaryNulByte(bytes: Uint8Array): boolean {
+	const probeLen = Math.min(bytes.byteLength, 8_192);
+	for (let i = 0; i < probeLen; i += 1) {
+		if (bytes[i] === 0) return true;
+	}
+	return false;
+}
+
+/** `read`: yalnızca çalışma alanı kökü içine hapsedilmiş (realpath doğrulamalı) yerel metin dosyalarını makbuzlar. */
+function captureLocalRead(
+	event: { toolCallId: string; input?: unknown; details?: unknown },
+	capturedAt: string,
+	workspaceRootInput?: string,
+): CapturedReceipt[] {
+	const input = asRecord(event.input);
+	const rawPath = stringField(input, "path")?.trim();
+	if (!rawPath || rawPath.includes("\0") || URI_SCHEME_RE.test(rawPath)) return [];
+	if (BINARY_LOCAL_EXT_RE.test(rawPath)) return [];
+	let workspaceRoot: string;
+	try {
+		workspaceRoot = resolveWorkspaceRoot(workspaceRootInput ?? process.cwd());
+	} catch {
+		return [];
+	}
+	let resolved: { absolute: string; relative: string };
+	try {
+		resolved = resolveWorkspacePath({ workspaceRoot, target: rawPath, label: "yerel kaynak dosyası", mustExist: true });
+	} catch {
+		return [];
+	}
+	const relPosix = resolved.relative.replace(/\\/gu, "/");
+	if (SKIP_LOCAL_RECEIPT_PATH_RE.test(relPosix)) return [];
+	let realRoot: string;
+	let realFile: string;
+	try {
+		realRoot = realpathSync.native(workspaceRoot);
+		realFile = realpathSync.native(resolved.absolute);
+		if (!isWithinRealRoot(realRoot, realFile)) return [];
+		const stat = statSync(realFile);
+		if (!stat.isFile() || stat.size === 0 || stat.size > MAX_LOCAL_FILE_BYTES) return [];
+	} catch {
+		return [];
+	}
+	let bytes: Buffer;
+	try {
+		bytes = readFileSync(realFile);
+	} catch {
+		return [];
+	}
+	if (bytes.byteLength === 0 || bytes.byteLength > MAX_LOCAL_FILE_BYTES || hasBinaryNulByte(bytes)) return [];
+	const fileSha256 = sha256(bytes);
+	const fullText = bytes.toString("utf8").replace(/^\uFEFF/u, "");
+	if (!fullText.trim()) return [];
+	const offset = numberField(input, "offset");
+	const limit = numberField(input, "limit");
+	const details = asRecord(event.details);
+	const detailsTruncated = Boolean(details?.truncation && asRecord(details.truncation)?.truncated === true);
+
+	let capturedText = fullText;
+	let coveredWholeFile = !detailsTruncated;
+	let rangeNote = "";
+	if (offset !== undefined || limit !== undefined) {
+		const lines = fullText.split(/\r?\n/u);
+		const startIdx = Math.max(0, Math.floor(offset ?? 1) - 1);
+		if (startIdx >= lines.length) return [];
+		const endIdx = limit !== undefined ? Math.min(lines.length, startIdx + Math.max(1, Math.floor(limit))) : lines.length;
+		capturedText = lines.slice(startIdx, endIdx).join("\n");
+		if (!capturedText.trim()) return [];
+		coveredWholeFile = startIdx === 0 && endIdx >= lines.length && !detailsTruncated;
+		if (!coveredWholeFile) rangeNote = `, satır ${startIdx + 1}-${endIdx}/${lines.length}`;
+	}
+	const bounded = truncateArtifact(capturedText);
+	const complete = coveredWholeFile && !bounded.truncated;
+	return [makeReceipt(event.toolCallId, "read", capturedAt, {
+		url: null,
+		title: relPosix,
+		localLabel: relPosix,
+		origin: "local_file",
+		fileSha256,
+		scope: complete ? "full_text" : "selected_passages",
+		complete,
+		completenessEvidence: complete
+			? `yerel çalışma alanı dosyası (${relPosix}, ${fileSha256}, ${bounded.text.length} karakter)`
+			: `yerel çalışma alanı dosyası kesiti (${relPosix}${rangeNote}, ${fileSha256}, ${bounded.text.length} karakter${bounded.truncated ? ", kesildi" : ""})`,
+		artifact: { kind: "text", text: bounded.text },
+		raw: {
+			origin: "local_file",
+			path: relPosix,
+			fileSha256,
+			bytes: bytes.byteLength,
+			offset: offset ?? null,
+			limit: limit ?? null,
+		},
+	})];
+}
+
+function isStandardEvidenceDocPath(relativePath: string): boolean {
+	const rel = relativePath.replace(/\\/gu, "/");
+	if (/^(?:outputs|papers|notes)\//iu.test(rel)) return true;
+	return !rel.includes("/") && /\.md$/iu.test(rel);
+}
+
+/**
+ * Standart belge yollarında (`outputs/`, `papers/`, `notes/` veya kök `*.md`)
+ * `<belge>.sources/` korunur; `src/`, `experiments/` gibi çıktı dışı yollar
+ * kirletilmeden `outputs/.evidence/` altında saklanır.
+ */
+export function resolveEvidenceSourcesDir(
+	workspaceRoot: string,
+	document: { absolute: string; relative: string },
+): { absolute: string; relative: string; redirected: boolean } {
+	const relPosix = document.relative.replace(/\\/gu, "/");
+	if (isStandardEvidenceDocPath(relPosix)) {
+		return {
+			absolute: `${document.absolute}${EVIDENCE_SOURCES_DIR_SUFFIX}`,
+			relative: `${relPosix}${EVIDENCE_SOURCES_DIR_SUFFIX}`,
+			redirected: false,
+		};
+	}
+	const slugPart = relPosix.replace(/[^a-zA-Z0-9._-]+/gu, "-").replace(/^-+|-+$/gu, "").slice(0, 64) || "doc";
+	const relDir = `outputs/.evidence/${slugPart}-${shortHash(relPosix)}${EVIDENCE_SOURCES_DIR_SUFFIX}`;
+	const resolved = resolveWorkspacePath({ workspaceRoot, target: relDir, label: "kanıt kaynak dizini" });
+	return { absolute: resolved.absolute, relative: resolved.relative.replace(/\\/gu, "/"), redirected: true };
+}
+
+export function captureReceipts(
+	event: {
+		toolCallId: string; toolName: string; input?: unknown; details: unknown; structuredContent?: unknown; content?: unknown; isError: boolean;
+	},
+	options?: { workspaceRoot?: string },
+): CapturedReceipt[] {
 	if (event.isError) return [];
 	const capturedAt = new Date().toISOString();
 	if (event.toolName === "source_check") return captureSourceCheck(event, capturedAt);
@@ -387,6 +574,7 @@ export function captureReceipts(event: {
 	if (event.toolName === "document_parse") return captureDocumentParse(event);
 	if (event.toolName === "katip_science_database_search") return captureScienceDatabase(event, capturedAt);
 	if (event.toolName === "alpha_get_paper") return captureAlphaGetPaper(event, capturedAt);
+	if (event.toolName === "read") return captureLocalRead(event, capturedAt, options?.workspaceRoot);
 	return [];
 }
 
@@ -395,7 +583,8 @@ export function materializeSnapshots(input: {
 }): { documentDigest: string; sources: MaterializedSource[]; snapshots: MaterializedSnapshot[]; inspection: SnapshotInspection[]; note: string } {
 	const document = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: input.documentPath, label: "belge", mustExist: true });
 	const documentText = readFileSync(document.absolute, "utf8").replace(/^\uFEFF/u, "");
-	const sourcesDir = `${document.absolute}${EVIDENCE_SOURCES_DIR_SUFFIX}`;
+	const sourcesLocation = resolveEvidenceSourcesDir(input.workspaceRoot, document);
+	const sourcesDir = sourcesLocation.absolute;
 	mkdirSync(sourcesDir, { recursive: true });
 	const sources = new Map<string, MaterializedSource>();
 	const snapshots: MaterializedSnapshot[] = [];
@@ -414,14 +603,17 @@ export function materializeSnapshots(input: {
 		if (snapshots.some((item) => item.id === id)) continue;
 		snapshots.push({
 			id, sourceId, origin: "tool_output", scope: receipt.scope, capturedAt: receipt.capturedAt,
-			artifactPath: `${document.relative}${EVIDENCE_SOURCES_DIR_SUFFIX}/${id}.json`,
+			artifactPath: `${sourcesLocation.relative}/${id}.json`,
 			contentHash, complete: receipt.complete, completenessEvidence: receipt.completenessEvidence, toolCallId: receipt.toolCallId,
 		});
 		inspection.push({ snapshotId: id, sections: sectionList(receipt.artifact), pages: pageList(receipt.artifact) });
 	}
+	const redirectNote = sourcesLocation.redirected
+		? ` Çıktı dışı yol olduğu için snapshot artefaktları \`${sourcesLocation.relative}\` dizininde saklandı.`
+		: "";
 	return {
 		documentDigest: sha256(documentText), sources: [...sources.values()], snapshots, inspection,
-		note: "Birincil yol: kanit_paketi_kur aracına yalnız { claims, evidence } verin; kaynak bütünlüğü (integrity/integrityEvidenceRef) gözlenen bütünlük makbuzları ve envanterden otomatik bağlanır, alıntılar snapshot artefaktlarında konumlandırılır.",
+		note: `Birincil yol: kanit_paketi_kur aracına yalnız { claims, evidence } verin; kaynak bütünlüğü (integrity/integrityEvidenceRef) gözlenen bütünlük makbuzları ve envanterden otomatik bağlanır, alıntılar snapshot artefaktlarında konumlandırılır.${redirectNote}`,
 	};
 }
 
@@ -548,7 +740,8 @@ export function materializeInventoryIntegritySnapshot(input: {
 	capturedAt?: string | null;
 }): MaterializedSnapshot {
 	const document = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: input.documentPath, label: "belge", mustExist: true });
-	const sourcesDir = `${document.absolute}${EVIDENCE_SOURCES_DIR_SUFFIX}`;
+	const sourcesLocation = resolveEvidenceSourcesDir(input.workspaceRoot, document);
+	const sourcesDir = sourcesLocation.absolute;
 	mkdirSync(sourcesDir, { recursive: true });
 	const payload = {
 		source: "integrity",
@@ -578,7 +771,7 @@ export function materializeInventoryIntegritySnapshot(input: {
 		origin: "tool_output",
 		scope: "selected_passages",
 		capturedAt,
-		artifactPath: `${document.relative}${EVIDENCE_SOURCES_DIR_SUFFIX}/${id}.json`,
+		artifactPath: `${sourcesLocation.relative}/${id}.json`,
 		contentHash,
 		complete: false,
 		completenessEvidence: `katip_kimlik_uzlastir envanter bütünlük makbuzu (${input.doi ? `DOI: ${input.doi}, ` : ""}durum: ${input.status})`,
@@ -622,7 +815,7 @@ export function formatPreparedSourcesSummary(input: {
 		);
 	} else {
 		lines.push(
-			"UYARI: Bu koşu için hiç kaynak makbuzu yok. Önce `source_check`, `fetch_content`, `document_parse` veya `katip_science_database_search` çağırın; araçlar görünmüyorsa `web_enable({})` çağırıp yeniden deneyin.",
+			"UYARI: Bu koşu için hiç kaynak makbuzu yok. Önce `read` (yerel çalışma alanı dosyaları), `source_check`, `fetch_content`, `document_parse` veya `katip_science_database_search` çağırın; web araçları görünmüyorsa `web_enable({})` çağırıp yeniden deneyin.",
 		);
 	}
 	return lines.join("\n");
@@ -633,7 +826,8 @@ export function locateQuote(input: {
 }): { locator?: Record<string, unknown>; error?: string } {
 	const document = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: input.documentPath, label: "belge", mustExist: true });
 	if (!/^n-[0-9a-f]{12}$/u.test(input.snapshotId)) return { error: `Geçersiz snapshot kimliği: ${input.snapshotId}` };
-	const artifactPath = join(`${document.absolute}${EVIDENCE_SOURCES_DIR_SUFFIX}`, `${input.snapshotId}.json`);
+	const sourcesLocation = resolveEvidenceSourcesDir(input.workspaceRoot, document);
+	const artifactPath = join(sourcesLocation.absolute, `${input.snapshotId}.json`);
 	if (!existsSync(artifactPath)) return { error: `Snapshot artefaktı bulunamadı: ${input.snapshotId}. Önce kaynak_hazirla çalıştırın.` };
 	let artifact: Artifact;
 	try { artifact = JSON.parse(readFileSync(artifactPath, "utf8")) as Artifact; } catch (error) { return { error: `Snapshot artefaktı okunamadı: ${String(error)}` }; }

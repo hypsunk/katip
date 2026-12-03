@@ -18,7 +18,6 @@ export const SCRAPE_DISCOVERY_CONCURRENCY = 6;
 export const SCRAPE_DISCOVERY_PAGE_SIZE = 20;
 
 const YEAR_FLAG_SET = new Set<string>(YEAR_FLAG_CHANNELS);
-const YEAR_POST_FILTER_CHANNELS = new Set<string>(["clinicaltrials", "core"]);
 export const PUB_DATE_SORT_SUPPORTED_CHANNELS = new Set<string>([
 	"semanticscholar", "openalex", "crossref", "pubmed", "core", "trdizin", "dergipark",
 	"openaire", "datacite", "harman", "osf", "zenodo", "clinicaltrials", "dblp", "eric",
@@ -80,13 +79,13 @@ export function formatScrapeQuery(channel: string, base: string, yearFrom?: numb
 	return query;
 }
 
-function filterScrapeRecordsByYear(
-	channel: string,
+export function filterScrapeRecordsByYear(
+	_channel: string,
 	records: ScrapeRecord[],
 	yearFrom?: number,
 	yearTo?: number,
 ): ScrapeRecord[] {
-	if (!YEAR_POST_FILTER_CHANNELS.has(channel) || (yearFrom === undefined && yearTo === undefined)) {
+	if (yearFrom === undefined && yearTo === undefined) {
 		return records;
 	}
 	return records.filter((rec) => {

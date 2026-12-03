@@ -99,7 +99,10 @@ test("trdizin: a topic search normalizes the Elasticsearch hit into a paper reco
 	assert.equal(row.pages, "1703-1711");
 	assert.equal(row.language, "İngilizce");
 	assert.equal(row.isOpenAccess, true);
-	assert.deepEqual(row.authors, ["Nurbanu Güzey (SİVAS BİLİM VE TEKNOLOJİ ÜNİVERSİTESİ)"]);
+	assert.deepEqual(row.authors, ["Nurbanu Güzey"]);
+	assert.deepEqual(row.authorAffiliations, [
+		{ author: "Nurbanu Güzey", institution: "SİVAS BİLİM VE TEKNOLOJİ ÜNİVERSİTESİ" },
+	]);
 	assert.deepEqual(row.keywords, ["federated learning", "target tracking"]);
 	assert.equal(row.url, "https://search.trdizin.gov.tr/tr/yayin/detay/1377886");
 });

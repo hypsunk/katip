@@ -17,6 +17,8 @@ import {
 	DEFAULT_REFERENCE_LIBRARY_RELATIVE,
 	formatReferenceEntry,
 	importReferencesToLibrary,
+	parseBibtex,
+	parseCslJson,
 	readReferenceLibrary,
 	resolveCitekeysInMarkdown,
 	upsertRecordsToLibrary,
@@ -50,7 +52,7 @@ export const KAYNAK_TOOL_PARAMS = Type.Object(
 			[Type.Literal("ice_aktar"), Type.Literal("ekle"), Type.Literal("liste"), Type.Literal("coz"), Type.Literal("dogrula")],
 			{ description: "Çalıştırılacak kütüphane işlemi: `ice_aktar`, `ekle`, `liste`, `coz` veya `dogrula`." },
 		),
-		dosya: Type.Optional(Type.String({ description: "`ice_aktar` (.bib/.json) veya `coz` (.md) için çalışma alanı içi dosya yolu." })),
+		dosya: Type.Optional(Type.String({ description: "`ice_aktar` (.bib/.json), `dogrula` (.json/.bib) veya `coz` (.md) için çalışma alanı içi dosya yolu." })),
 		records: Type.Optional(
 			Type.Array(Type.Record(Type.String(), Type.Unknown()), {
 				description: "`ekle` işlemi için kütüphaneye doğrudan eklenecek kaynak kayıtları dizisi ({ title, authors, year, venue, doi, url, ... }).",
@@ -159,6 +161,14 @@ export function createReferenceThesisHandlers(deps: ReferenceThesisDeps = {}) {
 	async function executeKaynak(params: KaynakToolParams, cwd: string): Promise<PiToolOutcome> {
 		const workspace = resolve(cwd);
 		try {
+			const explicitLibrary = params.kutuphane?.trim() || undefined;
+			if (explicitLibrary && /^(?:true|false)$/iu.test(explicitLibrary)) {
+				return makeOutcome(
+					`Geçersiz \`kutuphane\` değeri: "${explicitLibrary}". \`kutuphane\` mantıksal bir bayrak değil, çalışma alanı içi dosya yoludur; varsayılan kütüphane (\`${DEFAULT_REFERENCE_LIBRARY_RELATIVE}\`) için parametreyi boş bırakın.`,
+					{ islem: params.islem, error: "E_INVALID_ARGUMENT" },
+					true,
+				);
+			}
 			if (params.islem === "ice_aktar") {
 				const inputPath = params.dosya?.trim();
 				if (!inputPath) {
@@ -251,23 +261,144 @@ export function createReferenceThesisHandlers(deps: ReferenceThesisDeps = {}) {
 				});
 			}
 
-			const library = readReferenceLibrary(workspace, params.kutuphane);
-			const target = params.kutuphane ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE;
-			const integrityEntries: ReferenceIntegrityInput[] = library.entries.map((entry) => {
-				const extra = entry as unknown as { issn?: string | null };
+			const dosyaPath = params.dosya?.trim();
+			if (dosyaPath && params.kutuphane?.trim()) {
+				return makeOutcome(
+					"dogrula işleminde `dosya` ve `kutuphane` birlikte verilemez; yalnızca birini belirtin.",
+					{ islem: "dogrula", error: "E_CONFLICTING_ARGUMENTS" },
+					true,
+				);
+			}
+			const mapToIntegrityInput = (raw: Record<string, unknown>, idx: number): ReferenceIntegrityInput => {
+				const rawAuthors = Array.isArray(raw.authors)
+					? raw.authors
+							.map((a) => {
+								if (typeof a === "string") return a.trim();
+								if (a && typeof a === "object") {
+									const rec = a as Record<string, unknown>;
+									if (typeof rec.literal === "string" && rec.literal.trim()) return rec.literal.trim();
+									const family = typeof rec.family === "string" ? rec.family.trim() : "";
+									const given = typeof rec.given === "string" ? rec.given.trim() : "";
+									if (family && given) return `${family}, ${given}`;
+									if (family || given) return family || given;
+									if (typeof rec.name === "string" && rec.name.trim()) return rec.name.trim();
+								}
+								return "";
+							})
+							.filter(Boolean)
+					: [];
+				const journalObj = raw.journal && typeof raw.journal === "object" && !Array.isArray(raw.journal)
+					? (raw.journal as Record<string, unknown>)
+					: undefined;
+				const venue =
+					(typeof raw.venue === "string" && raw.venue.trim() ? raw.venue.trim() : undefined)
+					?? (typeof raw.journal === "string" && raw.journal.trim() ? raw.journal.trim() : undefined)
+					?? (typeof journalObj?.name === "string" && journalObj.name.trim() ? journalObj.name.trim() : undefined)
+					?? (typeof raw.container === "string" && raw.container.trim() ? raw.container.trim() : null);
+				const issn =
+					(typeof raw.issn === "string" && raw.issn.trim() ? raw.issn.trim() : undefined)
+					?? (typeof raw.ISSN === "string" && raw.ISSN.trim() ? raw.ISSN.trim() : undefined)
+					?? (typeof journalObj?.issn === "string" && journalObj.issn.trim() ? journalObj.issn.trim() : undefined)
+					?? (typeof journalObj?.eissn === "string" && journalObj.eissn.trim() ? journalObj.eissn.trim() : undefined);
+				const yearNum = typeof raw.year === "number" && Number.isFinite(raw.year)
+					? raw.year
+					: typeof raw.publicationYear === "number" && Number.isFinite(raw.publicationYear)
+						? raw.publicationYear
+						: null;
+				const doi =
+					(typeof raw.doi === "string" && raw.doi.trim() ? raw.doi.trim() : undefined)
+					?? (typeof raw.DOI === "string" && raw.DOI.trim() ? raw.DOI.trim() : null);
+				const url =
+					(typeof raw.url === "string" && raw.url.trim() ? raw.url.trim() : undefined)
+					?? (typeof raw.URL === "string" && raw.URL.trim() ? raw.URL.trim() : null);
 				return {
-					citekey: entry.citekey,
-					title: entry.title,
-					authors: entry.authors,
-					year: entry.year,
-					venue: entry.venue,
-					...(extra.issn ? { issn: extra.issn } : {}),
-					doi: entry.doi,
-					url: entry.url,
-					pmid: entry.pmid,
-					pmcid: entry.pmcid,
+					citekey:
+						(typeof raw.citekey === "string" && raw.citekey.trim() ? raw.citekey.trim() : undefined)
+						?? (typeof raw.recordId === "string" && raw.recordId.trim() ? raw.recordId.trim() : undefined)
+						?? (typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `ref-${idx + 1}`),
+					title: typeof raw.title === "string" ? raw.title : "",
+					authors: rawAuthors,
+					year: yearNum,
+					venue,
+					...(issn ? { issn } : {}),
+					doi,
+					url,
+					pmid: typeof raw.pmid === "string" && raw.pmid.trim() ? raw.pmid.trim() : null,
+					pmcid: typeof raw.pmcid === "string" && raw.pmcid.trim() ? raw.pmcid.trim() : null,
 				};
-			});
+			};
+
+			let target = params.kutuphane ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE;
+			let integrityEntries: ReferenceIntegrityInput[];
+			if (dosyaPath) {
+				const workspaceRoot = resolveWorkspaceRoot(workspace);
+				const resolvedDoc = resolveWorkspacePath({ workspaceRoot, target: dosyaPath, label: "doğrulanacak kaynak dosyası", mustExist: true });
+				const lowerRel = resolvedDoc.relative.toLowerCase();
+				if (lowerRel.endsWith(".bib")) {
+					const bibEntries = parseBibtex(readTextFile(resolvedDoc.absolute)) as unknown as Record<string, unknown>[];
+					integrityEntries = bibEntries.map(mapToIntegrityInput);
+				} else if (lowerRel.endsWith(".json")) {
+					const rawJson = readJsonFile(resolvedDoc.absolute, { label: "kaynak dosyası" }) as unknown;
+					if (Array.isArray(rawJson)) {
+						const looksLikeCsl = rawJson.some(
+							(item) => item && typeof item === "object" && ("author" in item || "issued" in item || "container-title" in item || "DOI" in item),
+						);
+						const normalized = looksLikeCsl
+							? (parseCslJson(rawJson) as unknown as Record<string, unknown>[])
+							: (rawJson.filter((item) => item && typeof item === "object" && !Array.isArray(item)) as Record<string, unknown>[]);
+						integrityEntries = normalized.map(mapToIntegrityInput);
+					} else if (rawJson && typeof rawJson === "object") {
+						const obj = rawJson as Record<string, unknown>;
+						const rows = Array.isArray(obj.entries)
+							? obj.entries
+							: Array.isArray(obj.records)
+								? obj.records
+								: Array.isArray(obj.sources)
+									? obj.sources
+									: null;
+						if (!rows) {
+							return makeOutcome(
+								`Desteklenmeyen JSON yapısı (${resolvedDoc.relative}). Kütüphane (\`entries\`), envanter/scrape (\`records\`), kaynak listesi (\`sources\`) veya CSL-JSON dizisi beklenir; kayıtlı kütüphane için \`kutuphane\` parametresini kullanın.`,
+								{ islem: "dogrula", error: "E_UNSUPPORTED_ARGUMENT", sourceFile: resolvedDoc.relative },
+								true,
+							);
+						}
+						integrityEntries = rows
+							.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+							.map(mapToIntegrityInput);
+					} else {
+						return makeOutcome(
+							`Desteklenmeyen JSON içeriği (${resolvedDoc.relative}); dizi veya kütüphane nesnesi beklenir.`,
+							{ islem: "dogrula", error: "E_UNSUPPORTED_ARGUMENT", sourceFile: resolvedDoc.relative },
+							true,
+						);
+					}
+				} else {
+					const dot = lowerRel.lastIndexOf(".");
+					const ext = dot >= 0 ? lowerRel.slice(dot) : "(uzantısız)";
+					return makeOutcome(
+						`dogrula işlemi \`${ext}\` dosyasını doğrudan doğrulayamaz (${resolvedDoc.relative}). Desteklenen dosya türleri: \`.json\` (kütüphane, scrape/envanter veya CSL-JSON) ve \`.bib\`. Kayıtlı kütüphaneyi doğrulamak için \`dosya\` yerine \`kutuphane\` parametresini (varsayılan: \`${DEFAULT_REFERENCE_LIBRARY_RELATIVE}\`) kullanın.`,
+						{ islem: "dogrula", error: "E_UNSUPPORTED_ARGUMENT", sourceFile: resolvedDoc.relative },
+						true,
+					);
+				}
+				target = resolvedDoc.relative;
+			} else {
+				if (explicitLibrary) {
+					const workspaceRoot = resolveWorkspaceRoot(workspace);
+					const resolvedLib = resolveWorkspacePath({ workspaceRoot, target: explicitLibrary, label: "kütüphane dosyası", mustExist: false });
+					if (!existsSync(resolvedLib.absolute)) {
+						return makeOutcome(
+							`Belirtilen \`kutuphane\` dosyası bulunamadı: ${resolvedLib.relative}. Yolu kontrol edin veya varsayılan kütüphane (\`${DEFAULT_REFERENCE_LIBRARY_RELATIVE}\`) için \`kutuphane\` parametresini boş bırakın.`,
+							{ islem: "dogrula", error: "E_PATH_MISSING", libraryPath: resolvedLib.relative },
+							true,
+						);
+					}
+					target = resolvedLib.relative;
+				}
+				const library = readReferenceLibrary(workspace, explicitLibrary);
+				integrityEntries = library.entries.map((entry, idx) => mapToIntegrityInput(entry as unknown as Record<string, unknown>, idx));
+			}
 			const report = await verifyFn(integrityEntries, {
 				...deps.integrityOptions,
 				...(params.cevrimdisi ? { offlineOnly: true } : {}),
@@ -281,7 +412,7 @@ export function createReferenceThesisHandlers(deps: ReferenceThesisDeps = {}) {
 			return makeOutcome(
 				lines.join("\n"),
 				{
-					islem: "dogrula", libraryPath: target, offlineOnly: Boolean(params.cevrimdisi), strict: Boolean(params.kati),
+					islem: "dogrula", libraryPath: target, ...(dosyaPath ? { sourceFile: target } : {}), offlineOnly: Boolean(params.cevrimdisi), strict: Boolean(params.kati),
 					hasCritical, summary: report.summary, results: report.results, notes: report.notes,
 				},
 				Boolean(params.kati && hasCritical),

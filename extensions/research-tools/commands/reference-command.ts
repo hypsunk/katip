@@ -25,6 +25,7 @@ import { CommandCancelledError, withCommandSpinner } from "../ui/command-progres
 import { sendKatipReport } from "../ui/message-renderers.js";
 import { publishNextSteps } from "../ui/next-steps-widget.js";
 import { openCommandInputOverlay, openSearchableOverlay } from "../ui/overlay-picker.js";
+import { canUseTuiOverlay } from "../ui/tui-guard.js";
 import { openReferenceBrowserOverlay } from "../ui/reference-browser-overlay.js";
 
 type CitationStyle = "apa" | "isnad" | "ieee" | "vancouver" | "numeric";
@@ -96,6 +97,7 @@ const SUBCOMMAND_FLAGS: Readonly<Record<string, readonly CompletionItem[]>> = {
 export const KAYNAK_USAGE = [
 	"Kullanım: /kaynak <alt-komut>",
 	"",
+	"  panel [--kutuphane <yol>]",
 	"  liste [--kutuphane <yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]",
 	"  ice-aktar <dosya.bib|.json> [--kutuphane <yol>]",
 	"  coz <belge.md> [--cikti <yol>] [--kutuphane <yol>] [--stil <stil>] [--dil <tr-TR|en-US>]",
@@ -343,7 +345,7 @@ function filterCompletionItems(items: readonly CompletionItem[], query: string):
 }
 
 function canUseOverlay(ctx: ExtensionContext): boolean {
-	return typeof ctx.ui?.custom === "function";
+	return canUseTuiOverlay(ctx);
 }
 
 async function promptSubcommand(ctx: ExtensionContext): Promise<string | undefined> {
@@ -557,6 +559,42 @@ export function registerReferenceCommand(pi: ExtensionAPI): void {
 						allowStyle: false,
 						allowVerifyFlags: false,
 					});
+					if (!canUseOverlay(ctx)) {
+						const library = readReferenceLibrary(workspace, parsed.libraryPath);
+						if (library.entries.length === 0) {
+							ctx.ui.notify("Kaynak kütüphanesi boş. /kaynak ice-aktar veya /scrape ile kaynak ekleyin.", "info");
+							return;
+						}
+						const target = parsed.libraryPath ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE;
+						if (ctx.hasUI !== false && typeof ctx.ui?.select === "function") {
+							const options = library.entries.map((entry) => ({
+								citekey: entry.citekey,
+								label: `[@${entry.citekey}] ${entry.title ?? entry.citekey}${entry.year ? ` (${entry.year})` : ""}`,
+							}));
+							const selected = await ctx.ui.select(
+								`Kaynak Kütüphanesi (${library.entries.length})`,
+								options.map((o) => o.label),
+							);
+							if (!selected) return;
+							const matched = options.find((o) => o.label === selected);
+							if (matched) {
+								ctx.ui.setEditorText?.(`[@${matched.citekey}]`);
+								ctx.ui.notify(`[@${matched.citekey}] düzenleyiciye yerleştirildi.`, "info");
+							}
+							return;
+						}
+						sendKatipReport(pi, ctx, {
+							customType: "katip-kaynak",
+							title: "Yerel Kaynak Kütüphanesi",
+							badge: "apa",
+							count: library.entries.length,
+							lines: [
+								`Toplam ${library.entries.length} kaynak (${target}):`,
+								...library.entries.map((entry) => `- [@${entry.citekey}] ${formatReferenceEntry(entry, { style: "apa", locale: "tr-TR" })}`),
+							],
+						});
+						return;
+					}
 					const picked = await openReferenceBrowserOverlay(ctx, workspace, parsed.libraryPath);
 					if (!picked) return;
 					if (picked.action === "cite") {
@@ -582,7 +620,9 @@ export function registerReferenceCommand(pi: ExtensionAPI): void {
 						ctx.ui.notify(`Kaynak kütüphanesi boş (${target}).`, "info");
 						return;
 					}
-					const fmtOptions = parsed.style || parsed.locale ? { style: parsed.style, locale: parsed.locale } : undefined;
+					const effectiveStyle = parsed.style ?? "apa";
+					const effectiveLocale = parsed.locale ?? "tr-TR";
+					const fmtOptions = { style: effectiveStyle, locale: effectiveLocale };
 					const lines = [
 						`Toplam ${library.entries.length} kaynak (${target}):`,
 						...library.entries.map((entry) => `- [@${entry.citekey}] ${formatReferenceEntry(entry, fmtOptions)}`),
@@ -590,7 +630,7 @@ export function registerReferenceCommand(pi: ExtensionAPI): void {
 					sendKatipReport(pi, ctx, {
 						customType: "katip-kaynak",
 						title: "Yerel Kaynak Kütüphanesi",
-						badge: parsed.style ?? "apa",
+						badge: effectiveStyle,
 						count: library.entries.length,
 						lines,
 					});

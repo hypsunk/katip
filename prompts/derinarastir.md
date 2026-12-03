@@ -38,7 +38,7 @@ Taslakları, son çıktıları veya kaynak kökeni dosyalarını aşamaları gel
 - **Her alt soru için en az 4 bağımsız kaynak**; toplamda **en az 15 doğrulanmış kaynak**.
 - **En az 5 açık erişimli tam metin**: `document_parse` veya `fetch_content` ile gerçekten okunmuş tam metin. Yalnız özet veya arama parçasıyla yetinme.
 - **Kanıt matrisi zorunludur**: `alt soru | kaynak | pasaj/konum | iddia | güven | çelişki`. Planda veya araştırma dosyalarında tut.
-- **Durma ölçütü araç çağrısı bütçesi değil, doymuşluktur**: yeni kaynak yeni kanıt üretmiyorsa dur; bütçe doldu diye erken kesme.
+- **Durma ölçütü ve yakınsama bütçesi**: bilimsel durma ölçütü doymuşluktur (yeni kaynak yeni kanıt üretmiyorsa dur); ancak oturum zaman aşımına düşmeden `draft → verify → review → teslim` aşamalarına ulaşmak için her keşif `researcher` alt-ajanı ~25–35 odaklı araç çağrısı içinde yakınsamalı, `gorev=kimlik-erisim-uzlastir` büyük özel birleştirme betikleri yazmak yerine `katip_kimlik_uzlastir` çıktısı ile çocuk özetlerini doğrudan birleştirerek kısa sürede `evidence` önerisini teslim etmelidir.
 
 ## Adım 1: Plan
 
@@ -50,6 +50,11 @@ Taslakları, son çıktıları veya kaynak kökeni dosyalarını aşamaları gel
 - Arama günlüğü (tur, sorgu metni, sonuç sayısı)
 - Doğrulama günlüğü
 - Karar günlüğü
+
+Aşama makinesine `plan` commit'ini doğrudan `katip_arastirma` ile kaydet (örnek en küçük şema):
+```json
+{ "islem": "asama_kaydet", "slug": "<slug>", "stage": "plan", "attempt": 1, "proposal": { "schemaVersion": 1, "stage": "plan", "attempt": 1, "markdown": "<plan özeti ve görev çizelgesi>" } }
+```
 
 Plandaki görevlere sorumlu atamadan önce ölçek kararını ver. Konu dar görünse bile `/derinarastir` doğrudan arama kipine düşmez; plan en az 2 `researcher` alt-ajanı ve en az 2 arama turu içermelidir. Yalnız 2 alt-ajan kullanacaksan gerekçesini plana yaz.
 
@@ -105,7 +110,7 @@ Kanıt toplama tek turda bitmez: keşif ile kimlik/erişim tamamlaması ayrı so
 **Faz 1 — Keşif (deterministik 20 kanallı tarama ve keşif araştırmacıları):**
 
 - Ana ajan evidence kapısı `run` verince ve bu koşunun geniş turu henüz tamamlanmadıysa `katip_kesif_yurut` aracını bir kez çalıştırır. `--devam` sırasında önce aynı koşunun envanterini ve `queryLog` kayıtlarını kontrol eder. DOAJ ve CORE konu aramasında açıkça yer alır; Unpaywall konu girdisiyle çağrılmaz, yalnız DOI ile çalışır.
-- **Tohum envanter devri:** Aynı `slug` (veya `--tohum <slug>`) için daha önceki `/arastir` (`outputs/.drafts/<slug>-inventory.json`) veya `/scrape` (`outputs/<slug>-scrape.json`) çıktısı varsa sıfırdan taramak yerine bu kayıtları tohum olarak devral ve yalnızca eksik kanalları / yeni alt soruları tamamla. Adlandırılmış `katip.research.v1` iş akışında yalnızca `phase: "pre_draft"` (`plan → evidence`) ve `phase: "post_draft"` (`verify → review`) aşamaları devredilir; `draft` sentezi her zaman ana ajanda kalır.
+- **Tohum envanter devri ve iş akışı seçimi:** Aynı `slug` (veya `--tohum <slug>`) için daha önceki `/arastir` (`outputs/.drafts/<slug>-inventory.json`) veya `/scrape` (`outputs/<slug>-scrape.json`) çıktısı varsa sıfırdan taramak yerine bu kayıtları tohum olarak devral ve yalnızca eksik kanalları / yeni alt soruları tamamla. Paralel yürütme için iki yoldan **tekini** seç (ikisini karıştırma): (1) yerleşik adlandırılmış `katip.research.v1` iş akışı (`phase: "pre_draft"` ile `plan → evidence`, ana ajanda `draft`, ardından `phase: "post_draft"` ile `verify → review`; `runs.host` desteklidir), veya (2) aşağıdaki dosya tabanlı `./outputs/.plans/<slug>-workflow.js` betiği (yalnız keşif + uzlaştırma alt-ajanları; `runs.host` yoktur, commit'i ana ajan `katip_arastirma` ile yapar). Her iki yolda da `draft` sentezi her zaman ana ajanda kalır.
 - **Uzun PDF ve PMC tam metin okuma:** `fetch_content` ile indirilen PDF metinleri makbuzlara otomatik aktarılır; uzun yerel belgeleri veya `document_parse` çıktılarını `bash` üzerinden `grep` ile taramak yerine `katip_arastirma(islem: "belge_parcala", sourcePath: "<yol>")` ile parçalayarak oku, `get_search_content` `findText` çağrılarını kısa tut (`limit: 2000`) ve biyomedikal tam metin erişiminde `katip_science_database_search` üzerinde `source: "bioc"` kullan.
 - `katip_kesif_yurut` ve `katip_science_database_search` sorgularında her sorguyu **2–4 çekirdek kavram sözcüğü** ile kur; 6+ sözcüğü tek bir katı `AND` sorgusuna yığma. Günlük/özgül terimleri daha geniş bilimsel/klinik terimlerden ayır (ör. `"salmon oil"` ile `"fish oil omega-3 feline"` ayrı tutulur). `katip_kesif_yurut` çağrısında `englishQuery` yanında `extraEnglishQueries` (1–2 tamamlayıcı İngilizce varyant) kullan; `turkishDirect` ve farklı akademik `turkishSynonym` alanlarını `"ve"`, `"sağlığı"`, `"kullanımı"` gibi dolgu sözcükleri olmadan 2–4 somut sözcükle kur. `yearFrom`/`yearTo` yalnızca kullanıcı tarih aralığı istediğinde veya güncellik merkeziyse geçilir.
 - TR Dizin, YÖK Tez, DergiPark ve ULAKBİM Harman'ın dördü de koşu genelinde taranır. Her ilgili kavram için İngilizce metin, doğrudan Türkçe karşılık ve yerleşik Türkçe eş anlamlı varyant ayrı gerçek çağrıdır; aynılaşan Türkçe varyant ikinci kez çağrılmaz. Yıl/erişim süzgeçleri ve özel ad/kısaltmalar korunur; çeviriyi model üretir. İlk sorgu boş dönse de varyantlar yapılır.
@@ -161,13 +166,29 @@ ve `subagent` çağrısı şudur:
 { "workflow": "./outputs/.plans/<slug>-workflow.js", "async": true, "globalConcurrencyLimit": 4 }
 ```
 
-Ham dosya workflow'unda `runs.host` yoktur: kurulu pi-subagents bu yetkiyi yalnız adlandırılmış workflow kaynağına verir. Bu yüzden workflow yalnız keşif ve uzlaştırmayı çalıştırır; ana ajan tamamlanma sonucunu ve `structuredOutput.status` değerini aldıktan sonra evidence commit'ini kendisi `bash` ile çalıştırır:
+Ham dosya workflow'unda `runs.host` yoktur: kurulu `pi-subagents` bu yetkiyi yalnız adlandırılmış `katip.research.v1` kaynağına verir. Bu yüzden dosya workflow'u yalnız keşif ve uzlaştırmayı çalıştırır. Asenkron başlatma sonrasında `bg_wait` çağırma veya döngüsel yoklama yapma; yerel tamamlanma bildirimi gelene kadar kontrolü iade et ve kısa "no activity" göründüğünde çıktı dosyasını diskte kontrol etmeden çalışan alt-ajanı erken `interrupt` etme. Ana ajan tamamlanma sonucunu ve `structuredOutput.status: "ready"` değerini aldıktan sonra evidence commit'ini **birincil olarak `katip_arastirma` aracıyla** kaydeder (CLI yalnızca yedek yoldur):
 
-```bash
-katip arastirma asama <slug> evidence <attempt> kaydet
+```json
+{ "islem": "asama_kaydet", "slug": "<slug>", "stage": "evidence", "attempt": 1, "proposalPath": "outputs/.drafts/<slug>-evidence-a1.proposed.json" }
 ```
 
+Yedek CLI eşdeğeri: `katip arastirma asama <slug> evidence <attempt> kaydet`.
+
 `structuredOutput.status` `ready` değilse commit etme: eksik veya bozuk öneri motor tarafından reddedilir ve state `evidence` aşamasında kalır.
+
+En küçük geçerli `evidence` commit önerisi şeması (`outputs/.drafts/<slug>-evidence-a<attempt>.proposed.json`):
+```json
+{
+  "schemaVersion": 1,
+  "stage": "evidence",
+  "attempt": 1,
+  "markdown": "<tam uzlaştırma metni: aday envanteri, kanıt pasajları, kapsam tablosu ve sorgu günlüğü>",
+  "channelCoverage": [
+    { "channel": "openalex", "status": "ok", "query": "...", "results": 25, "used": 8 },
+    { "channel": "unpaywall", "status": "blocked", "reason": "UNPAYWALL_EMAIL tanımlı değil" }
+  ]
+}
+```
 
 Başlattıktan sonra bağımsız işlere devam et, ardından sentezden önce tamamlanma sonuçlarını al. Göreli çıktı yolları çalışma alanına göre çözümlenir; dolayısıyla her alt süreç bildirdiği yola yazar. Her dosyayı diskte doğrula ve eksik olanlar için döndürülen çıktı göndermesini kullan. Kanıt toplamadan sonra plan çizelgesini ve doğrulama günlüğünü güncelle. Araştırma başarısız olduysa tam olarak neyin başarısız olduğunu kaydet ve engellenmiş veya kısmi bir taslakla devam et.
 
@@ -252,7 +273,7 @@ Yalnızca `outputs/.drafts/<slug>-cited.md` var olduktan sonra `reviewer` ajanı
 {
   "agent": "reviewer",
   "async": true,
-  "task": "outputs/.drafts/<slug>-cited.md dosyasını doğrula. Kaynak malzemenin aslı outputs/.plans/<slug>.state.json içindeki artifacts.evidence yolundaki commit edilmiş evidence dosyasıdır; markdown alanını kullan. Her alt sorunun kaynak ve pasajla eşleşip eşleşmediğini denetle. Desteksiz iddiaları, mantık boşluklarını, tek kaynağa dayanan kritik iddiaları ve abartılı güveni işaretle. Review commit'inde candidateDigest olarak draft commit'inin tam sha256 değerini kullan; kısaltılmış hash yayını engeller. Bu bir hakem değerlendirmesi değil, doğrulama turudur.",
+  "task": "outputs/.drafts/<slug>-cited.md dosyasını doğrula. Kaynak malzemenin aslı outputs/.plans/<slug>.state.json içindeki artifacts.evidence yolundaki commit edilmiş evidence dosyasıdır; markdown alanını kullan. Her alt sorunun kaynak ve pasajla eşleşip eşleşmediğini denetle. Desteksiz iddiaları, mantık boşluklarını, tek kaynağa dayanan kritik iddiaları ve abartılı güveni işaretle. İncelemeyi katip_arastirma(islem: 'inceleme_kaydet') ile kaydet; candidateDigest isteğe bağlıdır ve motor tarafından commit edilmiş draft özetine otomatik bağlanır — cited.md özetini elle geçmek yerine candidateDigest alanını boş bırak. Bu bir hakem değerlendirmesi değil, doğrulama turudur.",
   "output": "outputs/.drafts/<slug>-verification.md"
 }
 ```

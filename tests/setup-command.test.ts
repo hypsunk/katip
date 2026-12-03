@@ -136,7 +136,10 @@ test("arguments and a second concurrent run are refused without touching the ter
 	const harness = makeHarness();
 	await harness.handler("ekstra", makeContext(harness));
 	assert.equal(harness.spawned, 0);
-	assert.equal(harness.notifications.at(-1)?.message, "Kullanım: /kurulum");
+	const usageMsg = harness.notifications.at(-1)?.message ?? "";
+	assert.ok(usageMsg.startsWith("Kullanım: /kurulum"));
+	assert.match(usageMsg, /\/docx-ayar/u);
+	assert.match(usageMsg, /katip tani/u);
 
 	await withTty(async () => {
 		const child = new FakeChild();

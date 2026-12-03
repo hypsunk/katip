@@ -290,7 +290,7 @@ export async function runBatchReconcile(
 	const logReceipt = (entry: {
 		source: string;
 		query: string;
-		status: "ok" | "empty" | "error";
+		status: "ok" | "empty" | "blocked" | "error";
 		results: number;
 		channels?: string[];
 		error?: string;

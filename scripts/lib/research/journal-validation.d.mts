@@ -69,6 +69,8 @@ export interface JournalMetadataResult {
 export interface EntryJournalValidationOptions extends JournalLookupOptions {
 	offlineOnly?: boolean;
 	checkJournalStatus?: boolean;
+	registry?: "crossref" | "datacite" | "openalex" | string;
+	doi?: string | null;
 }
 
 export interface EntryJournalValidationResult {

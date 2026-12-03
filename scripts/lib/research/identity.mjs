@@ -16,18 +16,73 @@ function recordValue(value) {
 	return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
-/** Türkçe küçük harf: "İ" → "i", "I" → "ı". */
+/** Türkçe küçük harf: "İ" → "i", "I" → "ı" (NFC + U+0307 temizliğiyle). */
 export function foldTurkish(text) {
 	return text
+		.normalize("NFC")
 		.replace(/İ/g, "i")
 		.replace(/I/g, "ı")
 		.toLowerCase()
+		.replace(/\u0307/gu, "")
 		.replace(/[ıİ]/g, "i")
 		.replace(/[ş]/g, "s")
 		.replace(/[ğ]/g, "g")
 		.replace(/[ü]/g, "u")
 		.replace(/[ö]/g, "o")
 		.replace(/[ç]/g, "c");
+}
+
+const ZENODO_DOI_RE = /^10\.5281\/zenodo\.\d+$/i;
+
+export function isZenodoDoi(value) {
+	const doi = normalizeDoi(value);
+	return Boolean(doi && ZENODO_DOI_RE.test(doi));
+}
+
+export function extractZenodoConceptDoi(record) {
+	const row = recordValue(record);
+	const direct =
+		normalizeDoi(row.conceptDoi) ??
+		normalizeDoi(row.conceptdoi) ??
+		normalizeDoi(row.zenodoConceptDoi) ??
+		normalizeDoi(row.concept_doi);
+	if (direct && ZENODO_DOI_RE.test(direct)) return direct;
+	const rels = Array.isArray(row.relatedIdentifiers)
+		? row.relatedIdentifiers
+		: Array.isArray(row.related_identifiers)
+			? row.related_identifiers
+			: [];
+	for (const rel of rels) {
+		const item = recordValue(rel);
+		const relation = String(item.relation ?? item.relationType ?? "").toLowerCase();
+		if (relation !== "isversionof") continue;
+		const id = normalizeDoi(item.identifier ?? item.relatedIdentifier);
+		if (id && ZENODO_DOI_RE.test(id)) return id;
+	}
+	return undefined;
+}
+
+/** İki Zenodo kaydının concept-DOI / version-DOI çifti olup olmadığını sınar. */
+export function areZenodoEquivalent(a, b) {
+	const rowA = recordValue(a);
+	const rowB = recordValue(b);
+	const doiA = normalizeDoi(rowA.doi) ?? normalizeDoi(rowA.doiUrl) ?? normalizeDoi(rowA.DOI);
+	const doiB = normalizeDoi(rowB.doi) ?? normalizeDoi(rowB.doiUrl) ?? normalizeDoi(rowB.DOI);
+	if (!doiA || !doiB || !ZENODO_DOI_RE.test(doiA) || !ZENODO_DOI_RE.test(doiB)) return false;
+	if (doiA === doiB) return true;
+	const conceptA = extractZenodoConceptDoi(rowA);
+	const conceptB = extractZenodoConceptDoi(rowB);
+	if (conceptA && (conceptA === doiB || conceptA === conceptB)) return true;
+	if (conceptB && conceptB === doiA) return true;
+	const titleA = normalizeTitle(rowA.title);
+	const titleB = normalizeTitle(rowB.title);
+	if (!titleA || titleA !== titleB) return false;
+	const yearA = yearOf(rowA);
+	const yearB = yearOf(rowB);
+	if (yearA !== undefined && yearB !== undefined && yearA !== yearB) return false;
+	const authA = firstAuthor(rowA);
+	const authB = firstAuthor(rowB);
+	return !authA || !authB || authA === authB;
 }
 
 export function normalizeDoi(value) {
@@ -92,7 +147,10 @@ export function normalizeTitle(value) {
 export function recordFingerprint(record) {
 	const row = recordValue(record);
 	const doi = normalizeDoi(row.doi) ?? normalizeDoi(row.doiUrl) ?? normalizeDoi(row.DOI);
-	if (doi) return `doi:${doi}`;
+	if (doi) {
+		const concept = ZENODO_DOI_RE.test(doi) ? extractZenodoConceptDoi(row) : undefined;
+		return `doi:${concept ?? doi}`;
+	}
 	const arxivId = normalizeArxivId(row.arxivId) ?? normalizeArxivId(row.arxiv_id);
 	if (arxivId) return `arxiv:${arxivId}`;
 	const pmid = normalizePmid(row.pmid);
@@ -125,7 +183,10 @@ function yearOf(row) {
 export function strongIdentityKey(record) {
 	const row = recordValue(record);
 	const doi = normalizeDoi(row.doi) ?? normalizeDoi(row.doiUrl) ?? normalizeDoi(row.DOI);
-	if (doi) return `doi:${doi}`;
+	if (doi) {
+		const concept = ZENODO_DOI_RE.test(doi) ? extractZenodoConceptDoi(row) : undefined;
+		return `doi:${concept ?? doi}`;
+	}
 	const arxivId = normalizeArxivId(row.arxivId) ?? normalizeArxivId(row.arxiv_id);
 	if (arxivId) return `arxiv:${arxivId}`;
 	const pmid = normalizePmid(row.pmid);

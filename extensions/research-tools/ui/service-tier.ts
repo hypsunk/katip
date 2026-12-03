@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { openSearchableOverlay } from "./overlay-picker.js";
+import { canUseTuiOverlay } from "./tui-guard.js";
 
 const KATIP_SERVICE_TIERS = [
 	"auto",
@@ -150,14 +151,14 @@ export function registerServiceTierControls(pi: ExtensionAPI): void {
 			const requested = parseRequestedTier(args);
 
 			if ((requested === undefined && !args.trim()) || args.trim().toLowerCase() === "durum") {
-				const isRpcMode = process.argv.includes("--mode") && process.argv.includes("rpc");
+				const isNonTuiMode = Boolean(ctx.mode && ctx.mode !== "tui");
 				const current = getConfiguredServiceTier(settingsPath);
-				if (!ctx.hasUI || isRpcMode || args.trim().toLowerCase() === "durum") {
+				if (!ctx.hasUI || isNonTuiMode || args.trim().toLowerCase() === "durum") {
 					ctx.ui.notify(current ? `Mevcut hizmet katmanı: ${current}` : "Mevcut hizmet katmanı: ayarlanmadı", "info");
 					return;
 				}
 				let selected: KatipServiceTier | null | undefined;
-				if (typeof ctx.ui?.custom === "function") {
+				if (canUseTuiOverlay(ctx)) {
 					selected = await openSearchableOverlay<KatipServiceTier | null>(ctx as unknown as ExtensionContext, {
 						title: "Sağlayıcı Hizmet Katmanı",
 						placeholder: "Katman filtrele...",

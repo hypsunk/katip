@@ -19,6 +19,10 @@ export interface ReferenceLibraryEntry {
 	pmid?: string | null;
 	pmcid?: string | null;
 	type?: string | null;
+	publisher?: string | null;
+	publisherPlace?: string | null;
+	genre?: string | null;
+	edition?: string | null;
 	abstract?: string | null;
 	integrity?: string | null;
 	sourceFormat?: ReferenceSourceFormat;
@@ -66,6 +70,10 @@ export interface LibraryRecordInput {
 	pmid?: string | null;
 	pmcid?: string | null;
 	type?: string | null;
+	publisher?: string | null;
+	publisherPlace?: string | null;
+	genre?: string | null;
+	edition?: string | null;
 	abstract?: string | null;
 	integrity?: string | null;
 	sourceFormat?: ReferenceSourceFormat;
@@ -146,6 +154,23 @@ export declare function resolveCitekeysInMarkdown(
 	options?: ResolveCitekeysOptions,
 ): ResolveCitekeysResult;
 
+export interface CollectPublishedLibraryOptions {
+	publishedOnly?: boolean;
+	scopedSources?: readonly LibraryRecordInput[] | null;
+	synthesis?: {
+		includedRecordIds?: readonly string[];
+		citedRecordIds?: readonly string[];
+		[key: string]: unknown;
+	} | null;
+	inventory?: {
+		records?: readonly Record<string, unknown>[];
+		sources?: readonly Record<string, unknown>[];
+		[key: string]: unknown;
+	} | null;
+}
+
 export declare function collectPublishedLibraryRecords(
-	workspace: string, state: import("./types.mjs").RunState, options?: { publishedOnly?: boolean },
+	workspace: string,
+	state: import("./types.mjs").RunState,
+	options?: CollectPublishedLibraryOptions,
 ): LibraryRecordInput[];

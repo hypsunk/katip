@@ -100,7 +100,15 @@ export function selectSlugWords(value, maxWords = 5) {
 	const rawWords = foldSlugText(value).split("-").filter(Boolean);
 	const meaningful = rawWords.filter((word) => !SLUG_STOPWORDS.has(word));
 	const chosen = meaningful.length > 0 ? meaningful : rawWords;
-	return chosen.slice(0, Math.max(1, maxWords));
+	const limit = Math.max(1, maxWords);
+	if (chosen.length <= limit) return chosen;
+	const kept = chosen.slice(0, limit);
+	const next = chosen[limit];
+	// Tireli teknik kısaltmaların sayısal ekini bölme (ör. glp-1, covid-19, sars-cov-2, gpt-4o).
+	if (next && /^\d{1,3}[a-z]?$/iu.test(next) && /^[a-z]{2,8}$/iu.test(kept[limit - 1] ?? "")) {
+		kept.push(next);
+	}
+	return kept;
 }
 
 function joinBoundedSlug(words, maxLength = 80) {

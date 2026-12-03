@@ -5,8 +5,18 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from
 import { dirname, join, resolve } from "node:path";
 
 import { TOPIC_CHANNELS, validateChannelCoverage } from "./coverage.mjs";
+import { ResearchError } from "./workspace.mjs";
 
 export const CHANNEL_LEDGER_RELATIVE = "outputs/.drafts/channel-ledger.jsonl";
+const BLOCKED_ERROR_RE = /anubis|http\s*202|anti-?bot|bot\s+korumas|cloudflare|captcha|challenge/iu;
+
+function effectiveReceiptStatus(status, error) {
+	const base = ["ok", "empty", "error", "blocked"].includes(status) ? status : "error";
+	if (base === "error" && typeof error === "string" && BLOCKED_ERROR_RE.test(error)) {
+		return "blocked";
+	}
+	return base;
+}
 
 function canonical(value) {
 	const absolute = resolve(value);
@@ -42,6 +52,10 @@ export function activeResearchSlug(workspace) {
  * çağrısını bozmaz; yayın kapısı defter yoksa kapalı davranır.
  */
 export function recordChannelReceipt(input) {
+	if (!input || typeof input !== "object" || typeof input.source !== "string" || input.source.trim().length === 0) {
+		throw new ResearchError("E_CHANNEL_SOURCE_REQUIRED", "Kanal makbuzu için boş olmayan bir `source` alanı zorunludur.");
+	}
+	const source = input.source.trim();
 	try {
 		const workspace = resolve(input.workspace);
 		const channels = Array.isArray(input.channels) ? input.channels.filter((item) => typeof item === "string") : [];
@@ -55,20 +69,21 @@ export function recordChannelReceipt(input) {
 		} else {
 			identity = activeResearchRun(workspace);
 		}
+		const errorText = typeof input.error === "string" ? input.error.slice(0, 500) : undefined;
 		const entry = {
 			schemaVersion: 1,
 			ts: new Date().toISOString(),
 			run: identity?.slug ?? null,
 			runId: identity?.runId ?? null,
 			tool: String(input.tool),
-			source: String(input.source),
+			source,
 			query: typeof input.query === "string" ? input.query : "",
 			results: Number.isInteger(input.results) ? input.results : null,
-			status: ["ok", "empty", "error", "blocked"].includes(input.status) ? input.status : "error",
+			status: effectiveReceiptStatus(input.status, errorText),
 			channels,
 			...(Array.isArray(input.effectiveSources) ? { effectiveSources: input.effectiveSources.filter((item) => typeof item === "string") } : {}),
 			...(typeof input.toolCallId === "string" ? { toolCallId: input.toolCallId } : {}),
-			...(typeof input.error === "string" ? { error: input.error.slice(0, 500) } : {}),
+			...(errorText !== undefined ? { error: errorText } : {}),
 		};
 		const path = join(workspace, CHANNEL_LEDGER_RELATIVE);
 		mkdirSync(dirname(path), { recursive: true });
@@ -119,13 +134,14 @@ export function summarizeChannelReceipts(receipts) {
 		const channels = Array.isArray(entry.channels) && entry.channels.length > 0
 			? entry.channels.filter((item) => typeof item === "string")
 			: typeof entry.source === "string" ? [entry.source] : [];
-		if (entry.status === "ok" || entry.status === "empty") {
+		const status = effectiveReceiptStatus(entry.status, entry.error);
+		if (status === "ok" || status === "empty") {
 			for (const channel of channels) actual.add(channel);
 			if (entry.tool === "web_search") actual.add("web_search");
-		} else if (entry.status === "blocked") {
+		} else if (status === "blocked") {
 			for (const channel of channels) blocked.add(channel);
 			if (entry.tool === "web_search") blocked.add("web_search");
-		} else if (entry.status === "error") {
+		} else if (status === "error") {
 			for (const channel of channels) errored.add(channel);
 		}
 	}

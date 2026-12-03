@@ -512,7 +512,7 @@ function applyLedgerChannelStat(
 	const matching = receipts.filter(
 		(entry) => entry.tool === channel || entry.source === channel || (Array.isArray(entry.channels) && entry.channels.includes(channel)),
 	);
-	const addedExtras = (extraRecords ?? []).filter((item) => (item.source === "alpha_search" ? "alpha_search" : "web_search") === channel);
+	const addedExtras = (extraRecords ?? []).filter((item) => item?.source === channel);
 	if (matching.length > 0) {
 		const hasNonError = matching.some((entry) => entry.status === "ok" || entry.status === "empty");
 		const total = matching.reduce((sum, entry) => sum + (typeof entry.results === "number" ? entry.results : 0), 0);
@@ -572,6 +572,7 @@ export function summarizeAccessChannelStats(
 	let uwErrors = 0;
 	let uwBlocked = 0;
 	let intChecked = 0;
+	let intUnknownChecked = 0;
 	let intRetracted = 0;
 
 	for (const rec of uniqueList) {
@@ -592,20 +593,25 @@ export function summarizeAccessChannelStats(
 		if (typeof rec.integrity === "string" && rec.integrity !== "unknown") {
 			intChecked += 1;
 			if (rec.integrity === "retracted") intRetracted += 1;
+		} else if ((rec as CanonicalRecord & { integrityChecked?: boolean }).integrityChecked === true) {
+			intUnknownChecked += 1;
 		}
 	}
 
 	const arxivDirectCount = records.filter((r) => !r.doi && r.arxivDoiStatus === "found").length;
 	const arxivResolvedCount = records.filter((r) => r.doiResolution === "arxiv").length;
 	const arxivChecked = arxivFound + arxivNotFound + arxivErrors + arxivDirectCount;
+	const arxivMajorityError = arxivErrors > 0 && arxivErrors > (arxivFound + arxivNotFound + arxivDirectCount);
 	const arxivStatus: "ok" | "empty" | "error" | "n/a" =
 		arxivChecked === 0 && arxivResolvedCount === 0
 			? "n/a"
-			: arxivFound > 0 || arxivDirectCount > 0 || arxivResolvedCount > 0
-				? "ok"
-				: arxivErrors > 0 && arxivNotFound === 0
-					? "error"
-					: "empty";
+			: arxivMajorityError
+				? "error"
+				: arxivFound > 0 || arxivDirectCount > 0 || arxivResolvedCount > 0
+					? "ok"
+					: arxivErrors > 0 && arxivNotFound === 0
+						? "error"
+						: "empty";
 
 	const scidbChecked = scidbFound + scidbNotFound + scidbBlocked + scidbErrors;
 	const scidbStatus: "ok" | "empty" | "blocked" | "error" | "n/a" =
@@ -635,8 +641,9 @@ export function summarizeAccessChannelStats(
 								? "blocked"
 								: "n/a";
 
+	const intTotalQueried = intChecked + intUnknownChecked;
 	const intStatus: "ok" | "error" | "n/a" =
-		totalUniqueDois === 0 ? "n/a" : options.integrityErrors > 0 && intChecked === 0 ? "error" : "ok";
+		totalUniqueDois === 0 ? "n/a" : options.integrityErrors > 0 && intTotalQueried === 0 ? "error" : "ok";
 
 	return {
 		totalUniqueDois,
@@ -646,7 +653,7 @@ export function summarizeAccessChannelStats(
 			detail:
 				arxivStatus === "n/a"
 					? "DOI veya arXiv kimliği yok"
-					: `${arxivFound + arxivNotFound + arxivErrors} DOI sorgulandı (${arxivFound} eşleşti, ${arxivNotFound} not_found${arxivErrors > 0 ? `, ${arxivErrors} hata` : ""})`,
+					: `${arxivFound + arxivNotFound + arxivErrors} DOI sorgulandı (${arxivFound} eşleşti, ${arxivNotFound} not_found${arxivErrors > 0 ? `, ${arxivErrors} hata` : ""}${arxivMajorityError && (arxivFound > 0 || arxivDirectCount > 0) ? " — kısmi hata" : ""})`,
 			found: arxivFound,
 			notFound: arxivNotFound,
 			errors: arxivErrors,
@@ -679,9 +686,14 @@ export function summarizeAccessChannelStats(
 		},
 		integrity: {
 			status: intStatus,
-			returned: intStatus === "n/a" ? null : intChecked,
-			detail: intStatus === "n/a" ? "DOI yok" : `${intChecked} DOI denetlendi (${intRetracted} geri çekilmiş)`,
-			checked: intChecked,
+			returned: intStatus === "n/a" ? null : intTotalQueried,
+			detail:
+				intStatus === "n/a"
+					? "DOI yok"
+					: intUnknownChecked > 0
+						? `${intTotalQueried} DOI denetlendi (${intRetracted} geri çekilmiş, ${intUnknownChecked} bilinmeyen)`
+						: `${intChecked} DOI denetlendi (${intRetracted} geri çekilmiş)`,
+			checked: intTotalQueried,
 			retracted: intRetracted,
 		},
 	};

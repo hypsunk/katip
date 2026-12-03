@@ -174,7 +174,8 @@ describe("wave 0 engine: SKELETON_HINTS strict schema parity", () => {
 		const revCheck = validateReviewReport(SKELETON_HINTS.inceleme_kaydet!);
 		assert.equal(revCheck.ok, true, revCheck.feedback);
 
-		const covered = new Set<string>([...AUXILIARY_DOC_KINDS, ...Object.keys(coreSchemas)]);
+		assert.doesNotThrow(() => JSON.parse(SKELETON_HINTS.evidence_sistemli!));
+		const covered = new Set<string>([...AUXILIARY_DOC_KINDS, ...Object.keys(coreSchemas), "evidence_sistemli"]);
 		assert.deepEqual(Object.keys(SKELETON_HINTS).sort(), [...covered].sort());
 	});
 });

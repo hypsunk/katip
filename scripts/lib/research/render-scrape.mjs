@@ -11,6 +11,7 @@ import {
 	unlinkSync,
 	writeSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { formatBibliography, formatSingleReference, normalizeCitationStyle, normalizeCslLocale, parseCslAuthorName } from "./csl-formatter.mjs";
@@ -346,6 +347,27 @@ function fieldOrDefault(value, fallback = "sağlanmadı") {
 	return str.length > 0 ? str : fallback;
 }
 
+export function sanitizeHomePath(text) {
+	if (typeof text !== "string" || text.length === 0) return "";
+	let out = text;
+	const home = homedir();
+	if (home && home.length > 1) {
+		const trimmedHome = home.replace(/[\\/]+$/u, "");
+		const variants = new Set([trimmedHome, trimmedHome.replace(/\\/gu, "/"), trimmedHome.replace(/\//gu, "\\")]);
+		for (const variant of variants) {
+			if (!variant) continue;
+			const escaped = variant.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+			out = out.replace(new RegExp(`${escaped}(?=[\\\\/]|$)`, "giu"), "~");
+		}
+	}
+	out = out
+		.replace(/[A-Za-z]:\\Users\\[^\\\s`"')]+(?=[\\]|$)/gu, "~")
+		.replace(/[A-Za-z]:\/Users\/[^/\s`"')]+(?=[/]|$)/gu, "~")
+		.replace(/\/(?:Users|home)\/[^/\s`"')]+(?=[/]|$)/gu, "~")
+		.replace(/~\\([^\s`"')]+)/gu, (_m, rest) => `~/${String(rest).replace(/\\/gu, "/")}`);
+	return out;
+}
+
 /**
  * `/scrape` raporu (`outputs/<slug>-scrape.md`) ile kaynak kökenini
  * (`outputs/<slug>-scrape.provenance.md`) deterministik olarak üretir.
@@ -376,13 +398,14 @@ export function renderScrapeOutputs({
 		jsonRelativePath ? `CSL-JSON: \`${jsonRelativePath}\`` : null,
 		csvRelativePath ? `CSV: \`${csvRelativePath}\`` : null,
 	].filter(Boolean);
+	const sanitizedWindowNotes = windowNotes ? sanitizeHomePath(windowNotes) : "";
 	const lines = [
 		`# Kaynak Taraması: ${topic}`,
 		"",
 		`- **Tarih:** ${reportDate}`,
 		`- **Komut:** /scrape`,
 		`- **Çalıştırılan sorgular:** TR: \`${queries.turkishDirect}\`${queries.turkishSynonym ? ` / \`${queries.turkishSynonym}\`` : ""} · EN: \`${queries.englishDirect}\`${queries.englishSynonym ? ` / \`${queries.englishSynonym}\`` : ""}`,
-		`- **Kapsam penceresi:** ${windowNotes || "Keşif çağrısı başına limit: 20, offset: 0 (tek sayfa)"}`,
+		`- **Kapsam penceresi:** ${sanitizedWindowNotes || "Keşif çağrısı başına limit: 20, offset: 0 (tek sayfa)"}`,
 		...(exportMeta.length > 0 ? [`- **Dışa aktarılan dosyalar:** ${exportMeta.join(" · ")}`] : []),
 		...(integritySummary
 			? [
@@ -390,7 +413,7 @@ export function renderScrapeOutputs({
 			]
 			: []),
 		...(Array.isArray(integrityWarnings) && integrityWarnings.length > 0
-			? integrityWarnings.map((w) => `- **Bütünlük uyarısı:** ${cleanInlineText(w)}`)
+			? integrityWarnings.map((w) => `- **Bütünlük uyarısı:** ${cleanInlineText(sanitizeHomePath(w))}`)
 			: []),
 		"",
 		"## 1. Kapsam",
@@ -506,7 +529,7 @@ export function renderScrapeOutputs({
 		"",
 		`- **Tarih:** ${reportDate}`,
 		`- **Komut:** /scrape`,
-		`- **Kapsam penceresi:** ${windowNotes || "Keşif çağrısı başına limit: 20, offset: 0"}`,
+		`- **Kapsam penceresi:** ${sanitizedWindowNotes || "Keşif çağrısı başına limit: 20, offset: 0"}`,
 		`- **Bulunan tekil kayıt:** ${records.length}`,
 		`- **DOI durumu:** çözülen/mevcut ${doiStats?.resolved ?? 0}, çözülemeyen ${doiStats?.unresolved ?? 0}`,
 		...(integritySummary
@@ -515,7 +538,7 @@ export function renderScrapeOutputs({
 			]
 			: []),
 		...(Array.isArray(integrityWarnings) && integrityWarnings.length > 0
-			? integrityWarnings.map((w) => `- **Uyarı:** ${cleanInlineText(w)}`)
+			? integrityWarnings.map((w) => `- **Uyarı:** ${cleanInlineText(sanitizeHomePath(w))}`)
 			: []),
 		`- **Rapor:** ${reportRelativePath ?? `outputs/${slug}-scrape.md`}`,
 		`- **Köken dosyası:** ${provenanceRelativePath ?? `outputs/${slug}-scrape.provenance.md`}`,

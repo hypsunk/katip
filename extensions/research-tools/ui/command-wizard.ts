@@ -27,6 +27,7 @@ import { sendKatipReport } from "./message-renderers.js";
 import { publishNextSteps } from "./next-steps-widget.js";
 import { openCommandInputOverlay, openSearchableOverlay } from "./overlay-picker.js";
 import { openThesisPanelOverlay } from "./thesis-panel-overlay.js";
+import { canUseTuiOverlay } from "./tui-guard.js";
 
 const MANUAL_ENTRY_OPTION = "Elle yol veya konu gir...";
 const DOCUMENT_COMMANDS = new Set(["ozetle", "incele", "denetle", "tekrarla"]);
@@ -52,7 +53,7 @@ const TEZ_TUI_USAGE = [
 ].join("\n");
 
 function canUseOverlay(ctx: ExtensionContext): boolean {
-	return typeof ctx.ui?.custom === "function";
+	return canUseTuiOverlay(ctx);
 }
 
 function formatModeChoice(mode: CommandModeOption): string {
@@ -520,7 +521,21 @@ async function tryHandleDeterministicTezInput(
 				slug = await promptThesisSlug(ctx, "panel");
 				if (!slug) return { action: "handled" };
 			}
-			await openThesisPanelOverlay(ctx, workspace, slug);
+			if (canUseOverlay(ctx)) {
+				await openThesisPanelOverlay(ctx, workspace, slug);
+				return { action: "handled" };
+			}
+			const status = thesisStatus({ workspace, slug });
+			const lines = [
+				`Tez: ${status.title} (${status.slug})`,
+				`Dizin: ${status.dir}`,
+				`Birleşik çıktı: ${status.assembled ? `mevcut (${status.outputPath})` : `henüz üretilmedi (${status.outputPath})`}`,
+				`Toplam sözcük: ${status.totalWords}`,
+				...status.chapters.map(
+					(ch) => `  - ${ch.file} (${ch.title}): ${ch.status}, ${ch.wordCount} sözcük${ch.exists ? "" : " [dosya yok]"}`,
+				),
+			];
+			emitWizardReport(pi, ctx, `Tez Paneli: ${status.slug}`, lines, "info", `${status.totalWords} sözcük`);
 			return { action: "handled" };
 		}
 

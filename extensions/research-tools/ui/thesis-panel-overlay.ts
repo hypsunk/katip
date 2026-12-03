@@ -1,5 +1,7 @@
 import { resolve } from "node:path";
 
+import { canUseTuiOverlay } from "./tui-guard.js";
+
 import type { ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
@@ -133,7 +135,7 @@ export async function openThesisPanelOverlay(
 	workspace: string,
 	slug: string,
 ): Promise<void> {
-	if (typeof ctx.ui?.custom !== "function") return;
+	if (!canUseTuiOverlay(ctx)) return;
 	const status = thesisStatus({ workspace, slug });
 	const picked = await ctx.ui.custom<ThesisPanelSelection | undefined>(
 		(tui, theme, keybindings, done) => createThesisPanelComponent(status, tui, theme, keybindings, done),

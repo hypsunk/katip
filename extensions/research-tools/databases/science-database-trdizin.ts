@@ -172,15 +172,22 @@ function trDizinKeywords(source: Record<string, unknown>): string[] {
 
 function trDizinAuthors(source: Record<string, unknown>): string[] {
 	return arrayValue(source.authors)
+		.map((author) => stringValue(recordValue(author).inPublicationName))
+		.filter((name): name is string => Boolean(name))
+		.slice(0, 10);
+}
+
+function trDizinAuthorAffiliations(source: Record<string, unknown>): Array<{ author: string; institution: string }> {
+	return arrayValue(source.authors)
+		.slice(0, 10)
 		.map((author) => {
 			const record = recordValue(author);
 			const name = stringValue(record.inPublicationName);
 			if (!name) return undefined;
 			const institution = arrayValue(recordValue(record.institution).fullTitle).map((entry) => stringValue(entry)).filter(Boolean)[0];
-			return institution ? `${name} (${institution})` : name;
+			return institution ? { author: name, institution } : undefined;
 		})
-		.filter((name): name is string => Boolean(name))
-		.slice(0, 10);
+		.filter((entry): entry is { author: string; institution: string } => Boolean(entry));
 }
 
 function trDizinSubjects(source: Record<string, unknown>): string[] {
@@ -226,6 +233,7 @@ function normalizeTrDizinRecord(item: unknown, abstractChars = ABSTRACT_CHARS): 
 	const accessType = stringValue(source.accessType);
 	const pageStart = stringValue(source.startPage);
 	const pageEnd = stringValue(source.endPage);
+	const authorAffiliations = trDizinAuthorAffiliations(source);
 	return {
 		trDizinId: id,
 		...trDizinTitle(source),
@@ -235,6 +243,7 @@ function normalizeTrDizinRecord(item: unknown, abstractChars = ABSTRACT_CHARS): 
 		...(trDizinIssue(source) ? { issue: trDizinIssue(source) } : {}),
 		...(pageStart ? { pages: pageEnd ? `${pageStart}-${pageEnd}` : pageStart } : {}),
 		authors: trDizinAuthors(source),
+		...(authorAffiliations.length > 0 ? { authorAffiliations } : {}),
 		...(trDizinLanguageLabel(stringValue(source.language)) ? { language: trDizinLanguageLabel(stringValue(source.language)) } : {}),
 		...(stringValue(source.docType) ? { documentType: stringValue(source.docType) } : {}),
 		...(stringValue(source.publicationType) ? { publicationType: stringValue(source.publicationType) } : {}),

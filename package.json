@@ -1,6 +1,6 @@
 {
   "name": "@hypsunk/katip",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "private": false,
   "publishConfig": {
     "access": "public"
@@ -47,7 +47,10 @@
     "!.omc/**",
     "!.omo/**",
     "!.senpi/**",
-    "!docxdeneme/**"
+    "!docxdeneme/**",
+    "!assets/banner.jpg",
+    "!assets/studio.jpg",
+    "!assets/screenshots/**"
   ],
   "scripts": {
     "preinstall": "node ./scripts/check-node-version.mjs",

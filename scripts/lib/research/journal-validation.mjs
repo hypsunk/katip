@@ -101,14 +101,64 @@ function normalizeJournalString(name) {
 	return tokenizeJournalName(name, false).join(" ");
 }
 
+const CONF_NOISE_TOKENS = new Set([
+	"proceedings", "proc", "annual", "international", "intl", "meeting", "conference",
+	"symposium", "workshop", "demo", "demonstrations", "demonstration", "findings",
+	"volume", "vol", "long", "short", "papers", "paper", "track", "system", "main",
+	"poster", "posters", "tutorial", "companion", "extended", "abstracts", "joint",
+	"acm", "ieee", "sig",
+]);
+const YEAR_OR_ORDINAL_RE = /^(?:(?:19|20)\d{2}|\d+(?:st|nd|rd|th))$/u;
+
+function stripAcronymNoise(tokens) {
+	return tokens.filter((t) => !JOURNAL_STOPWORDS.has(t) && !YEAR_OR_ORDINAL_RE.test(t) && !CONF_NOISE_TOKENS.has(t));
+}
+
+function singleAcronymMatchesTokens(acronym, longTokens) {
+	if (acronym.length < 2) return false;
+	if (longTokens.includes(acronym)) return true;
+	const initials = longTokens.map((t) => t[0]).join("");
+	if (initials === acronym || initials.includes(acronym)) return true;
+	const core = stripAcronymNoise(longTokens);
+	if (core.length === 0) return false;
+	if (core.includes(acronym)) return true;
+	const coreInitials = core.map((t) => t[0]).join("");
+	if (coreInitials === acronym || coreInitials.includes(acronym)) return true;
+	// Alt-dizi baş harf eşleşmesi (ör. EACL ← European Chapter Association Computational Linguistics)
+	let pos = 0;
+	for (const ch of acronym) {
+		const hit = coreInitials.indexOf(ch, pos);
+		if (hit === -1) return false;
+		pos = hit + 1;
+	}
+	return acronym.length >= 3 && core.length <= acronym.length * 4;
+}
+
 function isAcronymMatch(shortTokens, longTokens) {
-	if (shortTokens.length !== 1 || longTokens.length < 2) return false;
-	const candidate = shortTokens[0];
-	if (candidate.length < 2 || candidate.length > longTokens.length) return false;
-	const initialsAll = longTokens.map((t) => t[0]).join("");
-	if (initialsAll === candidate) return true;
-	const significant = longTokens.filter((t) => !JOURNAL_STOPWORDS.has(t));
-	return significant.map((t) => t[0]).join("") === candidate;
+	if (longTokens.length < 2) return false;
+	const cleanShort = stripAcronymNoise(shortTokens);
+	const targets = cleanShort.length > 0 ? cleanShort : shortTokens.filter((t) => !YEAR_OR_ORDINAL_RE.test(t));
+	if (targets.length === 0 || targets.length > 3) return false;
+	if (targets.length === 1) {
+		const cand = targets[0];
+		if (cand.length < 2 || cand.length > longTokens.length) return false;
+		return singleAcronymMatchesTokens(cand, longTokens);
+	}
+	// Çok parçalı kısaltmalar: NAACL-HLT, SIGIR-AP 2024 vb.
+	const allAcronymLike = targets.every((t) => t.length >= 2 && t.length <= 8);
+	if (!allAcronymLike || longTokens.length < targets.length * 2) return false;
+	return targets.every((t) => singleAcronymMatchesTokens(t, longTokens));
+}
+
+const TURKISH_VENUE_HINT_RE = /[ğüşöçıİĞÜŞÖÇ]|\b(?:dergisi|dergi|bilim|bilimler|bilimleri|eğitim|tıp|hukuk|sağlık|hemşirelik|mühendislik|araştırma|araştırmaları|çalışmaları|ve|fakültesi|enstitüsü|üniversitesi)\b/iu;
+const ENGLISH_VENUE_HINT_RE = /\b(?:journal|science|sciences|education|medicine|medical|law|legal|health|nursing|engineering|research|studies|and|review|archives|bulletin|annals|transactions)\b/iu;
+
+function isLikelyBilingualJournalPair(a, b) {
+	const aTr = TURKISH_VENUE_HINT_RE.test(a);
+	const bTr = TURKISH_VENUE_HINT_RE.test(b);
+	if (aTr === bTr) return false;
+	const enSide = aTr ? b : a;
+	return ENGLISH_VENUE_HINT_RE.test(enSide);
 }
 
 function isAbbreviationPrefixMatch(shortTokens, longTokens) {
@@ -626,24 +676,34 @@ export async function validateEntryJournal(entry, crossrefMessage, options = {})
 	].filter(Boolean);
 	const crossrefIssns = arrayValue(msg.ISSN).map(normalizeIssn).filter(Boolean);
 
+	const registryLabel = options.registry === "datacite" ? "DataCite" : options.registry === "openalex" ? "OpenAlex" : "Crossref";
+	const rawDoi = stringValue(options.doi ?? rec.doi ?? rec.DOI ?? msg.DOI)?.toLowerCase() ?? "";
+	const isArxivPreprintDoi = rawDoi.startsWith("10.48550/arxiv.");
+
 	if (normalizedIssn && validIssn && crossrefIssns.length > 0 && !crossrefIssns.includes(normalizedIssn)) {
 		issues.push({
 			code: "journal_mismatch",
 			severity: "warning",
-			message: `Kaynaktaki ISSN (${normalizedIssn}), DOI'nin Crossref kaydındaki ISSN listesi (${crossrefIssns.join(", ")}) ile uyuşmuyor.`,
+			message: `Kaynaktaki ISSN (${normalizedIssn}), DOI'nin ${registryLabel} kaydındaki ISSN listesi (${crossrefIssns.join(", ")}) ile uyuşmuyor.`,
 		});
 	}
 
 	let venueSimilarity;
 	if (claimedVenue && crossrefContainers.length > 0) {
-		const cmp = compareJournalNames(claimedVenue, crossrefContainers);
-		venueSimilarity = cmp.similarity;
-		if (!cmp.matched) {
-			issues.push({
-				code: "journal_mismatch",
-				severity: "warning",
-				message: `İddia edilen dergi ("${claimedVenue}") ile DOI'nin Crossref dergi kaydı ("${crossrefContainers[0]}") uyuşmuyor.`,
-			});
+		const isArxivContainer = isArxivPreprintDoi && crossrefContainers.every((c) => /^arxiv(?:\b|\s|$)/iu.test(c.trim()));
+		const isBilingual = crossrefContainers.some((c) => isLikelyBilingualJournalPair(claimedVenue, c));
+		if (isArxivContainer || isBilingual) {
+			venueSimilarity = 1;
+		} else {
+			const cmp = compareJournalNames(claimedVenue, crossrefContainers);
+			venueSimilarity = cmp.similarity;
+			if (!cmp.matched) {
+				issues.push({
+					code: "journal_mismatch",
+					severity: "warning",
+					message: `İddia edilen dergi ("${claimedVenue}") ile DOI'nin ${registryLabel} dergi kaydı ("${crossrefContainers[0]}") uyuşmuyor.`,
+				});
+			}
 		}
 	}
 

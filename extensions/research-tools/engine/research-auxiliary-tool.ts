@@ -19,6 +19,88 @@ export interface AuxiliaryRenderOutcome {
 	details: Record<string, unknown>;
 }
 
+const LOCAL_ARTIFACT_EXT_RE = /\.(?:py|mjs|cjs|js|ts|tsx|jsx|json|jsonl|log|txt|csv|tsv|sh|bash|ps1|bat|cmd|ya?ml|toml|ini|cfg|md|sql|r|ipynb|c|cpp|h|rs|go|java)$/iu;
+const FLAGGED_BAD_STATUS_VALUES = new Set([
+	"not_found",
+	"not-found",
+	"404",
+	"410",
+	"fabricated",
+	"hallucinated",
+	"fake",
+	"invalid",
+	"broken",
+	"dead",
+	"unverified_404",
+	"mismatch_404",
+]);
+const FLAGGED_BAD_TEXT_RE = /\b(?:HTTP\s*(?:404|410)|404\s+Not\s+Found|uydurma\s+DOI|sahte\s+DOI|fabricated\s+DOI|fake\s+DOI|bulunamayan\s+DOI|ge[çc]ersiz\s+DOI|halüsinasyon(?:\s+kaynak|\s+DOI)?)\b|\((?:404|HTTP\s*404|not\s+found|uydurma|sahte|fabricated)\)/iu;
+const PLACEHOLDER_FAKE_DOI_RE = /^10\.(?:(?:1000|9999)\/(?:fake|dummy|placeholder|fabricated|nonexistent|example\.fake)[.\-_/]?|0{4}\/|x{4}\/)/iu;
+
+function deriveProvenancePath(outputPath: string): string {
+	const trimmed = outputPath.trim();
+	if (/\.provenance\.md$/iu.test(trimmed)) return trimmed;
+	if (/\.md$/iu.test(trimmed)) return trimmed.replace(/\.md$/iu, ".provenance.md");
+	return `${trimmed}.provenance.md`;
+}
+
+function readOptionalString(record: Record<string, unknown>, key: string): string {
+	const v = record[key];
+	return typeof v === "string" ? v.trim() : "";
+}
+
+function extractDoiCandidate(record: Record<string, unknown>): string {
+	const direct = readOptionalString(record, "doi") || readOptionalString(record, "DOI");
+	if (direct) return direct.replace(/^doi:\s*/iu, "").replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "").trim();
+	for (const key of ["doiUrl", "url", "URL"]) {
+		const raw = readOptionalString(record, key);
+		const m = /^https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/[^\s?#]+)/iu.exec(raw);
+		if (m?.[1]) return m[1];
+	}
+	return "";
+}
+
+/**
+ * Yerel `file:///` betik/günlük/kod artefaktlarını ve açıkça 404/uydurma olarak
+ * işaretlenmiş DOI kayıtlarını kalıcı referans kütüphanesine aktarım dışında bırakır.
+ */
+export function isPersistableBibliographicSource(record: Record<string, unknown>): boolean {
+	const url = readOptionalString(record, "url") || readOptionalString(record, "URL");
+	const doiUrl = readOptionalString(record, "doiUrl");
+	for (const candidate of [url, doiUrl]) {
+		if (!candidate) continue;
+		if (/^file:\/\//iu.test(candidate)) return false;
+		if (/^[a-zA-Z]:[\\/]/u.test(candidate) || candidate.startsWith("\\\\")) return false;
+		if (!/^[a-z][a-z0-9+.-]*:\/\//iu.test(candidate) && LOCAL_ARTIFACT_EXT_RE.test(candidate.split(/[?#]/u)[0] ?? "")) {
+			return false;
+		}
+	}
+	if (record.exists === false || record.isFabricated === true || record.fabricated === true) return false;
+	const httpStatus = typeof record.httpStatus === "number" ? record.httpStatus : typeof record.statusCode === "number" ? record.statusCode : undefined;
+	if (httpStatus === 404 || httpStatus === 410) return false;
+	for (const key of ["status", "integrity", "verificationStatus", "doiStatus"]) {
+		const val = readOptionalString(record, key).toLowerCase();
+		if (val && FLAGGED_BAD_STATUS_VALUES.has(val)) return false;
+	}
+	const doi = extractDoiCandidate(record);
+	if (doi && PLACEHOLDER_FAKE_DOI_RE.test(doi)) return false;
+	const textCheck = [
+		readOptionalString(record, "title"),
+		readOptionalString(record, "note"),
+		readOptionalString(record, "notes"),
+		readOptionalString(record, "statusNote"),
+		readOptionalString(record, "reason"),
+	]
+		.filter(Boolean)
+		.join(" ");
+	if (textCheck && FLAGGED_BAD_TEXT_RE.test(textCheck)) return false;
+	if (!url && !doiUrl && !doi) {
+		const title = readOptionalString(record, "title");
+		if (title && !/\s/u.test(title) && LOCAL_ARTIFACT_EXT_RE.test(title)) return false;
+	}
+	return true;
+}
+
 function allocateAuxiliaryPaths(workspaceRoot: string, baseRel: string, baseProvRel: string | null): { outRel: string; provRel: string | null } {
 	const resolvedBase = resolveWorkspacePath({ workspaceRoot, target: baseRel, label: "yardımcı çıktı" });
 	const resolvedProv = baseProvRel
@@ -62,9 +144,15 @@ export function handleRenderAuxiliaryDoc(input: {
 			date: input.date,
 		});
 
-		const collisionFree = !input.outputPath && input.overwrite !== true
+		const customOutRel = input.outputPath?.trim() || undefined;
+		const collisionFree = !customOutRel && input.overwrite !== true
 			? allocateAuxiliaryPaths(input.workspaceRoot, rendered.defaultOutputPath, rendered.defaultProvenancePath)
-			: { outRel: input.outputPath ?? rendered.defaultOutputPath, provRel: rendered.defaultProvenancePath };
+			: {
+					outRel: customOutRel ?? rendered.defaultOutputPath,
+					provRel: rendered.defaultProvenancePath
+						? (customOutRel ? deriveProvenancePath(customOutRel) : rendered.defaultProvenancePath)
+						: null,
+				};
 
 		const target = resolveWorkspacePath({
 			workspaceRoot: input.workspaceRoot,
@@ -93,9 +181,11 @@ export function handleRenderAuxiliaryDoc(input: {
 			input.payload && typeof input.payload === "object" && !Array.isArray(input.payload) && Array.isArray((input.payload as { sources?: unknown[] }).sources)
 				? ((input.payload as { sources: unknown[] }).sources.filter((s) => s && typeof s === "object") as Record<string, unknown>[])
 				: [];
-		if (input.saveToLibrary !== false && payloadSources.length > 0) {
+		const persistableSources = payloadSources.filter(isPersistableBibliographicSource);
+		const librarySkippedCount = payloadSources.length - persistableSources.length;
+		if (input.saveToLibrary !== false && persistableSources.length > 0) {
 			try {
-				const saved = upsertRecordsToLibrary({ workspace: input.workspaceRoot, records: payloadSources });
+				const saved = upsertRecordsToLibrary({ workspace: input.workspaceRoot, records: persistableSources });
 				librarySaved = { libraryPath: saved.libraryPath, added: saved.added, updated: saved.updated, total: saved.total };
 			} catch (err) {
 				libraryWarning = `Kaynak kütüphanesine aktarım başarısız: ${err instanceof Error ? err.message : String(err)}`;
@@ -107,6 +197,7 @@ export function handleRenderAuxiliaryDoc(input: {
 			`- Belge: ${target.relative} (${outputUri})`,
 			...(provenancePath ? [`- Kaynak kökeni: ${provenancePath} (${provenanceUri})`] : []),
 			...(librarySaved ? [`- Kütüphane: ${librarySaved.libraryPath} (+${librarySaved.added} yeni, ${librarySaved.updated} güncel, toplam ${librarySaved.total})`] : []),
+			...(input.saveToLibrary !== false && librarySkippedCount > 0 ? [`- Kütüphaneye aktarılmayan (yerel dosya / 404 / uydurma DOI): ${librarySkippedCount} kayıt`] : []),
 			...(libraryWarning ? [`- Uyarı: ${libraryWarning}`] : []),
 		];
 		if (rendered.lint.warnings.length > 0) {
@@ -123,6 +214,7 @@ export function handleRenderAuxiliaryDoc(input: {
 				provenancePath,
 				provenanceUri,
 				...(librarySaved ? { librarySaved } : {}),
+				...(input.saveToLibrary !== false && librarySkippedCount > 0 ? { librarySkippedCount } : {}),
 				...(libraryWarning ? { libraryWarning } : {}),
 				digest: rendered.digest,
 				lint: rendered.lint,

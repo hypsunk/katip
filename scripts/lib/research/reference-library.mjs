@@ -5,7 +5,7 @@ import { extname, join } from "node:path";
 import { authorsMatch, canonicalizeCorpusAuthors, extractAuthorProfiles, unifyAuthors } from "./author-identity.mjs";
 import { formatBibliography, formatCitationCluster, formatSingleReference, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
 import { allocateCitationKey } from "./export-scrape.mjs";
-import { normalizeDoi, normalizePmcid, normalizePmid, normalizeTitle } from "./identity.mjs";
+import { areZenodoEquivalent, normalizeArxivId, normalizeDoi, normalizePmcid, normalizePmid, normalizeTitle } from "./identity.mjs";
 import { enrichSourcesFromInventory } from "./inventory.mjs";
 import { formatApa7Citation } from "./render-scrape.mjs";
 import { lastStepFor } from "./store.mjs";
@@ -16,6 +16,7 @@ export const DEFAULT_REFERENCE_LIBRARY_RELATIVE = "outputs/.library/references.j
 const COMBINING = { '"': "\u0308", "'": "\u0301", "`": "\u0300", "^": "\u0302", "~": "\u0303", ".": "\u0307", "=": "\u0304", c: "\u0327", u: "\u0306", v: "\u030C", H: "\u030B", k: "\u0328", r: "\u030A" };
 const SPECIAL_LETTERS = { i: "ı", ss: "ß", o: "ø", O: "Ø", l: "ł", L: "Ł", ae: "æ", AE: "Æ", oe: "œ", OE: "Œ", aa: "å", AA: "Å" };
 const MERGE_FIELDS = ["venue", "volume", "issue", "pages", "doi", "url", "pmid", "pmcid", "type", "abstract"];
+const OPTIONAL_PUB_FIELDS = ["publisher", "publisherPlace", "genre", "edition"];
 const INTEGRITY_RANK = { unknown: 0, unverified: 1, verified: 2, corrected: 3, concern: 4, not_found: 5, retracted: 6 };
 const CITEKEY_SEG_RE = /(?:^|\s)-?@([\p{L}\p{N}_](?:[\p{L}\p{N}_:./-]*[\p{L}\p{N}_])?)/u;
 const BIB_HEADING_RE = /^##\s+(?:Kaynakça|Kaynaklar)\b.*$/iu;
@@ -79,9 +80,21 @@ function hasRichAuthorProfiles(profiles, explicit = false) {
 	);
 }
 
+function extractDoiFromUrl(rawUrl) {
+	const cleaned = cleanString(rawUrl);
+	if (!cleaned || !/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//iu.test(cleaned)) return null;
+	return normalizeDoi(cleaned.replace(/[),;>\]]+$/u, "")) ?? null;
+}
+
 function buildEntry(raw) {
-	const doi = cleanString(raw.doi), pmid = cleanString(raw.pmid), pmcid = cleanString(raw.pmcid);
+	const url = cleanString(raw.url);
+	const doi = cleanString(raw.doi) ?? extractDoiFromUrl(url);
+	const pmid = cleanString(raw.pmid), pmcid = cleanString(raw.pmcid);
 	const integrity = normalizeIntegrity(raw.integrity);
+	const publisher = cleanString(raw.publisher);
+	const publisherPlace = cleanString(raw.publisherPlace ?? raw["publisher-place"]);
+	const genre = cleanString(raw.genre);
+	const edition = cleanString(raw.edition);
 	const explicitProfiles = Array.isArray(raw.authorProfiles) && raw.authorProfiles.length > 0;
 	const extractedProfiles = extractAuthorProfiles(raw);
 	const authors = Array.isArray(raw.authors) ? raw.authors.filter(Boolean) : extractedProfiles.map((p) => p.canonicalName);
@@ -93,7 +106,11 @@ function buildEntry(raw) {
 		year: parseYear(raw.year),
 		venue: cleanString(raw.venue), volume: cleanString(raw.volume),
 		issue: cleanString(raw.issue), pages: cleanString(raw.pages),
-		doi: doi ? normalizeDoi(doi) ?? doi : null, url: cleanString(raw.url),
+		...(publisher ? { publisher } : {}),
+		...(publisherPlace ? { publisherPlace } : {}),
+		...(genre ? { genre } : {}),
+		...(edition ? { edition } : {}),
+		doi: doi ? normalizeDoi(doi) ?? doi : null, url,
 		pmid: pmid ? normalizePmid(pmid) ?? pmid : null, pmcid: pmcid ? normalizePmcid(pmcid) ?? pmcid : null,
 		type: cleanString(raw.type), abstract: cleanString(raw.abstract), sourceFormat: raw.sourceFormat,
 		...(integrity ? { integrity } : {}),
@@ -235,11 +252,17 @@ export function parseBibtex(text) {
 		}
 		if (!closed) throw new ResearchError("E_REF_PARSE", `@${entryType}{${citekey}} kaydı kapatılmamış.`);
 
-		const venue = fields.journal ?? fields.journaltitle ?? fields.booktitle ?? fields.howpublished ?? fields.publisher;
+		const venue = fields.journal ?? fields.journaltitle ?? fields.booktitle ?? fields.howpublished ?? fields.school ?? fields.institution ?? fields.publisher;
+		const publisher = fields.publisher ?? fields.school ?? fields.institution;
+		const publisherPlace = fields.address ?? fields.location;
 		const issue = fields.number ?? fields.issue;
 		entries.push(buildEntry({
 			citekey, title: decodeLatex(fields.title ?? ""), authors: splitBibtexAuthors(fields.author ?? fields.editor ?? ""),
 			year: fields.year ?? fields.date, venue: venue ? decodeLatex(venue) : null,
+			...(publisher ? { publisher: decodeLatex(publisher) } : {}),
+			...(publisherPlace ? { publisherPlace: decodeLatex(publisherPlace) } : {}),
+			...(fields.type ? { genre: decodeLatex(fields.type) } : {}),
+			...(fields.edition ? { edition: decodeLatex(fields.edition) } : {}),
 			volume: fields.volume ? decodeLatex(fields.volume) : null, issue: issue ? decodeLatex(issue) : null,
 			pages: fields.pages ? decodeLatex(fields.pages) : null, doi: decodeRawId(fields.doi), url: decodeRawId(fields.url),
 			pmid: decodeRawId(fields.pmid ?? fields.pubmed), pmcid: decodeRawId(fields.pmcid ?? fields.pmc),
@@ -281,6 +304,10 @@ export function parseCslJson(input) {
 			authorProfiles: Array.isArray(item.authorProfiles) ? item.authorProfiles : undefined,
 			year: item.issued?.["date-parts"]?.[0]?.[0] ?? item.issued?.raw ?? item.issued?.literal ?? item.year,
 			venue: item["container-title"] ?? item["collection-title"] ?? item.publisher,
+			publisher: item.publisher,
+			publisherPlace: item["publisher-place"] ?? item.publisherPlace,
+			genre: item.genre,
+			edition: item.edition,
 			volume: item.volume, issue: item.issue, pages: item.page ?? item.pages,
 			doi: item.DOI ?? item.doi, url: item.URL ?? item.url, pmid: item.PMID ?? item.pmid, pmcid: item.PMCID ?? item.pmcid,
 			type: item.type, abstract: item.abstract, integrity: item.integrity, sourceFormat: "csl-json",
@@ -300,13 +327,68 @@ export function readReferenceLibrary(workspace, libraryPath = DEFAULT_REFERENCE_
 	return { schemaVersion: 1, updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : null, entries: data.entries };
 }
 
+function extractEntryArxivId(entry) {
+	if (!entry || typeof entry !== "object") return undefined;
+	const direct = normalizeArxivId(entry.arxivId ?? entry.arxiv_id);
+	if (direct) return direct;
+	const doi = normalizeDoi(entry.doi);
+	if (doi?.startsWith("10.48550/arxiv.")) {
+		const fromDoi = normalizeArxivId(doi.slice("10.48550/arxiv.".length));
+		if (fromDoi) return fromDoi;
+	}
+	return normalizeArxivId(entry.url);
+}
+
+function normalizeLibraryUrl(raw) {
+	const cleaned = cleanString(raw)?.replace(/[.,;)\]>]+$/u, "");
+	if (!cleaned) return undefined;
+	if (/^https?:\/\//iu.test(cleaned)) {
+		try {
+			const u = new URL(cleaned);
+			return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/u, "")}${u.search}`;
+		} catch {
+			return cleaned.toLowerCase().replace(/\/+$/u, "");
+		}
+	}
+	return cleaned.replace(/\\/gu, "/").replace(/^\.\//u, "").replace(/\/+$/u, "").toLowerCase();
+}
+
+function compatibleDois(existing, candidate) {
+	const d1 = normalizeDoi(existing?.doi);
+	const d2 = normalizeDoi(candidate?.doi);
+	if (!d1 || !d2 || d1 === d2) return true;
+	return areZenodoEquivalent(existing, candidate);
+}
+
 function findMatchingIndex(entries, candidate) {
 	const candDoi = normalizeDoi(candidate.doi);
-	if (candDoi) { const idx = entries.findIndex((x) => normalizeDoi(x.doi) === candDoi); if (idx !== -1) return idx; }
+	if (candDoi) {
+		const idx = entries.findIndex((x) => normalizeDoi(x.doi) === candDoi || areZenodoEquivalent(x, candidate));
+		if (idx !== -1) return idx;
+	}
+	const candArxiv = extractEntryArxivId(candidate);
+	if (candArxiv) {
+		const idx = entries.findIndex((x) => extractEntryArxivId(x) === candArxiv && compatibleDois(x, candidate));
+		if (idx !== -1) return idx;
+	}
 	const candKey = cleanString(candidate.citekey)?.toLowerCase();
-	if (candKey) { const idx = entries.findIndex((x) => cleanString(x.citekey)?.toLowerCase() === candKey); if (idx !== -1) return idx; }
+	if (candKey && candKey !== "__pending__") {
+		const idx = entries.findIndex((x) => cleanString(x.citekey)?.toLowerCase() === candKey);
+		if (idx !== -1) return idx;
+	}
+	const candUrl = normalizeLibraryUrl(candidate.url);
+	if (candUrl) {
+		const idx = entries.findIndex((x) => normalizeLibraryUrl(x.url) === candUrl && compatibleDois(x, candidate));
+		if (idx !== -1) return idx;
+	}
 	const candTitle = normalizeTitle(candidate.title);
-	return candTitle && candidate.year != null ? entries.findIndex((x) => x.year === candidate.year && normalizeTitle(x.title) === candTitle) : -1;
+	if (!candTitle) return -1;
+	if (candidate.year != null) {
+		const exactYear = entries.findIndex((x) => x.year === candidate.year && normalizeTitle(x.title) === candTitle && compatibleDois(x, candidate));
+		if (exactYear !== -1) return exactYear;
+		return entries.findIndex((x) => x.year == null && normalizeTitle(x.title) === candTitle && compatibleDois(x, candidate));
+	}
+	return entries.findIndex((x) => normalizeTitle(x.title) === candTitle && compatibleDois(x, candidate));
 }
 
 function mergeEntry(existing, incoming, now) {
@@ -328,14 +410,24 @@ function mergeEntry(existing, incoming, now) {
 		(Array.isArray(existing.authorProfiles) && existing.authorProfiles.length > 0) ||
 		(Array.isArray(incoming.authorProfiles) && incoming.authorProfiles.length > 0),
 	);
+	const existingKey = cleanString(existing.citekey);
+	const incomingKey = cleanString(incoming.citekey);
+	const upgradeAnonKey =
+		existingKey && /^anon(?:nd|\d{4})/iu.test(existingKey)
+		&& (!Array.isArray(existing.authors) || existing.authors.length === 0)
+		&& incomingKey && incomingKey !== "__pending__" && !/^anon(?:nd|\d{4})/iu.test(incomingKey);
 	const merged = {
-		citekey: cleanString(existing.citekey) ?? cleanString(incoming.citekey) ?? "ref",
+		citekey: (upgradeAnonKey ? incomingKey : existingKey) ?? incomingKey ?? "ref",
 		title: existing.title && existing.title !== "(Başlıksız kayıt)" ? existing.title : incoming.title,
 		authors: mergedAuthors,
 		...(hasRichAuthorProfiles(mergedProfiles, explicitProfiles) ? { authorProfiles: mergedProfiles } : {}),
 		year: existing.year ?? incoming.year ?? null,
 	};
 	for (const field of MERGE_FIELDS) merged[field] = existing[field] || incoming[field] || null;
+	for (const field of OPTIONAL_PUB_FIELDS) {
+		const val = cleanString(existing[field]) ?? cleanString(incoming[field]);
+		if (val) merged[field] = val;
+	}
 	const integrity = pickMoreInformativeIntegrity(existing.integrity, incoming.integrity);
 	if (integrity) merged.integrity = integrity;
 	merged.sourceFormat = existing.sourceFormat ?? incoming.sourceFormat ?? "manual";
@@ -347,7 +439,8 @@ function normalizeLibraryRecord(raw) {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
 	const explicitKey = cleanString(raw.citekey);
 	const authors = Array.isArray(raw.authors) ? raw.authors.map(formatCslAuthor).filter(Boolean) : [];
-	const doiRaw = cleanString(raw.doi ?? raw.DOI) ?? (normalizeDoi(raw.doiUrl) ?? null);
+	const resolvedUrl = raw.url ?? raw.URL ?? raw.publisherUrl ?? raw.doiUrl ?? raw.openAccessPdf;
+	const doiRaw = cleanString(raw.doi ?? raw.DOI) ?? (normalizeDoi(raw.doiUrl) ?? extractDoiFromUrl(resolvedUrl));
 	const entry = buildEntry({
 		citekey: explicitKey ?? "__pending__",
 		title: raw.title,
@@ -356,11 +449,15 @@ function normalizeLibraryRecord(raw) {
 		authorProfiles: Array.isArray(raw.authorProfiles) ? raw.authorProfiles : undefined,
 		year: raw.year ?? raw.issued?.["date-parts"]?.[0]?.[0],
 		venue: raw.venue ?? raw.journal ?? raw["container-title"],
+		publisher: raw.publisher,
+		publisherPlace: raw["publisher-place"] ?? raw.publisherPlace,
+		genre: raw.genre,
+		edition: raw.edition,
 		volume: raw.volume,
 		issue: raw.issue,
 		pages: raw.pages ?? raw.page,
 		doi: doiRaw,
-		url: raw.url ?? raw.URL ?? raw.publisherUrl ?? raw.doiUrl ?? raw.openAccessPdf,
+		url: resolvedUrl,
 		pmid: raw.pmid ?? raw.PMID,
 		pmcid: raw.pmcid ?? raw.PMCID,
 		type: raw.type,
@@ -428,9 +525,53 @@ function readLibraryCandidate(workspace, target) {
 	}
 }
 
+function mapInventoryRecordForLibrary(record) {
+	return {
+		...(cleanString(record.recordId) ? { recordId: cleanString(record.recordId) } : {}),
+		title: record.title, authors: record.authors,
+		...(Array.isArray(record.authorProfiles) && record.authorProfiles.length > 0 ? { authorProfiles: record.authorProfiles } : {}),
+		year: record.year, venue: record.venue,
+		...(cleanString(record.publisher) ? { publisher: cleanString(record.publisher) } : {}),
+		...(cleanString(record.publisherPlace ?? record["publisher-place"]) ? { publisherPlace: cleanString(record.publisherPlace ?? record["publisher-place"]) } : {}),
+		...(cleanString(record.genre) ? { genre: cleanString(record.genre) } : {}),
+		...(cleanString(record.edition) ? { edition: cleanString(record.edition) } : {}),
+		volume: record.volume ?? null, issue: record.issue ?? null, pages: record.pages ?? null,
+		doi: record.doi, doiUrl: record.doiUrl, url: record.url, pmid: record.pmid, pmcid: record.pmcid,
+		type: record.type ?? record.publicationTypes?.[0] ?? record.studyDesign ?? null, abstract: record.abstract, integrity: record.integrity,
+	};
+}
+
+function dedupePublishedRecords(records) {
+	const out = [];
+	const seenDoi = new Set(), seenArxiv = new Set(), seenUrl = new Set(), seenTitleYear = new Set(), seenId = new Set();
+	for (const rec of records) {
+		if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+		const rid = cleanString(rec.recordId)?.toLowerCase();
+		const doi = normalizeDoi(rec.doi ?? rec.doiUrl ?? rec.DOI) ?? extractDoiFromUrl(rec.url);
+		const arxiv = extractEntryArxivId(rec);
+		const url = normalizeLibraryUrl(rec.url);
+		const title = normalizeTitle(rec.title);
+		const ty = title ? `${title}|${rec.year ?? ""}` : undefined;
+		if ((doi && seenDoi.has(doi)) || (arxiv && seenArxiv.has(arxiv)) || (rid && seenId.has(rid)) || (url && seenUrl.has(url) && !doi) || (ty && seenTitleYear.has(ty) && !doi)) {
+			continue;
+		}
+		if (doi) seenDoi.add(doi);
+		if (arxiv) seenArxiv.add(arxiv);
+		if (rid) seenId.add(rid);
+		if (url) seenUrl.add(url);
+		if (ty) seenTitleYear.add(ty);
+		out.push(rec);
+	}
+	return out;
+}
+
 /** Teslimde veya yayımlanmış literatürden kaynak devrinde kullanılacak kayıtlar. */
-export function collectPublishedLibraryRecords(workspace, state, { publishedOnly = false } = {}) {
-	const inventory = readLibraryCandidate(workspace, join("outputs", ".drafts", `${state.slug}-inventory.json`));
+export function collectPublishedLibraryRecords(
+	workspace,
+	state,
+	{ publishedOnly = false, scopedSources, synthesis: explicitSynthesis, inventory: explicitInventory } = {},
+) {
+	const inventory = explicitInventory ?? readLibraryCandidate(workspace, join("outputs", ".drafts", `${state.slug}-inventory.json`));
 	const verifyStep = publishedOnly
 		? state.steps.find((step) => step.stage === "verify" && step.commitHash === state.published?.verifyDigest)
 		: lastStepFor(state, "verify");
@@ -438,24 +579,59 @@ export function collectPublishedLibraryRecords(workspace, state, { publishedOnly
 	const evidenceStep = publishedOnly
 		? state.steps.findLast((step) => step.stage === "evidence" && step.attempt <= state.published.attempt)
 		: lastStepFor(state, "evidence");
+	const draftStep = publishedOnly
+		? (state.steps.find((step) => step.stage === "draft" && step.commitHash === state.published?.draftDigest)
+			?? state.steps.findLast((step) => step.stage === "draft" && step.attempt <= state.published.attempt))
+		: lastStepFor(state, "draft");
 	const verify = readLibraryCandidate(workspace, verifyStep?.commitPath);
 	const evidence = readLibraryCandidate(workspace, evidenceStep?.commitPath);
+	const draft = readLibraryCandidate(workspace, draftStep?.commitPath);
 	const validated = typeof verify?.claimsValidated === "string" ? readLibraryCandidate(workspace, verify.claimsValidated) : undefined;
 	const eligible = (record) => typeof record?.title === "string" && record.title.trim().length > 0 && record.integrity !== "retracted";
+
+	const invPool = Array.isArray(inventory?.records) && inventory.records.length > 0
+		? inventory.records
+		: Array.isArray(inventory?.sources)
+			? inventory.sources
+			: [];
+	const syn = explicitSynthesis ?? verify?.synthesis ?? draft?.synthesis;
+	const referencedIds = new Set();
+	for (const id of [
+		...(Array.isArray(syn?.includedRecordIds) ? syn.includedRecordIds : []),
+		...(Array.isArray(syn?.citedRecordIds) ? syn.citedRecordIds : []),
+		...(Array.isArray(state?.published?.includedRecordIds) ? state.published.includedRecordIds : []),
+		...(Array.isArray(state?.published?.citedRecordIds) ? state.published.citedRecordIds : []),
+	]) {
+		const norm = cleanString(id)?.toUpperCase();
+		if (norm) referencedIds.add(norm);
+	}
+	const synInventoryRecords = referencedIds.size > 0 && invPool.length > 0
+		? invPool
+			.filter((record) => {
+				const rid = cleanString(record?.recordId ?? record?.id)?.toUpperCase();
+				return Boolean(rid && referencedIds.has(rid));
+			})
+			.filter(eligible)
+			.map(mapInventoryRecordForLibrary)
+		: [];
+
+	const scopedValid = Array.isArray(scopedSources) && scopedSources.length > 0
+		? enrichSourcesFromInventory(scopedSources.filter((record) => record && typeof record === "object" && !Array.isArray(record)), inventory).filter(eligible)
+		: [];
+
 	const sourceLists = publishedOnly
 		? [validated?.bundle?.sources, evidence?.sources, evidence?.bundle?.sources]
 		: [evidence?.sources, validated?.bundle?.sources];
 	const sources = sourceLists.find((list) => Array.isArray(list) && list.length > 0);
-	if (sources) return enrichSourcesFromInventory(sources.filter((record) => record && typeof record === "object" && !Array.isArray(record)), inventory).filter(eligible);
+	const baseRecords = sources
+		? enrichSourcesFromInventory(sources.filter((record) => record && typeof record === "object" && !Array.isArray(record)), inventory).filter(eligible)
+		: [];
+
+	if (scopedValid.length > 0 || baseRecords.length > 0 || synInventoryRecords.length > 0) {
+		return dedupePublishedRecords([...scopedValid, ...synInventoryRecords, ...baseRecords]);
+	}
 	if (publishedOnly || !Array.isArray(inventory?.records)) return [];
-	return inventory.records.filter(eligible).map((record) => ({
-		title: record.title, authors: record.authors,
-		...(Array.isArray(record.authorProfiles) && record.authorProfiles.length > 0 ? { authorProfiles: record.authorProfiles } : {}),
-		year: record.year, venue: record.venue,
-		volume: record.volume ?? null, issue: record.issue ?? null, pages: record.pages ?? null,
-		doi: record.doi, doiUrl: record.doiUrl, url: record.url, pmid: record.pmid, pmcid: record.pmcid,
-		type: record.type ?? record.publicationTypes?.[0] ?? record.studyDesign ?? null, abstract: record.abstract, integrity: record.integrity,
-	}));
+	return inventory.records.filter(eligible).map(mapInventoryRecordForLibrary);
 }
 
 /** Kanonik veya hızlı-tarama kayıtlarını tekilleştirerek kalıcı referans kütüphanesine atomik yazar. */

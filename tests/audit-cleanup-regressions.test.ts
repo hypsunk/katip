@@ -117,6 +117,13 @@ test("2.2 .gitignore and npm pack tarball exclude docxdeneme, pycache, .pyc, .om
 		[],
 		"tarball must not include nested **/AGENTS.md files",
 	);
+	assert.equal(paths.includes("assets/banner.jpg"), false, "tarball must exclude GitHub-only assets/banner.jpg");
+	assert.equal(paths.includes("assets/studio.jpg"), false, "tarball must exclude GitHub-only assets/studio.jpg");
+	assert.deepEqual(
+		paths.filter((p) => p.startsWith("assets/screenshots/")),
+		[],
+		"tarball must exclude GitHub-only assets/screenshots/**",
+	);
 });
 
 test("2.3 install-skills scripts and tests do not require deleted CONTRIBUTING.md", () => {
@@ -149,12 +156,18 @@ test("3 & 4 docs, metadata/commands.mjs, AGENTS.md, and commands.json are consis
 	assert.match(rehber, /altı bölümlü|yedi bölümlü/i);
 	assert.doesNotMatch(rehber, /beş bölümlü/i);
 
-	const readme = readFileSync(resolve(appRoot, "README.md"), "utf8");
-	const kurulumRows = readme
-		.split(/\r?\n/)
-		.filter((line) => /^\|\s*`katip kurulum\b/.test(line.trim()));
-	assert.equal(kurulumRows.length, 1, `expected exactly 1 katip kurulum row in README.md, found ${kurulumRows.length}`);
-	assert.match(readme, /docx-export/);
+	for (const readmeFile of ["README.md", "README.tr.md"]) {
+		const readme = readFileSync(resolve(appRoot, readmeFile), "utf8");
+		const kurulumRows = readme
+			.split(/\r?\n/)
+			.filter((line) => /^\|\s*`katip kurulum\b/.test(line.trim()));
+		assert.equal(
+			kurulumRows.length,
+			1,
+			`expected exactly 1 katip kurulum row in ${readmeFile}, found ${kurulumRows.length}`,
+		);
+		assert.match(readme, /docx-export/, `${readmeFile} must reference docx-export`);
+	}
 
 	const docxGuide = readFileSync(resolve(appRoot, "docs", "docx-disa-aktarma.md"), "utf8");
 	assert.match(docxGuide, /--rapor\b/);
@@ -364,6 +377,7 @@ test("7 GitHub & public npm publish readiness (identity, handle migration, priva
 	];
 	const docFilesToCheck = [
 		"README.md",
+		"README.tr.md",
 		"REHBER-TR.md",
 		"RELEASES.md",
 		"AGENTS.md",
@@ -395,26 +409,33 @@ test("7 GitHub & public npm publish readiness (identity, handle migration, priva
 	assert.match(e2eYml, /@hypsunk\/katip/);
 	assert.match(e2eYml, /hypsunk\/katip/);
 
-	// Verify README.md metadata, disk-matched skill count (15), and 0 broken relative Markdown links.
-	const readme = readFileSync(resolve(appRoot, "README.md"), "utf8");
-	assert.match(readme, /@hypsunk\/katip/);
-	assert.match(readme, /https:\/\/github\.com\/hypsunk\/katip/);
+	// Verify README.md (English default) and README.tr.md (Turkish) metadata, disk-matched skill count (15), and 0 broken relative Markdown links.
 	const diskSkillCount = readdirSync(resolve(appRoot, "skills"), { withFileTypes: true }).filter((e) =>
 		e.isDirectory(),
 	).length;
 	assert.equal(diskSkillCount, 15, `expected 15 skills on disk under skills/, found ${diskSkillCount}`);
-	assert.match(readme, new RegExp(`\\b${diskSkillCount}\\s+beceri\\b`, "i"));
 
-	const brokenLinks: string[] = [];
+	const readmeSpecs: Array<{ file: string; skillPattern: RegExp }> = [
+		{ file: "README.md", skillPattern: new RegExp(`\\b${diskSkillCount}\\s+skills?\\b`, "i") },
+		{ file: "README.tr.md", skillPattern: new RegExp(`\\b${diskSkillCount}\\s+beceri\\b`, "i") },
+	];
 	const mdLinkPattern = /\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g;
-	for (const match of readme.matchAll(mdLinkPattern)) {
-		const rawTarget = match[1];
-		if (/^(https?:|mailto:|#)/i.test(rawTarget)) continue;
-		const cleanTarget = rawTarget.split(/[?#]/)[0];
-		if (!cleanTarget) continue;
-		if (!existsSync(resolve(appRoot, cleanTarget))) {
-			brokenLinks.push(rawTarget);
+	for (const { file, skillPattern } of readmeSpecs) {
+		const content = readFileSync(resolve(appRoot, file), "utf8");
+		assert.match(content, /@hypsunk\/katip/, `${file} must mention @hypsunk/katip`);
+		assert.match(content, /https:\/\/github\.com\/hypsunk\/katip/, `${file} must mention repo URL`);
+		assert.match(content, skillPattern, `${file} must mention ${diskSkillCount} skills matching ${skillPattern}`);
+
+		const brokenLinks: string[] = [];
+		for (const match of content.matchAll(mdLinkPattern)) {
+			const rawTarget = match[1];
+			if (/^(https?:|mailto:|#)/i.test(rawTarget)) continue;
+			const cleanTarget = rawTarget.split(/[?#]/)[0];
+			if (!cleanTarget) continue;
+			if (!existsSync(resolve(appRoot, cleanTarget))) {
+				brokenLinks.push(rawTarget);
+			}
 		}
+		assert.deepEqual(brokenLinks, [], `${file} has broken relative Markdown links: ${brokenLinks.join(", ")}`);
 	}
-	assert.deepEqual(brokenLinks, [], `README.md has broken relative Markdown links: ${brokenLinks.join(", ")}`);
 });

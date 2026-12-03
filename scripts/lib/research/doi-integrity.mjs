@@ -188,22 +188,37 @@ async function fetchJson(url, options = {}) {
 	}
 }
 
-/** Crossref `/works/<doi>` tekil DOI kaydını getirir; 404 için undefined döner. */
+/** Crossref `/works/<doi>` tekil DOI kaydını getirir; 429/502/503/504 için üssel geri çekilme uygular, 404 için undefined döner. */
 export async function fetchCrossrefMessage(doi, options = {}) {
 	const url = new URL(`${CROSSREF_BASE}/works/${doi.split("/").map(encodeURIComponent).join("/")}`);
 	const mailto = stringValue(options.mailto);
 	if (mailto) url.searchParams.set("mailto", mailto);
 	options.endpoints?.push(url.toString());
-	try {
-		const payload = await runPaced(options.pacer, mailto ? 400 : 1200, () =>
-			fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, signal: options.signal, headers: crossrefHeaders(mailto) }),
-		);
-		const message = recordValue(payload).message;
-		return message ? recordValue(message) : undefined;
-	} catch (error) {
-		if (isHttpStatus(error, 404)) return undefined;
-		throw new Error(`Crossref kaydı alınamadı (${doi}). ${errMsg(error)}`);
+
+	const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? CROSSREF_BATCH_MAX_ATTEMPTS));
+	const baseDelayMs = Math.max(0, options.baseDelayMs ?? CROSSREF_RETRY_BASE_DELAY_MS);
+	const maxDelayMs = Math.max(0, options.maxDelayMs ?? CROSSREF_RETRY_MAX_DELAY_MS);
+	const sleepFn = options.sleepFn ?? defaultSleep;
+
+	let lastError;
+	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+		try {
+			const payload = await runPaced(options.pacer, mailto ? 400 : 1200, () =>
+				fetchJson(url, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs, signal: options.signal, headers: crossrefHeaders(mailto) }),
+			);
+			const message = recordValue(payload).message;
+			return message ? recordValue(message) : undefined;
+		} catch (error) {
+			if (isHttpStatus(error, 404)) return undefined;
+			lastError = error;
+			const retryable = error instanceof IntegrityRequestError && CROSSREF_RETRYABLE_STATUSES.has(error.status);
+			if (!retryable || attempt >= maxAttempts) break;
+			const expDelay = Math.min(maxDelayMs, baseDelayMs * (2 ** (attempt - 1)));
+			const waitMs = typeof error.retryAfterMs === "number" ? Math.min(maxDelayMs, Math.max(0, error.retryAfterMs)) : expDelay;
+			await sleepFn(waitMs);
+		}
 	}
+	throw new Error(`Crossref kaydı alınamadı (${doi}). ${errMsg(lastError)}`);
 }
 
 /** Crossref `/works?filter=doi:...` toplu DOI sorgusu; 429/502/503/504 için üssel geri çekilme ile yeniden dener, 400'de tekile düşer. */
@@ -219,7 +234,7 @@ export async function fetchCrossrefBatch(dois, options = {}) {
 	url.search = new URLSearchParams({
 		filter: batchDois.map((d) => `doi:${d}`).join(","),
 		rows: String(batchDois.length),
-		select: "DOI,title,author,container-title,ISSN,issued,updated-by,update-to",
+		select: "DOI,title,original-title,author,container-title,short-container-title,ISSN,issued,updated-by,update-to",
 		...(mailto ? { mailto } : {}),
 	}).toString();
 	options.endpoints?.push(url.toString());
@@ -562,13 +577,27 @@ function readCachedIndex(cachePath) {
 	return index;
 }
 
+function sanitizeDisplayCachePath(rawPath) {
+	const normalized = String(rawPath ?? "").replace(/\\/g, "/");
+	const prefixes = [process.env.KATIP_HOME, homedir()]
+		.filter((v) => typeof v === "string" && v.trim().length > 0)
+		.map((v) => resolve(v).replace(/\\/g, "/").replace(/\/+$/g, ""));
+	for (const prefix of prefixes) {
+		if (normalized.toLowerCase() === prefix.toLowerCase()) return "~";
+		if (normalized.toLowerCase().startsWith(`${prefix.toLowerCase()}/`)) {
+			return `~${normalized.slice(prefix.length)}`;
+		}
+	}
+	return normalized.replace(/^(?:[A-Za-z]:)?\/(?:Users|home)\/[^/]+/i, "~");
+}
+
 /** Retraction Watch CSV önbelleğini yükler; seçeneklere göre çevrimdışı okur veya indirir. */
 export async function loadRetractionWatch(options = {}) {
 	const cachePath = options.cachePath ? resolve(options.cachePath) : defaultRetractionWatchCachePath();
 	if (options.requireOptIn && process.env[RETRACTION_WATCH_ENV] !== "1") return rwOutcome(undefined, cachePath, false);
 	const hasLocal = existsSync(cachePath);
 	if (options.offlineOnly) {
-		return hasLocal ? rwOutcome(readCachedIndex(cachePath), cachePath, true) : rwOutcome(undefined, cachePath, false, `Retraction Watch önbellek dosyası bulunamadı (${cachePath}).`);
+		return hasLocal ? rwOutcome(readCachedIndex(cachePath), cachePath, true) : rwOutcome(undefined, cachePath, false, `Retraction Watch önbellek dosyası bulunamadı (${sanitizeDisplayCachePath(cachePath)}).`);
 	}
 	const allowDownload = options.allowDownload ?? (process.env[RETRACTION_WATCH_ENV] === "1");
 	if (hasLocal && (!allowDownload || retractionWatchCacheFresh(cachePath))) {
@@ -745,6 +774,34 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 			}
 		};
 
+		const resolveCrossrefNotFoundFallback = async (missingDois) => {
+			if (!missingDois.length) return;
+			const stillMissing = [];
+			await runWithConcurrency(missingDois, DATACITE_CONCURRENCY, async (doi) => {
+				throwIfAborted();
+				try {
+					const dcMsg = await fetchDataCiteDoiRecord(doi, { fetchFn, mailto, timeoutMs, signal });
+					if (dcMsg) {
+						crossrefMap.set(doi, { state: "found", message: dcMsg, registry: "datacite" });
+						return;
+					}
+				} catch {
+					// DataCite yedeği başarısız olursa OpenAlex yedeğini dene.
+				}
+				stillMissing.push(doi);
+			});
+			if (!stillMissing.length) return;
+			try {
+				const oaMap = await fetchOpenAlexDoiBatch(stillMissing, { fetchFn, mailto, timeoutMs, signal });
+				for (const doi of stillMissing) {
+					const oaMsg = oaMap.get(doi);
+					if (oaMsg) crossrefMap.set(doi, { state: "found", message: oaMsg, registry: "openalex" });
+				}
+			} catch {
+				// OpenAlex yedeği başarısız olursa Crossref not_found sonucunu koru.
+			}
+		};
+
 		const runCrossref = async () => {
 			if (!crossrefDois.length) return;
 			if (crossrefDois.length === 1) {
@@ -752,20 +809,31 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 				const doi = crossrefDois[0];
 				try {
 					const message = await fetchCrossrefMessage(doi, { fetchFn, mailto, timeoutMs, pacer: options.pacer, signal });
-					crossrefMap.set(doi, message ? { state: "found", message, registry: "crossref" } : { state: "not_found", registry: "crossref" });
+					if (message) {
+						crossrefMap.set(doi, { state: "found", message, registry: "crossref" });
+					} else {
+						crossrefMap.set(doi, { state: "not_found", registry: "crossref" });
+						await resolveCrossrefNotFoundFallback([doi]);
+					}
 				} catch (error) {
 					await tryOpenAlexFallback([doi], errMsg(error));
 				}
 				tickProgress(doi);
 				return;
 			}
+			const notFoundDois = [];
 			await runWithConcurrency(chunkArray(crossrefDois, crossrefBatchSize), crossrefConcurrency, async (chunk) => {
 				throwIfAborted();
 				try {
 					const batchMap = await fetchCrossrefBatch(chunk, { fetchFn, mailto, timeoutMs, pacer: options.pacer, signal });
 					for (const doi of chunk) {
 						const message = batchMap.get(doi);
-						crossrefMap.set(doi, message ? { state: "found", message, registry: "crossref" } : { state: "not_found", registry: "crossref" });
+						if (message) {
+							crossrefMap.set(doi, { state: "found", message, registry: "crossref" });
+						} else {
+							crossrefMap.set(doi, { state: "not_found", registry: "crossref" });
+							notFoundDois.push(doi);
+						}
 						tickProgress(doi);
 					}
 				} catch (error) {
@@ -773,6 +841,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 					for (const doi of chunk) tickProgress(doi);
 				}
 			});
+			if (notFoundDois.length) await resolveCrossrefNotFoundFallback(notFoundDois);
 		};
 
 		const runDataCite = async () => {
@@ -889,7 +958,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		let reason = buildReferenceReason(status, offlineOnly, cr?.state, rw.loaded, cr?.registry);
 		let metadataMatch;
 		if (checkMetadataMatch && cr?.state === "found" && cr.message) {
-			const matchRes = verifyDoiMetadataMatch(item.entry, cr.message);
+			const matchRes = verifyDoiMetadataMatch(item.entry, cr.message, { registry: cr.registry });
 			if (!matchRes.skipped) {
 				metadataMatch = matchRes;
 				if (!matchRes.matched) {
@@ -904,7 +973,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		}
 		let journalCheck;
 		if (checkJournals && (cr?.message || item.entry.issn || item.entry.ISSN)) {
-			const jRes = await validateEntryJournal(item.entry, cr?.message, journalOpts);
+			const jRes = await validateEntryJournal(item.entry, cr?.message, { ...journalOpts, registry: cr?.registry, doi: item.doi });
 			if (!jRes.ok || jRes.claimedVenue || jRes.rawIssn || jRes.crossrefJournal) {
 				journalCheck = jRes;
 				if (!jRes.ok) {

@@ -185,8 +185,35 @@ export function registerHelpCommand(pi: ExtensionAPI): void {
 		},
 		handler: async (args, ctx) => {
 			const includeHidden = wantsAllHelpCommands(args);
-			const sections = buildHelpSections(pi, { includeHidden });
-			const title = includeHidden ? "KATIP Yardım (Tümü)" : "KATIP Yardım";
+			const rawTokens = (Array.isArray(args) ? args.join(" ") : typeof args === "string" ? args : "")
+				.trim()
+				.split(/\s+/u)
+				.filter(Boolean);
+			const queryTokens = rawTokens.filter((token) => !/^(--tumu|--tümü|--all|tumu|tümü|all)$/iu.test(token));
+			const queryText = queryTokens.join(" ").trim();
+			const needle = queryText.replace(/^\/+/u, "").toLocaleLowerCase("tr-TR");
+			const allSections = buildHelpSections(pi, { includeHidden });
+			const sections = needle
+				? allSections
+					.map((section) => ({
+						...section,
+						commands: section.commands.filter((cmd) => {
+							const u = cmd.usage.toLocaleLowerCase("tr-TR");
+							const d = cmd.description.toLocaleLowerCase("tr-TR");
+							return u.includes(needle) || d.includes(needle);
+						}),
+					}))
+					.filter((section) => section.commands.length > 0)
+				: allSections;
+			if (needle && sections.length === 0) {
+				ctx.ui.notify(
+					`"${queryText}" ile eşleşen komut bulunamadı. Tüm komutlar için /yardim veya /yardim --tumu kullanın.`,
+					"warning",
+				);
+				return;
+			}
+			const baseTitle = includeHidden ? "KATIP Yardım (Tümü)" : "KATIP Yardım";
+			const title = queryText ? `${baseTitle} · "${queryText}"` : baseTitle;
 			let usage: string | undefined;
 
 			if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
@@ -204,13 +231,12 @@ export function registerHelpCommand(pi: ExtensionAPI): void {
 					placeholder: "Komut veya açıklama ara (ör. arastir, cikti)...",
 				});
 			} else {
-				const items = sections.flatMap((section) => [
-					`--- ${section.title} ---`,
-					...section.commands.map((cmd) => `${cmd.usage} — ${cmd.description}`),
-				]);
+				const items = sections.flatMap((section) =>
+					section.commands.map((cmd) => `${cmd.usage} — ${cmd.description} [${section.title}]`),
+				);
 
 				const selected = await ctx.ui.select(title, items);
-				if (!selected || selected.startsWith("---")) return;
+				if (!selected) return;
 				usage = selected.split(" — ")[0];
 			}
 

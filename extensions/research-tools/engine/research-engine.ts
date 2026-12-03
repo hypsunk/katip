@@ -171,9 +171,9 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 
 	pi.on("tool_result", (event, ctx) => {
 		try {
-			const receipts = captureReceipts(event);
-			if (receipts.length === 0) return undefined;
 			const workspaceRoot = resolveWorkspaceRoot(ctx.cwd);
+			const receipts = captureReceipts(event, { workspaceRoot });
+			if (receipts.length === 0) return undefined;
 			receiptStore.addReceipts(workspaceRoot, receipts, resolveRecordingScope(workspaceRoot, ctx));
 		} catch {
 			// Yakalama hatası aracı bozmaz; gate eksik makbuz nedeniyle başarısız olur.

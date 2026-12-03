@@ -16,8 +16,8 @@ import type { DocxProfile } from "../../profiles.js";
 import type { DocxBlock, DocxIr, DocxPluginExportResult, DocxSection, DocxSource } from "../../types.js";
 import {
 	buildThreeLineTable, createBodyParagraph, createYokTheme, detectImageMeta,
-	ensureTrailingPeriod, extractSymbolsAndAbbreviations, findPrismaImageIfPresent, parseInlineRuns,
-	parseProvenanceSummary, parseVerificationSummary, resolveFigurePath, toTurkishTitleCase,
+	ensureTrailingPeriod, extractSymbolsAndAbbreviations, findPrismaImageIfPresent, formatIntegrityCountsLine, parseInlineRuns,
+	parseProvenanceSummary, parseVerificationSummary, resolveFigurePath, stripLeadingHeadingNumber, toTurkishTitleCase,
 	type ProvenanceSummary, type VerificationSummary, type YokTheme,
 } from "./helpers.js";
 import type { ExportYokTezDocxOptions } from "./index.js";
@@ -28,7 +28,7 @@ const NO_BORDERS = { top: NO_BORDER, bottom: NO_BORDER, left: NO_BORDER, right: 
 const ALL_NO_BORDERS = { ...NO_BORDERS, insideHorizontal: NO_BORDER, insideVertical: NO_BORDER } as const;
 const MONTHS_TR = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"] as const;
 const MONTHS_EN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] as const;
-const SKIP_SECTION_RE = /^(yönetici özeti|özet|abstract|kaynakça|kaynaklar|program kontrolü|beyanlar|etik ve beyanlar|etik beyanı|etik kurul onayı|çıkar çatışması|yazar katkı oranı|telif formu)$/iu;
+const SKIP_SECTION_RE = /^(yönetici özeti|özet|öz|abstract|kaynakça|kaynaklar|program kontrolü|beyanlar|etik ve beyanlar|etik beyanı|etik kurul onayı|çıkar çatışması|yazar katkı oranı|telif formu)$/iu;
 
 const CANONICAL_CHAPTERS: ReadonlyArray<{ num: number; title: string; re: RegExp }> = [
 	{ num: 1, title: "GİRİŞ", re: /^(?:1\.?\s*)?giriş$/iu },
@@ -515,7 +515,7 @@ function buildAppendices(verificationInfo: VerificationSummary, provenanceInfo: 
 		`Motor Hükmü: ${verificationInfo.verdict}`,
 		verificationInfo.sourceSummary ? `Kapsam: ${verificationInfo.sourceSummary}` : null,
 		verificationInfo.claimSummary ? `İddia Dağılımı: ${verificationInfo.claimSummary}` : null,
-		`Kaynak Bütünlüğü: ${provenanceInfo.integrityCounts.clean} clean, ${provenanceInfo.integrityCounts.unknown} unknown`,
+		formatIntegrityCountsLine(provenanceInfo.integrityCounts),
 	].filter((l): l is string => Boolean(l));
 
 	return [
@@ -622,7 +622,7 @@ function buildKaeuBodyAndBackSections(
 		renderBlocks(chap.directBlocks, String(chap.num), false);
 		chap.subsections.forEach((sub, idx) => {
 			const subPrefix = `${chap.num}.${idx + 1}`;
-			portraitChildren.push(createKaeuSubHeading(2, `${subPrefix}.`, sub.title, theme));
+			portraitChildren.push(createKaeuSubHeading(2, `${subPrefix}.`, stripLeadingHeadingNumber(sub.title), theme));
 			renderBlocks(sub.blocks, subPrefix, true);
 		});
 		for (const fig of chap.figures) portraitChildren.push(...buildKaeuFigure(fig, theme, ir, outPath, workspace));
@@ -672,7 +672,7 @@ export async function exportKaeuDocx(options: ExportKaeuDocxOptions): Promise<Do
 		sections: [
 			buildUnnumberedFrontSection(ir, meta, theme),
 			buildRomanFrontSection(ir, meta, tableEntries, figureEntries, theme),
-			...buildKaeuBodyAndBackSections(ir, meta, chapters, tableEntryByBlock, figureEntryByBlock, targets, parseVerificationSummary(ir.verificationRaw), parseProvenanceSummary(ir.provenanceRaw), theme, activeCitationStyle, activeLocale, resolvedOut, options.workspace),
+			...buildKaeuBodyAndBackSections(ir, meta, chapters, tableEntryByBlock, figureEntryByBlock, targets, parseVerificationSummary(ir.verificationRaw, ir.integrityReport), parseProvenanceSummary(ir.provenanceRaw, ir.sources, ir.integrityReport), theme, activeCitationStyle, activeLocale, resolvedOut, options.workspace),
 		],
 	});
 

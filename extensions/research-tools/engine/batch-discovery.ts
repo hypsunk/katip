@@ -44,7 +44,6 @@ const EXTRA_ENGLISH_CHANNELS = new Set<string>([
 ]);
 const MULTILINGUAL_GLOBAL_CHANNELS = new Set<string>(["openalex", "crossref", "doaj"]);
 const YEAR_FLAG_SET = new Set<string>(YEAR_FLAG_CHANNELS);
-const YEAR_POST_FILTER_CHANNELS = new Set<string>(["clinicaltrials", "core"]);
 const DATE_BOUND_FORMATS: Record<string, { defaultFrom: number; sep: string }> = {
 	biorxiv: { defaultFrom: 2000, sep: "-" },
 	medrxiv: { defaultFrom: 2000, sep: "-" },
@@ -179,8 +178,8 @@ function formatQueryForChannel(
 	return query;
 }
 
-function filterRowsByYear(channel: ScienceDatabaseSource, rows: CanonicalRecord[], yearFrom?: number, yearTo?: number): CanonicalRecord[] {
-	if (!YEAR_POST_FILTER_CHANNELS.has(channel) || (yearFrom === undefined && yearTo === undefined)) return rows;
+export function filterRowsByYear(_channel: ScienceDatabaseSource, rows: CanonicalRecord[], yearFrom?: number, yearTo?: number): CanonicalRecord[] {
+	if (yearFrom === undefined && yearTo === undefined) return rows;
 	return rows.filter((row) => {
 		if (row.year === null) return true;
 		if (yearFrom !== undefined && row.year < yearFrom) return false;
@@ -334,7 +333,7 @@ function emitDiscoveryReceipt(
 	source: ScienceDatabaseSource,
 	query: string,
 	results: number,
-	status: "ok" | "empty" | "error",
+	status: "ok" | "empty" | "blocked" | "error",
 	channels: string[],
 	error?: string,
 ): void {
@@ -365,7 +364,7 @@ function normalizeChannelResponse(
 
 	if (result.blocked === true || result.status === "blocked") {
 		const blockReason = cleanText(result.note) || cleanText(result.reason) || cleanText(result.message) || "bot koruması / erişim engeli";
-		emitDiscoveryReceipt(ctx, channel, query, 0, "error", [effectiveSource], blockReason);
+		emitDiscoveryReceipt(ctx, channel, query, 0, "blocked", [effectiveSource], blockReason);
 		return { blocked: true, blockReason, rawReturned: 0, returned: 0, totalCount, effectiveSource, rows: [] };
 	}
 
@@ -713,6 +712,30 @@ export function registerBatchDiscoveryTool(pi: ExtensionAPI): void {
 		prepareArguments: (args) => {
 			if (!args || typeof args !== "object" || Array.isArray(args)) return args as never;
 			const input = { ...(args as Record<string, unknown>) };
+			if ("englishSynonym" in input) {
+				const rawSyn = input.englishSynonym;
+				delete input.englishSynonym;
+				const synItems = Array.isArray(rawSyn)
+					? rawSyn.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean)
+					: typeof rawSyn === "string" && rawSyn.trim() && rawSyn.trim() !== "null"
+						? [rawSyn.trim()]
+						: [];
+				if (synItems.length > 0) {
+					const existing = Array.isArray(input.extraEnglishQueries)
+						? input.extraEnglishQueries.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean)
+						: [];
+					const merged: string[] = [];
+					const seen = new Set<string>();
+					for (const item of [...existing, ...synItems]) {
+						const key = item.toLowerCase();
+						if (seen.has(key)) continue;
+						seen.add(key);
+						merged.push(item);
+						if (merged.length >= 2) break;
+					}
+					if (merged.length > 0) input.extraEnglishQueries = merged;
+				}
+			}
 			for (const key of ["turkishSynonym", "topic", "yearFrom", "yearTo", "limitPerChannel", "channels", "extraEnglishQueries", "domainHint"]) {
 				if (input[key] === null || input[key] === "" || input[key] === "null") delete input[key];
 			}

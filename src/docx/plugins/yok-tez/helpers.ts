@@ -9,7 +9,7 @@ import {
 import { formatBibliography, normalizeCitationStyle, normalizeCslLocale } from "../../../../scripts/lib/research/csl-formatter.mjs";
 import { buildCrossReferenceRuns, createBookmarkedCaptionParagraph, type CrossReferenceTargets } from "../../ooxml-fields.js";
 import { profileToTwips, type DocxParagraphAlignment, type DocxProfile, type DocxProfileTwips } from "../../profiles.js";
-import type { DocxIr, DocxSection, DocxSource } from "../../types.js";
+import type { DocxIntegrityReport, DocxIr, DocxSection, DocxSource } from "../../types.js";
 
 export interface YokTheme {
 	profile: DocxProfile;
@@ -45,7 +45,21 @@ export interface BodyParagraphOptions extends InlineStyle {
 	pageBreakBefore?: boolean;
 }
 export interface VerificationSummary { verdict: string; sourceSummary: string | null; claimSummary: string | null; notes: string[]; }
-export interface ProvenanceSummary { commits: string[]; integrityCounts: { clean: number; unknown: number; other: number }; }
+export interface ProvenanceIntegrityCounts {
+	clean: number;
+	unknown: number;
+	other: number;
+	details?: Record<string, number>;
+}
+export interface ProvenanceSummary { commits: string[]; integrityCounts: ProvenanceIntegrityCounts; }
+
+const LEADING_HEADING_NUMBER_RE = /^\d+(?:\.\d+)*\.?\s+/u;
+
+export function stripLeadingHeadingNumber(title: string): string {
+	const trimmed = title.trim();
+	const stripped = trimmed.replace(LEADING_HEADING_NUMBER_RE, "").trim();
+	return stripped.length > 0 ? stripped : trimmed;
+}
 export interface TableCaptionInfo { number: number; caption: string; wide: boolean; bookmarkId: string; }
 export interface FigureCaptionInfo { number: number; caption: string; imagePath: string; bookmarkId: string; sectionTitle?: string; }
 
@@ -193,28 +207,137 @@ function extractBullets(raw: string, sectionHeader: string): string[] {
 	return match[1].split(/\r?\n/u).map((l) => l.trim()).filter((l) => l.startsWith("- ")).map((l) => l.slice(2).trim());
 }
 
-export function parseVerificationSummary(verificationRaw: string | null): VerificationSummary {
+export function parseVerificationSummary(
+	verificationRaw: string | null,
+	integrityReport?: DocxIntegrityReport | null,
+): VerificationSummary {
 	const raw = verificationRaw ?? "";
 	const verdictMatch = /Motor hükmü:\s*\*\*([^*]+)\*\*/iu.exec(raw);
 	const summaryMatch = /-\s*Kaynak:\s*([^\n]+)/iu.exec(raw);
 	const countsMatch = /-\s*Destekliyor:\s*([^\n]+)/iu.exec(raw);
+	const notes = extractBullets(raw, "Notlar");
+	if (verdictMatch) {
+		return {
+			verdict: verdictMatch[1].trim(),
+			sourceSummary: summaryMatch ? summaryMatch[1].trim() : null,
+			claimSummary: countsMatch ? countsMatch[1].trim() : null,
+			notes,
+		};
+	}
+	if (integrityReport?.summary) {
+		const s = integrityReport.summary;
+		const total = Number(s.total ?? integrityReport.results?.length ?? 0);
+		const verified = Number(s.verified ?? 0);
+		const retracted = Number(s.retracted ?? 0);
+		const notFound = Number(s.notFound ?? 0);
+		const mismatch = Number(s.metadataMismatch ?? 0);
+		const corrected = Number(s.corrected ?? 0);
+		const concern = Number(s.concern ?? 0);
+		const unverified = Number(s.unverified ?? 0);
+		const suspected = (integrityReport.results ?? []).filter((r) => r?.suspectedHallucination === true).length;
+		const hasCritical = retracted > 0 || notFound > 0 || mismatch > 0 || suspected > 0;
+		const hasNotes = corrected > 0 || concern > 0 || unverified > 0 || Number(s.journalWarnings ?? 0) > 0;
+		const verdict = total === 0
+			? "DOĞRULANMADI"
+			: hasCritical
+				? "FAIL"
+				: hasNotes
+					? "PASS WITH NOTES"
+					: "PASS";
+		const sourceParts = [`${total} kaynak`, `${verified} doğrulandı`];
+		if (corrected > 0) sourceParts.push(`${corrected} düzeltildi`);
+		if (unverified > 0) sourceParts.push(`${unverified} doğrulanmadı`);
+		if (notFound > 0) sourceParts.push(`${notFound} bulunamadı`);
+		if (mismatch > 0) sourceParts.push(`${mismatch} uyuşmazlık`);
+		if (retracted > 0) sourceParts.push(`${retracted} geri çekildi`);
+		const extraNotes = Array.isArray(integrityReport.notes) ? integrityReport.notes.filter((n) => typeof n === "string" && n.trim()) : [];
+		return {
+			verdict,
+			sourceSummary: summaryMatch ? summaryMatch[1].trim() : sourceParts.join(" · "),
+			claimSummary: countsMatch ? countsMatch[1].trim() : null,
+			notes: notes.length > 0 ? notes : extraNotes,
+		};
+	}
 	return {
-		verdict: verdictMatch ? verdictMatch[1].trim() : "DOĞRULANMADI",
+		verdict: "DOĞRULANMADI",
 		sourceSummary: summaryMatch ? summaryMatch[1].trim() : null,
 		claimSummary: countsMatch ? countsMatch[1].trim() : null,
-		notes: extractBullets(raw, "Notlar"),
+		notes,
 	};
 }
 
-export function parseProvenanceSummary(provenanceRaw: string | null): ProvenanceSummary {
-	const raw = provenanceRaw ?? "";
-	const integrityCounts = { clean: 0, unknown: 0, other: 0 };
-	for (const line of extractBullets(raw, "Kaynaklar")) {
-		if (/bütünlük:\s*clean/iu.test(line)) integrityCounts.clean += 1;
-		else if (/bütünlük:\s*unknown/iu.test(line)) integrityCounts.unknown += 1;
-		else integrityCounts.other += 1;
+export function formatIntegrityCountsLine(counts: ProvenanceIntegrityCounts): string {
+	const parts = [`${counts.clean} clean`, `${counts.unknown} unknown`];
+	const detailEntries = counts.details
+		? Object.entries(counts.details).filter(([, value]) => value > 0)
+		: [];
+	if (detailEntries.length > 0) {
+		for (const [label, value] of detailEntries) parts.push(`${value} ${label}`);
+	} else if (counts.other > 0) {
+		parts.push(`${counts.other} other`);
 	}
-	return { commits: extractBullets(raw, "Commit zinciri"), integrityCounts };
+	return `Kaynak Bütünlüğü: ${parts.join(", ")}`;
+}
+
+export function parseProvenanceSummary(
+	provenanceRaw: string | null,
+	sources?: readonly DocxSource[],
+	integrityReport?: DocxIntegrityReport | null,
+): ProvenanceSummary {
+	const raw = provenanceRaw ?? "";
+	const commits = extractBullets(raw, "Commit zinciri");
+
+	if (integrityReport?.summary) {
+		const s = integrityReport.summary;
+		const clean = Number(s.verified ?? 0);
+		const unknown = Number(s.unverified ?? 0);
+		const details: Record<string, number> = {};
+		const recordDetail = (key: string, val: unknown) => {
+			const n = Number(val ?? 0);
+			if (n > 0) details[key] = n;
+		};
+		recordDetail("corrected", s.corrected);
+		recordDetail("concern", s.concern);
+		recordDetail("not_found", s.notFound);
+		recordDetail("metadata_mismatch", s.metadataMismatch);
+		recordDetail("retracted", s.retracted);
+		const other = Object.values(details).reduce((acc, n) => acc + n, 0);
+		return {
+			commits,
+			integrityCounts: { clean, unknown, other, ...(other > 0 ? { details } : {}) },
+		};
+	}
+
+	const integrityCounts: ProvenanceIntegrityCounts = { clean: 0, unknown: 0, other: 0 };
+	const details: Record<string, number> = {};
+	const bulletLines = extractBullets(raw, "Kaynaklar");
+	for (const line of bulletLines) {
+		const match = /bütünlük:\s*([a-z0-9_-]+)/iu.exec(line);
+		const token = match?.[1]?.toLowerCase();
+		if (token === "clean" || token === "verified") integrityCounts.clean += 1;
+		else if (token === "unknown" || token === "unverified") integrityCounts.unknown += 1;
+		else {
+			integrityCounts.other += 1;
+			if (token) details[token] = (details[token] ?? 0) + 1;
+		}
+	}
+
+	if (bulletLines.length === 0 && Array.isArray(sources) && sources.length > 0) {
+		for (const src of sources) {
+			const token = (src.integrity ?? "unknown").trim().toLowerCase() || "unknown";
+			if (token === "clean" || token === "verified" || token === "ok") integrityCounts.clean += 1;
+			else if (token === "unknown" || token === "unverified") integrityCounts.unknown += 1;
+			else {
+				integrityCounts.other += 1;
+				details[token] = (details[token] ?? 0) + 1;
+			}
+		}
+	}
+
+	if (Object.keys(details).length > 0) {
+		integrityCounts.details = details;
+	}
+	return { commits, integrityCounts };
 }
 
 export function getVerdictColors(verdict: string, theme: YokTheme): { bg: string; fg: string } {

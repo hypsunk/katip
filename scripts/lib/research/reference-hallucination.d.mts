@@ -1,4 +1,5 @@
 export declare const HALLUCINATION_CROSSREF_BASE: string;
+export declare const HALLUCINATION_DATACITE_BASE: string;
 export declare const HALLUCINATION_OPENALEX_BASE: string;
 export declare const HALLUCINATION_USER_AGENT: string;
 export declare const HALLUCINATION_DEFAULT_TIMEOUT_MS: number;
@@ -22,9 +23,14 @@ export interface YearCompatibilityResult {
 	penalty: number;
 }
 
+export interface DoiMetadataMatchOptions {
+	registry?: "crossref" | "datacite" | "openalex" | string;
+}
+
 export interface DoiMetadataMatchResult {
 	matched: boolean;
 	skipped: boolean;
+	bilingualMatch?: boolean;
 	status?: "metadata_mismatch";
 	titleSimilarity: number | null;
 	authorsCompatible: boolean;
@@ -55,7 +61,7 @@ export interface DoiLessVerificationResult {
 	matchedAuthors?: string[];
 	matchedYear?: number;
 	matchedVenue?: string;
-	matchedSource?: "crossref" | "openalex";
+	matchedSource?: "crossref" | "datacite" | "openalex";
 	sourcesChecked: string[];
 	reason?: string;
 	error?: string;
@@ -69,6 +75,7 @@ export declare function evaluateYearCompatibility(claimedYear: unknown, candidat
 export declare function verifyDoiMetadataMatch(
 	entry: Record<string, unknown>,
 	crossrefMessage: Record<string, unknown>,
+	options?: DoiMetadataMatchOptions,
 ): DoiMetadataMatchResult;
 export declare function verifyDoiLessReference(
 	entry: Record<string, unknown>,

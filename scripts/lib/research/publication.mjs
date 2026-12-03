@@ -259,7 +259,7 @@ export async function checkRetractedSourcesOffline(sources, options = {}) {
 	return { ok: retracted.length === 0, retracted, warnings };
 }
 
-function applyOfflineRetractionWatchSync(sources, cachePath = defaultRetractionWatchCachePath()) {
+export function applyOfflineRetractionWatchSync(sources, cachePath = defaultRetractionWatchCachePath()) {
 	if (!Array.isArray(sources) || sources.length === 0 || !existsSync(cachePath)) return sources;
 	let index;
 	try { index = retractionWatchIndexFromCsv(readFileSync(cachePath, "utf8")); } catch { return sources; }
@@ -588,7 +588,17 @@ export function resolveScopedPublicationSources({ synthesis, evidence, resolvedB
 	return records.map(inventoryRecordToSource);
 }
 
-function mergeLiveChannelStats(baseStats, receipts, mode) {
+const ENRICHMENT_CHANNELS = new Set(["integrity", "unpaywall", "scidb"]);
+const RECONCILE_DEDUPED_CHANNELS = new Set(["integrity", "arxiv", "scidb", "unpaywall"]);
+const BLOCKED_ERROR_RE = /anubis|http\s*202|anti-?bot|bot\s+korumas|cloudflare|captcha|challenge/iu;
+const BATCH_ENRICHMENT_QUERY_RE = /^\d+\s+(?:DOI|PMID|PMCID)\b|toplu\s+üstveri\/özet/iu;
+
+function isInternalHelperChannel(channel) {
+	const norm = channel.trim().toLowerCase();
+	return norm === "semanticscholar-batch" || /-batch$/iu.test(norm);
+}
+
+export function mergeLiveChannelStats(baseStats, receipts, mode) {
 	if (!Array.isArray(baseStats) || baseStats.length === 0) return baseStats;
 	const merged = baseStats.map((entry) => {
 		if (!entry || typeof entry !== "object") return entry;
@@ -599,29 +609,71 @@ function mergeLiveChannelStats(baseStats, receipts, mode) {
 	});
 	if (!Array.isArray(receipts) || receipts.length === 0) return merged;
 	const byChannel = new Map();
+	let syntheticIndex = 0;
 	for (const entry of receipts) {
 		if (!entry || typeof entry !== "object") continue;
-		const channels = Array.isArray(entry.channels) && entry.channels.length > 0
-			? entry.channels.filter((ch) => typeof ch === "string" && ch.length > 0)
-			: typeof entry.source === "string" && entry.source.length > 0 ? [entry.source] : [];
+		const rawChannels = Array.isArray(entry.channels) && entry.channels.length > 0
+			? entry.channels.filter((ch) => typeof ch === "string" && ch.trim().length > 0)
+			: typeof entry.source === "string" && entry.source.trim().length > 0 ? [entry.source] : [];
+		const channels = [...new Set(rawChannels.map((ch) => ch.trim()))];
 		if (entry.tool === "web_search" && !channels.includes("web_search")) channels.push("web_search");
+		const rawQuery = typeof entry.query === "string" ? entry.query.trim() : "";
+		const normQuery = rawQuery.toLowerCase().replace(/\s+/gu, " ");
+		const isBatchEnrichment = rawQuery.length > 0 && BATCH_ENRICHMENT_QUERY_RE.test(rawQuery);
+		const entrySource = typeof entry.source === "string" ? entry.source.trim().toLowerCase() : "";
+		const normalizedStatus =
+			entry.status === "error" && typeof entry.error === "string" && BLOCKED_ERROR_RE.test(entry.error)
+				? "blocked"
+				: entry.status;
 		for (const channel of channels) {
-			const agg = byChannel.get(channel) ?? { calls: 0, ok: 0, empty: 0, blocked: 0, error: 0, totalResults: 0, hasNum: false };
-			agg.calls += 1;
-			if (entry.status === "ok") agg.ok += 1;
-			else if (entry.status === "empty") agg.empty += 1;
-			else if (entry.status === "blocked") agg.blocked += 1;
+			if (isInternalHelperChannel(channel)) continue;
+			const chLower = channel.toLowerCase();
+			if (isBatchEnrichment && !ENRICHMENT_CHANNELS.has(chLower)) continue;
+			const isCrossSourceFallback = Boolean(
+				entrySource
+				&& entrySource !== "all"
+				&& entrySource !== chLower
+				&& entry.tool !== "web_search"
+				&& chLower !== "citations"
+				&& !ENRICHMENT_CHANNELS.has(chLower),
+			);
+			const existingStat = merged.find((item) => item && item.channel === channel);
+			if (isCrossSourceFallback && existingStat && existingStat.status === "ok") continue;
+			if (isCrossSourceFallback && !existingStat) continue;
+
+			const agg = byChannel.get(channel) ?? {
+				calls: 0,
+				ok: 0,
+				empty: 0,
+				blocked: 0,
+				error: 0,
+				queryMax: new Map(),
+				hasNum: false,
+			};
+			const queryKey = normQuery || `#${syntheticIndex++}`;
+			const seenQuery = agg.queryMax.has(queryKey);
+			if (!seenQuery) agg.calls += 1;
+			if (normalizedStatus === "ok") agg.ok += 1;
+			else if (normalizedStatus === "empty") agg.empty += 1;
+			else if (normalizedStatus === "blocked") agg.blocked += 1;
 			else agg.error += 1;
 			if (typeof entry.results === "number" && Number.isFinite(entry.results)) {
-				agg.totalResults += entry.results;
+				const prev = agg.queryMax.get(queryKey);
+				agg.queryMax.set(queryKey, prev === undefined ? entry.results : Math.max(prev, entry.results));
 				agg.hasNum = true;
+			} else if (!seenQuery) {
+				agg.queryMax.set(queryKey, null);
 			}
 			byChannel.set(channel, agg);
 		}
 	}
 	for (const [channel, agg] of byChannel.entries()) {
 		const liveStatus = agg.ok > 0 ? "ok" : agg.empty > 0 ? "empty" : agg.blocked > 0 ? "blocked" : "error";
-		const liveReturned = agg.hasNum ? agg.totalResults : null;
+		let totalResults = 0;
+		for (const value of agg.queryMax.values()) {
+			if (typeof value === "number" && Number.isFinite(value)) totalResults += value;
+		}
+		const liveReturned = agg.hasNum ? totalResults : null;
 		const liveDetail = channel === "web_search"
 			? `${agg.calls} web araması`
 			: channel === "alpha_search"
@@ -635,11 +687,42 @@ function mergeLiveChannelStats(baseStats, receipts, mode) {
 		const cur = merged[idx];
 		if (cur.status === "n/a" || (liveStatus === "ok" && cur.status !== "ok")) {
 			merged[idx] = { ...cur, status: liveStatus, returned: liveReturned, detail: liveDetail };
-		} else if (cur.status === "ok" && liveStatus === "ok" && liveReturned !== null && (cur.returned == null || liveReturned > cur.returned)) {
+		} else if (cur.status === "error" && liveStatus === "blocked") {
+			merged[idx] = { ...cur, status: "blocked" };
+		} else if (
+			cur.status === "ok"
+			&& liveStatus === "ok"
+			&& liveReturned !== null
+			&& !(RECONCILE_DEDUPED_CHANNELS.has(channel.toLowerCase()) && cur.returned != null)
+			&& (cur.returned == null || liveReturned > cur.returned)
+		) {
 			merged[idx] = { ...cur, returned: liveReturned };
 		}
 	}
 	return merged;
+}
+
+export function resolvePublicationLibraryInput(workspace, state) {
+	const stepOf = (stage) => state.steps.filter((step) => step.stage === stage).at(-1);
+	const reviewCommit = readCommitJson(workspace, stepOf("review")?.commitPath);
+	const verifyJson = readCommitJson(workspace, stepOf("verify")?.commitPath);
+	const draftCommit = readCommitJson(workspace, stepOf("draft")?.commitPath);
+	const evidence = readCommitJson(workspace, stepOf("evidence")?.commitPath);
+	const validatedEvidence = typeof verifyJson?.claimsValidated === "string"
+		? readCommitJson(workspace, verifyJson.claimsValidated)
+		: undefined;
+	const inventory = readCommitJson(workspace, join("outputs", ".drafts", `${state.slug}-inventory.json`));
+	const synthesis = readSynthesis(reviewCommit) ?? readSynthesis(verifyJson) ?? readSynthesis(draftCommit);
+	const resolvedBundle = validatedEvidence?.bundle ?? evidence?.bundle;
+	const scopedSources = synthesis
+		? resolveScopedPublicationSources({ synthesis, evidence, resolvedBundle, inventory })
+		: undefined;
+	return {
+		...(scopedSources ? { scopedSources } : {}),
+		...(synthesis ? { synthesis } : {}),
+		...(inventory ? { inventory } : {}),
+		...(resolvedBundle ? { resolvedBundle } : {}),
+	};
 }
 
 /**
@@ -687,7 +770,7 @@ export function buildPublicationFiles(workspace, slug) {
 		?? readSynthesis(verifyJson)
 		?? readSynthesis(readCommitJson(workspace, stepOf("draft")?.commitPath));
 	if (synthesis) {
-		const resolvedBundle = evidence?.bundle ?? validatedEvidence?.bundle;
+		const resolvedBundle = validatedEvidence?.bundle ?? evidence?.bundle;
 		const rawSources = resolveScopedPublicationSources({ synthesis, evidence, resolvedBundle, inventory });
 		const enrichedSources = applyOfflineRetractionWatchSync(enrichSourcesFromInventory(rawSources, inventory));
 		const systematicGate = assertSystematicPublicationReady({
@@ -699,28 +782,59 @@ export function buildPublicationFiles(workspace, slug) {
 			? readChannelReceipts({ workspace, slug, runId: state.runId, since: state.createdAt })
 			: [];
 		const mergedChannelStats = mergeLiveChannelStats(inventory?.channelStats, liveReceipts, state.mode);
-		const rendered = renderResearchReport({
+		const pinnedChannelStats = Array.isArray(verifyJson?.channelStatsSnapshot) ? verifyJson.channelStatsSnapshot : null;
+		const renderBase = {
 			slug,
 			workflow: state.workflow,
 			mode: state.mode,
 			topic: state.topic,
+			createdAt: state.createdAt,
+			planPath: state.artifacts?.plan,
 			profile: profileFor(state),
 			synthesis,
 			bundle: resolvedBundle,
-			summary: evidence?.summary ?? validatedEvidence?.summary,
+			summary: validatedEvidence?.summary ?? evidence?.summary,
 			sources: enrichedSources,
 			prisma: systematicGate.prisma ?? evidence?.prisma ?? null,
 			quality: evidence?.quality,
 			grade: evidence?.grade,
 			checklists: evidence?.checklists,
 			scopeNotes: evidence?.scopeNotes,
-			channelStats: mergedChannelStats,
 			queryLog: inventory?.queryLog,
+			inventory,
+			validatedEvidence,
+			claimsValidatedPath: typeof verifyJson?.claimsValidated === "string" ? verifyJson.claimsValidated : undefined,
+			reviewCommit,
 			verification,
 			steps: state.steps,
 			artifacts: state.artifacts,
+		};
+		const rendered = renderResearchReport({
+			...renderBase,
+			channelStats: pinnedChannelStats ?? mergedChannelStats,
 		});
-		return { final: rendered.final, provenance: rendered.provenance, verification: rendered.verification };
+		let finalMarkdown = rendered.final;
+		let provenanceMarkdown = rendered.provenance;
+		if (pinnedChannelStats) {
+			provenanceMarkdown = renderResearchReport({
+				...renderBase,
+				channelStats: mergedChannelStats,
+			}).provenance;
+		} else if (
+			typeof validatedEvidence?.documentDigest === "string"
+			&& sha256(finalMarkdown) !== validatedEvidence.documentDigest
+			&& Array.isArray(inventory?.channelStats)
+		) {
+			// Eski (channelStatsSnapshot içermeyen) koşularda yalnız channelStats farkından kaynaklanan digest sapmasını çöz.
+			const legacyCandidate = renderResearchReport({
+				...renderBase,
+				channelStats: inventory.channelStats,
+			});
+			if (sha256(legacyCandidate.final) === validatedEvidence.documentDigest) {
+				finalMarkdown = legacyCandidate.final;
+			}
+		}
+		return { final: finalMarkdown, provenance: provenanceMarkdown, verification: rendered.verification };
 	}
 
 	if (state.workflow === "literatur") {

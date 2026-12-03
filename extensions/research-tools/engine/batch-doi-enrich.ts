@@ -433,6 +433,20 @@ export function mergeScrapeInto(target: ScrapeRecord, incoming: ScrapeRecord): v
 	attachPmcFullTextLinks(target);
 }
 
+function stripAuthorAffiliationSuffix(raw: string): string {
+	return raw.replace(/\s*\([^)]*\)\s*$/gu, "").trim();
+}
+
+function firstAuthorSurname(rec: ScrapeRecord): string {
+	const rawFirst = rec.authors[0];
+	if (!rawFirst) return "";
+	const cleaned = stripAuthorAffiliationSuffix(rawFirst) || rawFirst;
+	const parsed = parseAuthorName(cleaned);
+	return parsed?.family
+		? foldTurkish(parsed.family).toLowerCase().trim()
+		: foldTurkish(cleaned).toLowerCase().trim();
+}
+
 export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 	const out: ScrapeRecord[] = [];
 	const byDoi = new Map<string, ScrapeRecord>();
@@ -440,13 +454,30 @@ export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 	const byPmid = new Map<string, ScrapeRecord>();
 	const byPmcid = new Map<string, ScrapeRecord>();
 	const byTitle = new Map<string, ScrapeRecord>();
+	const byNormTitle = new Map<string, ScrapeRecord[]>();
 	const titleKeyOf = (rec: ScrapeRecord): string | null => {
 		const norm = normalizeTitle(rec.title);
-		const parsedAuthor = rec.authors[0] ? parseAuthorName(rec.authors[0]) : null;
-		const surname = parsedAuthor?.family ? foldTurkish(parsedAuthor.family).toLowerCase().trim() : (rec.authors[0] ? foldTurkish(rec.authors[0]).toLowerCase().trim() : "");
+		const surname = firstAuthorSurname(rec);
 		return norm && (surname || rec.year) ? `${norm}::${surname}::${rec.year ?? ""}` : null;
 	};
+	const findCompatibleTitleMatch = (row: ScrapeRecord, norm: string): ScrapeRecord | undefined => {
+		if (!norm) return undefined;
+		const bucket = byNormTitle.get(norm);
+		if (!bucket || bucket.length === 0) return undefined;
+		const rowSurname = firstAuthorSurname(row);
+		for (const cand of bucket) {
+			const candSurname = firstAuthorSurname(cand);
+			const yearsCompatible = cand.year === null || row.year === null || cand.year === row.year;
+			const surnamesCompatible = !candSurname || !rowSurname || candSurname === rowSurname;
+			if (!yearsCompatible || !surnamesCompatible) continue;
+			// En az bir tarafta yazar veya yıl eksikse (veya ikisi de aynıysa) tam normalize başlıkla birleştir.
+			if (canMergeRecords(cand, row)) return cand;
+			linkPreprintRelation(cand, row);
+		}
+		return undefined;
+	};
 	for (const row of rows) {
+		const normTitle = normalizeTitle(row.title);
 		const tKey = titleKeyOf(row);
 		let matched = row.doi ? byDoi.get(row.doi.toLowerCase()) : undefined;
 		for (const cand of [
@@ -459,6 +490,9 @@ export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 			if (canMergeRecords(cand, row)) matched = cand;
 			else linkPreprintRelation(cand, row);
 		}
+		if (!matched && normTitle) {
+			matched = findCompatibleTitleMatch(row, normTitle);
+		}
 		const target = matched ?? {
 			...row, authors: [...row.authors], fullTextUrls: [...(row.fullTextUrls ?? [])], pdfUrls: [...(row.pdfUrls ?? [])],
 			repositoryUrls: [...(row.repositoryUrls ?? [])], sources: [...row.sources], queryVariants: [...(row.queryVariants ?? [])], conflicts: [...(row.conflicts ?? [])],
@@ -470,6 +504,13 @@ export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 		if (target.pmid) byPmid.set(target.pmid, target);
 		if (target.pmcid) byPmcid.set(target.pmcid.toUpperCase(), target);
 		if (tKey) byTitle.set(tKey, target);
+		const targetTKey = titleKeyOf(target);
+		if (targetTKey) byTitle.set(targetTKey, target);
+		if (normTitle) {
+			const bucket = byNormTitle.get(normTitle) ?? [];
+			if (!bucket.includes(target)) bucket.push(target);
+			byNormTitle.set(normTitle, bucket);
+		}
 	}
 	return out;
 }

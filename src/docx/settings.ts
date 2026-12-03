@@ -220,6 +220,7 @@ export async function exportDocxOnPublish(input: {
 	format: DocxExportFormat;
 	appRoot: string;
 	profile?: string;
+	explicitProfile?: boolean;
 	citationStyle?: string;
 	locale?: string;
 	blindReview?: boolean;
@@ -231,7 +232,9 @@ export async function exportDocxOnPublish(input: {
 	}
 
 	const workspaceRoot = resolve(input.workspace);
-	const resolvedProfile = normalizeDocxProfile(input.profile) ?? DEFAULT_DOCX_EXPORT_SETTINGS.profile;
+	const normalizedProfile = normalizeDocxProfile(input.profile);
+	const resolvedProfile =
+		normalizedProfile ?? (input.format === "kaeu" ? DEFAULT_DOCX_EXPORT_SETTINGS.profile : undefined);
 	const docxWritten: string[] = [];
 	const docxWarnings: string[] = [];
 	const lines: string[] = [];
@@ -244,7 +247,8 @@ export async function exportDocxOnPublish(input: {
 			slug: input.slug,
 			formats: docxPlugins,
 			appRoot: input.appRoot,
-			profile: resolvedProfile,
+			...(resolvedProfile ? { profile: resolvedProfile } : {}),
+			...(input.explicitProfile ? { explicitProfile: true } : {}),
 			...(input.citationStyle ? { citationStyle: input.citationStyle } : {}),
 			...(input.locale ? { locale: input.locale } : {}),
 			...(input.blindReview !== undefined ? { blindReview: input.blindReview } : {}),

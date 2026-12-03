@@ -30,6 +30,7 @@ import {
 	verifySourcesGate,
 	writeEvidenceArtifacts,
 } from "../../scripts/lib/research/index.mjs";
+import * as publicationLib from "../../scripts/lib/research/publication.mjs";
 import { withCliSpinner } from "../ui/cli-spinner.js";
 import {
 	exportDocxOnPublish,
@@ -416,17 +417,6 @@ function parseTeslimArgs(args: string[]): ParsedTeslimArgs {
 	return out;
 }
 
-function loadRunSourcesForVerification(workspace: string, slug: string): ReferenceIntegrityInput[] {
-	const root = resolveWorkspaceRoot(workspace);
-	const invPath = join(root, "outputs", ".drafts", `${slug}-inventory.json`);
-	if (existsSync(invPath)) {
-		const inv = readJsonFile(invPath) as { sources?: ReferenceIntegrityInput[]; records?: ReferenceIntegrityInput[] };
-		const items = Array.isArray(inv.records) && inv.records.length > 0 ? inv.records : Array.isArray(inv.sources) ? inv.sources : [];
-		if (items.length > 0) return items;
-	}
-	return readReferenceLibrary(root).entries.map(({ citekey, title, doi, url }) => ({ citekey, title, doi, url }));
-}
-
 function parseSlugFormatArgs(args: string[]): { slug?: string; wantJson: boolean; invalid?: string } {
 	let slug: string | undefined;
 	let forceJson = false;
@@ -589,36 +579,47 @@ async function runRunCommand(input: {
 			return 1;
 		}
 		const context = resumeRun({ workspace: input.workspace, slug });
+		const libraryInput = publicationLib.resolvePublicationLibraryInput(input.workspace, context.state);
 		if (parsedTeslim.verify) {
-			const entries = loadRunSourcesForVerification(input.workspace, context.state.slug);
-			const gate = await withCliSpinner("Teslim kaynakçası doğrulanıyor", ({ update }) =>
-				verifySourcesGate(entries, {
-					...input.integrityOptions,
-					strict: parsedTeslim.strict,
-					offlineOnly: parsedTeslim.offlineOnly,
-					onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
-				}),
-			);
-			writeLine(gate.formattedReport);
-			if (!gate.passed) {
-				process.stderr.write(`Uyarı (teslim doğrulama): ${gate.summaryLine}\n`);
-				if (gate.strictBlocked) return 1;
+			const entries = collectPublishedLibraryRecords(input.workspace, context.state, libraryInput as never);
+			if (entries.length > 0) {
+				const gate = await withCliSpinner("Teslim kaynakçası doğrulanıyor", ({ update }) =>
+					verifySourcesGate(entries, {
+						...input.integrityOptions,
+						strict: parsedTeslim.strict,
+						offlineOnly: parsedTeslim.offlineOnly,
+						onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
+					}),
+				);
+				writeLine(gate.formattedReport);
+				if (!gate.passed) {
+					process.stderr.write(`Uyarı (teslim doğrulama): ${gate.summaryLine}\n`);
+					if (gate.strictBlocked) return 1;
+				}
 			}
 		}
 		const files = buildPublicationFiles(input.workspace, context.state.slug);
 		const result = await publishRun({ workspace: input.workspace, slug: context.state.slug, files });
 
 		let librarySavedCount: number | undefined;
+		let libraryAdded: number | undefined;
+		let libraryUpdated: number | undefined;
+		let libraryTotal: number | undefined;
 		let libraryPath: string | undefined;
 		const libraryWarnings: string[] = [];
 		if (!parsedTeslim.noLibrary) {
 			try {
-				const records = collectPublishedLibraryRecords(input.workspace, context.state);
+				const records = collectPublishedLibraryRecords(input.workspace, context.state, libraryInput as never);
 				if (records.length > 0) {
 					const libResult = upsertRecordsToLibrary({ workspace: input.workspace, records });
-					librarySavedCount = libResult.added + libResult.updated;
+					libraryAdded = libResult.added;
+					libraryUpdated = libResult.updated;
+					libraryTotal = libResult.total;
+					librarySavedCount = Math.min(records.length, libResult.added + libResult.updated, libResult.total);
 					libraryPath = libResult.libraryPath;
 				} else {
+					libraryAdded = 0;
+					libraryUpdated = 0;
 					librarySavedCount = 0;
 				}
 			} catch (error) {
@@ -658,7 +659,15 @@ async function runRunCommand(input: {
 					written: result.written,
 					reused: result.reused,
 					alreadyPublished: result.alreadyPublished,
-					...(librarySavedCount !== undefined ? { librarySavedCount, ...(libraryPath ? { libraryPath } : {}) } : {}),
+					...(librarySavedCount !== undefined
+						? {
+								librarySavedCount,
+								...(libraryAdded !== undefined ? { libraryAdded } : {}),
+								...(libraryUpdated !== undefined ? { libraryUpdated } : {}),
+								...(libraryTotal !== undefined ? { libraryTotal } : {}),
+								...(libraryPath ? { libraryPath } : {}),
+							}
+						: {}),
 					...(libraryWarnings.length > 0 ? { warnings: libraryWarnings } : {}),
 					...(docxWritten.length > 0 ? { docxWritten } : {}),
 					...(docxWarnings.length > 0 ? { docxWarnings } : {}),

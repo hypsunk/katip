@@ -4,8 +4,9 @@
 // (2) resmî akademik API'ler (OpenAlex, Crossref, Unpaywall, Europe PMC).
 // Güvenlik: WAF/CAPTCHA asla atlatılmaz; saptanınca HTTP durdurulur.
 
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
@@ -14,13 +15,18 @@ import { findWindowsPython } from "../../../dist/pi/runtime.js";
 import { KATIP_RECOMMENDED_FETCH_USER_AGENT } from "../../../dist/pi/web-access.js";
 import { readDatabaseEnv } from "./database-env.js";
 import {
+	ARXIV_TABLE_ENRICHMENT_HEADING,
 	collectInputUrls,
 	deriveAcademicHtmlFallbackUrl,
 	extractInstitutionalTitleQuery,
+	extractLatexmlTablesMarkdown,
 	extractRawErrorFromContent,
 	fetchNormalizedHtmlPage,
+	fetchPdfByMagicBytes,
 	isBoilerplateShell,
+	isPaywalledAbstractLandingPage,
 	isRecoverableOctetStream,
+	needsArxivTableEnrichment,
 	stripPiWebFallbackOptions,
 	titleOverlapRatio,
 	validateFallbackUrl,
@@ -80,7 +86,8 @@ const ACADEMIC_HOSTS = new Set([
 	"link.springer.com", "www.mdpi.com", "mdpi.com", "www.semanticscholar.org",
 	"semanticscholar.org", "academic.oup.com", "www.tandfonline.com",
 	"journals.sagepub.com", "www.nature.com", "www.cambridge.org", "doi.org", "dx.doi.org",
-	"chemrxiv.org", "eartharxiv.org", "osf.io", "api.lens.org", "www.lens.org",
+	"chemrxiv.org", "eartharxiv.org", "osf.io", "zenodo.org", "www.zenodo.org",
+	"figshare.com", "ndownloader.figshare.com", "hal.science", "api.lens.org", "www.lens.org",
 	"metrics-api.dimensions.ai", "app.dimensions.ai", "pub.orcid.org", "orcid.org",
 	"clinicaltrials.gov", "www.clinicaltrials.gov",
 ]);
@@ -211,6 +218,9 @@ export function detectWafOrCaptcha(response: { status?: number; cfMitigated?: st
 	}
 	if (lower.includes("hcaptcha.com/1/api.js") || lower.includes("h-captcha")) return "hCaptcha challenge";
 	if (lower.includes("<title>client challenge") || (body.length < 15_000 && lower.includes("client challenge"))) return "Client Challenge";
+	if (lower.includes("making sure you're not a bot") || lower.includes("making sure you&#39;re not a bot") || lower.includes("anubis_challenge")) {
+		return "Anubis/PoW bot challenge";
+	}
 	if (lower.includes("ddos-guard") || lower.includes("px-captcha") || lower.includes("captcha-delivery.com")) return "WAF/CAPTCHA challenge";
 	if (response.status === 202 && (stripHtmlToText(body).length < MIN_HEALTHY_HTML_CHARS || lower.includes("awswaf") || lower.includes("challenge.js"))) {
 		return "WAF challenge (HTTP 202)";
@@ -650,7 +660,7 @@ function formatAcademicRecord(record: AcademicMetadataRecord, gateReason?: strin
 	return lines.join("\n");
 }
 
-function shouldAttemptFallback(entry: FetchEntry): boolean {
+function shouldAttemptFallback(entry: FetchEntry, mode?: string): boolean {
 	const url = stringField(entry, "url");
 	if (!url) return false;
 	try {
@@ -666,8 +676,12 @@ function shouldAttemptFallback(entry: FetchEntry): boolean {
 		return stripPiWebFallbackOptions(error).stripped;
 	}
 	const content = typeof entry.content === "string" ? entry.content : "";
+	if (mode !== "answer" && needsArxivTableEnrichment(url, content)) return true;
 	const scope = stringField(entry, "contentScope");
 	if (PDF_STUB_PATTERNS.some((p) => p.test(content)) || scope === "abstract" || scope === "fulltext") return false;
+	if (mode === "answer") {
+		return Boolean(detectWafOrCaptcha({ status, body: content })) || isBoilerplateShell(content);
+	}
 	return Boolean(detectWafOrCaptcha({ status, body: content })) || content.trim().length < SHORT_SHELL_THRESHOLD || isBoilerplateShell(content);
 }
 
@@ -697,7 +711,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 		if (event.toolName !== "fetch_content") return undefined;
 		const input = asRecord(event.input) ?? {};
 		const mode = typeof input.mode === "string" ? input.mode : undefined;
-		if (mode !== undefined && mode !== "readable") return undefined;
+		if (mode !== undefined && mode !== "readable" && mode !== "answer") return undefined;
 
 		const structured = asRecord(event.structuredContent);
 		const rawEntries = Array.isArray(structured?.urls) ? structured.urls : [];
@@ -714,7 +728,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 
 		const candidateIndexes: number[] = [];
 		entries.forEach((entry, index) => {
-			if (candidateIndexes.length < MAX_FALLBACK_URLS && shouldAttemptFallback(entry)) candidateIndexes.push(index);
+			if (candidateIndexes.length < MAX_FALLBACK_URLS && shouldAttemptFallback(entry, mode)) candidateIndexes.push(index);
 		});
 		if (candidateIndexes.length === 0) return undefined;
 
@@ -734,6 +748,33 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 			if (!preflight.ok) continue;
 
 			const rawContent = typeof entry.content === "string" ? entry.content : "";
+			if (!previousError && mode !== "answer" && needsArxivTableEnrichment(url, rawContent)) {
+				const htmlRes = await fetchNormalizedHtmlPage(url, {
+					fetchApi,
+					userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT,
+					timeoutMs: API_TIMEOUT_MS,
+					validateUrl: (u) => validateFallbackUrl(u, options.lookup),
+					signal,
+				});
+				if (htmlRes.ok && htmlRes.status >= 200 && htmlRes.status < 300 && htmlRes.body) {
+					const tables = extractLatexmlTablesMarkdown(htmlRes.body);
+					if (tables.count > 0) {
+						const prevProv = asRecord(entry.provenance);
+						const prevEndpoints = Array.isArray(prevProv?.endpoints) ? prevProv.endpoints.map(String) : [];
+						entries[index] = {
+							...entry,
+							content: `${rawContent.trimEnd()}\n\n---\n\n${ARXIV_TABLE_ENRICHMENT_HEADING}\n\n${tables.markdown}`,
+							provenance: {
+								endpoints: prevEndpoints.includes(htmlRes.finalUrl) ? prevEndpoints : [...prevEndpoints, htmlRes.finalUrl],
+								note: `Okunabilir metinde eksik kalan ${tables.count} LaTeXML tablo gövdesi doğrudan arXiv HTML kaynağından eklendi.`,
+							},
+						};
+						mutated = true;
+					}
+				}
+				continue;
+			}
+
 			let wafReason = detectWafOrCaptcha({ status: numberField(entry, "status"), body: rawContent });
 			let tier1Repaired = false;
 
@@ -753,14 +794,57 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 					} else if (htmlRes.status >= 200 && htmlRes.status < 300 && htmlRes.body) {
 						const extracted = htmlToReadableMarkdown(htmlRes.body, stringField(entry, "title") ?? htmlRes.finalUrl);
 						if (extracted.markdown.length >= MIN_HEALTHY_HTML_CHARS && !isBoilerplateShell(extracted.markdown) && !detectWafOrCaptcha({ status: htmlRes.status, body: extracted.markdown })) {
+							const paywalledLanding = isPaywalledAbstractLandingPage(extracted.markdown, htmlRes.body);
 							entries[index] = {
 								...entry, url: htmlRes.finalUrl, title: extracted.title, content: extracted.markdown, error: null,
-								status: htmlRes.status, mimeType: htmlRes.contentType || "text/html", contentScope: "fulltext",
-								provenance: { endpoints: [htmlRes.finalUrl], note: "PDF bağlantısı doğrudan okunamadı; tam metin yayıncının açık HTML makale sayfasından alındı." },
+								status: htmlRes.status, mimeType: htmlRes.contentType || "text/html",
+								contentScope: paywalledLanding ? "abstract" : "fulltext",
+								provenance: {
+									endpoints: [htmlRes.finalUrl],
+									note: paywalledLanding
+										? "PDF bağlantısı doğrudan okunamadı; yayıncının HTML sayfası ödeme duvarlı özet/giriş sayfasıdır (tam metin değil)."
+										: "PDF bağlantısı doğrudan okunamadı; tam metin yayıncının açık HTML makale sayfasından alındı.",
+								},
 							};
 							mutated = tier1Repaired = true;
 						}
 					}
+				}
+			}
+			if (tier1Repaired) continue;
+
+			if (previousError && isRecoverableOctetStream(url, previousError, ACADEMIC_HOSTS)) {
+				const pdfRes = await fetchPdfByMagicBytes(url, {
+					fetchApi,
+					userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT,
+					timeoutMs: API_TIMEOUT_MS,
+					validateUrl: (u) => validateFallbackUrl(u, options.lookup),
+					signal,
+				});
+				if (pdfRes.ok) {
+					const pdfDir = join(tmpdir(), "pi-web-pdf");
+					mkdirSync(pdfDir, { recursive: true });
+					const hash = createHash("sha256").update(pdfRes.bytes).digest("hex").slice(0, 12);
+					const tempPdfPath = join(pdfDir, `katip-pdf-${hash}.pdf`);
+					writeFileSync(tempPdfPath, pdfRes.bytes);
+					entries[index] = {
+						...entry,
+						url: pdfRes.finalUrl,
+						title: stringField(entry, "title") ?? pdfRes.finalUrl,
+						content: `PDF indirildi (%PDF- doğrulandı, ${pdfRes.bytes.byteLength} bayt): ${tempPdfPath}\nMetni ayrıştırmak için document_parse aracını kullanın.`,
+						error: null,
+						status: pdfRes.status,
+						mimeType: "application/pdf",
+						provenance: {
+							endpoints: [pdfRes.finalUrl],
+							note: `Yanıt \`${pdfRes.contentType || "application/octet-stream"}\` MIME türüyle geldi; %PDF- sihirli baytları doğrulanarak geçici PDF dosyasına kaydedildi.`,
+						},
+					};
+					mutated = tier1Repaired = true;
+				} else if (pdfRes.ssrfReason) {
+					entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${pdfRes.ssrfReason}).` };
+					mutated = true;
+					continue;
 				}
 			}
 			if (tier1Repaired) continue;
@@ -792,10 +876,17 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 						} else if (res.body) {
 							const extracted = htmlToReadableMarkdown(res.body, stringField(entry, "title") ?? finalUrl);
 							if (extracted.markdown.length >= MIN_HEALTHY_HTML_CHARS && !isBoilerplateShell(extracted.markdown) && !detectWafOrCaptcha({ status: res.status, body: extracted.markdown })) {
+								const paywalledLanding = isPaywalledAbstractLandingPage(extracted.markdown, res.body);
 								entries[index] = {
 									...entry, url: finalUrl, title: extracted.title, content: extracted.markdown, error: null,
 									status: res.status, mimeType: res.contentType || "text/html",
-									provenance: { endpoints: [finalUrl], note: "Sayfa içeriği yerel Scrapling HTTP/TLS (Fetcher.get) yedeğiyle alındı." },
+									...(paywalledLanding ? { contentScope: "abstract" } : {}),
+									provenance: {
+										endpoints: [finalUrl],
+										note: paywalledLanding
+											? "Sayfa yerel Scrapling yedeğiyle alındı ancak ödeme duvarlı özet/giriş sayfasıdır (tam metin değil)."
+											: "Sayfa içeriği yerel Scrapling HTTP/TLS (Fetcher.get) yedeğiyle alındı.",
+									},
 								};
 								mutated = tier1Repaired = true;
 							}

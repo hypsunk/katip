@@ -225,10 +225,10 @@ describe("P0-6 Tez Önerisi Paketi (docKind: oneri + /oneri)", () => {
 			};
 
 			assert.notEqual(outcome.isError, true);
-			assert.equal(outcome.details.outputPath, "outputs/klinik-llm-oneri-oneri.md");
-			assert.equal(outcome.details.provenancePath, "outputs/klinik-llm-oneri-oneri.provenance.md");
-			assert.equal(existsSync(join(workspace, "outputs/klinik-llm-oneri-oneri.md")), true);
-			assert.equal(existsSync(join(workspace, "outputs/klinik-llm-oneri-oneri.provenance.md")), true);
+			assert.equal(outcome.details.outputPath, "outputs/klinik-llm-oneri.md");
+			assert.equal(outcome.details.provenancePath, "outputs/klinik-llm-oneri.provenance.md");
+			assert.equal(existsSync(join(workspace, "outputs/klinik-llm-oneri.md")), true);
+			assert.equal(existsSync(join(workspace, "outputs/klinik-llm-oneri.provenance.md")), true);
 
 			// Eksik alanla çağrıldığında oneri minimal iskelet ipucu döner
 			const badPrep = engine.prepareArguments!({

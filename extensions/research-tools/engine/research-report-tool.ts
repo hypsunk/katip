@@ -13,6 +13,7 @@ import {
 	getProfile,
 	lastStepFor,
 	normalizeDoi,
+	readChannelReceipts,
 	readJsonFile,
 	readRun,
 	renderProvenance,
@@ -26,6 +27,7 @@ import {
 	validateReviewReport,
 	writeEvidenceArtifacts,
 	writeFileAtomicSync,
+	type ChannelStat,
 	type EvidenceBundle,
 	type EvidenceSnapshot,
 	type EvidenceSource,
@@ -34,7 +36,41 @@ import {
 	type ResearchInventory,
 	type RunState,
 } from "../../../scripts/lib/research/index.mjs";
-import { resolveScopedPublicationSources } from "../../../scripts/lib/research/publication.mjs";
+import * as publicationLib from "../../../scripts/lib/research/publication.mjs";
+
+const { resolveScopedPublicationSources } = publicationLib;
+const publicationRuntime = publicationLib as typeof publicationLib & {
+	mergeLiveChannelStats?: (baseStats: ChannelStat[] | undefined, receipts: unknown[], mode: string | null) => ChannelStat[] | undefined;
+	applyOfflineRetractionWatchSync?: (sources: ReportSource[]) => ReportSource[];
+};
+
+function normalizeSynthesisTableRefs(synthesis: unknown, fallbackRef: string): unknown {
+	if (!synthesis || typeof synthesis !== "object" || Array.isArray(synthesis)) return synthesis;
+	const raw = synthesis as Record<string, unknown>;
+	if (!Array.isArray(raw.sections)) return synthesis;
+	let changed = false;
+	const sections = raw.sections.map((section) => {
+		if (!section || typeof section !== "object" || Array.isArray(section)) return section;
+		const sec = section as Record<string, unknown>;
+		if (!Array.isArray(sec.blocks)) return section;
+		let secChanged = false;
+		const blocks = sec.blocks.map((block) => {
+			if (!block || typeof block !== "object" || Array.isArray(block)) return block;
+			const blk = block as Record<string, unknown>;
+			if (!blk.table || typeof blk.table !== "object" || Array.isArray(blk.table)) return block;
+			const tbl = blk.table as Record<string, unknown>;
+			const refs = Array.isArray(tbl.artifactRefs)
+				? tbl.artifactRefs.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+				: [];
+			if (refs.length > 0 && Array.isArray(tbl.artifactRefs) && refs.length === tbl.artifactRefs.length) return block;
+			secChanged = true;
+			changed = true;
+			return { ...blk, table: { ...tbl, artifactRefs: refs.length > 0 ? refs : [fallbackRef] } };
+		});
+		return secChanged ? { ...sec, blocks } : section;
+	});
+	return changed ? { ...raw, sections } : synthesis;
+}
 import {
 	extractObservedIntegrityByDoi,
 	materializeInventoryIntegritySnapshot,
@@ -316,7 +352,13 @@ export function handleRenderReport(input: {
 			(evidenceCommit?.summary as Record<string, number> | undefined);
 
 		const claimIds = bundle?.claims?.map((c) => c.id);
-		const validatedSynthesis = validateResearchSynthesis(input.synthesis, { claimIds });
+		const evidenceArtifact = state ? lastStepFor(state, "evidence")?.commitPath : undefined;
+		const defaultTableRef =
+			(typeof evidenceArtifact === "string" && evidenceArtifact.trim())
+			|| (typeof state?.artifacts?.evidence === "string" && state.artifacts.evidence.trim())
+			|| (inventory ? `outputs/.drafts/${slug}-inventory.json` : `outputs/.drafts/${slug}-draft.md`);
+		const normalizedSynthesisInput = normalizeSynthesisTableRefs(input.synthesis, defaultTableRef);
+		const validatedSynthesis = validateResearchSynthesis(normalizedSynthesisInput, { claimIds });
 		if (!validatedSynthesis.ok) {
 			const saved = input.fromPath
 				? null
@@ -345,7 +387,10 @@ export function handleRenderReport(input: {
 			resolvedBundle: bundle,
 			inventory,
 		}) as ReportSource[];
-		const sources = enrichSourcesFromInventory(rawSources, inventory);
+		const baseEnrichedSources = enrichSourcesFromInventory(rawSources, inventory);
+		const sources = typeof publicationRuntime.applyOfflineRetractionWatchSync === "function"
+			? publicationRuntime.applyOfflineRetractionWatchSync(baseEnrichedSources)
+			: baseEnrichedSources;
 
 		const workflow = state?.workflow ?? "derinarastir";
 		const mode = state?.mode ?? null;
@@ -357,11 +402,26 @@ export function handleRenderReport(input: {
 			profile = undefined;
 		}
 
+		const liveReceipts = Array.isArray(inventory?.channelStats) && inventory.channelStats.length > 0
+			? readChannelReceipts({
+					workspace: input.workspace,
+					slug,
+					...(state?.runId ? { runId: state.runId } : {}),
+					...(state?.createdAt ? { since: state.createdAt } : {}),
+				})
+			: [];
+		const mergedChannelStats =
+			typeof publicationRuntime.mergeLiveChannelStats === "function"
+				? publicationRuntime.mergeLiveChannelStats(inventory?.channelStats, liveReceipts, mode)
+				: inventory?.channelStats;
+
 		const rendered = renderResearchReport({
 			slug,
 			workflow,
 			mode,
 			topic: state?.topic ?? inventory?.topic,
+			createdAt: state?.createdAt,
+			planPath: state?.artifacts?.plan,
 			profile,
 			synthesis: validatedSynthesis.value,
 			bundle,
@@ -372,11 +432,13 @@ export function handleRenderReport(input: {
 			grade: evidenceCommit?.grade as Record<string, unknown>[] | undefined,
 			checklists: evidenceCommit?.checklists as Record<string, unknown>[] | undefined,
 			scopeNotes: evidenceCommit?.scopeNotes as string[] | undefined,
-			channelStats: inventory?.channelStats,
+			channelStats: mergedChannelStats,
 			queryLog: inventory?.queryLog,
+			inventory,
+			validatedEvidence: validatedJson,
 			steps: state?.steps ?? [],
 			artifacts: state?.artifacts ?? {},
-		});
+		} as Parameters<typeof renderResearchReport>[0]);
 
 		const defaultTarget = bundle
 			? join("outputs", ".drafts", `${slug}-cited.md`)
@@ -494,6 +556,7 @@ export function handleRenderReport(input: {
 							attempt,
 							...(currentDraftStep?.commitHash ? { candidateDigest: currentDraftStep.commitHash } : {}),
 							...(revalidatedPath ? { claimsValidated: revalidatedPath } : {}),
+							...(Array.isArray(mergedChannelStats) ? { channelStatsSnapshot: mergedChannelStats } : {}),
 							markdown: target.relative,
 							synthesis: validatedSynthesis.value,
 						},

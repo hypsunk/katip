@@ -1,8 +1,9 @@
 // DOI'siz referans doğrulama (halüsinasyon tespiti) ve DOI–üstveri eşleşme denetimi.
 // Hem Pi uzantısı hem derlenen CLI doğrudan kullanabilir; src/ veya extensions/ bağımlılığı yoktur.
-import { foldTurkish, normalizeDoi } from "./identity.mjs";
+import { foldTurkish, normalizeArxivId, normalizeDoi } from "./identity.mjs";
 
 export const HALLUCINATION_CROSSREF_BASE = "https://api.crossref.org";
+export const HALLUCINATION_DATACITE_BASE = "https://api.datacite.org";
 export const HALLUCINATION_OPENALEX_BASE = "https://api.openalex.org";
 export const HALLUCINATION_USER_AGENT = "katip/1.0";
 export const HALLUCINATION_DEFAULT_TIMEOUT_MS = 20_000;
@@ -22,10 +23,13 @@ const LOCAL_INSTITUTIONAL_HOSTS = new Set([
 	"unesdoc.unesco.org", "education.ec.europa.eu", "eur-lex.europa.eu", "oecd.org", "who.int", "worldbank.org",
 ]);
 const LOCAL_INSTITUTIONAL_HOST_SUFFIXES = [".gov.tr", ".edu.tr", ".europa.eu", ".trdizin.gov.tr", ".dergipark.org.tr", ".yok.gov.tr"];
-const LOCAL_INSTITUTIONAL_VENUE_RE = /\b(?:tr\s*dizin|dergipark|y[oö]k\s*tez|ulakb[iİı]m\s*harman|resm[iî]\s*gazete|t[uü][iİı]k)\b/iu;
+const LOCAL_INSTITUTIONAL_VENUE_RE = /\b(?:tr\s*dizin|dergipark|y[oö]k\s*tez|ulakb[iİı]m\s*harman|resm[iî]\s*gazete|t[uü][iİı]k|[uü]niversite(?:si)?|enstit[uü](?:s[uü])?|bakanl[ıi][gğ][ıi]|meb|t\.c\.\s*mill[iî]\s*e[gğ]itim|tbmm|t[uü]b[iİı]tak)\b/iu;
+const THESIS_TYPE_RE = /\b(?:thesis|dissertation|phdthesis|mastersthesis|tez|y[uü]ksek\s*lisans|doktora)\b/iu;
 
 function isLocalOrInstitutionalReference(entry) {
 	const rec = recordValue(entry);
+	const rawType = stringValue(rec.type) ?? stringValue(rec.genre);
+	if (rawType && THESIS_TYPE_RE.test(rawType)) return true;
 	for (const rawUrl of [stringValue(rec.url), stringValue(rec.publisherUrl)]) {
 		if (!rawUrl) continue;
 		try {
@@ -37,8 +41,11 @@ function isLocalOrInstitutionalReference(entry) {
 			// Geçersiz URL yoksayılır.
 		}
 	}
-	const venue = stringValue(rec.venue) ?? stringValue(rec.journal);
-	return Boolean(venue && LOCAL_INSTITUTIONAL_VENUE_RE.test(venue));
+	for (const text of [stringValue(rec.venue), stringValue(rec.journal), stringValue(rec.publisher)]) {
+		if (text && LOCAL_INSTITUTIONAL_VENUE_RE.test(text)) return true;
+	}
+	const authors = Array.isArray(rec.authors) ? rec.authors : [];
+	return authors.some((a) => typeof a === "string" && /\b(?:t\.c\.|bakanl[ıi][gğ][ıi]|meb|y[oö]k|t[uü][iİı]k|kurumu|ba[sş]kanl[ıi][gğ][ıi]|m[uü]d[uü]rl[uü][gğ][uü])\b/iu.test(a));
 }
 
 const recordValue = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
@@ -140,6 +147,7 @@ function extractSingleAuthorSurname(author) {
 	}
 	if (typeof author !== "string") return undefined;
 	const cleaned = author
+		.replace(/\s*\([^)]*\)\s*/gu, " ")
 		.replace(/\b(?:et\s+al\.?|vd\.?|ve\s+ark\.?)\b/giu, "")
 		.replace(/\s+/g, " ")
 		.trim();
@@ -292,16 +300,42 @@ function isUsableTitle(title) {
 	return !PLACEHOLDER_TITLES.has(str.toLowerCase());
 }
 
+const TURKISH_TITLE_HINT_RE = /[ğüşöçıİĞÜŞÖÇ]|\b(?:ve|ile|için|üzerine|arasındaki|ilişki|etkisi|rolü|çalışması|analizi|incelenmesi|değerlendirilmesi|yaklaşım|yöntem|türkçe|türkiye)\b/iu;
+const ENGLISH_TITLE_HINT_RE = /\b(?:the|of|and|for|with|in|on|to|by|as|an|among|between|from|into|through|across|via|during|within|without|against|about|using|based|towards|study|analysis|effect|effects|role|relationship|review|survey|model|models|evaluation|assessment|learning|clinical|patients|students|skills|making|nursing|medical|health|care|education|research|system|systems|method|methods|approach|management|development|application|implementation|comparison|treatment|quality|risk|factors|outcomes|performance|impact|prediction|design|data|network|networks|machine|deep|neural|language|policy|digital|social|public)\b/iu;
+
+function isLikelyBilingualTitlePair(a, b) {
+	const aTr = TURKISH_TITLE_HINT_RE.test(a);
+	const bTr = TURKISH_TITLE_HINT_RE.test(b);
+	if (aTr === bTr) return false;
+	const enSide = aTr ? b : a;
+	return ENGLISH_TITLE_HINT_RE.test(enSide);
+}
+
+function collectCandidateTitles(msg) {
+	const titles = [];
+	const push = (t) => {
+		const s = stringValue(t);
+		if (s && !titles.includes(s)) titles.push(s);
+	};
+	for (const t of arrayValue(msg.title)) push(t);
+	for (const t of arrayValue(msg["original-title"])) push(t);
+	const mainTitle = stringValue(arrayValue(msg.title)[0]);
+	const sub = stringValue(arrayValue(msg.subtitle)[0]);
+	if (mainTitle && sub) push(`${mainTitle}: ${sub}`);
+	return titles;
+}
+
 /**
- * DOI taşıyan bir referansın başlık ve yazarlarının Crossref kaydıyla eşleşip eşleşmediğini doğrular.
+ * DOI taşıyan bir referansın başlık ve yazarlarının Crossref/DataCite/OpenAlex kaydıyla eşleşip eşleşmediğini doğrular.
  */
-export function verifyDoiMetadataMatch(entry, crossrefMessage) {
+export function verifyDoiMetadataMatch(entry, crossrefMessage, options = {}) {
 	const rec = recordValue(entry);
 	const msg = recordValue(crossrefMessage);
 	const claimedTitle = stringValue(rec.title);
-	const crossrefTitle = stringValue(arrayValue(msg.title)[0]);
+	const candidateTitles = collectCandidateTitles(msg);
+	const primaryTitle = candidateTitles[0];
 
-	if (!isUsableTitle(claimedTitle) || !isUsableTitle(crossrefTitle)) {
+	if (!isUsableTitle(claimedTitle) || !isUsableTitle(primaryTitle)) {
 		return {
 			matched: true,
 			skipped: true,
@@ -309,11 +343,19 @@ export function verifyDoiMetadataMatch(entry, crossrefMessage) {
 			authorsCompatible: true,
 			yearDiff: null,
 			...(claimedTitle ? { claimedTitle } : {}),
-			...(crossrefTitle ? { crossrefTitle } : {}),
+			...(primaryTitle ? { crossrefTitle: primaryTitle } : {}),
 		};
 	}
 
-	const titleSimilarity = computeTitleSimilarity(claimedTitle, crossrefTitle);
+	let crossrefTitle = primaryTitle;
+	let titleSimilarity = computeTitleSimilarity(claimedTitle, primaryTitle);
+	for (const alt of candidateTitles.slice(1)) {
+		const sim = computeTitleSimilarity(claimedTitle, alt);
+		if (sim > titleSimilarity) {
+			titleSimilarity = sim;
+			crossrefTitle = alt;
+		}
+	}
 	const claimedAuthors = Array.isArray(rec.authors) ? rec.authors : Array.isArray(rec.author) ? rec.author : [];
 	const crossrefAuthors = formatCrossrefAuthors(msg.author);
 	const authorCheck = compareAuthorLists(claimedAuthors, crossrefAuthors);
@@ -321,7 +363,16 @@ export function verifyDoiMetadataMatch(entry, crossrefMessage) {
 	const crossrefYear = extractCrossrefYear(msg);
 	const yearCheck = evaluateYearCompatibility(claimedYear, crossrefYear);
 
-	const titleTooLow = titleSimilarity < DOI_METADATA_TITLE_THRESHOLD;
+	const bilingualMatched =
+		titleSimilarity < DOI_METADATA_TITLE_THRESHOLD
+		&& authorCheck.hasBoth
+		&& authorCheck.compatible
+		&& authorCheck.overlapRatio >= 0.5
+		&& yearCheck.compatible
+		&& !yearCheck.strongConflict
+		&& candidateTitles.some((cand) => isLikelyBilingualTitlePair(claimedTitle, cand));
+
+	const titleTooLow = titleSimilarity < DOI_METADATA_TITLE_THRESHOLD && !bilingualMatched;
 	const partialWithAuthorConflict = titleSimilarity < FUZZY_VERIFIED_TITLE_THRESHOLD
 		&& authorCheck.hasBoth
 		&& !authorCheck.compatible;
@@ -330,6 +381,7 @@ export function verifyDoiMetadataMatch(entry, crossrefMessage) {
 		const pct = Math.round(titleSimilarity * 100);
 		const authorNote = authorCheck.hasBoth && !authorCheck.compatible ? " ve yazar soyadları örtüşmüyor" : "";
 		const yearNote = yearCheck.strongConflict ? ` (yıl farkı: ${yearCheck.diff})` : "";
+		const registryLabel = options.registry === "datacite" ? "DataCite" : options.registry === "openalex" ? "OpenAlex" : "Crossref";
 		return {
 			matched: false,
 			skipped: false,
@@ -341,13 +393,14 @@ export function verifyDoiMetadataMatch(entry, crossrefMessage) {
 			crossrefTitle,
 			...(crossrefAuthors.length ? { crossrefAuthors } : {}),
 			...(crossrefYear !== undefined ? { crossrefYear } : {}),
-			reason: `DOI başka bir yayına işaret ediyor olabilir: beklenen başlık "${claimedTitle}" ile Crossref kaydı "${crossrefTitle}" uyuşmuyor (başlık benzerliği: %${pct}${authorNote}${yearNote}).`,
+			reason: `DOI başka bir yayına işaret ediyor olabilir: beklenen başlık "${claimedTitle}" ile ${registryLabel} kaydı "${crossrefTitle}" uyuşmuyor (başlık benzerliği: %${pct}${authorNote}${yearNote}).`,
 		};
 	}
 
 	return {
 		matched: true,
 		skipped: false,
+		...(bilingualMatched ? { bilingualMatch: true } : {}),
 		titleSimilarity,
 		authorsCompatible: authorCheck.compatible,
 		yearDiff: yearCheck.diff,
@@ -455,6 +508,69 @@ export async function verifyDoiLessReference(entry, options = {}) {
 	const errors = [];
 	let best = null;
 
+	// 0) arXiv URL/kimliği varsa DataCite `10.48550/arxiv.<id>` doğrudan doğrulaması
+	const arxivId =
+		normalizeArxivId(rec.arxivId ?? rec.arxiv_id) ??
+		normalizeArxivId(rec.url) ??
+		normalizeArxivId(rec.publisherUrl) ??
+		normalizeArxivId(rec.openAccessPdf);
+	if (arxivId) {
+		const arxivDoi = `10.48550/arxiv.${arxivId}`;
+		const dcUrl = new URL(`${HALLUCINATION_DATACITE_BASE}/dois/${arxivDoi.split("/").map(encodeURIComponent).join("/")}`);
+		try {
+			const payload = await runPaced(options.pacer, 150, () =>
+				fetchLookupJson(dcUrl, {
+					fetchFn: options.fetchFn,
+					timeoutMs: options.timeoutMs,
+					signal: options.signal,
+					headers: { "user-agent": buildUserAgent(mailto) },
+				}),
+			);
+			sourcesChecked.push("datacite");
+			const attrs = recordValue(recordValue(payload).data?.attributes);
+			const dcTitle = stringValue(recordValue(arrayValue(attrs.titles)[0]).title);
+			if (dcTitle) {
+				const dcAuthors = arrayValue(attrs.creators).map((c) => {
+					const cr = recordValue(c);
+					const fam = stringValue(cr.familyName), giv = stringValue(cr.givenName);
+					return fam ? (giv ? `${giv} ${fam}` : fam) : stringValue(cr.name);
+				}).filter(Boolean);
+				const scored = scoreCandidate(claimed, {
+					source: "datacite",
+					resolvedDoi: arxivDoi,
+					matchedTitle: dcTitle,
+					title: dcTitle,
+					authors: dcAuthors,
+					year: parseYear(attrs.publicationYear),
+					venue: stringValue(recordValue(attrs.container).title) ?? stringValue(attrs.publisher) ?? "arXiv",
+				});
+				if (scored.isHighConfidence || (scored.titleSimilarity >= DOI_METADATA_TITLE_THRESHOLD && (!scored.authorCheck.hasBoth || scored.authorCheck.compatible))) {
+					return {
+						status: "verified",
+						matchMethod: "arxiv_datacite",
+						suspectedHallucination: false,
+						confidence: Math.max(scored.confidence, scored.titleSimilarity),
+						titleSimilarity: scored.titleSimilarity,
+						resolvedDoi: arxivDoi,
+						matchedTitle: scored.matchedTitle,
+						matchedAuthors: scored.authors,
+						...(scored.year !== undefined ? { matchedYear: scored.year } : {}),
+						...(scored.venue ? { matchedVenue: scored.venue } : {}),
+						matchedSource: "datacite",
+						sourcesChecked,
+					};
+				}
+				best = pickBetterCandidate(best, scored);
+			}
+		} catch (error) {
+			if (error && typeof error === "object" && "status" in error && error.status === 404) {
+				sourcesChecked.push("datacite");
+			} else {
+				errors.push(`DataCite: ${errMsg(error)}`);
+			}
+		}
+	}
+
 	// 1) Crossref bibliyografik sorgu
 	const crQuery = [claimedTitle, claimedSurnames[0], claimedYear ? String(claimedYear) : undefined].filter(Boolean).join(" ");
 	const crUrl = new URL(`${HALLUCINATION_CROSSREF_BASE}/works`);
@@ -549,6 +665,16 @@ export async function verifyDoiLessReference(entry, options = {}) {
 		};
 	}
 
+	if (isLocalOrInstitutionalReference(entry)) {
+		return {
+			status: "unverified",
+			suspectedHallucination: false,
+			sourcesChecked,
+			reason: "Yerel/kurumsal dizin, tez veya resmî kurum kaynağı Crossref/OpenAlex kayıtlarında doğrulanamadı; manuel doğrulama önerilir.",
+			...(errors.length ? { error: errors.join("; ") } : {}),
+		};
+	}
+
 	if (best?.isPartialConflict) {
 		const conflictParts = [];
 		if (best.authorCheck.hasBoth && !best.authorCheck.compatible) conflictParts.push("yazar soyadları uyuşmuyor");
@@ -570,15 +696,7 @@ export async function verifyDoiLessReference(entry, options = {}) {
 		};
 	}
 
-	if (sourcesChecked.length > 0) {
-		if (isLocalOrInstitutionalReference(entry)) {
-			return {
-				status: "unverified",
-				suspectedHallucination: false,
-				sourcesChecked,
-				reason: "Yerel/kurumsal dizin veya resmî kurum kaynağı Crossref/OpenAlex kayıtlarında bulunamadı; manuel doğrulama önerilir.",
-			};
-		}
+	if (sourcesChecked.length > 0 && errors.length === 0) {
 		return {
 			status: "not_found",
 			suspectedHallucination: true,
@@ -590,8 +708,8 @@ export async function verifyDoiLessReference(entry, options = {}) {
 	return {
 		status: "unverified",
 		suspectedHallucination: false,
-		sourcesChecked: [],
-		reason: "DOI'siz kaynak çevrimiçi dizinlerde doğrulanamadı (Crossref/OpenAlex erişim hatası).",
+		sourcesChecked,
+		reason: "DOI'siz kaynak çevrimiçi dizinlerde tam doğrulanamadı (Crossref/OpenAlex/DataCite erişim hatası veya hız sınırı).",
 		...(errors.length ? { error: errors.join("; ") } : {}),
 	};
 }

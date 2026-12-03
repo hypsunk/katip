@@ -283,7 +283,12 @@ export const AUX_PAYLOAD_PARAM_SCHEMA = Type.Object(
 	},
 	{
 		additionalProperties: true,
-		description: "belge_uret için yardımcı komut JSON nesnesi (docKind'a göre ek alanlar içerir).",
+		description:
+			"belge_uret için yardımcı komut JSON nesnesi (her docKind içindeki alt öğelerde additionalProperties: false uygulanır). Önemli enum/alanlar: " +
+			"denetle → checks[{claim,reported,actualCode,status:\"uyumlu\"|\"uyumsuz\"|\"eksik\"|\"belirsiz\",risk}]; " +
+			"incele → verificationStatus?:\"PASS\"|\"PASS WITH NOTES\"|\"BLOCKED\", blockedReason?, strengths:string[], criticalIssues/majorIssues/minorIssues[{id,text,section?,quote?}]; " +
+			"tarif → recipes[{name,source,result,dataset,method,hyperparameters,compute,codeOrDocs,status:\"verified\"|\"unverified\"|\"blocked\"|\"inferred\"}]; " +
+			"tekrarla → claimsMatrix[{claim,dataset,metric,codePath,status:\"tekrarlandı\"|\"kısmen\"|\"başarısız\"|\"engellendi\"}].",
 	},
 );
 
@@ -293,7 +298,9 @@ export const SKELETON_HINTS: Record<string, string> = {
 	kanit_paketi_kur:
 		'{"schemaVersion":1,"claims":[{"id":"c1","text":"...","critical":true}],"evidence":[{"claimId":"c1","snapshotId":"n-...","quotes":["birebir alıntı",{"quote":"tekrar eden alıntı","occurrence":0}],"assessment":"assessed","verdict":"supports","rationale":"..."}]}',
 	rapor_uret:
-		'{"schemaVersion":1,"title":"...","executiveSummary":["..."],"includedRecordIds":["R1"],"sections":[{"title":"...","blocks":[{"kind":"claim","text":"... [@R1]","claimIds":["c1"]},{"kind":"context","text":"Bağlam özeti [@R1]."}]}],"evidenceGaps":["..."]}',
+		'{"schemaVersion":1,"title":"...","executiveSummary":["..."],"includedRecordIds":["R1"],"sections":[{"title":"...","blocks":[{"kind":"claim","text":"... [@R1]","claimIds":["c1"]},{"kind":"context","text":"Bağlam özeti [@R1].","table":{"headers":["Çalışma","Bulgu"],"rows":[["[@R1]","..."]],"artifactRefs":["outputs/.drafts/<slug>-inventory.json"]}}]}],"evidenceGaps":["..."]}',
+	evidence_sistemli:
+		'{"prisma":{"identified":120,"duplicates":20,"screened":100,"excluded_title_abstract":70,"reports_sought":30,"not_retrieved":5,"assessed_fulltext":25,"excluded_fulltext":15,"included_reports":10,"included_studies":10},"quality":[{"tool":"RoB2","reportId":"R1","domains":[{"id":"D1","judgment":"low","rationale":"...","evidenceRefs":["R1"]}],"assessor":{"id":"researcher"}}],"grade":[{"comparisonId":"C1","outcomeId":"O1","timepoint":"12w","certainty":"moderate","domains":{"risk_of_bias":{"status":"assessed","reason":"...","evidenceRefs":["R1"]},"inconsistency":{"status":"not_applicable","reason":"..."},"indirectness":{"status":"not_applicable","reason":"..."},"imprecision":{"status":"not_applicable","reason":"..."},"publication_bias":{"status":"not_applicable","reason":"..."},"large_effect":{"status":"not_applicable","reason":"..."},"dose_response":{"status":"not_applicable","reason":"..."},"residual_confounding":{"status":"not_applicable","reason":"..."}},"contributingReportIds":["R1"],"evidenceDigest":"sha256:...","assessor":{"id":"researcher"}}],"checklists":[{"standard":"PRISMA2020","itemId":"1","status":"met","artifactRefs":["outputs/.plans/<slug>.md"],"assessor":{"id":"researcher"}}]}',
 	inceleme_kaydet:
 		'{"schemaVersion":1,"summary":"...","findings":[{"id":"F1","severity":"MAJOR","reason":"...","fix":"..."}],"decision":"...","strengths":[],"questions":[],"revisionPlan":[]}',
 	ozet:
@@ -303,7 +310,7 @@ export const SKELETON_HINTS: Record<string, string> = {
 	denetle:
 		'{"schemaVersion":1,"title":"...","paperRef":"...","repoRef":"...","summary":"...","checks":[{"claim":"...","reported":"...","actualCode":"...","status":"uyumlu","risk":"..."}],"missingCode":[],"unclearDefaults":[],"reproductionRisks":[],"sources":[{"title":"...","url":"..."}]}',
 	incele:
-		'{"schemaVersion":1,"title":"...","documentRef":"...","overallAssessment":"...","strengths":["..."],"criticalIssues":[],"majorIssues":[{"id":"M1","text":"..."}],"minorIssues":[],"reproducibility":"...","recommendation":"...","sources":[{"title":"...","url":"..."}]}',
+		'{"schemaVersion":1,"title":"...","documentRef":"...","verificationStatus":"PASS","overallAssessment":"...","strengths":["..."],"criticalIssues":[],"majorIssues":[{"id":"M1","text":"...","section":"...","quote":"..."}],"minorIssues":[],"reproducibility":"...","recommendation":"...","sources":[{"title":"...","url":"..."}]}',
 	tarif:
 		'{"schemaVersion":1,"title":"...","targetTask":"...","recommendation":"...","recipes":[{"name":"...","source":"...","result":"...","dataset":"...","method":"...","hyperparameters":"...","compute":"...","codeOrDocs":"...","status":"verified"}],"datasetNotes":["..."],"implementationPlan":["..."],"knownGaps":["..."],"sources":[{"title":"...","url":"..."}]}',
 	taslak:
@@ -314,8 +321,16 @@ export const SKELETON_HINTS: Record<string, string> = {
 		'{"schemaVersion":1,"title":"...","degreeLevel":"yüksek lisans","problemStatement":"...","purposeAndSignificance":"...","researchQuestions":["..."],"hypothesesOrAssumptions":["..."],"literatureGapSummary":"...","methodologyPlan":"...","ethicsAndKvkkChecklist":{"ethicsApprovalRequired":true,"kvkkScope":"...","informedConsentPlan":"...","dataRetentionPlan":"..."},"timeline":[{"phase":"...","period":"...","deliverable":"..."}],"expectedContributions":["..."],"limitations":["..."],"sources":[{"title":"...","url":"..."}]}',
 };
 
+const SKELETON_ENUM_NOTES: Record<string, string> = {
+	denetle: 'checks[].status değerleri: "uyumlu" | "uyumsuz" | "eksik" | "belirsiz"',
+	incele: 'verificationStatus değerleri: "PASS" | "PASS WITH NOTES" | "BLOCKED" (blockedReason isteğe bağlı); strengths: string[]',
+	tarif: 'recipes[].status değerleri: "verified" | "unverified" | "blocked" | "inferred"',
+	rapor_uret: 'table.artifactRefs en az 1 geçerli artefakt yolu dizisi olmalıdır (boş verilirse motor varsayılan envanter/kanıt yolunu ekler).',
+};
+
 export function appendSchemaHint(feedback: string, key: string): string {
 	const hint = SKELETON_HINTS[key];
 	if (!hint) return feedback;
-	return `${feedback}\n\nBeklenen minimal JSON iskeleti (${key}):\n${hint}`;
+	const note = SKELETON_ENUM_NOTES[key];
+	return `${feedback}\n\nBeklenen minimal JSON iskeleti (${key}):\n${hint}${note ? `\nNot: ${note}` : ""}`;
 }

@@ -193,14 +193,25 @@ function parseBibEntries(bibLines) {
 	});
 }
 
+function stripMathFromLines(lines) {
+	return lines
+		.join("\n")
+		.replace(/\$\$[\s\S]*?\$\$/gu, " ")
+		.replace(/(?<!\\)\$(?!\$|\s)([^$\n]*?\S)(?<!\\)\$(?!\d)/gu, (full, inner) =>
+			/^\d[\d.,]*\s+/u.test(inner) ? full : " ",
+		)
+		.split("\n");
+}
+
 function scanBracketsInLines(lines) {
 	const unresolvedCitekeys = [], unresolvedSeen = new Set(), bracketCitedNumbers = new Set();
-	for (const line of lines) {
+	for (const line of stripMathFromLines(lines)) {
 		if (/^\s{0,3}\[[^\]]+\]:\s/u.test(line)) continue;
 		for (let i = 0; i < line.length;) {
 			if (line[i] !== "[") { i += 1; continue; }
 			const closeIdx = line.indexOf("]", i + 1);
 			if (closeIdx === -1) break;
+			const prevChar = i > 0 ? line[i - 1] : "";
 			const nextChar = line[closeIdx + 1] ?? "";
 			if (nextChar === "(" || nextChar === ":") { i = closeIdx + 1; continue; }
 			const inner = line.slice(i + 1, closeIdx);
@@ -216,7 +227,13 @@ function scanBracketsInLines(lines) {
 						if (n > 0) bracketCitedNumbers.add(n);
 					}
 				}
-			} else if (/^[0-9][0-9,\s;\-–çelişki:]*$/iu.test(inner)) {
+			} else if (
+				/^[0-9][0-9,\s;\-–çelişki:]*$/iu.test(inner)
+				&& !/[\p{L}\p{N}_$]/u.test(prevChar)
+				&& !/[\p{L}\p{N}_]/u.test(nextChar)
+				&& !(/\d,\d/u.test(inner) && inner.includes(";"))
+				&& !/^\s*\d+,\d+\s*[-–]\s*\d+,\d+\s*$/u.test(inner)
+			) {
 				for (const tok of inner.split(/[,;]/u)) {
 					const range = /(\d+)\s*[-–]\s*(\d+)/u.exec(tok);
 					if (range) {

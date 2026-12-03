@@ -4,7 +4,14 @@ import type { LintIssue } from "./output-linter.mjs";
 export interface AuxiliarySourceLink {
 	title: string;
 	url: string;
+	authors?: string[];
+	year?: number;
+	doi?: string;
+	venue?: string;
 }
+
+export declare function formatAuxSourceLine(source: AuxiliarySourceLink, index: number): string;
+export declare function sanitizeSectionBody(raw: unknown, parentHeading?: string): string;
 
 export interface TekrarlaPayload {
 	schemaVersion: 1;
@@ -79,7 +86,12 @@ export declare function renderAuxiliaryProvenance(input: {
 	date: string;
 }): string;
 
+export interface CheckAuxiliaryCitationBoundsOptions {
+	docKind?: string;
+}
+
 export declare function checkAuxiliaryCitationBounds(
 	markdown: string,
 	sourceCount: number,
+	options?: CheckAuxiliaryCitationBoundsOptions,
 ): LintIssue[];

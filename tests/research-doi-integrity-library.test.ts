@@ -75,6 +75,12 @@ test("verifyReferencesIntegrity: doğrulanmış DOI, uydurma/404 DOI, concern, c
 			}
 			return jsonResponse({ status: "error" }, 404);
 		}
+		if (url.hostname === "api.datacite.org") {
+			return jsonResponse({ errors: [{ status: "404", title: "Not found" }] }, 404);
+		}
+		if (url.hostname === "api.openalex.org") {
+			return jsonResponse({ results: [] });
+		}
 		throw new Error(`Beklenmeyen istek: ${url.toString()}`);
 	}) as typeof fetch;
 
@@ -121,8 +127,12 @@ test("verifyReferencesIntegrity: doğrulanmış DOI, uydurma/404 DOI, concern, c
 	assert.equal(report.results[4]?.status, "unverified");
 	assert.equal(report.results[4]?.doi, undefined);
 	assert.match(report.results[4]?.reason ?? "", /DOI eksik/);
-	// 4 benzersiz Crossref DOI'si artık tek toplu /works?filter=... çağrısında doğrulanır.
-	assert.equal(requestedUrls.length, 1);
+	// 4 benzersiz Crossref DOI'si tek toplu /works?filter=... çağrısında sorgulanır;
+	// Crossref'te bulunmayan fakeDoi için DataCite -> OpenAlex yedeği denenir (toplam 3 çağrı).
+	assert.equal(requestedUrls.length, 3);
+	assert.equal(requestedUrls.filter((u) => u.startsWith("https://api.crossref.org/works?")).length, 1);
+	assert.equal(requestedUrls.filter((u) => u.startsWith("https://api.datacite.org/dois/")).length, 1);
+	assert.equal(requestedUrls.filter((u) => u.startsWith("https://api.openalex.org/works?")).length, 1);
 
 	const formatted = formatIntegrityReportTurkish(report);
 	assert.match(formatted, /Kaynak Bütünlük ve DOI Doğrulama Raporu/);

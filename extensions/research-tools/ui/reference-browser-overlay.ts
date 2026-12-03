@@ -1,4 +1,5 @@
 import type { ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { canUseTuiOverlay } from "./tui-guard.js";
 import {
 	type Component,
 	type Focusable,
@@ -191,7 +192,7 @@ export async function openReferenceBrowserOverlay(
 	workspace: string,
 	libraryPath?: string,
 ): Promise<ReferenceBrowserSelection | undefined> {
-	if (typeof ctx.ui?.custom !== "function") return undefined;
+	if (!canUseTuiOverlay(ctx)) return undefined;
 	const library = readReferenceLibrary(workspace, libraryPath);
 	if (library.entries.length === 0) {
 		ctx.ui.notify("Kaynak kütüphanesi boş. /kaynak ice-aktar veya /scrape ile kaynak ekleyin.", "info");

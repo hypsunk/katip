@@ -220,15 +220,22 @@ test("/arastirma panel offers resume-first for incomplete runs and DOCX-first fo
 		assert.equal(overlayStep, 2);
 		assert.equal(chosenEditor, "/derinarastir --devam devam-kosu");
 
-		// Non-TUI mode preserves direct `/arastirma durum <slug>` placement
+		// Non-TUI (RPC) mode skips `ui.custom` overlay, uses `ui.select` fallback, and preserves direct `/arastirma durum <slug>` placement
 		let fallbackEditor = "";
-		let nonTuiCalls = 0;
+		let nonTuiCustomCalls = 0;
+		let nonTuiSelectCalls = 0;
 		await handler("panel", {
+			mode: "rpc",
+			hasUI: true,
 			cwd: workspace,
 			ui: {
 				custom: async () => {
-					nonTuiCalls += 1;
-					return "bitmis-kosu";
+					nonTuiCustomCalls += 1;
+					return undefined;
+				},
+				select: async (_title: string, options: string[]) => {
+					nonTuiSelectCalls += 1;
+					return options.find((opt) => opt.startsWith("bitmis-kosu"));
 				},
 				setEditorText: (text: string) => {
 					fallbackEditor = text;
@@ -236,7 +243,8 @@ test("/arastirma panel offers resume-first for incomplete runs and DOCX-first fo
 				notify: () => {},
 			},
 		} as unknown as ExtensionContext);
-		assert.equal(nonTuiCalls, 1);
+		assert.equal(nonTuiCustomCalls, 0);
+		assert.equal(nonTuiSelectCalls, 1);
 		assert.equal(fallbackEditor, "/arastirma durum bitmis-kosu");
 	} finally {
 		rmSync(workspace, { recursive: true, force: true });

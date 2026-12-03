@@ -4,6 +4,7 @@ import { testableScienceDatabases } from "../databases/science-databases.js";
 import { normalizeDoi, normalizeTitle } from "../../../scripts/lib/research/identity.mjs";
 import { upsertRecordsToLibrary, type LibraryRecordInput, type UpsertRecordsResult } from "../../../scripts/lib/research/index.mjs";
 import { openMultiSelectOverlay, openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
+import { canUseTuiOverlay } from "../ui/tui-guard.js";
 import {
 	foldSiteText as fold,
 	resolveSite,
@@ -538,7 +539,7 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 	): Promise<"read" | "save" | "summarize" | "none"> => {
 		if (!ctx.hasUI) return "none";
 		const summarizeCmd = buildSummarizeCommand(row);
-		if (typeof ctx.ui.custom === "function") {
+		if (canUseTuiOverlay(ctx)) {
 			const picked = await openSearchableOverlay<"read" | "save" | "summarize" | "none">(ctx as unknown as ExtensionContext, {
 				title: "Tam metin okunsun mu?",
 				placeholder: "İşlem seçin...",
@@ -570,6 +571,7 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 		site: SearchSite,
 		query: string,
 		index: number,
+		save?: boolean,
 	): Promise<void> => {
 		let found: { row?: Record<string, unknown>; source: string };
 		try {
@@ -590,6 +592,9 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 			display: true,
 			details: { source: found.source, query, read: index, fullText: target },
 		});
+		if (save) {
+			saveSingleRowWithNotify(ctx, found.row);
+		}
 		if (target) {
 			const action = await askEntryAction(ctx, target, found.row);
 			if (action === "read") pi.sendUserMessage(`Şu makaleyi tam metninden oku ve araştırma açısından özetle: ${target}`);
@@ -633,7 +638,7 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 			if (!ctx.hasUI || !pageRows.length) return;
 			const hasNext = pageHasMore(result, rows.length, offset, limit);
 
-			if (typeof ctx.ui.custom === "function") {
+			if (canUseTuiOverlay(ctx)) {
 				const rowItems = pageRows.map((row, i) => {
 					const title = collapse(String(row.title ?? row.titleTr ?? row.display_name ?? row.doi ?? "?"));
 					const yearVal = row.year ?? row.publication_year ?? row.publicationYear;
@@ -749,12 +754,23 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 			const { site: siteId, query, read, page, save } = splitSearchInvocation(args);
 
 			if (!siteId) {
+				const unknownToken = query ? query.split(/\s+/u)[0] : undefined;
 				if (!ctx.hasUI) {
-					ctx.ui.notify(`${siteListLines().join("\n")}\n\nKullanım: /arama <kaynak> <sorgu>`, "info");
+					const prefix = unknownToken ? `Bilinmeyen arama kaynağı: "${unknownToken}".\n` : "";
+					ctx.ui.notify(
+						`${prefix}${siteListLines().join("\n")}\n\nKullanım: /arama <kaynak> <sorgu>`,
+						unknownToken ? "warning" : "info",
+					);
 					return;
 				}
+				if (unknownToken) {
+					ctx.ui.notify(
+						`Bilinmeyen arama kaynağı: "${unknownToken}". Desteklenen bir kaynak seçin veya /arama <kaynak> <sorgu> kullanın.`,
+						"warning",
+					);
+				}
 				let picked: string | undefined;
-				if (typeof ctx.ui.custom === "function") {
+				if (canUseTuiOverlay(ctx)) {
 					picked = await openSearchableOverlay<string>(ctx as unknown as ExtensionContext, {
 						title: `KATIP Kaynak Araması (${SEARCH_SITES.length} kaynak)`,
 						placeholder: "Kaynak adı, kategori veya kip filtrele (trdizin, pubmed, doi)...",
@@ -765,7 +781,11 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 					picked = selected ? selected.split(" — ")[0] : undefined;
 				}
 				if (!picked) {
-					ctx.ui.notify(`Kullanım: /arama <kaynak> [--sayfa <no>] [--oku <no>] [--kaydet] <sorgu>\n${siteListLines().join("\n")}`, "info");
+					const prefix = unknownToken ? `Bilinmeyen arama kaynağı: "${unknownToken}". ` : "";
+					ctx.ui.notify(
+						`${prefix}Kullanım: /arama <kaynak> [--sayfa <no>] [--oku <no>] [--kaydet] <sorgu>\n${siteListLines().join("\n")}`,
+						unknownToken ? "warning" : "info",
+					);
 					return;
 				}
 				ctx.ui.setEditorText(`/arama ${picked} `);
@@ -798,7 +818,7 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 			}
 
 			if (read !== undefined) {
-				await openEntry(ctx, site, query, read);
+				await openEntry(ctx, site, query, read, save);
 				return;
 			}
 

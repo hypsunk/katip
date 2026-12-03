@@ -12,10 +12,16 @@ export declare function profileIdForState(state: Pick<RunState, "workflow" | "mo
 
 export declare function validatePrismaArithmetic(counts: unknown): string[];
 
+export declare function normalizePrismaAliasCounts(rawCounts: unknown): {
+	counts: unknown;
+	warnings: string[];
+};
+
 export declare function resolveSystematicPrisma(evidence: unknown): {
 	ok: boolean;
 	prisma: SystematicPrismaInput | null;
 	problems: string[];
+	warnings: string[];
 };
 
 export interface SystematicValidationOptions {

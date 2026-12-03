@@ -1,5 +1,5 @@
 // Yayın protokolü.
-import type { ResearchInventory } from "./inventory.mjs";
+import type { ChannelStat, ResearchInventory } from "./inventory.mjs";
 import type { ReportSource, ResearchSynthesis } from "./render.mjs";
 import type { EvidenceBundle, PublicationResult, PendingPublication, PublishedManifest, RunState } from "./types.mjs";
 
@@ -42,6 +42,24 @@ export declare function resolveScopedPublicationSources(input: {
 	resolvedBundle?: EvidenceBundle | Record<string, unknown> | null;
 	inventory?: ResearchInventory | null;
 }): ReportSource[];
+
+export declare function applyOfflineRetractionWatchSync<T extends Record<string, unknown>>(sources: T[], cachePath?: string): T[];
+
+export declare function mergeLiveChannelStats(
+	baseStats: ChannelStat[] | undefined,
+	receipts: unknown[],
+	mode: string | null | undefined,
+): ChannelStat[] | undefined;
+
+export declare function resolvePublicationLibraryInput(
+	workspace: string,
+	state: RunState,
+): {
+	scopedSources?: ReportSource[];
+	synthesis?: ResearchSynthesis | Record<string, unknown>;
+	inventory?: ResearchInventory;
+	resolvedBundle?: EvidenceBundle | Record<string, unknown>;
+};
 
 export declare function buildPublicationFiles(workspace: string, slug: string): {
 	final: string;

@@ -31,6 +31,8 @@ import { labelDocxModeTr } from "../../research-tools/ui/labels-tr.js";
 import { sendKatipReport } from "../../research-tools/ui/message-renderers.js";
 import { publishNextSteps } from "../../research-tools/ui/next-steps-widget.js";
 import { openSearchableOverlay } from "../../research-tools/ui/overlay-picker.js";
+import { canUseTuiOverlay } from "../../research-tools/ui/tui-guard.js";
+import { restoreThesisInventoryIntegrity, snapshotThesisInventoryIntegrity } from "../plugins/thesis-integrity.js";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -40,7 +42,7 @@ type SelectOption<T> = { label: string; value: T };
 const resolveKatipSettingsPath = (): string => resolve(getAgentDir(), "settings.json");
 
 async function selectOption<T>(ctx: CommandContext, title: string, options: SelectOption<T>[]): Promise<T | undefined> {
-	if (typeof ctx.ui?.custom === "function") {
+	if (canUseTuiOverlay(ctx)) {
 		return openSearchableOverlay<T>(ctx, {
 			title,
 			placeholder: "Seçenek filtrele...",
@@ -529,9 +531,9 @@ async function handleDocxSettingsCommand(pi: ExtensionAPI, args: string, ctx: Co
 	}
 
 	if (trimmed === "stil" || trimmed === "--stil") {
-		if (ctx.hasUI && (typeof ctx.ui?.custom === "function" || typeof ctx.ui?.select === "function")) {
+		if (ctx.hasUI && (canUseTuiOverlay(ctx) || typeof ctx.ui?.select === "function")) {
 			const current = getConfiguredDocxExport(settingsPath);
-			const selected = typeof ctx.ui?.custom === "function"
+			const selected = canUseTuiOverlay(ctx)
 				? await openSearchableOverlay<string>(ctx, {
 						title: "DOCX Atıf Stili Seçin (Canlı Önizleme)",
 						placeholder: "Stil filtrele (apa, isnad, ieee, vancouver)...",
@@ -700,7 +702,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 				return;
 			}
 			if (!parsed.slug && !parsed.reportPath) {
-				if (ctx.hasUI && (typeof ctx.ui?.custom === "function" || typeof ctx.ui?.select === "function")) {
+				if (ctx.hasUI && (canUseTuiOverlay(ctx) || typeof ctx.ui?.select === "function")) {
 					const slugEntries = listWorkspaceDocxSlugs(ctx.cwd, Boolean(parsed.thesisMode));
 					if (slugEntries.length === 0) {
 						ctx.ui.notify(
@@ -711,7 +713,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 						);
 						return;
 					}
-					if (typeof ctx.ui?.custom === "function" && !args.trim()) {
+					if (canUseTuiOverlay(ctx) && !args.trim()) {
 						const wiz = await runDocxExportWizard(ctx, {
 							slugs: slugEntries.map((e) => ({ slug: e.slug, kindLabel: formatSlugKindLabel(e), isThesis: e.hasThesis && !e.hasOutput && !e.hasPaper })),
 							formats: getOrderedDocxFormats(),
@@ -760,15 +762,21 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 				let locale = parsed.locale;
 				const lines: string[] = [];
 
+				let hasExplicitProfile = Boolean(profile);
+				let liveIntegrityReport: Awaited<ReturnType<typeof verifySourcesGate>>["report"] | undefined;
+
 				if (parsed.thesisMode && parsed.slug) {
+					const integritySnapshot = snapshotThesisInventoryIntegrity(ctx.cwd, parsed.slug);
 					const assembled = assembleThesis({
 						workspace: ctx.cwd,
 						slug: parsed.slug,
 						...(citationStyle ? { citationStyle } : {}),
 						...(locale ? { locale } : {}),
 					});
+					restoreThesisInventoryIntegrity(ctx.cwd, parsed.slug, integritySnapshot, assembled.inventoryPath);
 					reportPath = assembled.outputPath;
 					assembledInventoryPath = assembled.inventoryPath;
+					if (assembled.profile) hasExplicitProfile = true;
 					profile = profile ?? assembled.profile;
 					citationStyle = citationStyle ?? assembled.citationStyle;
 					locale = locale ?? assembled.locale;
@@ -790,6 +798,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 								onProgress: (p) => update({ completed: p.completed, total: p.total, detail: p.current }),
 							}),
 					);
+					liveIntegrityReport = gate.report;
 					lines.push(gate.formattedReport);
 					if (!gate.passed) {
 						lines.push(`Uyarı (DOCX doğrulama): ${gate.summaryLine}`);
@@ -806,30 +815,40 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 					}
 				}
 
+				const exportOptions = {
+					workspace: ctx.cwd,
+					slug: parsed.slug,
+					reportPath,
+					outDir: parsed.outDir,
+					formats: plugins,
+					appRoot: APP_ROOT,
+					profile: profile ?? active.profile,
+					...(hasExplicitProfile ? { explicitProfile: true } : {}),
+					...(parsed.thesisMode ? { thesisMode: true } : {}),
+					...(liveIntegrityReport ? { integrityReport: liveIntegrityReport } : {}),
+					...(citationStyle ?? active.citationStyle ? { citationStyle: citationStyle ?? active.citationStyle } : {}),
+					...(locale ?? active.locale ? { locale: locale ?? active.locale } : {}),
+					...(parsed.blindReview ?? active.blindReview ? { blindReview: true } : {}),
+					...(parsed.preflight ?? active.preflight ? { preflight: true } : {}),
+				};
 				const runResult = await withCommandSpinner(
 					ctx,
 					{ title: "DOCX üretiliyor", detail: `${parsed.slug ?? reportPath ?? "rapor"} · ${labelDocxModeTr(targetFormat)}`, cancellable: false },
-					() =>
-						exportLiteraturDocx({
-							workspace: ctx.cwd,
-							slug: parsed.slug,
-							reportPath,
-							outDir: parsed.outDir,
-							formats: plugins,
-							appRoot: APP_ROOT,
-							profile: profile ?? active.profile,
-							...(citationStyle ?? active.citationStyle ? { citationStyle: citationStyle ?? active.citationStyle } : {}),
-							...(locale ?? active.locale ? { locale: locale ?? active.locale } : {}),
-							...(parsed.blindReview ?? active.blindReview ? { blindReview: true } : {}),
-							...(parsed.preflight ?? active.preflight ? { preflight: true } : {}),
-						}),
+					() => exportLiteraturDocx(exportOptions),
 				);
 
 				for (const item of runResult.results) {
 					lines.push(`${item.pluginId}: ${item.outputPath}`);
 					if (item.blindReviewPath) lines.push(`  Kör hakemlik kopyası: ${item.blindReviewPath}`);
+					const shownPreflight = new Set<string>(
+						item.preflight ? [...item.preflight.errors, ...item.preflight.warnings] : [],
+					);
 					if (item.preflight) lines.push(formatPreflightReportTurkish(item.preflight));
-					for (const warn of item.warnings ?? []) lines.push(`Uyarı (${item.pluginId}): ${warn}`);
+					for (const warn of item.warnings ?? []) {
+						if (!shownPreflight.has(warn)) {
+							lines.push(`Uyarı (${item.pluginId}): ${warn}`);
+						}
+					}
 				}
 				for (const err of runResult.errors) {
 					lines.push(`${err.pluginId} HATA: ${err.error}`);

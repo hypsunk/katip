@@ -107,7 +107,7 @@ export async function collectArtifacts(cwd: string): Promise<CollectedArtifact[]
 					const size = info ? formatSize(info.size) : "";
 					const titlePart = title ? ` — ${title}` : "";
 					const category = classifyArtifactCategory(dir, normalizedRel);
-					items.push({ label: `${rel}${titlePart}  (${size})`, path: rel, category, title, size, mtime });
+					items.push({ label: `${normalizedRel}${titlePart}  (${size})`, path: normalizedRel, category, title, size, mtime });
 				}
 			}
 		};
@@ -153,9 +153,10 @@ export function registerInitCommand(pi: ExtensionAPI): void {
 				skipped.push("notes/session-logs/README.md");
 			}
 
-			const createdSummary = created.length > 0 ? `Oluşturuldu: ${created.join(", ")}` : "Yeni dosya oluşturulmadı.";
+			const createdSummary = created.length > 0 ? `Oluşturuldu: ${created.join(", ")}` : "Yeni dosya oluşturulmadı";
 			const skippedSummary = skipped.length > 0 ? `; mevcut dosyalar korundu: ${skipped.join(", ")}` : "";
-			ctx.ui.notify(`${createdSummary}${skippedSummary}`, "info");
+			const trailingPeriod = created.length === 0 && skipped.length === 0 ? "." : "";
+			ctx.ui.notify(`${createdSummary}${skippedSummary}${trailingPeriod}`, "info");
 		},
 	});
 }

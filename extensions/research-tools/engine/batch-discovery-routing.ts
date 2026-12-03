@@ -71,6 +71,12 @@ const ENGINEERING_ACRONYM_RE =
 const ENGINEERING_PHRASE_RE =
 	/\b(?:engineering|mechanical|electrical|aerospace|automotive|civil engineering|industrial engineering|chemical engineering|materials science|metallurg\w*|polymer\w*|composite\w*|ceramic\w*|alloy\w*|nanomaterial\w*|electrochem\w*|battery|batteries|lithium[-\s]?ion|solid[-\s]?state battery|fuel cell\w*|supercapacitor\w*|energy storage|renewable energy|photovoltaic\w*|solar cell\w*|wind turbine\w*|power grid|microgrid|smart grid|power electronics|inverter\w*|converter\w*|electric vehicle\w*|hybrid vehicle\w*|powertrain|drivetrain|thermal management|heat transfer|heat exchanger\w*|heat sink\w*|heat pipe\w*|forced[-\s]?air|air[-\s]?cool\w*|liquid[-\s]?cool\w*|immersion cool\w*|phase change material\w*|cooling channel\w*|thermal runaway|convection|conduction|thermodynamic\w*|fluid dynamics|fluid mechanics|aerodynamic\w*|turbomachinery|combustion|internal combustion|structural analysis|finite element|fracture mechanics|fatigue life|vibration\w*|tribolog\w*|corrosion|additive manufacturing|3d printing|machining|welding|casting|mechatronic\w*|robotic\w*|control system\w*|pid control|actuator\w*|sensor array|signal processing|antenna\w*|photonic\w*|muhendislik|makine muhendisligi|elektrik muhendisligi|malzeme bilim\w*|batarya\w*|pil paket\w*|lityum[-\s]?iyon|elektrikli arac\w*|termal yonetim|isi transfer\w*|isi degistirici\w*|zorlanmis hava|hava sogutma\w*|sivi sogutma\w*|faz degistiren malzeme|termal kacak|enerji depolama|yenilenebilir enerji|yakit hucresi|gunes hucresi|ruzgar turbini|guc elektronigi|akiskanlar mekanigi|termodinamik|sonlu eleman\w*|eklemeli imalat|mekatronik|robotik|kontrol sistem\w*|korozyon|alasim\w*|kompozit\w*)\b/u;
 
+const TECHNICAL_HEALTH_COLLOCATION_RE =
+	/\b(?:state[\s-]+of[\s-]+health|saglik\s+durum\w*|structural\s+health|battery\s+health|cell\s+health|pack\s+health|system\s+health|machine\s+health|equipment\s+health|asset\s+health|engine\s+health|rotor\s+health|bearing\s+health|prognostics\s+and\s+health\s+management|health\s+monitoring|health\s+indicator\w*|health\s+estimation|health\s+prediction|health\s+prognos\w*|saglik\s+izleme|saglik\s+tahmin\w*|batarya\s+saglig\w*|pil\s+saglig\w*|yapisal\s+saglik|sistem\s+saglig\w*|fault\s+diagnos\w*|ariza\s+tani\w*|ariza\s+teshis\w*|fault\s+prognos\w*|remaining\s+useful\s+life|kalan\s+faydali\s+omur|thermal\s+treatment|heat\s+treatment|surface\s+treatment|isil\s+islem|water\s+treatment|wastewater\s+treatment|atik\s*su\s+aritma)\b/gu;
+
+const GENERIC_AMBIGUOUS_TECH_TERMS_RE =
+	/\b(?:health\w*|saglik\w*|etkinlik\w*|efficacy|guvenlilik\w*|trial\w*|prognos\w*|diagnos\w*|tani\w*|teshis\w*)\b/gu;
+
 const BIOMED_SILO_CHANNELS = new Set<string>(["pubmed", "europepmc", "biorxiv", "medrxiv"]);
 
 /**
@@ -142,9 +148,14 @@ export function resolveDiscoveryChannelPlan<T extends string = ScienceDatabaseSo
 
 	const hasCs = hint === "cs" || CS_ACRONYM_RE.test(rawText) || CS_PHRASE_RE.test(foldedText);
 	const hasEducation = hint === "education" || EDUCATION_ACRONYM_RE.test(rawText) || EDUCATION_PHRASE_RE.test(foldedText);
-	const hasClinical = hint === "biomed" || CLINICAL_ACRONYM_RE.test(rawText) || CLINICAL_PHRASE_RE.test(foldedText);
 	const hasEngineering =
 		hint === "engineering" || ENGINEERING_ACRONYM_RE.test(rawText) || ENGINEERING_PHRASE_RE.test(foldedText);
+	const clinicalFoldedBase = foldedText.replace(TECHNICAL_HEALTH_COLLOCATION_RE, " ");
+	const clinicalFoldedText =
+		hint === "engineering" || hint === "cs"
+			? clinicalFoldedBase.replace(GENERIC_AMBIGUOUS_TECH_TERMS_RE, " ")
+			: clinicalFoldedBase;
+	const hasClinical = hint === "biomed" || CLINICAL_ACRONYM_RE.test(rawText) || CLINICAL_PHRASE_RE.test(clinicalFoldedText);
 	const hasSocialOrBehavioral =
 		hint === "social" || hint === "education" || SOCIAL_BEHAVIORAL_OSF_RE.test(foldedText);
 	const hasNonClinical =
@@ -178,7 +189,7 @@ export function resolveDiscoveryChannelPlan<T extends string = ScienceDatabaseSo
 			skippedChannels.push({ channel, reason: "konu alanı dışı (eğitim bilimleri)" });
 			continue;
 		}
-		if (BIOMED_SILO_CHANNELS.has(id) && hasEngineering && !hasClinical) {
+		if (BIOMED_SILO_CHANNELS.has(id) && (hasEngineering || hasCs) && !hasClinical) {
 			skippedChannels.push({ channel, reason: "konu alanı dışı (biyomedikal/yaşam bilimleri)" });
 			continue;
 		}

@@ -84,6 +84,8 @@ export declare function writeScrapeBundle(
 
 export declare function formatApa7Citation(record: ScrapeRecord, index: number, options?: { locale?: string }): string;
 
+export declare function sanitizeHomePath(text: string): string;
+
 export declare function renderScrapeOutputs(input: {
 	slug: string;
 	topic: string;

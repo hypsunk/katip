@@ -82,7 +82,34 @@ function extractSlugOrLabel(raw: string): string {
 	return last.replace(/\.(?:pdf|html?|txt|json|md)$/iu, "");
 }
 
-function matchesReceipt(rec: CanonicalRecord, r: CapturedReceipt): boolean {
+const SIDEBAR_OR_REF_CUTOFF_RE =
+	/(?:^|\n)\s*(?:#{1,6}\s*)?(?:similar\s+content\s+being\s+viewed\s+by\s+others|related\s+(?:articles|content|papers|research)|recommended\s+articles|references|bibliography|cited\s+by|kaynakça|benzer\s+içerikler)\b/iu;
+
+function stripSidebarAndReferences(text: string): string {
+	if (!text) return "";
+	const match = SIDEBAR_OR_REF_CUTOFF_RE.exec(text);
+	if (match && match.index > 80) {
+		return text.slice(0, match.index);
+	}
+	return text;
+}
+
+function stripPublisherTitleSuffix(raw: string): string {
+	return raw.replace(/\s*(?:\||—|–|::)\s*(?:springer\w*|nature|sciencedirect|elsevier|pubmed|pmc|europe\s*pmc|wiley|tandfonline|ieee|acm|arxiv|alphaxiv|mdpi|frontiers|plos|oxford\s+academic|sage|taylor\s*&\s*francis|bmj|lancet|jama)[^|]*$/iu, "").trim();
+}
+
+function isOpaqueReceiptTitle(rawTitle: string | null | undefined, localLabel: string | null | undefined): boolean {
+	const cleaned = (rawTitle ?? "").trim();
+	if (!cleaned) return true;
+	if (/^(?:untitled|document|article|paper|pdf|full\s*text|download|r\d+|pmc\d+|pmid\s*\d+)$/iu.test(cleaned)) return true;
+	if (/\.(?:pdf|html?|txt|json|md)$/iu.test(cleaned)) return true;
+	if (localLabel && extractSlugOrLabel(localLabel).toLowerCase() === extractSlugOrLabel(cleaned).toLowerCase() && meaningfulTokens(normalizeMatchText(cleaned)).length <= 2) {
+		return true;
+	}
+	return false;
+}
+
+function scoreReceiptMatch(rec: CanonicalRecord, r: CapturedReceipt): number {
 	const raw = asRecord(r.raw);
 	const rawUrl = stringField(raw, "url") ?? "";
 	const rawArxiv = (stringField(raw, "arxivId") ?? stringField(raw, "paperId"))?.toLowerCase();
@@ -90,32 +117,74 @@ function matchesReceipt(rec: CanonicalRecord, r: CapturedReceipt): boolean {
 	const recUrls = [rec.url, rec.doiUrl, rec.openAccessPdf, rec.scidbPdf, recExtra.oaLandingUrl, recExtra.fullTextUrl, recExtra.scidbUrl]
 		.filter((u): u is string => typeof u === "string" && u.length > 0).map(normalizeUrlForMatch).filter(Boolean);
 	const receiptUrls = [typeof r.url === "string" ? r.url : "", rawUrl].map(normalizeUrlForMatch).filter(Boolean);
-	if (receiptUrls.some((ru) => recUrls.some((recUrl) => urlsMatch(ru, recUrl)))) return true;
-
-	const metaTexts = [r.url, r.title, r.localLabel, rawUrl, rawArxiv].filter((v): v is string => typeof v === "string" && v.length > 0);
-	const artifactHead = extractArtifactHeadText(r.artifact);
-	const idTexts = artifactHead ? [...metaTexts, artifactHead] : metaTexts;
-	const hasId = (texts: string[], re: RegExp) => texts.some((t) => re.test(t));
+	if (receiptUrls.some((ru) => recUrls.some((recUrl) => urlsMatch(ru, recUrl)))) return 100;
 
 	const pmcid = rec.pmcid?.trim().toLowerCase();
-	if (pmcid && (stringField(raw, "pmcid")?.toLowerCase() === pmcid || hasId(idTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(pmcid)}(?!\\d)`, "iu")))) return true;
 	const pmid = rec.pmid?.trim().toLowerCase();
-	if (pmid && (stringField(raw, "pmid")?.toLowerCase() === pmid || hasId(metaTexts, new RegExp(`(?<![a-z0-9.])${escapeRegExp(pmid)}(?!\\d)`, "iu")) ||
-		(artifactHead && new RegExp(`\\bpmid\\s*[:#]?\\s*${escapeRegExp(pmid)}(?!\\d)`, "iu").test(artifactHead)))) return true;
 	const doi = rec.doi?.trim().toLowerCase();
-	if (doi && (stringField(raw, "doi")?.toLowerCase() === doi || hasId(idTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(doi)}(?!\\d)`, "iu")))) return true;
 	const arxivId = rec.arxivId?.trim().toLowerCase();
-	if (arxivId) {
-		const base = arxivId.replace(/v\d+$/iu, "");
-		if ((rawArxiv && rawArxiv.replace(/v\d+$/iu, "") === base) || hasId(idTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(base)}(?:v\\d+)?(?!\\d)`, "iu"))) return true;
+	const arxivBase = arxivId ? arxivId.replace(/v\d+$/iu, "") : undefined;
+
+	if (
+		(pmcid && stringField(raw, "pmcid")?.toLowerCase() === pmcid)
+		|| (pmid && stringField(raw, "pmid")?.toLowerCase() === pmid)
+		|| (doi && stringField(raw, "doi")?.toLowerCase() === doi)
+		|| (arxivBase && rawArxiv && rawArxiv.replace(/v\d+$/iu, "") === arxivBase)
+	) {
+		return 95;
+	}
+
+	const metaTexts = [r.url, r.title, r.localLabel, rawUrl, rawArxiv].filter((v): v is string => typeof v === "string" && v.length > 0);
+	const hasId = (texts: string[], re: RegExp) => texts.some((t) => re.test(t));
+
+	if (pmcid && hasId(metaTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(pmcid)}(?!\\d)`, "iu"))) return 90;
+	if (pmid && hasId(metaTexts, new RegExp(`(?<![a-z0-9.])${escapeRegExp(pmid)}(?!\\d)`, "iu"))) return 90;
+	if (doi && hasId(metaTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(doi)}(?!\\d)`, "iu"))) return 90;
+	if (arxivBase && hasId(metaTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(arxivBase)}(?:v\\d+)?(?!\\d)`, "iu"))) return 90;
+
+	const rawArtifactHead = extractArtifactHeadText(r.artifact);
+	const primaryBody = stripSidebarAndReferences(rawArtifactHead);
+	const headerWindow = primaryBody.slice(0, 1200);
+	if (headerWindow) {
+		if (pmcid && new RegExp(`(?<![a-z0-9])${escapeRegExp(pmcid)}(?!\\d)`, "iu").test(headerWindow)) return 85;
+		if (pmid && new RegExp(`\\bpmid\\s*[:#]?\\s*${escapeRegExp(pmid)}(?!\\d)`, "iu").test(headerWindow)) return 85;
+		if (doi && new RegExp(`(?<![a-z0-9])${escapeRegExp(doi)}(?!\\d)`, "iu").test(headerWindow)) return 85;
+		if (arxivBase && new RegExp(`(?<![a-z0-9])${escapeRegExp(arxivBase)}(?:v\\d+)?(?!\\d)`, "iu").test(headerWindow)) return 85;
 	}
 
 	const normTitle = normalizeMatchText(rec.title);
-	if (!normTitle) return false;
+	if (!normTitle) return 0;
 	const titleTokens = meaningfulTokens(normTitle);
-	const normMeta = normalizeMatchText(metaTexts.join(" "));
-	const normArtifact = artifactHead ? normalizeMatchText(artifactHead) : "";
-	if ((normTitle.length >= 16 || (titleTokens.length >= 3 && normTitle.length >= 12)) && (normMeta.includes(normTitle) || normArtifact.includes(normTitle))) return true;
+	const normReceiptTitle = typeof r.title === "string" ? normalizeMatchText(stripPublisherTitleSuffix(r.title)) : "";
+	if (normReceiptTitle && titleTokens.length >= 2) {
+		if (normReceiptTitle === normTitle) return 80;
+		if (titleTokens.length >= 4 && normTitle.length >= 28 && normReceiptTitle.startsWith(normTitle)) return 78;
+	}
+
+	// Gövde içi kısa/jenerik başlık alt-dizisi eşleşmelerini (ör. "Muscular Strength And Endurance") engelle:
+	// yalnızca belgenin ilk başlık satırlarında (≤600 karakter, kenar çubuğu/kaynakça hariç) tam satır eşleşmesine izin ver.
+	if (headerWindow && titleTokens.length >= 4 && normTitle.length >= 28) {
+		const openingLines = headerWindow
+			.slice(0, 600)
+			.split(/\r?\n/u)
+			.map((line) => line.replace(/^#{1,6}\s+/u, "").trim())
+			.filter(Boolean)
+			.slice(0, 5);
+		const opaqueTitle = isOpaqueReceiptTitle(r.title, r.localLabel);
+		const receiptTitleTokens = normReceiptTitle ? new Set(meaningfulTokens(normReceiptTitle)) : new Set<string>();
+		const titleConsistentWithReceipt =
+			opaqueTitle
+			|| receiptTitleTokens.size < 3
+			|| titleTokens.filter((tok) => receiptTitleTokens.has(tok)).length / titleTokens.length >= 0.5;
+		if (titleConsistentWithReceipt) {
+			for (const line of openingLines) {
+				const normLine = normalizeMatchText(line);
+				if (normLine === normTitle) return 72;
+				if (opaqueTitle && normLine.startsWith(normTitle) && normLine.length <= normTitle.length + 24) return 70;
+			}
+		}
+	}
+
 	const slugParts = [r.title, r.localLabel ? extractSlugOrLabel(r.localLabel) : "", r.url ? extractSlugOrLabel(r.url) : "", rawArxiv ?? ""].filter(Boolean);
 	const slugTokens = new Set(meaningfulTokens(normalizeMatchText(slugParts.join(" "))).filter((t) => !/^\d+$/u.test(t)));
 	if (titleTokens.length >= 2 && slugTokens.size >= 2) {
@@ -131,13 +200,13 @@ function matchesReceipt(rec: CanonicalRecord, r: CapturedReceipt): boolean {
 				titleCoverage >= 0.75 &&
 				slugCoverage >= 0.75)
 		) {
-			return true;
+			return 60;
 		}
 	}
-	return false;
+	return 0;
 }
 
-/** Oturum makbuzlarıyla tam metin okunduğu doğrulanan envanter kayıt kimliklerini saptar. */
+/** Oturum makbuzlarıyla tam metin okunduğu doğrulanan envanter kayıt kimliklerini saptar (makbuz başına en çok 1 en iyi eşleşme). */
 export function detectFullTextRecordIds(inventory: ResearchInventory, receipts: CapturedReceipt[] | undefined): string[] {
 	if (!Array.isArray(receipts) || receipts.length === 0 || !Array.isArray(inventory.records)) return [];
 	const relevant = receipts.filter((r) => {
@@ -150,7 +219,27 @@ export function detectFullTextRecordIds(inventory: ResearchInventory, receipts: 
 		return false;
 	});
 	if (relevant.length === 0) return [];
-	return inventory.records.filter((rec) => relevant.some((r) => matchesReceipt(rec, r))).map((rec) => rec.recordId);
+	const matchedIds = new Set<string>();
+	for (const receipt of relevant) {
+		let bestScore = 0;
+		let bestRecords: CanonicalRecord[] = [];
+		for (const rec of inventory.records) {
+			const score = scoreReceiptMatch(rec, receipt);
+			if (score <= 0) continue;
+			if (score > bestScore) {
+				bestScore = score;
+				bestRecords = [rec];
+			} else if (score === bestScore) {
+				bestRecords.push(rec);
+			}
+		}
+		if (bestRecords.length === 1) {
+			matchedIds.add(bestRecords[0]!.recordId);
+		} else if (bestRecords.length > 1 && bestScore >= 85) {
+			matchedIds.add(bestRecords[0]!.recordId);
+		}
+	}
+	return inventory.records.filter((rec) => matchedIds.has(rec.recordId)).map((rec) => rec.recordId);
 }
 
 function toExportRecord(rec: CanonicalRecord): ScrapeRecord {
@@ -190,21 +279,32 @@ function capReadFullTextIds(ids: readonly string[], judgment: QuickScanJudgment)
 	return prioritized;
 }
 
-function reconcileQuickScanFullTextClaims(
+export function reconcileQuickScanFullTextClaims(
 	judgment: QuickScanJudgment,
 	inventory: ResearchInventory,
 	receipts: CapturedReceipt[] | undefined,
 	strictReceipts: boolean,
 ): { judgment: QuickScanJudgment; verifiedFullTextIds: string[]; downgradedIds: string[]; warning?: string } {
 	const byId = new Map((inventory.records ?? []).map((rec) => [rec.recordId, rec]));
-	const verifiedIds = detectFullTextRecordIds(inventory, receipts).filter((id) => byId.get(id)?.integrity !== "retracted");
+	const explicitAbstractOnlyIds = new Set(
+		judgment.summaries.filter((s) => s.readingDepth === "abstract_only").map((s) => s.recordId),
+	);
+	const verifiedIds = detectFullTextRecordIds(inventory, receipts).filter(
+		(id) => byId.get(id)?.integrity !== "retracted" && !explicitAbstractOnlyIds.has(id),
+	);
 	if (!strictReceipts && (!Array.isArray(receipts) || receipts.length === 0)) {
-		const merged = capReadFullTextIds([...(judgment.readFullTextIds ?? []), ...verifiedIds], judgment);
+		const merged = capReadFullTextIds(
+			[...(judgment.readFullTextIds ?? []), ...verifiedIds].filter((id) => !explicitAbstractOnlyIds.has(id)),
+			judgment,
+		);
 		return { judgment: merged.length > 0 ? { ...judgment, readFullTextIds: merged } : judgment, verifiedFullTextIds: merged, downgradedIds: [] };
 	}
 	const detectedSet = new Set(verifiedIds);
 	const cappedVerifiedIds = capReadFullTextIds(verifiedIds, judgment);
-	const claimed = new Set([...(judgment.readFullTextIds ?? []), ...judgment.summaries.filter((s) => s.readingDepth === "full_text").map((s) => s.recordId)]);
+	const claimed = new Set([
+		...(judgment.readFullTextIds ?? []).filter((id) => !explicitAbstractOnlyIds.has(id)),
+		...judgment.summaries.filter((s) => s.readingDepth === "full_text").map((s) => s.recordId),
+	]);
 	const downgradedIds = [...claimed].filter((id) => !detectedSet.has(id));
 	const summaries = judgment.summaries.map((s) =>
 		s.readingDepth === "full_text" && !detectedSet.has(s.recordId) ? { ...s, readingDepth: "abstract_only" as const } : s,

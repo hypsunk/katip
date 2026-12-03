@@ -14,7 +14,7 @@ const SOURCE_LINK_SCHEMA = Type.Object(
 	{ additionalProperties: false },
 );
 
-function formatAuxSourceLine(s, idx) {
+export function formatAuxSourceLine(s, idx) {
 	const parts = [s.title.trim()];
 	if (Array.isArray(s.authors) && s.authors.length > 0) parts.push(s.authors.join(", "));
 	if (typeof s.venue === "string" && s.venue.trim()) parts.push(s.venue.trim());
@@ -22,6 +22,58 @@ function formatAuxSourceLine(s, idx) {
 	if (typeof s.doi === "string" && s.doi.trim()) parts.push(`doi:${s.doi.trim()}`);
 	parts.push(s.url.trim());
 	return `${idx + 1}. ${parts.join(" — ")}`;
+}
+
+function normalizeHeadingCompare(text) {
+	return String(text ?? "")
+		.replace(/^\d+(?:\.\d+)*\.?\s+/u, "")
+		.replace(/[^\p{L}\p{N}\s]/gu, " ")
+		.replace(/\s+/gu, " ")
+		.trim()
+		.toLowerCase();
+}
+
+/**
+ * Bölüm gövdesindeki `##` / `#` başlıklarını (kod çitleri hariç) güvenli biçimde
+ * temizler: üst bölüm başlığını yineleyen ilk başlık kaldırılır, kalan `##` / `#`
+ * başlıkları `###` düzeyine indirilir; böylece sahte `E_LINT_EMPTY_SECTION` oluşmaz.
+ */
+export function sanitizeSectionBody(raw, parentHeading) {
+	const trimmed = String(raw ?? "").trim();
+	if (!trimmed) return "";
+	const lines = trimmed.split(/\r?\n/u);
+	const out = [];
+	const parentNorm = normalizeHeadingCompare(parentHeading);
+	let fenceChar = null;
+	let fenceLen = 0;
+	let checkedFirstLine = false;
+	for (let i = 0; i < lines.length; i += 1) {
+		const line = lines[i];
+		const fm = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+		if (fm) {
+			if (!fenceChar) { fenceChar = fm[1][0]; fenceLen = fm[1].length; }
+			else if (fm[1][0] === fenceChar && fm[1].length >= fenceLen && line.trim() === fm[1]) { fenceChar = null; fenceLen = 0; }
+			checkedFirstLine = true;
+			out.push(line);
+			continue;
+		}
+		if (fenceChar) { out.push(line); continue; }
+		const hm = /^#{1,2}\s+(.+?)\s*$/u.exec(line);
+		if (hm) {
+			const hasMoreContent = lines.slice(i + 1).some((l) => l.trim().length > 0);
+			const hNorm = normalizeHeadingCompare(hm[1]);
+			if (!checkedFirstLine && hasMoreContent && parentNorm && (hNorm === parentNorm || parentNorm.includes(hNorm) || hNorm.includes(parentNorm))) {
+				checkedFirstLine = true;
+				continue;
+			}
+			checkedFirstLine = true;
+			out.push(`### ${hm[1].trim()}`);
+			continue;
+		}
+		if (line.trim().length > 0) checkedFirstLine = true;
+		out.push(line);
+	}
+	return out.join("\n").trim();
 }
 
 export const TEKRARLA_SCHEMA = Type.Object(
@@ -88,7 +140,7 @@ export function renderTekrarla(p, date) {
 		"",
 		"## Kaynaklar",
 		"",
-		...p.sources.map((s, idx) => `${idx + 1}. ${s.title.trim()} — ${s.url.trim()}`),
+		...p.sources.map((s, idx) => formatAuxSourceLine(s, idx)),
 		"",
 	];
 	return {
@@ -168,11 +220,11 @@ export function renderOneri(p, date) {
 		"",
 		"## Problem Durumu",
 		"",
-		p.problemStatement.trim(),
+		sanitizeSectionBody(p.problemStatement, "Problem Durumu"),
 		"",
 		"## Amaç ve Önem",
 		"",
-		p.purposeAndSignificance.trim(),
+		sanitizeSectionBody(p.purposeAndSignificance, "Amaç ve Önem"),
 		"",
 		"## Araştırma Soruları",
 		"",
@@ -186,11 +238,11 @@ export function renderOneri(p, date) {
 		"",
 		"## Literatür Boşluğu",
 		"",
-		p.literatureGapSummary.trim(),
+		sanitizeSectionBody(p.literatureGapSummary, "Literatür Boşluğu"),
 		"",
 		"## Yöntem Planı",
 		"",
-		p.methodologyPlan.trim(),
+		sanitizeSectionBody(p.methodologyPlan, "Yöntem Planı"),
 		"",
 		"## Etik Kurul ve KVKK Kontrol Listesi",
 		"",
@@ -262,14 +314,48 @@ export function renderAuxiliaryProvenance({ docKind, slug, payload, date }) {
 	return lines.join("\n");
 }
 
+function stripCodeAndMathForCitationScan(markdown) {
+	const lines = markdown.split(/\r?\n/u);
+	const out = [];
+	let fenceChar = null;
+	let fenceLen = 0;
+	for (const line of lines) {
+		const fm = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+		if (fm) {
+			if (!fenceChar) {
+				fenceChar = fm[1][0];
+				fenceLen = fm[1].length;
+				continue;
+			}
+			if (fm[1][0] === fenceChar && fm[1].length >= fenceLen && line.trim() === fm[1]) {
+				fenceChar = null;
+				fenceLen = 0;
+				continue;
+			}
+		}
+		if (!fenceChar) out.push(line);
+	}
+	return out
+		.join("\n")
+		.replace(/(`+)[\s\S]*?\1/gu, " ")
+		.replace(/\$\$[\s\S]*?\$\$/gu, " ")
+		.replace(/(?<!\\)\$(?!\$)([^$\n]+?)(?<!\\)\$/gu, " ")
+		.replace(/\[[^\]]*\]\([^)]*\)/gu, " ");
+}
+
 /** Metin içi `[N]` atıflarının `sources` dizisi sınırları içinde kalmasını denetler. */
-export function checkAuxiliaryCitationBounds(markdown, sourceCount) {
+export function checkAuxiliaryCitationBounds(markdown, sourceCount, options = {}) {
 	const errors = [];
 	if (!markdown || !Number.isInteger(sourceCount)) return errors;
+	// Tek kaynaklı `/ozetle` çıktılarında özetlenen makalenin kendi iç atıfları ([3], [6] vb.) hata sayılmaz.
+	if (options?.docKind === "ozet" && sourceCount === 1) return errors;
 	const withoutSources = markdown.split(/^##\s+(?:Kaynaklar|Kaynakça)\b/mu)[0] ?? markdown;
+	const scrubbed = stripCodeAndMathForCitationScan(withoutSources);
 	const seen = new Set();
-	for (const match of withoutSources.matchAll(/\[(\d+(?:\s*,\s*\d+)*)\]/gu)) {
-		for (const numStr of match[1].split(",")) {
+	for (const match of scrubbed.matchAll(/(?<![\p{L}\p{N}_$])\[(\d+(?:\s*[,;]\s*\d+)*)\](?![\p{L}\p{N}_])/gu)) {
+		const inner = match[1];
+		if (/\d,\d/u.test(inner) && inner.includes(";")) continue;
+		for (const numStr of inner.split(/[,;]/u)) {
 			const n = Number.parseInt(numStr.trim(), 10);
 			if (!Number.isFinite(n) || n < 1 || n > sourceCount) {
 				if (!seen.has(n)) {

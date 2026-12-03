@@ -284,8 +284,8 @@ describe("Faz 3: model-bağımsızlık, kalıcı makbuz, tek adım verify ve kom
 					slug: "ndjson-test",
 					skipSciDb: true,
 					extraRecords: [
-						{ title: "Birinci Uzun Akademik Başlık", doi: "10.1000/nd.1", year: 2025 },
-						{ title: "İkinci Uzun Akademik Başlık", doi: "10.1000/nd.2", year: 2024 },
+						{ title: "Birinci Uzun Akademik Başlık", doi: "10.1000/nd.1", year: 2025, source: "web_search" },
+						{ title: "İkinci Uzun Akademik Başlık", doi: "10.1000/nd.2", year: 2024, source: "web_search" },
 					],
 				},
 				{

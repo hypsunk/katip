@@ -1,8 +1,16 @@
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import type { ExtensionAPI, ToolInfo } from "@earendil-works/pi-coding-agent";
+
+const APP_ROOT_NORMALIZED = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..")
+	.replaceAll("\\", "/")
+	.replace(/\/+$/u, "");
 
 import { isPublicLivePackageToolName } from "../../../metadata/commands.mjs";
 import { sendKatipReport } from "../ui/message-renderers.js";
 import { openSearchableOverlay } from "../ui/overlay-picker.js";
+import { canUseTuiOverlay } from "../ui/tui-guard.js";
 
 const PACKAGE_TOOL_DESCRIPTIONS: Record<string, string> = {
 	web_search: "Kaynak veya yanıt bulmak için web üzerinde arama yapar.",
@@ -24,12 +32,25 @@ function isKatipExtensionPath(normalizedPath: string): boolean {
 	);
 }
 
+function isKatipPackageSource(source: string, normalizedPath: string): boolean {
+	if (source === "local" || source === "cli") return true;
+	const lowerSource = source.trim().toLowerCase();
+	if (lowerSource === "npm:@hypsunk/katip" || lowerSource.startsWith("npm:@hypsunk/katip@")) return true;
+	if (/^(?:npm|git):/iu.test(source.trim())) return false;
+	const normSource = source.trim().replaceAll("\\", "/").replace(/\/+$/u, "");
+	if (process.platform === "win32") {
+		if (normSource.toLowerCase() === APP_ROOT_NORMALIZED.toLowerCase()) return true;
+		if (normSource && normalizedPath.toLowerCase().startsWith(`${normSource.toLowerCase()}/`)) return true;
+	} else {
+		if (normSource === APP_ROOT_NORMALIZED) return true;
+		if (normSource && normalizedPath.startsWith(`${normSource}/`)) return true;
+	}
+	return false;
+}
+
 function formatSourceLabel(sourceInfo: { source: string; path: string }): string {
 	const normalizedPath = sourceInfo.path.replaceAll("\\", "/");
-	if (
-		(sourceInfo.source === "local" || sourceInfo.source === "cli") &&
-		isKatipExtensionPath(normalizedPath)
-	) {
+	if (isKatipExtensionPath(normalizedPath) && isKatipPackageSource(sourceInfo.source, normalizedPath)) {
 		return "eklenti";
 	}
 	if (sourceInfo.source === "local") {
@@ -41,9 +62,9 @@ function formatSourceLabel(sourceInfo: { source: string; path: string }): string
 }
 
 function isKatipLocalTool(tool: ToolInfo): boolean {
-	if (tool.sourceInfo.source !== "local" && tool.sourceInfo.source !== "cli") return false;
 	const normalizedPath = tool.sourceInfo.path.replaceAll("\\", "/");
-	return isKatipExtensionPath(normalizedPath);
+	if (!isKatipExtensionPath(normalizedPath)) return false;
+	return isKatipPackageSource(tool.sourceInfo.source, normalizedPath);
 }
 
 function isPublicTool(tool: ToolInfo): boolean {
@@ -77,22 +98,33 @@ function toolCategory(tool: ToolInfo): string {
 export function registerDiscoveryCommands(pi: ExtensionAPI): void {
 	pi.registerCommand("araclar", {
 		description: "Araştırma araçlarını kaynakları ve parametre özetleriyle gösterir.",
-		handler: async (_args, ctx) => {
-			const tools = pi
+		handler: async (args, ctx) => {
+			const filter = typeof args === "string" ? args.trim().toLocaleLowerCase("tr-TR") : "";
+			const allTools = pi
 				.getAllTools()
 				.filter(isPublicTool)
 				.slice()
 				.sort((left, right) => left.name.localeCompare(right.name));
+			const tools = filter
+				? allTools.filter((entry) => {
+					const desc = (PACKAGE_TOOL_DESCRIPTIONS[entry.name] ?? entry.description ?? "").toLocaleLowerCase("tr-TR");
+					return entry.name.toLocaleLowerCase("tr-TR").includes(filter) || desc.includes(filter);
+				})
+				: allTools;
+			if (tools.length === 0) {
+				ctx.ui?.notify?.(`"${filter}" ile eşleşen araştırma aracı bulunamadı.`, "info");
+				return;
+			}
 			if (ctx.hasUI === false || !ctx.ui) {
 				sendKatipReport(pi, ctx, {
-					title: "KATIP Araştırma Araçları",
+					title: filter ? `KATIP Araştırma Araçları · "${filter}"` : "KATIP Araştırma Araçları",
 					count: tools.length,
 					lines: tools.map((tool) => `- ${formatToolLine(tool)}`),
 				});
 				return;
 			}
 			let tool: ToolInfo | undefined;
-			if (typeof ctx.ui?.custom === "function") {
+			if (canUseTuiOverlay(ctx)) {
 				tool = await openSearchableOverlay<ToolInfo>(ctx, {
 					title: `Araştırma Araçları (${tools.length})`,
 					placeholder: "Araç adı veya açıklama filtrele...",
@@ -104,11 +136,21 @@ export function registerDiscoveryCommands(pi: ExtensionAPI): void {
 						category: toolCategory(entry),
 					})),
 				});
-			} else {
-				const selected = await ctx.ui.select("Araştırma Araçları", tools.map((t) => formatToolLine(t)));
+			} else if (typeof ctx.ui.select === "function") {
+				const selected = await ctx.ui.select(
+					filter ? `Araştırma Araçları (${tools.length} · ${filter})` : `Araştırma Araçları (${tools.length})`,
+					tools.map((t) => formatToolLine(t)),
+				);
 				if (!selected) return;
 				const toolName = selected.split(" — ")[0] ?? selected;
 				tool = tools.find((entry) => entry.name === toolName);
+			} else {
+				sendKatipReport(pi, ctx, {
+					title: filter ? `KATIP Araştırma Araçları · "${filter}"` : "KATIP Araştırma Araçları",
+					count: tools.length,
+					lines: tools.map((entry) => `- ${formatToolLine(entry)}`),
+				});
+				return;
 			}
 			if (!tool) return;
 			sendKatipReport(pi, ctx, {

@@ -181,13 +181,103 @@ export function resolveCrossrefMailto(): string | undefined {
 	return readDatabaseEnv("CROSSREF_MAILTO") || readDatabaseEnv("NCBI_EMAIL") || readDatabaseEnv("UNPAYWALL_EMAIL") || readDatabaseEnv("OPENALEX_MAILTO");
 }
 
+function extractCrossrefDoi(raw: string): string | undefined {
+	const trimmed = raw.trim().replace(/^<|>$/g, "").trim();
+	const stripped = trimmed
+		.replace(/^doi:\s*/i, "")
+		.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "")
+		.trim();
+	if (!stripped || /\s/.test(stripped)) return undefined;
+	return /^10\.\d{4,9}\/[^\s]+$/i.test(stripped) ? stripped.replace(/[.,;]+$/, "") : undefined;
+}
+
+function formatCrossrefWork(item: unknown): Record<string, unknown> {
+	const record = recordValue(item);
+	const doi = stringValue(record.DOI);
+	return {
+		doi,
+		title: firstString(record.title),
+		container: firstString(record["container-title"]),
+		type: stringValue(record.type),
+		publicationDate: dateParts(record["published-print"]) ?? dateParts(record["published-online"]) ?? dateParts(record.issued),
+		authors: crossrefAuthors(record.author),
+		citationCount: numberValue(record["is-referenced-by-count"]),
+		url: stringValue(record.URL) ?? doiUrl(doi),
+		...(doiUrl(doi) ? { doiUrl: doiUrl(doi) } : {}),
+	};
+}
+
+async function fetchCrossrefPayload(url: URL, mailto: string | undefined, signal?: AbortSignal): Promise<Record<string, unknown>> {
+	const request = () => withCrossrefPacing(Boolean(mailto), () => fetchJson(url, {}, signal));
+	try {
+		try {
+			return recordValue(await request());
+		} catch (error) {
+			if (signal?.aborted || !(error instanceof ScienceDatabaseRequestError) || error.status !== 429) throw error;
+			await sleepAbortable(Math.min(error.retryAfterMs ?? 1500, 5000), signal);
+			return recordValue(await request());
+		}
+	} catch (error) {
+		if (!(error instanceof ScienceDatabaseRequestError) || error.status !== 429) throw error;
+		throw new Error(
+			mailto
+				? "Crossref bu isteğe hız sınırı uyguladı (HTTP 429). Birkaç saniye bekleyip yeniden deneyin veya DOI'yi openalex kaynağında sorgulayın."
+				: "Crossref ortak havuzu bu isteğe hız sınırı uyguladı (HTTP 429). Daha hızlı, tanımlı havuz için CROSSREF_MAILTO değerini e-posta adresinize ayarlayın; bekleyip yeniden deneyin veya DOI'yi openalex kaynağında sorgulayın.",
+		);
+	}
+}
+
 async function searchCrossref(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
 	const rawQuery = cleanQuery(params.query);
 	const parsed = parseDateYearFlags(rawQuery);
 	const query = parsed.query || rawQuery;
+	const mailto = resolveCrossrefMailto();
+	const directDoi = extractCrossrefDoi(query);
+	if (directDoi) {
+		const url = new URL(`${CROSSREF_BASE}/works/${encodeURIComponent(directDoi)}`);
+		if (mailto) url.search = new URLSearchParams({ mailto }).toString();
+		try {
+			const payload = await fetchCrossrefPayload(url, mailto, params.signal);
+			const message = recordValue(payload.message);
+			const hasRecord = Object.keys(message).length > 0;
+			const results = hasRecord ? [formatCrossrefWork(message)] : [];
+			return {
+				schema: "katip.scienceDatabaseSearch.v1",
+				source: "crossref",
+				mode: "doi",
+				query: rawQuery,
+				totalCount: results.length,
+				returned: results.length,
+				results,
+				...(results.length === 0 ? { not_found: [directDoi], note: `Crossref'te DOI kaydı bulunamadı: ${directDoi}.` } : {}),
+				provenance: {
+					docs: "https://www.crossref.org/documentation/retrieve-metadata/rest-api/",
+					endpoints: [url.toString()],
+				},
+			};
+		} catch (error) {
+			if (error instanceof ScienceDatabaseRequestError && error.status === 404) {
+				return {
+					schema: "katip.scienceDatabaseSearch.v1",
+					source: "crossref",
+					mode: "doi",
+					query: rawQuery,
+					totalCount: 0,
+					returned: 0,
+					results: [],
+					not_found: [directDoi],
+					note: `Crossref'te DOI kaydı bulunamadı: ${directDoi}.`,
+					provenance: {
+						docs: "https://www.crossref.org/documentation/retrieve-metadata/rest-api/",
+						endpoints: [url.toString()],
+					},
+				};
+			}
+			throw error;
+		}
+	}
 	const limit = safeLimit(params.limit);
 	const url = new URL(`${CROSSREF_BASE}/works`);
-	const mailto = resolveCrossrefMailto();
 	const filters = [
 		...(parsed.fromDate ? [`from-pub-date:${parsed.fromDate}`] : []),
 		...(parsed.toDate ? [`until-pub-date:${parsed.toDate}`] : []),
@@ -200,40 +290,9 @@ async function searchCrossref(params: ScienceDatabaseSearchParams): Promise<Reco
 		...(params.sort === "pub_date" ? { sort: "published", order: "desc" } : {}),
 		...(mailto ? { mailto } : {}),
 	}).toString();
-	const request = () => withCrossrefPacing(Boolean(mailto), () => fetchJson(url, {}, params.signal));
-	let payload: Record<string, unknown>;
-	try {
-		try {
-			payload = recordValue(await request());
-		} catch (error) {
-			if (params.signal?.aborted || !(error instanceof ScienceDatabaseRequestError) || error.status !== 429) throw error;
-			await sleepAbortable(Math.min(error.retryAfterMs ?? 1500, 5000), params.signal);
-			payload = recordValue(await request());
-		}
-	} catch (error) {
-		if (!(error instanceof ScienceDatabaseRequestError) || error.status !== 429) throw error;
-		throw new Error(
-			mailto
-				? "Crossref bu isteğe hız sınırı uyguladı (HTTP 429). Birkaç saniye bekleyip yeniden deneyin veya DOI'yi openalex kaynağında sorgulayın."
-				: "Crossref ortak havuzu bu isteğe hız sınırı uyguladı (HTTP 429). Daha hızlı, tanımlı havuz için CROSSREF_MAILTO değerini e-posta adresinize ayarlayın; bekleyip yeniden deneyin veya DOI'yi openalex kaynağında sorgulayın.",
-		);
-	}
+	const payload = await fetchCrossrefPayload(url, mailto, params.signal);
 	const message = recordValue(payload.message);
-	const results = arrayValue(message.items).flatMap((item) => {
-		const record = recordValue(item);
-		const doi = stringValue(record.DOI);
-		return [{
-			doi,
-			title: firstString(record.title),
-			container: firstString(record["container-title"]),
-			type: stringValue(record.type),
-			publicationDate: dateParts(record["published-print"]) ?? dateParts(record["published-online"]) ?? dateParts(record.issued),
-			authors: crossrefAuthors(record.author),
-			citationCount: numberValue(record["is-referenced-by-count"]),
-			url: stringValue(record.URL) ?? doiUrl(doi),
-			...(doiUrl(doi) ? { doiUrl: doiUrl(doi) } : {}),
-		}];
-	});
+	const results = arrayValue(message.items).map(formatCrossrefWork);
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: "crossref",

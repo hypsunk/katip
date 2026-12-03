@@ -309,25 +309,46 @@ export const QUALITY_TOOLS = ["RoB2", "ROBINS-I", "AMSTAR2", "JBI", "PROBAST"];
 export const REPORTING_ONLY_STANDARDS = ["TRIPOD-AI"];
 
 export function validateQualityAssessment(assessment, input = {}) {
+	if (!assessment || typeof assessment !== "object" || Array.isArray(assessment)) {
+		return {
+			ok: false,
+			problems: ['Kalite değerlendirmesi bir nesne olmalıdır (beklenen: { tool, reportId, domains: [{ id, judgment, rationale, evidenceRefs }], assessor: { id } }).'],
+		};
+	}
 	const problems = [];
 	if (!QUALITY_TOOLS.includes(assessment.tool)) {
 		problems.push(
 			REPORTING_ONLY_STANDARDS.includes(assessment.tool)
 				? `${assessment.tool} bir raporlama kontrol listesidir; risk aracı olarak kullanılamaz.`
-				: `Bilinmeyen kalite aracı: ${String(assessment.tool)}`,
+				: `Bilinmeyen kalite aracı: ${assessment.tool === undefined ? "(tool eksik)" : String(assessment.tool)} (izin verilen: ${QUALITY_TOOLS.join(", ")}).`,
 		);
 	}
 	if (!assessment.reportId) problems.push("reportId zorunlu.");
-	if (!Array.isArray(assessment.domains) || assessment.domains.length === 0) problems.push("Değerlendirme alanları boş.");
-	for (const domain of assessment.domains ?? []) {
-		if (!domain.id) problems.push("Alan kimliği boş.");
-		if (!domain.judgment) problems.push(`Alan ${domain.id}: yargı boş.`);
-		if (!domain.rationale || domain.rationale.trim().length === 0) problems.push(`Alan ${domain.id}: gerekçe boş.`);
-		if (!Array.isArray(domain.evidenceRefs) || domain.evidenceRefs.length === 0) problems.push(`Alan ${domain.id}: kanıt bağlantısı yok.`);
+	if (!Array.isArray(assessment.domains)) {
+		problems.push(
+			assessment.domains && typeof assessment.domains === "object"
+				? 'Değerlendirme alanları (domains) nesne değil dizi (array) olmalıdır; beklenen öğe: { id, judgment, rationale, evidenceRefs: ["..."] }.'
+				: 'Değerlendirme alanları (domains) boş veya eksik; en az bir { id, judgment, rationale, evidenceRefs: ["..."] } öğesi zorunludur.',
+		);
+	} else if (assessment.domains.length === 0) {
+		problems.push('Değerlendirme alanları (domains) boş; en az bir { id, judgment, rationale, evidenceRefs: ["..."] } öğesi zorunludur.');
+	} else {
+		for (let i = 0; i < assessment.domains.length; i += 1) {
+			const domain = assessment.domains[i];
+			if (!domain || typeof domain !== "object" || Array.isArray(domain)) {
+				problems.push(`domains[${i}]: nesne olmalıdır ({ id, judgment, rationale, evidenceRefs: ["..."] }).`);
+				continue;
+			}
+			const label = typeof domain.id === "string" && domain.id.trim().length > 0 ? domain.id.trim() : `domains[${i}]`;
+			if (typeof domain.id !== "string" || domain.id.trim().length === 0) problems.push(`domains[${i}]: id (alan kimliği) boş.`);
+			if (typeof domain.judgment !== "string" || domain.judgment.trim().length === 0) problems.push(`Alan ${label}: judgment (yargı) boş.`);
+			if (typeof domain.rationale !== "string" || domain.rationale.trim().length === 0) problems.push(`Alan ${label}: rationale (gerekçe) boş.`);
+			if (!Array.isArray(domain.evidenceRefs) || domain.evidenceRefs.length === 0) problems.push(`Alan ${label}: evidenceRefs (kanıt bağlantısı dizisi) yok.`);
+		}
 	}
-	if (!assessment.assessor?.id) problems.push("Değerlendirici kimliği yok.");
+	if (!assessment.assessor?.id) problems.push('Değerlendirici kimliği eksik (beklenen: assessor: { id: "..." }).');
 	const reportIds = Array.isArray(input.reportIds) ? input.reportIds : undefined;
-	if (reportIds && !reportIds.includes(assessment.reportId)) problems.push(`Bilinmeyen rapor: ${assessment.reportId}`);
+	if (reportIds && assessment.reportId && !reportIds.includes(assessment.reportId)) problems.push(`Bilinmeyen rapor: ${assessment.reportId}`);
 	return { ok: problems.length === 0, problems };
 }
 
@@ -336,32 +357,35 @@ export const GRADE_DOWNGRADE_DOMAINS = ["risk_of_bias", "inconsistency", "indire
 export const GRADE_UPGRADE_DOMAINS = ["large_effect", "dose_response", "residual_confounding"];
 
 export function validateGradeRow(row, input = {}) {
+	if (!row || typeof row !== "object" || Array.isArray(row)) {
+		return { ok: false, problems: ["GRADE satırı bir nesne olmalıdır."] };
+	}
 	const problems = [];
 	if (!row.comparisonId) problems.push("comparisonId zorunlu.");
 	if (!row.outcomeId) problems.push("outcomeId zorunlu.");
 	if (!row.timepoint) problems.push("timepoint zorunlu.");
 	if (row.applicability === "not_applicable") {
-		if (!row.reason || row.reason.trim().length === 0) problems.push("not_applicable için gerekçe zorunlu.");
+		if (typeof row.reason !== "string" || row.reason.trim().length === 0) problems.push("not_applicable için reason (gerekçe) zorunlu.");
 	} else if (!CERTAINTY_LEVELS.includes(row.certainty)) {
-		problems.push(`Geçersiz kesinlik: ${String(row.certainty)}`);
+		problems.push(`Geçersiz kesinlik (certainty): ${row.certainty === undefined ? "(eksik)" : String(row.certainty)} (izin verilen: ${CERTAINTY_LEVELS.join(", ")}).`);
 	}
 	for (const domain of [...GRADE_DOWNGRADE_DOMAINS, ...GRADE_UPGRADE_DOMAINS]) {
 		const entry = row.domains?.[domain];
-		if (!entry) {
-			problems.push(`GRADE alanı eksik: ${domain}`);
+		if (!entry || typeof entry !== "object") {
+			problems.push(`GRADE alanı eksik: domains.${domain}`);
 			continue;
 		}
 		if (entry.status !== "assessed" && entry.status !== "not_applicable") {
-			problems.push(`${domain}: status assessed veya not_applicable olmalı.`);
+			problems.push(`${domain}: status "assessed" veya "not_applicable" olmalı.`);
 			continue;
 		}
-		if (entry.status === "assessed" && (!entry.reason || entry.reason.trim().length === 0)) problems.push(`${domain}: gerekçe boş.`);
-		if (entry.status === "assessed" && (!Array.isArray(entry.evidenceRefs) || entry.evidenceRefs.length === 0)) problems.push(`${domain}: kanıt bağlantısı yok.`);
-		if (entry.status === "not_applicable" && (!entry.reason || entry.reason.trim().length === 0)) problems.push(`${domain}: not_applicable gerekçesi boş.`);
+		if (entry.status === "assessed" && (typeof entry.reason !== "string" || entry.reason.trim().length === 0)) problems.push(`${domain}: reason (gerekçe) boş.`);
+		if (entry.status === "assessed" && (!Array.isArray(entry.evidenceRefs) || entry.evidenceRefs.length === 0)) problems.push(`${domain}: evidenceRefs (kanıt bağlantısı) yok.`);
+		if (entry.status === "not_applicable" && (typeof entry.reason !== "string" || entry.reason.trim().length === 0)) problems.push(`${domain}: not_applicable reason (gerekçe) boş.`);
 	}
-	if (!Array.isArray(row.contributingReportIds) || row.contributingReportIds.length === 0) problems.push("Katkıda bulunan rapor kimlikleri yok.");
+	if (!Array.isArray(row.contributingReportIds) || row.contributingReportIds.length === 0) problems.push("contributingReportIds (katkıda bulunan rapor kimlikleri dizisi) yok.");
 	if (!row.evidenceDigest) problems.push("evidenceDigest zorunlu.");
-	if (!row.assessor?.id) problems.push("Değerlendirici kimliği yok.");
+	if (!row.assessor?.id) problems.push('Değerlendirici kimliği eksik (beklenen: assessor: { id: "..." }).');
 	const outcomes = Array.isArray(input.outcomeIds) ? input.outcomeIds : undefined;
 	if (outcomes && !outcomes.includes(row.outcomeId)) problems.push(`Bilinmeyen sonuç: ${row.outcomeId}`);
 	return { ok: problems.length === 0, problems };
@@ -387,34 +411,51 @@ export function checklistItemsFor(standard) {
 }
 
 export function validateChecklist(record, input = {}) {
+	if (!record || typeof record !== "object" || Array.isArray(record)) {
+		return {
+			ok: false,
+			problems: ['Kontrol listesi kaydı bir nesne olmalıdır (beklenen: { standard, itemId, status, artifactRefs, assessor: { id } }).'],
+		};
+	}
 	const problems = [];
 	const entry = CHECKLIST_REGISTRY[record.standard];
-	if (!entry) return { ok: false, problems: [`Bilinmeyen kontrol listesi: ${String(record.standard)}`] };
-	const match = /^(\d+)([a-z])?$/u.exec(String(record.itemId ?? ""));
+	if (!entry) {
+		return {
+			ok: false,
+			problems: [
+				`Bilinmeyen kontrol listesi (standard): ${record.standard === undefined ? "(eksik)" : String(record.standard)} (izin verilen: ${Object.keys(CHECKLIST_REGISTRY).join(", ")}).`,
+			],
+		};
+	}
+	const hasItemId = record.itemId !== undefined && record.itemId !== null && String(record.itemId).trim().length > 0;
+	const itemLabel = hasItemId ? String(record.itemId).trim() : "(itemId eksik)";
+	const match = hasItemId ? /^(\d+)([a-z])?$/u.exec(itemLabel) : null;
 	if (!match) {
-		problems.push(`itemId biçimi geçersiz: ${String(record.itemId)}`);
+		problems.push(`itemId biçimi geçersiz: ${itemLabel} (ör. "1" veya "16a").`);
 	} else {
 		const index = Number.parseInt(match[1], 10);
-		if (index < 1 || index > entry.itemCount) problems.push(`${record.standard} için madde numarası aralık dışı: ${index}`);
-		if (match[2] && !entry.allowsSubItems) problems.push(`${record.standard} alt madde kullanmaz: ${record.itemId}`);
+		if (index < 1 || index > entry.itemCount) problems.push(`${record.standard} için madde numarası (itemId) aralık dışı: ${index} (1–${entry.itemCount}).`);
+		if (match[2] && !entry.allowsSubItems) problems.push(`${record.standard} alt madde kullanmaz: ${itemLabel}`);
 	}
-	if (!["met", "partial", "not_applicable"].includes(record.status)) problems.push(`Geçersiz durum: ${String(record.status)}`);
-	if ((record.status === "partial" || record.status === "not_applicable") && (!record.reason || record.reason.trim().length === 0)) {
-		problems.push(`Madde ${String(record.itemId)}: gerekçe zorunlu.`);
+	if (!["met", "partial", "not_applicable"].includes(record.status)) {
+		problems.push(`Madde ${itemLabel}: geçersiz status: ${record.status === undefined ? "(eksik)" : String(record.status)} (beklenen: "met" | "partial" | "not_applicable").`);
+	}
+	if ((record.status === "partial" || record.status === "not_applicable") && (typeof record.reason !== "string" || record.reason.trim().length === 0)) {
+		problems.push(`Madde ${itemLabel}: "${record.status}" için reason (gerekçe) zorunlu.`);
 	}
 	const artifactRefs = Array.isArray(record.artifactRefs) ? record.artifactRefs : undefined;
 	if (!artifactRefs) {
-		problems.push(`Madde ${String(record.itemId)}: artifactRefs zorunlu.`);
+		problems.push(`Madde ${itemLabel}: artifactRefs (dizi) zorunlu.`);
 	} else if (record.status === "met" && artifactRefs.length === 0) {
-		problems.push(`Madde ${String(record.itemId)}: "met" için artefakt bağlantısı yok.`);
+		problems.push(`Madde ${itemLabel}: "met" için artifactRefs (artefakt bağlantısı) boş olamaz.`);
 	}
 	const available = Array.isArray(input.artifactPaths) ? input.artifactPaths : undefined;
 	if (available && artifactRefs) {
 		for (const ref of artifactRefs) {
-			if (!available.includes(ref)) problems.push(`Madde ${String(record.itemId)}: kırık artefakt bağlantısı ${ref}`);
+			if (!available.includes(ref)) problems.push(`Madde ${itemLabel}: kırık artefakt bağlantısı ${ref}`);
 		}
 	}
-	if (!record.assessor?.id) problems.push("Değerlendirici kimliği yok.");
+	if (!record.assessor?.id) problems.push('Değerlendirici kimliği eksik (beklenen: assessor: { id: "..." }).');
 	return { ok: problems.length === 0, problems };
 }
 

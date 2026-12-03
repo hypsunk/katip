@@ -1169,6 +1169,7 @@ _SKIP_BODY_TITLES = frozenset(
     {
         "yönetici özeti",
         "özet",
+        "öz",
         "abstract",
         "kaynakça",
         "program kontrolü",
@@ -1179,6 +1180,119 @@ _SKIP_BODY_TITLES = frozenset(
         "etik kurul onayi",
     }
 )
+
+_LEADING_HEADING_NUM_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+")
+_TR_KW_LINE_RE = re.compile(
+    r"^(?:\*\*)?anahtar\s+(?:kelimeler|sözcükler)(?::\*\*|\*\*:|:)\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_leading_heading_num(title: str) -> str:
+    trimmed = (title or "").strip()
+    stripped = _LEADING_HEADING_NUM_RE.sub("", trimmed).strip()
+    return stripped if stripped else trimmed
+
+
+def _extract_tr_abstract_from_sections(raw_sections: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    for sec in raw_sections:
+        low = _tr_lower((sec.get("title") or "").strip())
+        if low not in {"öz", "özet", "yönetici özeti"}:
+            continue
+        paras: list[str] = []
+        kws: list[str] = []
+        for blk in sec.get("blocks") or []:
+            if blk.get("type") != "paragraph":
+                continue
+            txt = (blk.get("text") or "").strip()
+            if not txt:
+                continue
+            m = _TR_KW_LINE_RE.match(txt)
+            if m:
+                kws = [k.strip(" .;,*") for k in re.split(r"[,;]", m.group(1)) if k.strip(" .;,*")]
+            else:
+                paras.append(txt)
+        if paras or kws:
+            return "\n\n".join(paras), kws
+    return "", []
+
+
+def _resolve_review_type_labels(metadata: dict[str, Any], has_prisma: bool) -> dict[str, Any]:
+    raw_flow = _tr_lower(str(metadata.get("isAkisi") or "")).strip()
+    raw_mode = _tr_lower(str(metadata.get("kip") or "")).strip()
+    combined = f"{raw_flow} {raw_mode}".strip()
+
+    if any(tok in combined for tok in ("sistemli", "sistematik", "systematic", "meta-analiz", "meta_analiz")):
+        return {
+            "banner": "SİSTEMATİK DERLEME  |  SYSTEMATIC REVIEW",
+            "default_title": "Sistematik Literatür Derlemesi",
+            "fallback_abstract_tr": "Bu sistematik derleme, ilgili literatürün çok kanallı tarama ve eleme sonuçlarını sentezlemektedir.",
+            "fallback_kw_tr": ["Sistematik Derleme", "Literatür Taraması", "Kanıt Sentezi"],
+            "fallback_kw_en": ["Systematic Review", "Literature Screening", "Evidence Synthesis"],
+        }
+    if any(tok in combined for tok in ("kapsam", "scoping")):
+        return {
+            "banner": "KAPSAM DERLEMESİ  |  SCOPING REVIEW",
+            "default_title": "Kapsam Derlemesi",
+            "fallback_abstract_tr": "Bu kapsam derlemesi, ilgili araştırma alanındaki kavramsal sınırları, temel bulguları ve literatür boşluklarını haritalamaktadır.",
+            "fallback_kw_tr": ["Kapsam Derlemesi", "Literatür Haritalama", "Kanıt Sentezi"],
+            "fallback_kw_en": ["Scoping Review", "Literature Mapping", "Evidence Synthesis"],
+        }
+    if any(tok in combined for tok in ("derinarastir", "derin araştır", "deep")):
+        return {
+            "banner": "ARAŞTIRMA SENTEZİ  |  RESEARCH SYNTHESIS",
+            "default_title": "Araştırma Sentezi",
+            "fallback_abstract_tr": "Bu araştırma sentezi, çok kaynaklı inceleme ve doğrulama süreçleriyle elde edilen kanıtları bütünleştirmektedir.",
+            "fallback_kw_tr": ["Araştırma Sentezi", "Kanıt Değerlendirmesi", "Literatür İncelemesi"],
+            "fallback_kw_en": ["Research Synthesis", "Evidence Appraisal", "Literature Review"],
+        }
+    if any(tok in combined for tok in ("hizli", "hızlı", "rapid", "arastir", "araştır")):
+        return {
+            "banner": "HIZLI İNCELEME  |  RAPID REVIEW",
+            "default_title": "Hızlı Literatür İncelemesi",
+            "fallback_abstract_tr": "Bu hızlı inceleme, belirlenen araştırma sorusuna ilişkin güncel kanıtları özetlemekte ve doğrulama kayıtlarıyla sunmaktadır.",
+            "fallback_kw_tr": ["Hızlı İnceleme", "Literatür Taraması", "Kanıt Sentezi"],
+            "fallback_kw_en": ["Rapid Review", "Evidence Summary", "Research Synthesis"],
+        }
+    if any(tok in combined for tok in ("konu", "narrative", "anlati", "anlatı", "kulliyat", "külliyat", "guncelle", "güncelle")):
+        return {
+            "banner": "DERLEME  |  NARRATIVE REVIEW",
+            "default_title": "Literatür Derlemesi",
+            "fallback_abstract_tr": "Bu derleme, ilgili araştırma konusundaki temel çalışmaları, yöntemsel yaklaşımları ve öne çıkan bulguları sentezlemektedir.",
+            "fallback_kw_tr": ["Literatür Derlemesi", "Kanıt Sentezi", "Araştırma Özeti"],
+            "fallback_kw_en": ["Narrative Review", "Literature Review", "Evidence Synthesis"],
+        }
+    if any(tok in combined for tok in ("tez", "thesis")):
+        return {
+            "banner": "TEZ ÇALIŞMASI  |  THESIS MANUSCRIPT",
+            "default_title": "Tez Çalışması",
+            "fallback_abstract_tr": "Bu çalışma, belirlenen araştırma problemi çerçevesinde yürütülen inceleme ve bulguları sunmaktadır.",
+            "fallback_kw_tr": ["Lisansüstü Tez", "Akademik Araştırma", "Kanıt Sentezi"],
+            "fallback_kw_en": ["Graduate Thesis", "Academic Research", "Evidence Synthesis"],
+        }
+    if any(tok in combined for tok in ("taslak", "makale", "article")):
+        return {
+            "banner": "ARAŞTIRMA MAKALESİ  |  RESEARCH ARTICLE",
+            "default_title": "Araştırma Makalesi",
+            "fallback_abstract_tr": "Bu çalışma, ele alınan araştırma sorusuna ilişkin yöntemi, bulguları ve tartışmayı sunmaktadır.",
+            "fallback_kw_tr": ["Araştırma Makalesi", "Kanıt Sentezi", "Akademik Çalışma"],
+            "fallback_kw_en": ["Research Article", "Evidence Synthesis", "Academic Study"],
+        }
+    if has_prisma:
+        return {
+            "banner": "SİSTEMATİK DERLEME  |  SYSTEMATIC REVIEW",
+            "default_title": "Sistematik Literatür Derlemesi",
+            "fallback_abstract_tr": "Bu sistematik derleme, ilgili literatürün çok kanallı tarama ve eleme sonuçlarını sentezlemektedir.",
+            "fallback_kw_tr": ["Sistematik Derleme", "Literatür Taraması", "Kanıt Sentezi"],
+            "fallback_kw_en": ["Systematic Review", "Literature Screening", "Evidence Synthesis"],
+        }
+    return {
+        "banner": "DERLEME  |  LITERATURE REVIEW",
+        "default_title": "Literatür Derlemesi",
+        "fallback_abstract_tr": "Bu derleme, ilgili literatürün çok kaynaklı tarama sonuçlarını ve temel bulgularını sentezlemektedir.",
+        "fallback_kw_tr": ["Literatür Derlemesi", "Literatür Taraması", "Kanıt Sentezi"],
+        "fallback_kw_en": ["Literature Review", "Research Synthesis", "Evidence Synthesis"],
+    }
 
 
 def build_dergipark_docx(ir: dict[str, Any], out_docx: Path, prisma_img: Path) -> bool:
@@ -1234,7 +1348,8 @@ def _build_dergipark_docx_body(
     _configure_styles(doc, font_name=_ACTIVE_FONT, body_size_pt=body_size_pt)
 
     metadata = ir.get("metadata") or {}
-    title = ir.get("title") or "Sistematik Literatür Derlemesi"
+    review_labels = _resolve_review_type_labels(metadata, has_prisma)
+    title = ir.get("title") or review_labels["default_title"]
     short_title = title if len(title) <= 68 else title[:65].rstrip() + "…"
     _setup_page_and_headers(doc, short_title, page_w_cm, page_h_cm, portrait_margins)
 
@@ -1243,7 +1358,7 @@ def _build_dergipark_docx_body(
     p_tag.alignment = WD_ALIGN_PARAGRAPH.LEFT
     p_tag.paragraph_format.space_before = Pt(0)
     p_tag.paragraph_format.space_after = Pt(4)
-    rt = p_tag.add_run("SİSTEMATİK DERLEME  |  SYSTEMATIC REVIEW")
+    rt = p_tag.add_run(review_labels["banner"])
     rt.bold = True
     rt.font.name = _ACTIVE_FONT
     rt.font.size = Pt(9)
@@ -1285,28 +1400,22 @@ def _build_dergipark_docx_body(
     raf.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
     add_bottom_rule_to_paragraph(p_aff, color="1B365D", sz="8")
 
+    raw_sections = ir.get("sections") or []
+    sec_abs_tr, sec_kw_tr = _extract_tr_abstract_from_sections(raw_sections)
+
     # Bordered Öz / Anahtar Kelimeler box
-    abstract_tr = (ir.get("abstractTr") or "").strip()
+    abstract_tr = (ir.get("abstractTr") or "").strip() or sec_abs_tr
     if not abstract_tr:
-        abstract_tr = "Bu sistematik derleme, ilgili literatürün çok kanallı tarama ve eleme sonuçlarını sentezlemektedir."
-    kw_tr = ir.get("keywordsTr") or [
-        "Sistematik Derleme",
-        "Literatür Taraması",
-        "Kanıt Sentezi",
-    ]
+        abstract_tr = review_labels["fallback_abstract_tr"]
+    kw_tr = ir.get("keywordsTr") or sec_kw_tr or review_labels["fallback_kw_tr"]
     _add_abstract_box(doc, "Öz", abstract_tr, "Anahtar Kelimeler", kw_tr, box_width_cm=box_width_cm)
 
     # Bordered Abstract / Keywords box
     abstract_en = _derive_abstract_en(ir)
-    kw_en = ir.get("keywordsEn") or [
-        "Systematic Review",
-        "Literature Screening",
-        "Evidence Synthesis",
-    ]
+    kw_en = ir.get("keywordsEn") or review_labels["fallback_kw_en"]
     _add_abstract_box(doc, "Abstract", abstract_en, "Keywords", kw_en, box_width_cm=box_width_cm)
 
-    # Body sections (skip Yönetici Özeti, Özet, Abstract, Kaynakça, Program kontrolü, Beyanlar — handled separately)
-    raw_sections = ir.get("sections") or []
+    # Body sections (skip Yönetici Özeti, Özet, Öz, Abstract, Kaynakça, Program kontrolü, Beyanlar — handled separately)
     body_sections = [
         sec for sec in raw_sections if _tr_lower((sec.get("title") or "").strip()) not in _SKIP_BODY_TITLES
     ]
@@ -1360,6 +1469,7 @@ def _build_dergipark_docx_body(
 
     for sec in body_sections:
         sec_title = (sec.get("title") or "").strip()
+        clean_sec_title = _strip_leading_heading_num(sec_title)
         lower_title = _tr_lower(sec_title)
         sec_level = sec.get("level") or 2
 
@@ -1368,24 +1478,25 @@ def _build_dergipark_docx_body(
             sub_num = 0
             prefix = f"{sec_num}"
             sub_heading_level = 2
-            doc.add_heading(f"{prefix}. {sec_title}", level=1)
+            doc.add_heading(f"{prefix}. {clean_sec_title}", level=1)
         elif has_chapters:
             sub_num += 1
             prefix = f"{sec_num}.{sub_num}" if sec_num > 0 else f"{sub_num}"
             sub_heading_level = 3
-            doc.add_heading(f"{prefix}. {sec_title}", level=2)
+            doc.add_heading(f"{prefix}. {clean_sec_title}", level=2)
         else:
             sec_num += 1
             prefix = f"{sec_num}"
             sub_heading_level = 2
-            doc.add_heading(f"{prefix}. {sec_title}", level=1)
+            doc.add_heading(f"{prefix}. {clean_sec_title}", level=1)
 
         blk_sub_num = 0
         for blk in sec.get("blocks") or []:
             btype = blk.get("type")
             if btype == "subheading":
                 blk_sub_num += 1
-                doc.add_heading(f"{prefix}.{blk_sub_num}. {blk.get('text', '')}", level=sub_heading_level)
+                clean_sub = _strip_leading_heading_num(str(blk.get("text", "")))
+                doc.add_heading(f"{prefix}.{blk_sub_num}. {clean_sub}", level=sub_heading_level)
             elif btype == "paragraph":
                 p = doc.add_paragraph()
                 add_formatted_runs(p, blk.get("text", ""), font_size=body_size_pt, cross_ref_targets=cross_ref_targets)

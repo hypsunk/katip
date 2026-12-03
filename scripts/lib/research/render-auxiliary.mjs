@@ -9,9 +9,11 @@ import {
 	ONERI_SCHEMA,
 	TEKRARLA_SCHEMA,
 	checkAuxiliaryCitationBounds,
+	formatAuxSourceLine,
 	renderAuxiliaryProvenance,
 	renderOneri,
 	renderTekrarla,
+	sanitizeSectionBody,
 } from "./render-auxiliary-extra.mjs";
 import { ResearchError, sha256 } from "./workspace.mjs";
 
@@ -289,7 +291,7 @@ function pushBullets(lines, items, emptyText) {
 function pushSources(lines, sources) {
 	lines.push("## Kaynaklar", "");
 	sources.forEach((src, idx) => {
-		lines.push(`${idx + 1}. ${src.title.trim()} — ${src.url.trim()}`);
+		lines.push(formatAuxSourceLine(src, idx));
 	});
 	lines.push("");
 }
@@ -334,14 +336,14 @@ function renderOzet(p, date) {
 		"",
 	];
 	pushBullets(lines, p.claims, "_İddia yok._");
-	lines.push("## Alan Bağlamı", "", p.context.trim(), "", "## Teknik Kilit Noktalar", "");
+	lines.push("## Alan Bağlamı", "", sanitizeSectionBody(p.context, "Alan Bağlamı"), "", "## Teknik Kilit Noktalar", "");
 	pushBullets(lines, p.keyPoints, "_Belirtilmedi._");
-	if (p.method) lines.push("## İlk İlkelerden Yöntem", "", p.method.trim(), "");
+	if (p.method) lines.push("## İlk İlkelerden Yöntem", "", sanitizeSectionBody(p.method, "İlk İlkelerden Yöntem"), "");
 	lines.push("## Sınırlılıklar", "");
 	pushBullets(lines, p.limitations, "_Belirtilmedi._");
 	lines.push("## Sonraki Araştırma Soruları", "");
 	p.nextQuestions.forEach((q, idx) => lines.push(`${idx + 1}. ${q.trim()}`));
-	lines.push("", "## Değerlendirme", "", p.assessment.trim(), "");
+	lines.push("", "## Değerlendirme", "", sanitizeSectionBody(p.assessment, "Değerlendirme"), "");
 	pushSources(lines, p.sources);
 	if (Array.isArray(p.coverageGaps) && p.coverageGaps.length > 0) {
 		lines.push("## Kapsama Boşlukları", "");
@@ -394,7 +396,7 @@ function renderDenetle(p, date) {
 		"",
 		"## Özet",
 		"",
-		p.summary.trim(),
+		sanitizeSectionBody(p.summary, "Özet"),
 		"",
 		"## İddia ve Kod Karşılaştırması",
 		"",
@@ -427,7 +429,7 @@ function renderIncele(p, date) {
 	if (p.verificationStatus) {
 		lines.push(`- **Verification:** ${p.verificationStatus}${p.blockedReason ? ` — ${p.blockedReason.trim()}` : ""}`);
 	}
-	lines.push("", "## Genel Değerlendirme", "", p.overallAssessment.trim(), "", "## Güçlü Yönler", "");
+	lines.push("", "## Genel Değerlendirme", "", sanitizeSectionBody(p.overallAssessment, "Genel Değerlendirme"), "", "## Güçlü Yönler", "");
 	pushBullets(lines, p.strengths, "_Belirtilmedi._");
 
 	const pushIssues = (heading, items) => {
@@ -446,7 +448,7 @@ function renderIncele(p, date) {
 	pushIssues("Kritik Sorunlar", p.criticalIssues);
 	pushIssues("Önemli Sorunlar", p.majorIssues);
 	pushIssues("Küçük Sorunlar", p.minorIssues);
-	lines.push("## Tekrarlanabilirlik ve Doğrulama", "", p.reproducibility.trim(), "", "## Öneri", "", p.recommendation.trim(), "");
+	lines.push("## Tekrarlanabilirlik ve Doğrulama", "", sanitizeSectionBody(p.reproducibility, "Tekrarlanabilirlik ve Doğrulama"), "", "## Öneri", "", sanitizeSectionBody(p.recommendation, "Öneri"), "");
 	pushSources(lines, p.sources);
 	return {
 		markdown: lines.join("\n"),
@@ -464,7 +466,7 @@ function renderTarif(p, slug, date) {
 		"",
 		"## Öneri",
 		"",
-		p.recommendation.trim(),
+		sanitizeSectionBody(p.recommendation, "Öneri"),
 		"",
 		"## Sıralı Tarif Tablosu",
 		"",
@@ -490,7 +492,7 @@ function renderTarif(p, slug, date) {
 		`- **Hedef:** ${p.targetTask.trim()}`,
 		`- **Tarif sayısı:** ${p.recipes.length}`,
 		`- **Doğrulanan (` + "`verified`" + `):** ${p.recipes.filter((r) => r.status === "verified").length}`,
-		`- **Rapor:** outputs/${slug}-recipe.md`,
+		`- **Rapor:** outputs/${withDocSuffix(slug, "-recipe")}.md`,
 		"",
 		"## İncelenen Kaynaklar",
 		"",
@@ -517,23 +519,23 @@ function renderTaslak(p, date) {
 		"",
 		"## Özet",
 		"",
-		p.abstract.trim(),
+		sanitizeSectionBody(p.abstract, "Özet"),
 		"",
 		"## Problem Tanımı",
 		"",
-		p.problemStatement.trim(),
+		sanitizeSectionBody(p.problemStatement, "Problem Tanımı"),
 		"",
 		"## İlgili Çalışmalar",
 		"",
-		p.relatedWork.trim(),
+		sanitizeSectionBody(p.relatedWork, "İlgili Çalışmalar"),
 		"",
 		"## Yöntem / Sentez",
 		"",
-		p.methodOrSynthesis.trim(),
+		sanitizeSectionBody(p.methodOrSynthesis, "Yöntem / Sentez"),
 		"",
 		"## Kanıt ve Deneyler",
 		"",
-		p.evidenceOrExperiments.trim(),
+		sanitizeSectionBody(p.evidenceOrExperiments, "Kanıt ve Deneyler"),
 		"",
 	];
 	if (Array.isArray(p.tables) && p.tables.length > 0) {
@@ -545,12 +547,16 @@ function renderTaslak(p, date) {
 			lines.push("", `_Kaynak kökeni: \`${tbl.provenanceRef.trim()}\`_`, "");
 		}
 	}
-	lines.push("## Sınırlılıklar", "", p.limitations.trim(), "", "## Sonuç", "", p.conclusion.trim(), "");
+	lines.push("## Sınırlılıklar", "", sanitizeSectionBody(p.limitations, "Sınırlılıklar"), "", "## Sonuç", "", sanitizeSectionBody(p.conclusion, "Sonuç"), "");
 	pushSources(lines, p.sources);
 	return {
 		markdown: lines.join("\n"),
 		requiredHeadings: ["Özet", "Problem Tanımı", "İlgili Çalışmalar", "Yöntem / Sentez", "Kanıt ve Deneyler", "Sınırlılıklar", "Sonuç", "Kaynaklar"],
 	};
+}
+
+function withDocSuffix(slug, suffix) {
+	return slug.toLowerCase().endsWith(suffix) ? slug : `${slug}${suffix}`;
 }
 
 export function renderAuxiliaryDoc({ docKind, slug, payload, date }) {
@@ -562,14 +568,14 @@ export function renderAuxiliaryDoc({ docKind, slug, payload, date }) {
 	const p = checked.value;
 
 	const pathByKind = {
-		ozet: `outputs/${slug}-summary.md`,
-		karsilastir: `outputs/${slug}-comparison.md`,
-		denetle: `outputs/${slug}-audit.md`,
-		incele: `outputs/${slug}-review.md`,
-		tarif: `outputs/${slug}-recipe.md`,
+		ozet: `outputs/${withDocSuffix(slug, "-summary")}.md`,
+		karsilastir: `outputs/${withDocSuffix(slug, "-comparison")}.md`,
+		denetle: `outputs/${withDocSuffix(slug, "-audit")}.md`,
+		incele: `outputs/${withDocSuffix(slug, "-review")}.md`,
+		tarif: `outputs/${withDocSuffix(slug, "-recipe")}.md`,
 		taslak: `papers/${slug}.md`,
-		tekrarla: `outputs/${slug}-reproduction.md`,
-		oneri: `outputs/${slug}-oneri.md`,
+		tekrarla: `outputs/${withDocSuffix(slug, "-reproduction")}.md`,
+		oneri: `outputs/${withDocSuffix(slug, "-oneri")}.md`,
 	};
 
 	let rendered;
@@ -582,12 +588,14 @@ export function renderAuxiliaryDoc({ docKind, slug, payload, date }) {
 	else if (docKind === "oneri") rendered = renderOneri(p, reportDate);
 	else rendered = renderTaslak(p, reportDate);
 
+	const sourceCount = Array.isArray(p.sources) ? p.sources.length : 0;
 	const lint = lintRenderedReport(rendered.markdown, {
 		requiredHeadings: rendered.requiredHeadings,
 		requireCitations: false,
 		language: "tr",
+		...(docKind === "ozet" && sourceCount === 1 ? { mode: "ozet" } : {}),
 	});
-	const citationErrors = checkAuxiliaryCitationBounds(rendered.markdown, Array.isArray(p.sources) ? p.sources.length : 0);
+	const citationErrors = checkAuxiliaryCitationBounds(rendered.markdown, sourceCount, { docKind });
 	if (!lint.ok || citationErrors.length > 0) {
 		const allErrors = [...lint.errors, ...citationErrors];
 		throw new ResearchError(
@@ -598,9 +606,7 @@ export function renderAuxiliaryDoc({ docKind, slug, payload, date }) {
 	}
 
 	const provenance = rendered.provenance ?? renderAuxiliaryProvenance({ docKind, slug, payload: p, date: reportDate });
-	const defaultProvenancePath = docKind === "tarif"
-		? `outputs/${slug}-recipe.provenance.md`
-		: `${pathByKind[docKind].replace(/\.md$/u, "")}.provenance.md`;
+	const defaultProvenancePath = `${pathByKind[docKind].replace(/\.md$/u, "")}.provenance.md`;
 
 	return {
 		markdown: rendered.markdown,

@@ -12,6 +12,7 @@ import { resolveActiveDocxExport } from "../../../dist/docx/settings.js";
 import { formatIntegrityReportTurkish } from "../../../scripts/lib/research/doi-integrity.mjs";
 import { verifySourcesGate } from "../../../scripts/lib/research/verify-gate.mjs";
 import { assembleThesis } from "../../../scripts/lib/research/thesis-assembler.mjs";
+import { restoreThesisInventoryIntegrity, snapshotThesisInventoryIntegrity } from "./thesis-integrity.js";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const asJson = (value: unknown) => JSON.parse(JSON.stringify(value));
@@ -58,6 +59,8 @@ export function registerYokTezDocxTool(pi: ExtensionAPI): void {
 			let locale = params.locale?.trim() || undefined;
 			let unresolvedCitekeys: string[] = [];
 
+			const explicitProfile = Boolean(profile);
+			let manifestProfile: string | undefined;
 			if (params.thesisMode) {
 				if (reportPath) {
 					const err = "thesisMode ve reportPath birlikte kullanılamaz.";
@@ -67,19 +70,24 @@ export function registerYokTezDocxTool(pi: ExtensionAPI): void {
 					const err = "thesisMode için slug parametresi zorunludur.";
 					return { isError: true, content: [{ type: "text", text: err }], details: { ok: false, error: err }, structuredContent: { ok: false, error: err } };
 				}
+				const trimmedSlug = params.slug.trim();
+				const integritySnapshot = snapshotThesisInventoryIntegrity(ctx.cwd, trimmedSlug);
 				const assembled = assembleThesis({
 					workspace: ctx.cwd,
-					slug: params.slug.trim(),
+					slug: trimmedSlug,
 					...(citationStyle ? { citationStyle } : {}),
 					...(locale ? { locale } : {}),
 				});
+				restoreThesisInventoryIntegrity(ctx.cwd, trimmedSlug, integritySnapshot, assembled.inventoryPath);
 				reportPath = assembled.outputPath;
+				manifestProfile = assembled.profile;
 				profile = profile ?? assembled.profile;
 				citationStyle = citationStyle ?? assembled.citationStyle;
 				locale = locale ?? assembled.locale;
 				unresolvedCitekeys = assembled.unresolvedCitekeys;
 			}
 
+			const hasExplicitProfile = explicitProfile || Boolean(manifestProfile);
 			const effectiveProfile = profile ?? active.profile;
 			const effectiveStyle = citationStyle ?? active.citationStyle;
 			const effectiveLocale = locale ?? active.locale;
@@ -105,18 +113,22 @@ export function registerYokTezDocxTool(pi: ExtensionAPI): void {
 			const tempDir = customOut ? mkdtempSync(resolve(tmpdir(), "katip-tool-yok-")) : undefined;
 
 			try {
-				const runResult = await exportLiteraturDocx({
+				const runOptions = {
 					workspace: ctx.cwd,
 					slug: params.slug,
 					reportPath,
-					formats: ["yok-tez"],
+					formats: ["yok-tez"] as ["yok-tez"],
 					...(tempDir ? { outDir: tempDir } : {}),
 					appRoot: APP_ROOT,
 					...(effectiveProfile ? { profile: effectiveProfile } : {}),
+					...(hasExplicitProfile ? { explicitProfile: true } : {}),
+					...(params.thesisMode ? { thesisMode: true } : {}),
+					...(integrityReport ? { integrityReport } : {}),
 					...(effectiveStyle ? { citationStyle: effectiveStyle } : {}),
 					...(effectiveLocale ? { locale: effectiveLocale } : {}),
 					...(effectivePreflight ? { preflight: true } : {}),
-				});
+				};
+				const runResult = await exportLiteraturDocx(runOptions);
 
 				const item = runResult.results[0];
 				if (!item || runResult.errors.length > 0) {

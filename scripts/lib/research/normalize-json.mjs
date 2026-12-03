@@ -193,6 +193,49 @@ function annotateRepairMessage(root, instancePath, message) {
 	return message;
 }
 
+function resolveSchemaNode(schema, instancePath) {
+	if (!schema || typeof schema !== "object") return undefined;
+	const segments = String(instancePath ?? "")
+		.split("/")
+		.filter(Boolean)
+		.map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+	let node = schema;
+	for (const seg of segments) {
+		if (!node || typeof node !== "object") return undefined;
+		if (node.properties && Object.prototype.hasOwnProperty.call(node.properties, seg)) {
+			node = node.properties[seg];
+			continue;
+		}
+		if (/^\d+$/u.test(seg) && node.items) {
+			node = Array.isArray(node.items) ? node.items[Number(seg)] : node.items;
+			continue;
+		}
+		const branches = Array.isArray(node.anyOf) ? node.anyOf : Array.isArray(node.oneOf) ? node.oneOf : undefined;
+		if (branches) {
+			const match = branches.find((b) => b?.properties && Object.prototype.hasOwnProperty.call(b.properties, seg));
+			if (match) { node = match.properties[seg]; continue; }
+		}
+		return undefined;
+	}
+	return node;
+}
+
+function extractAllowedLiterals(schemaNode) {
+	if (!schemaNode || typeof schemaNode !== "object") return [];
+	if (Array.isArray(schemaNode.enum)) return schemaNode.enum.map((v) => JSON.stringify(v));
+	if (Object.prototype.hasOwnProperty.call(schemaNode, "const")) return [JSON.stringify(schemaNode.const)];
+	const branches = Array.isArray(schemaNode.anyOf) ? schemaNode.anyOf : Array.isArray(schemaNode.oneOf) ? schemaNode.oneOf : [];
+	const values = [];
+	for (const branch of branches) {
+		if (branch && typeof branch === "object" && Object.prototype.hasOwnProperty.call(branch, "const")) {
+			values.push(JSON.stringify(branch.const));
+		} else if (branch && typeof branch === "object" && Array.isArray(branch.enum)) {
+			for (const v of branch.enum) values.push(JSON.stringify(v));
+		}
+	}
+	return [...new Set(values)];
+}
+
 /**
  * TypeBox doğrulama hatalarını onarım turu için kısa, eyleme dönük bir geri
  * bildirime dönüştürür.
@@ -221,21 +264,60 @@ export function formatRepairFeedback(schema, value, maxErrors = 12) {
 			disallowedByParent.set(parent, set);
 		}
 	}
-	const filtered = raw
-		.filter((item) => {
-			if (item.message !== "schema is false") return true;
+
+	const unionConstPaths = new Set();
+	const countConstByPath = new Map();
+	for (const item of raw) {
+		if (/must be equal to constant|expected union value|must match a schema in anyOf|must match exactly one schema/iu.test(item.message)) {
+			countConstByPath.set(item.path, (countConstByPath.get(item.path) ?? 0) + 1);
+		}
+	}
+	for (const [path, count] of countConstByPath.entries()) {
+		if (count >= 2) unionConstPaths.add(path);
+	}
+
+	const emittedUnionPaths = new Set();
+	const filtered = [];
+	for (const item of raw) {
+		if (item.message === "schema is false") {
 			const slash = item.path.lastIndexOf("/");
 			const parent = slash > 0 ? item.path.slice(0, slash) : "/";
-			return !additionalPropParents.has(parent);
-		})
-		.map((item) => {
-			const extra = disallowedByParent.get(item.path);
-			if (extra && extra.size > 0 && item.message.includes("additional properties")) {
-				return { path: item.path, message: `${item.message} (izin verilmeyen alan: ${[...extra].join(", ")})` };
-			}
-			const annotated = annotateRepairMessage(value, item.path, item.message);
-			return annotated === item.message ? item : { path: item.path, message: annotated };
-		});
+			const prop = slash >= 0 ? item.path.slice(slash + 1) : item.path;
+			if (additionalPropParents.has(parent)) continue;
+			const isIndex = /^\d+$/u.test(prop);
+			filtered.push({
+				path: item.path,
+				message: isIndex
+					? `desteklenmeyen fazla dizi öğesi (izin verilen maksimum öğe sayısı aşıldı)`
+					: `desteklenmeyen alan ("${prop}")`,
+			});
+			continue;
+		}
+		if (
+			unionConstPaths.has(item.path)
+			&& /must be equal to constant|expected union value|must match a schema in anyOf|must match exactly one schema/iu.test(item.message)
+		) {
+			if (emittedUnionPaths.has(item.path)) continue;
+			emittedUnionPaths.add(item.path);
+			const allowed = extractAllowedLiterals(resolveSchemaNode(schema, item.path));
+			const resolved = resolveInstancePath(value, item.path);
+			const receivedHint = resolved.found ? ` [gelen: ${JSON.stringify(resolved.value)}]` : "";
+			filtered.push({
+				path: item.path,
+				message: allowed.length > 0
+					? `geçersiz değer; izin verilen değerler: ${allowed.join(" | ")}${receivedHint}`
+					: `geçersiz sabit/birleşim değeri${receivedHint}`,
+			});
+			continue;
+		}
+		const extra = disallowedByParent.get(item.path);
+		if (extra && extra.size > 0 && item.message.includes("additional properties")) {
+			filtered.push({ path: item.path, message: `${item.message} (izin verilmeyen alan: ${[...extra].join(", ")})` });
+			continue;
+		}
+		const annotated = annotateRepairMessage(value, item.path, item.message);
+		filtered.push(annotated === item.message ? item : { path: item.path, message: annotated });
+	}
 	const bounded = filtered.slice(0, maxErrors);
 	const lines = [
 		`Şema doğrulamasında ${filtered.length} hata bulundu; yalnızca hatalı alanları düzeltip yeniden gönderin:`,

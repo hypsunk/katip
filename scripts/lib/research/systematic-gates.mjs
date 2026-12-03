@@ -155,41 +155,116 @@ export function validatePrismaArithmetic(counts) {
 	return problems;
 }
 
+const PRISMA_KEY_ALIASES = {
+	records_identified: "identified",
+	duplicates_removed: "duplicates",
+	records_removed_before_screening: "duplicates",
+	records_screened: "screened",
+	excluded: "excluded_title_abstract",
+	records_excluded: "excluded_title_abstract",
+	sought: "reports_sought",
+	reports_sought_for_retrieval: "reports_sought",
+	reports_not_retrieved: "not_retrieved",
+	assessed: "assessed_fulltext",
+	reports_assessed: "assessed_fulltext",
+	reports_assessed_for_eligibility: "assessed_fulltext",
+	excluded_with_reasons: "excluded_fulltext",
+	reports_excluded: "excluded_fulltext",
+	reports_included: "included_reports",
+	studies_included: "included_studies",
+	studies_awaiting_classification: "awaiting",
+};
+
+const CANONICAL_PRISMA_KEYS = new Set([
+	"identified",
+	"duplicates",
+	"screened",
+	"excluded_title_abstract",
+	"reports_sought",
+	"not_retrieved",
+	"assessed_fulltext",
+	"excluded_fulltext",
+	"excluded_fulltext_by_reason",
+	"included_reports",
+	"included_studies",
+	"awaiting",
+	"pending_retrieval",
+]);
+
+const PRISMA_META_KEYS = new Set(["counts", "problems", "notes", "note", "sources", "databases", "updatedAt", "source"]);
+
+const SYSTEMATIC_SKELETON_HINTS = {
+	E_SYSTEMATIC_PRISMA_MISSING:
+		'{"prisma":{"identified":120,"duplicates":20,"screened":100,"excluded_title_abstract":70,"reports_sought":30,"not_retrieved":5,"assessed_fulltext":25,"excluded_fulltext":15,"included_reports":10,"included_studies":10}}',
+	E_SYSTEMATIC_QUALITY_INVALID:
+		'{"quality":[{"tool":"RoB2","reportId":"R1","domains":[{"id":"D1","judgment":"low","rationale":"...","evidenceRefs":["R1"]}],"assessor":{"id":"researcher"}}]}',
+	E_SYSTEMATIC_GRADE_INVALID:
+		'{"grade":[{"comparisonId":"C1","outcomeId":"O1","timepoint":"12w","certainty":"moderate","domains":{"risk_of_bias":{"status":"assessed","reason":"...","evidenceRefs":["R1"]},"inconsistency":{"status":"not_applicable","reason":"..."},"indirectness":{"status":"not_applicable","reason":"..."},"imprecision":{"status":"not_applicable","reason":"..."},"publication_bias":{"status":"not_applicable","reason":"..."},"large_effect":{"status":"not_applicable","reason":"..."},"dose_response":{"status":"not_applicable","reason":"..."},"residual_confounding":{"status":"not_applicable","reason":"..."}},"contributingReportIds":["R1"],"evidenceDigest":"sha256:...","assessor":{"id":"researcher"}}]}',
+	E_SYSTEMATIC_CHECKLIST_INVALID:
+		'{"checklists":[{"standard":"PRISMA2020","itemId":"1","status":"met","artifactRefs":["outputs/.plans/<slug>.md"],"assessor":{"id":"researcher"}}]}',
+};
+
+function withSystematicHint(code, message) {
+	const hint = SYSTEMATIC_SKELETON_HINTS[code];
+	return hint ? `${message}\n\nBeklenen minimal JSON iskeleti (${code}):\n${hint}` : message;
+}
+
+export function normalizePrismaAliasCounts(rawCounts) {
+	if (!isPlainObject(rawCounts)) return { counts: rawCounts, warnings: [] };
+	const normalized = { ...rawCounts };
+	const warnings = [];
+	for (const [key, value] of Object.entries(rawCounts)) {
+		if (CANONICAL_PRISMA_KEYS.has(key) || PRISMA_META_KEYS.has(key)) continue;
+		const canonical = PRISMA_KEY_ALIASES[key];
+		if (canonical) {
+			if (normalized[canonical] === undefined) {
+				normalized[canonical] = value;
+			}
+			continue;
+		}
+		warnings.push(`PRISMA alanında tanınmayan anahtar yoksayıldı: "${key}".`);
+	}
+	return { counts: normalized, warnings };
+}
+
 /**
  * Kanıt nesnesinden geçerli PRISMA verisini çözer.
  * `prisma` (counts veya `{ counts, problems }`) ya da `screeningRecords` (`computePrisma`) kabul edilir.
  */
 export function resolveSystematicPrisma(evidence) {
-	if (!isPlainObject(evidence)) return { ok: false, prisma: null, problems: ["Kanıt nesnesi eksik."] };
+	if (!isPlainObject(evidence)) return { ok: false, prisma: null, problems: ["Kanıt nesnesi eksik."], warnings: [] };
 	if (evidence.prisma !== undefined && evidence.prisma !== null) {
-		if (!isPlainObject(evidence.prisma)) return { ok: false, prisma: null, problems: ["prisma bir nesne olmalıdır."] };
+		if (!isPlainObject(evidence.prisma)) return { ok: false, prisma: null, problems: ["prisma bir nesne olmalıdır."], warnings: [] };
 		const problems = Array.isArray(evidence.prisma.problems) ? evidence.prisma.problems.filter(Boolean) : [];
-		const counts = isPlainObject(evidence.prisma.counts) ? evidence.prisma.counts : evidence.prisma;
-		if (problems.length > 0) return { ok: false, prisma: null, problems: problems.map(String) };
+		const hasWrappedCounts = isPlainObject(evidence.prisma.counts);
+		const rawCounts = hasWrappedCounts ? evidence.prisma.counts : evidence.prisma;
+		const { counts, warnings } = normalizePrismaAliasCounts(rawCounts);
+		if (problems.length > 0) return { ok: false, prisma: null, problems: problems.map(String), warnings };
 		if (!hasValidPrismaCounts(counts)) {
-			return { ok: false, prisma: null, problems: ["prisma geçerli sayısal identified (>= 1) ve included_studies (>= 0) alanları içermelidir."] };
+			return { ok: false, prisma: null, problems: ["prisma geçerli sayısal identified (>= 1) ve included_studies (>= 0) alanları içermelidir."], warnings };
 		}
 		const arithmeticProblems = validatePrismaArithmetic(counts);
-		if (arithmeticProblems.length > 0) return { ok: false, prisma: null, problems: arithmeticProblems };
-		return { ok: true, prisma: evidence.prisma, problems: [] };
+		if (arithmeticProblems.length > 0) return { ok: false, prisma: null, problems: arithmeticProblems, warnings };
+		const normalizedPrisma = hasWrappedCounts ? { ...evidence.prisma, counts } : counts;
+		return { ok: true, prisma: normalizedPrisma, problems: [], warnings };
 	}
 	if (isPlainObject(evidence.screeningRecords)) {
 		const computed = computePrisma(evidence.screeningRecords);
-		if (computed.problems.length > 0) return { ok: false, prisma: null, problems: computed.problems };
+		if (computed.problems.length > 0) return { ok: false, prisma: null, problems: computed.problems, warnings: [] };
 		if (!hasValidPrismaCounts(computed.counts)) {
-			return { ok: false, prisma: null, problems: ["screeningRecords geçerli PRISMA sayıları (identified >= 1, included_studies >= 0) üretmedi."] };
+			return { ok: false, prisma: null, problems: ["screeningRecords geçerli PRISMA sayıları (identified >= 1, included_studies >= 0) üretmedi."], warnings: [] };
 		}
 		const arithmeticProblems = validatePrismaArithmetic(computed.counts);
-		if (arithmeticProblems.length > 0) return { ok: false, prisma: null, problems: arithmeticProblems };
-		return { ok: true, prisma: computed, problems: [] };
+		if (arithmeticProblems.length > 0) return { ok: false, prisma: null, problems: arithmeticProblems, warnings: [] };
+		return { ok: true, prisma: computed, problems: [], warnings: [] };
 	}
-	return { ok: false, prisma: null, problems: ["PRISMA verisi eksik: geçerli `prisma` veya `screeningRecords` alanı zorunludur."] };
+	return { ok: false, prisma: null, problems: ["PRISMA verisi eksik: geçerli `prisma` veya `screeningRecords` alanı zorunludur."], warnings: [] };
 }
 
 function validateEntries(list, { field, code, required, emptyMessage, invalidHeader, validator }) {
 	if (!Array.isArray(list) || list.length === 0) {
 		if (!required) return;
-		throw new ResearchError(code, emptyMessage);
+		throw new ResearchError(code, withSystematicHint(code, emptyMessage));
 	}
 	const problems = [];
 	for (const [index, entry] of list.entries()) {
@@ -202,7 +277,7 @@ function validateEntries(list, { field, code, required, emptyMessage, invalidHea
 			for (const problem of checked.problems) problems.push(`${field}[${index}]: ${problem}`);
 		}
 	}
-	if (problems.length > 0) throw new ResearchError(code, `${invalidHeader}:\n- ${problems.join("\n- ")}`);
+	if (problems.length > 0) throw new ResearchError(code, withSystematicHint(code, `${invalidHeader}:\n- ${problems.join("\n- ")}`));
 }
 
 function validateChecklistList(checklists, { required, requiredStandards = [], artifactPaths }) {
@@ -211,7 +286,10 @@ function validateChecklistList(checklists, { required, requiredStandards = [], a
 		if (!required) return warnings;
 		throw new ResearchError(
 			"E_SYSTEMATIC_CHECKLIST_INVALID",
-			"Sistemli inceleme kanıt önerisi en az bir PRISMA2020 maddesi içeren `checklists` dizisi taşımalıdır.",
+			withSystematicHint(
+				"E_SYSTEMATIC_CHECKLIST_INVALID",
+				"Sistemli inceleme kanıt önerisi en az bir PRISMA2020 maddesi içeren `checklists` dizisi taşımalıdır.",
+			),
 		);
 	}
 	const problems = [];
@@ -236,7 +314,10 @@ function validateChecklistList(checklists, { required, requiredStandards = [], a
 		warnings.push(`Profil ek kontrol listesi kaydı öneriyor/bekliyor: ${std} eksik.`);
 	}
 	if (problems.length > 0) {
-		throw new ResearchError("E_SYSTEMATIC_CHECKLIST_INVALID", `Kontrol listesi kaydı geçersiz:\n- ${problems.join("\n- ")}`);
+		throw new ResearchError(
+			"E_SYSTEMATIC_CHECKLIST_INVALID",
+			withSystematicHint("E_SYSTEMATIC_CHECKLIST_INVALID", `Kontrol listesi kaydı geçersiz:\n- ${problems.join("\n- ")}`),
+		);
 	}
 	return warnings;
 }
@@ -305,17 +386,18 @@ export function validateSystematicEvidenceProposal(parsed, state, options = {}) 
 		return { ok: true, prisma: null, profileWarnings: [] };
 	}
 	let resolvedPrisma = null;
+	let prismaWarnings = [];
 	const hasPrismaInput = (parsed.prisma !== undefined && parsed.prisma !== null)
 		|| (parsed.screeningRecords !== undefined && parsed.screeningRecords !== null);
 	if (systematic || hasPrismaInput) {
 		const prismaCheck = resolveSystematicPrisma(parsed);
 		if (!prismaCheck.ok) {
-			throw new ResearchError(
-				systematic ? "E_SYSTEMATIC_PRISMA_MISSING" : "E_PRISMA_ARITHMETIC_INVALID",
-				`${systematic ? "Sistemli inceleme için geçerli PRISMA verisi zorunludur" : "PRISMA akış sayıları geçersiz"}:\n- ${prismaCheck.problems.join("\n- ")}`,
-			);
+			const errCode = systematic ? "E_SYSTEMATIC_PRISMA_MISSING" : "E_PRISMA_ARITHMETIC_INVALID";
+			const baseMsg = `${systematic ? "Sistemli inceleme için geçerli PRISMA verisi zorunludur" : "PRISMA akış sayıları geçersiz"}:\n- ${prismaCheck.problems.join("\n- ")}`;
+			throw new ResearchError(errCode, withSystematicHint("E_SYSTEMATIC_PRISMA_MISSING", baseMsg));
 		}
 		resolvedPrisma = prismaCheck.prisma;
+		prismaWarnings = prismaCheck.warnings ?? [];
 	}
 	validateEntries(parsed.quality, {
 		field: "quality",
@@ -343,7 +425,7 @@ export function validateSystematicEvidenceProposal(parsed, state, options = {}) 
 	});
 	const protocolWarnings = validateProtocolChangesList(parsed.protocolChanges, systematic);
 	const completenessWarnings = evaluateProfileCompleteness(parsed, state, options);
-	const profileWarnings = [...checklistWarnings, ...protocolWarnings, ...completenessWarnings];
+	const profileWarnings = [...prismaWarnings, ...checklistWarnings, ...protocolWarnings, ...completenessWarnings];
 	return { ok: true, prisma: resolvedPrisma, profileWarnings };
 }
 

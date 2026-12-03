@@ -593,17 +593,49 @@ export function serializeEvidenceValidation(result) {
 	}, null, 2)}\n`;
 }
 
-/** Validated JSON + Markdown raporunu yazar; mevcut farklı içeriği ezmez. */
+function explicitAttemptFilename(basePath, attempt) {
+	const suffix = `.a${attempt}`;
+	const dot = basePath.lastIndexOf(".");
+	if (dot <= basePath.length - 6) return `${basePath}${suffix}`;
+	return `${basePath.slice(0, dot)}${suffix}${basePath.slice(dot)}`;
+}
+
+function writeVersionedAndCanonicalArtifact(canonicalPath, content) {
+	if (!existsSync(canonicalPath)) {
+		writeFileAtomicSync(canonicalPath, content);
+		return { path: canonicalPath, reused: false };
+	}
+	let currentCanonical;
+	try {
+		currentCanonical = readFileSync(canonicalPath, "utf8");
+	} catch {
+		currentCanonical = undefined;
+	}
+	if (currentCanonical === content) {
+		return { path: canonicalPath, reused: true };
+	}
+	const firstArchive = explicitAttemptFilename(canonicalPath, 1);
+	if (currentCanonical !== undefined && !existsSync(firstArchive)) {
+		writeFileAtomicSync(firstArchive, currentCanonical);
+	}
+	const picked = pickArtifactPath(canonicalPath, content);
+	if (!picked.reused) {
+		writeFileAtomicSync(picked.path, content);
+	}
+	// Kanonik soneksiz artefaktı atomik olarak son doğrulama çıktısıyla güncelle (.aN geçmişi korunur).
+	writeFileAtomicSync(canonicalPath, content);
+	return { path: picked.path, reused: picked.reused };
+}
+
+/** Validated JSON + Markdown raporunu yazar; `.aN` geçmişini korurken kanonik dosyayı son sürüme günceller. */
 export function writeEvidenceArtifacts({ workspace, documentPath, result }) {
 	const workspaceRoot = resolveWorkspaceRoot(workspace);
 	const document = resolveWorkspacePath({ workspaceRoot, target: documentPath, label: "belge", mustExist: true });
 	const validatedContent = serializeEvidenceValidation(result);
-	const validated = pickArtifactPath(document.absolute + EVIDENCE_VALIDATED_FILE_SUFFIX, validatedContent);
-	if (!validated.reused) writeFileAtomicSync(validated.path, validatedContent);
+	const validated = writeVersionedAndCanonicalArtifact(document.absolute + EVIDENCE_VALIDATED_FILE_SUFFIX, validatedContent);
 
 	const reportContent = renderVerificationMarkdown(result);
-	const report = pickArtifactPath(document.absolute + EVIDENCE_REPORT_FILE_SUFFIX, reportContent);
-	if (!report.reused) writeFileAtomicSync(report.path, reportContent);
+	const report = writeVersionedAndCanonicalArtifact(document.absolute + EVIDENCE_REPORT_FILE_SUFFIX, reportContent);
 
 	return {
 		validatedPath: toWorkspaceRelative(workspaceRoot, validated.path),

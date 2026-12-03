@@ -13,7 +13,7 @@
   <rect x="1" y="1" width="898" height="226" rx="6" fill="#09090B" stroke="#27272A" stroke-width="1.2"/>
   <line x1="1" y1="38" x2="899" y2="38" stroke="#27272A" stroke-width="1"/>
   <text x="24" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#A1A1AA">01–03 // 60 SANİYEDE BAŞLANGIÇ</text>
-  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#22C55E">[READY]</text>
+  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#22C55E">v0.8.0 · [READY]</text>
 
   <!-- Step 1 -->
   <g transform="translate(24, 56)">
@@ -21,8 +21,8 @@
     <text x="16" y="28" class="m" font-size="12" font-weight="700" fill="#22C55E">01 / KUR</text>
     <text x="16" y="54" class="s" font-size="17" font-weight="700" fill="#FAFAFA">Tek Komutla Yükle</text>
     <rect x="16" y="70" width="230" height="34" rx="4" fill="#09090B" stroke="#27272A"/>
-    <text x="26" y="92" class="m" font-size="12.5" fill="#FAFAFA">npm i -g @hypsunk/katip</text>
-    <text x="16" y="128" class="s" font-size="13" fill="#A1A1AA">Node &gt;=22.22 · Win / macOS / Linux</text>
+    <text x="26" y="91.5" class="m" font-size="11.8" fill="#FAFAFA">npm i -g @hypsunk/katip</text>
+    <text x="16" y="128" class="s" font-size="12" fill="#A1A1AA">Node &gt;=22.22 · Win / macOS / Linux</text>
   </g>
 
   <line class="dash" x1="290" y1="130" x2="314" y2="130" stroke="#22C55E" stroke-width="1.6"/>
@@ -34,8 +34,8 @@
     <text x="16" y="28" class="m" font-size="12" font-weight="700" fill="#22C55E">02 / AYARLA</text>
     <text x="16" y="54" class="s" font-size="17" font-weight="700" fill="#FAFAFA">Sihirbazı Çalıştır</text>
     <rect x="16" y="70" width="230" height="34" rx="4" fill="#09090B" stroke="#27272A"/>
-    <text x="26" y="92" class="m" font-size="12.5" fill="#FAFAFA">katip kurulum &amp;&amp; katip tani</text>
-    <text x="16" y="128" class="s" font-size="13" fill="#A1A1AA">6 bölüm: model, kaynak, DOCX</text>
+    <text x="26" y="91.5" class="m" font-size="11.8" fill="#FAFAFA">katip kurulum &amp;&amp; katip tani</text>
+    <text x="16" y="128" class="s" font-size="12" fill="#A1A1AA">7 bölüm: model, erişim, DOCX, tema</text>
   </g>
 
   <line class="dash" x1="586" y1="130" x2="610" y2="130" stroke="#22C55E" stroke-width="1.6"/>
@@ -47,7 +47,7 @@
     <text x="16" y="28" class="m" font-size="12" font-weight="700" fill="#22C55E">03 / ARAŞTIR</text>
     <text x="16" y="54" class="s" font-size="17" font-weight="700" fill="#FAFAFA">Rapor &amp; DOCX Üret</text>
     <rect x="16" y="70" width="228" height="34" rx="4" fill="#09090B" stroke="#27272A"/>
-    <text x="26" y="92" class="m" font-size="12.5" fill="#FAFAFA">katip arastir "konunuz"</text>
-    <text x="16" y="128" class="s" font-size="13" fill="#A1A1AA">Kanıtlı sentez, CSL ve .docx</text>
+    <text x="26" y="91.5" class="m" font-size="11.8" fill="#FAFAFA">katip arastir "konunuz"</text>
+    <text x="16" y="128" class="s" font-size="12" fill="#A1A1AA">Kanıtlı sentez, CSL ve .docx</text>
   </g>
 </svg>

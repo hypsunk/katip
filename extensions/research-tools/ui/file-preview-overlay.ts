@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 
+import { canUseTuiOverlay } from "./tui-guard.js";
+
 import type { ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
@@ -210,7 +212,7 @@ export async function openFilePreviewOverlay(
 	filePath: string,
 	displayLabel?: string,
 ): Promise<boolean> {
-	if (typeof ctx.ui?.custom !== "function") return false;
+	if (!canUseTuiOverlay(ctx)) return false;
 	let content: string;
 	try {
 		const raw = readFileSync(filePath, "utf8");
