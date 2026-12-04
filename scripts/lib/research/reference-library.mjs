@@ -10,8 +10,9 @@ import { enrichSourcesFromInventory } from "./inventory.mjs";
 import { formatApa7Citation } from "./render-scrape.mjs";
 import { lastStepFor } from "./store.mjs";
 import { ResearchError, readJsonFile, readTextFile, resolveWorkspacePath, resolveWorkspaceRoot, writeFileAtomicSync } from "./workspace.mjs";
+import { DEFAULT_REFERENCE_LIBRARY_RELATIVE, readReferenceLibrary } from "./reference-library-store.mjs";
 
-export const DEFAULT_REFERENCE_LIBRARY_RELATIVE = "outputs/.library/references.json";
+export { DEFAULT_REFERENCE_LIBRARY_RELATIVE, readReferenceLibrary };
 
 const COMBINING = { '"': "\u0308", "'": "\u0301", "`": "\u0300", "^": "\u0302", "~": "\u0303", ".": "\u0307", "=": "\u0304", c: "\u0327", u: "\u0306", v: "\u030C", H: "\u030B", k: "\u0328", r: "\u030A" };
 const SPECIAL_LETTERS = { i: "ı", ss: "ß", o: "ø", O: "Ø", l: "ł", L: "Ł", ae: "æ", AE: "Æ", oe: "œ", OE: "Œ", aa: "å", AA: "Å" };
@@ -313,18 +314,6 @@ export function parseCslJson(input) {
 			type: item.type, abstract: item.abstract, integrity: item.integrity, sourceFormat: "csl-json",
 		});
 	});
-}
-
-/** Çalışma alanındaki kalıcı referans kütüphanesini okur. */
-export function readReferenceLibrary(workspace, libraryPath = DEFAULT_REFERENCE_LIBRARY_RELATIVE) {
-	const workspaceRoot = resolveWorkspaceRoot(workspace);
-	const resolved = resolveWorkspacePath({ workspaceRoot, target: libraryPath ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE, label: "kaynak kütüphanesi", mustExist: false });
-	if (!existsSync(resolved.absolute)) return { schemaVersion: 1, updatedAt: null, entries: [] };
-	const data = readJsonFile(resolved.absolute, { code: "E_REF_LIBRARY_INVALID", label: "kaynak kütüphanesi" });
-	if (!data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(data.entries)) {
-		throw new ResearchError("E_REF_LIBRARY_INVALID", `Kaynak kütüphanesi biçimi geçersiz: ${resolved.relative}`);
-	}
-	return { schemaVersion: 1, updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : null, entries: data.entries };
 }
 
 function extractEntryArxivId(entry) {

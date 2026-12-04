@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-import { readReferenceLibrary, readRun } from "../../../scripts/lib/research/index.mjs";
+import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library-store.mjs";
+import { readRun } from "../../../scripts/lib/research/store.mjs";
 import { getSessionResearchBinding } from "../engine/research-session-state.js";
 import { reapplyBgAfterResets } from "./assistant-card.js";
 import { labelStageTr } from "./labels-tr.js";

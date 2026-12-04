@@ -356,6 +356,7 @@ export type SplashIo = {
 	readonly columns: number;
 	readonly rows: number;
 	write(data: string): void;
+	refreshSize?(): void;
 };
 
 export type PlaySplashOptions = {
@@ -364,6 +365,8 @@ export type PlaySplashOptions = {
 	now?: () => number;
 	durationMs?: number;
 	tickMs?: number;
+	signal?: AbortSignal;
+	platform?: NodeJS.Platform;
 };
 
 function stdoutIo(): SplashIo {
@@ -379,6 +382,13 @@ function stdoutIo(): SplashIo {
 		},
 		write: (data: string) => {
 			process.stdout.write(data);
+		},
+		refreshSize: () => {
+			try {
+				(process.stdout as NodeJS.WriteStream & { _refreshSize?: () => void })._refreshSize?.();
+			} catch {
+				// Ignore when stdout is not a real TTY or has already closed.
+			}
 		},
 	};
 }
@@ -398,6 +408,14 @@ export function playStartupSplash(options: PlaySplashOptions = {}): Promise<"don
 	const now = options.now ?? (() => performance.now());
 	const durationMs = options.durationMs ?? SPLASH_DURATION_MS;
 	const tickMs = options.tickMs ?? SPLASH_TICK_MS;
+	const signal = options.signal;
+	const platform = options.platform ?? process.platform;
+	if (signal?.aborted) return Promise.resolve("skipped");
+	try {
+		io.refreshSize?.();
+	} catch {
+		// Best-effort refresh; keep going with reported dimensions.
+	}
 	// A pane this small cannot hold a readable scene; clearing it would just trash the shell.
 	if (io.columns < 20 || io.rows < 6) return Promise.resolve("done");
 
@@ -406,6 +424,16 @@ export function playStartupSplash(options: PlaySplashOptions = {}): Promise<"don
 		const start = now();
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let finished = false;
+		let paintedSize = "";
+		let resizedDuringSplash = false;
+
+		function safeRefreshSize(): void {
+			try {
+				io.refreshSize?.();
+			} catch {
+				// Ignore errors from mock or closed TTY handles.
+			}
+		}
 
 		function finish(result: "done" | "skipped"): void {
 			if (finished) return;
@@ -414,15 +442,25 @@ export function playStartupSplash(options: PlaySplashOptions = {}): Promise<"don
 				clearTimeout(timer);
 				timer = undefined;
 			}
+			signal?.removeEventListener("abort", onAbort);
 			stdin.off("data", onKey);
 			try {
 				stdin.setRawMode?.(false);
 			} catch {}
 			stdin.pause();
-			// Restore the cursor but keep this alternate screen open. Pi opens and closes
-			// its own (a balanced nested pair), so Pi draws without a shell flash; the
-			// launcher pops this one with leaveSplashAltScreen() once Pi exits.
-			io.write(SHOW_CURSOR);
+			safeRefreshSize();
+			if (paintedSize !== "" && `${io.columns}x${io.rows}` !== paintedSize) {
+				resizedDuringSplash = true;
+			}
+			// Restore the cursor. Normally we keep this alternate screen open so Pi draws
+			// without a shell flash, and the launcher pops it after Pi exits. However, on
+			// Windows ConPTY, if the terminal was resized while this alternate screen was
+			// active (e.g. manual resize during splash), handing the stale alt-screen to
+			// Pi (which writes \x1b[?1049h again) can leave ConPTY's viewport clipped to
+			// the pre-resize size. Leaving the alt-screen here forces Pi to allocate a
+			// fresh alt-screen matching the current viewport dimensions.
+			const leavePrefix = resizedDuringSplash && platform === "win32" ? LEAVE_ALT_SCREEN : "";
+			io.write(`${leavePrefix}${SHOW_CURSOR}`);
 			resolve(result);
 		}
 
@@ -430,16 +468,20 @@ export function playStartupSplash(options: PlaySplashOptions = {}): Promise<"don
 			finish("skipped");
 		}
 
-		let paintedSize = "";
+		function onAbort(): void {
+			finish("skipped");
+		}
 
 		function paint(): void {
 			const elapsed = Math.min(now() - start, durationMs);
+			safeRefreshSize();
 			const columns = io.columns;
 			const rows = io.rows;
 			const size = `${columns}x${rows}`;
-			// The window can be maximized while the scene is playing. Clear the stale,
-			// smaller frame in the same write so the redraw cannot flicker.
+			// The window can be resized while the scene is playing. Clear the stale,
+			// differently sized frame in the same write so the redraw cannot flicker.
 			const resized = paintedSize !== "" && size !== paintedSize;
+			if (resized) resizedDuringSplash = true;
 			paintedSize = size;
 			const lines = renderSplashFrame(columns, rows, elapsed);
 			// One write per frame: home the cursor, then CRLF-joined rows. No trailing
@@ -458,6 +500,7 @@ export function playStartupSplash(options: PlaySplashOptions = {}): Promise<"don
 		} catch {}
 		stdin.resume();
 		stdin.on("data", onKey);
+		signal?.addEventListener("abort", onAbort, { once: true });
 		paint();
 	});
 }

@@ -1,9 +1,8 @@
 // Gerçek CSL işlemcisi (@citation-js/core + @citation-js/plugin-csl) tabanlı
 // çevrimdışı atıf ve kaynakça biçimlendiricisi (APA 7, İSNAD 2, IEEE, numeric, Vancouver).
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
-import { Cite, plugins } from "@citation-js/core";
-import "@citation-js/plugin-csl";
 
 import { foldTurkish, normalizeDoi } from "./identity.mjs";
 import { ResearchError } from "./workspace.mjs";
@@ -59,10 +58,13 @@ const HTML_ENTITY_MAP = {
 };
 
 const MAX_IEEE_PRE_PAD = 500;
-let cslAssetsRegistered = false;
+let cslCiteCtor = null;
 
 function ensureCslAssetsRegistered() {
-	if (cslAssetsRegistered) return;
+	if (cslCiteCtor) return cslCiteCtor;
+	const requireFromHere = createRequire(import.meta.url);
+	const { Cite, plugins } = requireFromHere("@citation-js/core");
+	requireFromHere("@citation-js/plugin-csl");
 	const cslDir = join(import.meta.dirname, "csl");
 	const config = plugins.config.get("@csl");
 	if (!config?.styles || !config?.locales) {
@@ -79,7 +81,8 @@ function ensureCslAssetsRegistered() {
 		const shortLang = locale.split("-")[0];
 		if (shortLang && !config.locales.has(shortLang)) config.locales.add(shortLang, xml);
 	}
-	cslAssetsRegistered = true;
+	cslCiteCtor = Cite;
+	return cslCiteCtor;
 }
 
 function cleanString(value) {
@@ -390,6 +393,7 @@ function formatNumericCluster(prepared, indexMap) {
 }
 
 function formatNumberedCslCluster(style, prepared, locale, indexMap) {
+	const Cite = ensureCslAssetsRegistered();
 	const templateName = BUNDLED_STYLE_TEMPLATES[style].name;
 	if (!indexMap) {
 		const cslItems = prepared.map((p) => p.csl);
@@ -459,7 +463,7 @@ export function formatCitationCluster(items, options = {}) {
 	if (prepared.length === 0) return "";
 
 	if (style === "numeric") return formatNumericCluster(prepared, options?.indexMap);
-	ensureCslAssetsRegistered();
+	const Cite = ensureCslAssetsRegistered();
 	if (style === "ieee" || style === "vancouver") {
 		return formatNumberedCslCluster(style, prepared, locale, options?.indexMap);
 	}
@@ -499,7 +503,7 @@ export function formatBibliography(items, options = {}) {
 	const prepared = prepareCslItems(items);
 	if (prepared.length === 0) return { style, locale, entries: [], text: "" };
 
-	ensureCslAssetsRegistered();
+	const Cite = ensureCslAssetsRegistered();
 	const isAppearanceOrdered = style === "ieee" || style === "numeric" || style === "vancouver";
 	const ordered = isAppearanceOrdered ? orderByIndexMap(prepared, options?.indexMap) : prepared;
 	const cslItems = ordered.map((p) => p.csl);

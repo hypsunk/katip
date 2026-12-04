@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library.mjs";
+import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library-store.mjs";
 import { getSessionResearchBinding } from "../engine/research-session-state.js";
 import { sendKatipReport } from "./message-renderers.js";
 import { openSearchableOverlay } from "./overlay-picker.js";

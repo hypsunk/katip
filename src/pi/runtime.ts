@@ -256,6 +256,22 @@ export function ensureKatipWorkspaceScaffold(
 	return true;
 }
 
+export function resolveKatipExtensionPath(appRoot: string, name: "research-tools" | "docx-export"): string {
+	const compiled = resolve(appRoot, "dist", "extensions", `${name}.js`);
+	if (existsSync(compiled)) return compiled;
+	const source = resolve(appRoot, "extensions", `${name}.ts`);
+	if (existsSync(source)) return source;
+	return compiled;
+}
+
+export function resolveSplashGateExtensionPath(appRoot: string): string | undefined {
+	const compiled = resolve(appRoot, "dist", "pi", "splash-gate.js");
+	if (existsSync(compiled)) return compiled;
+	const source = resolve(appRoot, "src", "pi", "splash-gate.ts");
+	if (existsSync(source)) return source;
+	return undefined;
+}
+
 export function validatePiInstallation(appRoot: string): string[] {
 	const missing: string[] = [];
 	const piCliPath = resolvePiCliPath(appRoot);
@@ -263,13 +279,13 @@ export function validatePiInstallation(appRoot: string): string[] {
 	for (const packageName of BUNDLED_PI_PACKAGES) {
 		if (!resolvePackageRoot(appRoot, packageName)) missing.push(packageName);
 	}
-	for (const path of [
-		resolve(appRoot, "extensions", "research-tools.ts"),
-		resolve(appRoot, "extensions", "docx-export.ts"),
-		resolve(appRoot, "prompts"),
-	]) {
-		if (!existsSync(path)) missing.push(path);
+	for (const name of ["research-tools", "docx-export"] as const) {
+		const compiled = resolve(appRoot, "dist", "extensions", `${name}.js`);
+		const source = resolve(appRoot, "extensions", `${name}.ts`);
+		if (!existsSync(compiled) && !existsSync(source)) missing.push(compiled);
 	}
+	const promptsPath = resolve(appRoot, "prompts");
+	if (!existsSync(promptsPath)) missing.push(promptsPath);
 	return missing;
 }
 
@@ -328,10 +344,15 @@ export const WINDOWS_BASH_MISSING_NOTICE =
 
 export function buildPiEnv(options: PiRuntimeOptions, executables?: ResolvedExecutables): NodeJS.ProcessEnv {
 	const binPath = [getKatipCommandShimDir(options.katipAgentDir), resolve(options.appRoot, "node_modules", ".bin")].join(delimiter);
-	const pandocPath = process.env.PANDOC_PATH ?? executables?.pandoc ?? resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS);
-	const mermaidPath = process.env.MERMAID_CLI_PATH ?? executables?.mermaid ?? resolveExecutable("mmdc", MERMAID_FALLBACK_PATHS);
+	const pandocPath =
+		process.env.PANDOC_PATH ??
+		(executables ? executables.pandoc : resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS));
+	const mermaidPath =
+		process.env.MERMAID_CLI_PATH ??
+		(executables ? executables.mermaid : resolveExecutable("mmdc", MERMAID_FALLBACK_PATHS));
 	const browserPath =
-		process.env.PUPPETEER_EXECUTABLE_PATH ?? executables?.browser ?? resolveBrowser();
+		process.env.PUPPETEER_EXECUTABLE_PATH ??
+		(executables ? executables.browser : resolveBrowser());
 	// Names and a path only: the values stay in this process.
 	const projectEnvMetadata = options.projectEnv
 		? {

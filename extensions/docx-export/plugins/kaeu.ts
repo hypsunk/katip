@@ -1,19 +1,12 @@
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { parseKatipWorkspace } from "../../../dist/docx/parser.js";
-import { formatPreflightReportTurkish } from "../../../dist/docx/preflight.js";
-import { exportLiteraturDocx } from "../../../dist/docx/registry.js";
-import { resolveActiveDocxExport } from "../../../dist/docx/settings.js";
-import { formatIntegrityReportTurkish } from "../../../scripts/lib/research/doi-integrity.mjs";
-import { verifySourcesGate } from "../../../scripts/lib/research/verify-gate.mjs";
-import { assembleThesis } from "../../../scripts/lib/research/thesis-assembler.mjs";
+import { resolveKatipAppRoot } from "../../research-tools/shared.js";
 
-const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const APP_ROOT = resolveKatipAppRoot(import.meta.url);
 const asJson = (value: unknown) => JSON.parse(JSON.stringify(value));
 
 const KAEU_PARAMS = Type.Object(
@@ -50,6 +43,15 @@ export function registerKaeuDocxTool(pi: ExtensionAPI): void {
 		],
 		parameters: KAEU_PARAMS,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const [
+				{ resolveActiveDocxExport },
+				{ exportLiteraturDocx },
+				{ formatPreflightReportTurkish },
+			] = await Promise.all([
+				import("../../../dist/docx/settings.js"),
+				import("../../../dist/docx/registry.js"),
+				import("../../../dist/docx/preflight.js"),
+			]);
 			const active = resolveActiveDocxExport(resolve(getAgentDir(), "settings.json"));
 			let reportPath = params.reportPath?.trim() || undefined;
 			let citationStyle = params.citationStyle;
@@ -65,6 +67,7 @@ export function registerKaeuDocxTool(pi: ExtensionAPI): void {
 					const err = "thesisMode için slug parametresi zorunludur.";
 					return { isError: true, content: [{ type: "text", text: err }], details: { ok: false, error: err }, structuredContent: { ok: false, error: err } };
 				}
+				const { assembleThesis } = await import("../../../scripts/lib/research/thesis-assembler.mjs");
 				const assembled = assembleThesis({
 					workspace: ctx.cwd,
 					slug: params.slug.trim(),
@@ -81,8 +84,15 @@ export function registerKaeuDocxTool(pi: ExtensionAPI): void {
 			const effectiveLocale = locale ?? active.locale;
 			const effectivePreflight = params.preflight ?? active.preflight;
 
-			let integrityReport;
+			let integrityReport: Awaited<ReturnType<typeof import("../../../scripts/lib/research/verify-gate.mjs")["verifySourcesGate"]>>["report"] | undefined;
+			let formatIntegrityReportTurkish: ((report: NonNullable<typeof integrityReport>) => string) | undefined;
 			if (params.verify) {
+				const [{ parseKatipWorkspace }, { verifySourcesGate }, doiIntegrity] = await Promise.all([
+					import("../../../dist/docx/parser.js"),
+					import("../../../scripts/lib/research/verify-gate.mjs"),
+					import("../../../scripts/lib/research/doi-integrity.mjs"),
+				]);
+				formatIntegrityReportTurkish = doiIntegrity.formatIntegrityReportTurkish;
 				const ir = parseKatipWorkspace({ workspace: ctx.cwd, slug: params.slug, reportPath });
 				const gate = await verifySourcesGate(ir.sources, {
 					strict: Boolean(params.strict),
@@ -141,7 +151,7 @@ export function registerKaeuDocxTool(pi: ExtensionAPI): void {
 					...(unresolvedCitekeys.length > 0 ? [`Çözülemeyen atıflar: ${unresolvedCitekeys.map((k) => `@${k}`).join(", ")}`] : []),
 					...(validation.errors.length > 0 ? [`Hatalar: ${validation.errors.join("; ")}`] : []),
 					...(item.preflight ? [formatPreflightReportTurkish(item.preflight)] : []),
-					...(integrityReport ? [formatIntegrityReportTurkish(integrityReport)] : []),
+					...(integrityReport && formatIntegrityReportTurkish ? [formatIntegrityReportTurkish(integrityReport)] : []),
 				];
 
 				const structured = {

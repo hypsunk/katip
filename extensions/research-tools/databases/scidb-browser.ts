@@ -15,6 +15,7 @@ import { delimiter, join } from "node:path";
 
 import { getKatipStateDir } from "../../../dist/config/paths.js";
 import { readDatabaseEnv } from "./database-env.js";
+import { registerScidbBrowserCloser } from "./scidb-browser-lifecycle.js";
 
 export type ScidbBrowserPage = { body: string; status: number; url: string };
 
@@ -790,3 +791,5 @@ export async function fetchScidbViaBrowser(url: string): Promise<ScidbBrowserPag
 		}
 	}
 }
+
+registerScidbBrowserCloser(closeScidbBrowser);

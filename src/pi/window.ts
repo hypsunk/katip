@@ -266,17 +266,67 @@ Note "maximize via $reason cls=$([KatipWindow]::ClassOf($target)) zoomed=$([Kati
 exit 0
 `;
 
-async function waitForResize(before: string, timeoutMs: number): Promise<void> {
+type RefreshableStdout = Pick<NodeJS.WriteStream, "columns" | "rows"> & {
+	_refreshSize?: () => void;
+};
+
+/**
+ * Queries the live OS console dimensions via Node's internal libuv tty helper.
+ * On Windows, `process.stdout.columns`/`rows` are cached at WriteStream creation
+ * and only update on SIGWINCH while stdin is actively reading; before the splash
+ * or TUI resumes stdin, polling without `_refreshSize()` sees stale dimensions
+ * for the entire resize timeout.
+ */
+export function refreshStdoutSize(stdout: RefreshableStdout = process.stdout): void {
+	try {
+		stdout._refreshSize?.();
+	} catch {
+		// Ignore when stdout is not a real TTY or has already closed.
+	}
+}
+
+export async function waitForResize(
+	before: string,
+	timeoutMs: number,
+	stdout: RefreshableStdout = process.stdout,
+): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		if (`${process.stdout.columns}x${process.stdout.rows}` !== before) return;
+		refreshStdoutSize(stdout);
+		if (`${stdout.columns}x${stdout.rows}` !== before) return true;
 		await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
 	}
+	refreshStdoutSize(stdout);
+	return `${stdout.columns}x${stdout.rows}` !== before;
+}
+
+const IDE_TERM_PROGRAMS = new Set(["vscode", "cursor", "antigravity", "jetbrains"]);
+
+/**
+ * Matches the IDE environment checks in the PowerShell script so IDE-hosted
+ * terminals skip spawning powershell.exe (~260ms) completely.
+ */
+export function isIdeTerminalEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+	if (
+		env.VSCODE_PID ||
+		env.VSCODE_IPC_HOOK_CLI ||
+		env.CURSOR_TRACE_ID ||
+		env.JETBRAINS_IDE ||
+		env.ANTIGRAVITY_AGENTAPI_EXE
+	) {
+		return true;
+	}
+	const termProgram = env.TERM_PROGRAM?.trim().toLowerCase();
+	return Boolean(termProgram && IDE_TERM_PROGRAMS.has(termProgram));
 }
 
 // Runs before the TUI so it renders at the final size.
 export async function maximizeTerminalWindow(): Promise<void> {
 	if (process.platform !== "win32") return;
+	// IDE integrated terminals cannot be maximized as standalone console hosts;
+	// skip spawning PowerShell unless genuinely inside Windows Terminal.
+	if (isIdeTerminalEnv(process.env) && !process.env.WT_SESSION) return;
+	refreshStdoutSize();
 	const sizeBefore = `${process.stdout.columns}x${process.stdout.rows}`;
 	const child = spawn(
 		"powershell.exe",
@@ -310,5 +360,9 @@ export async function maximizeTerminalWindow(): Promise<void> {
 		});
 	});
 	// Only wait for async resize when ShowWindow/PostMessage was actually issued (exit 0).
-	if (process.stdout.columns !== undefined && exitCode === 0) await waitForResize(sizeBefore, 600);
+	if (process.stdout.columns !== undefined && exitCode === 0) {
+		await waitForResize(sizeBefore, 600);
+	} else {
+		refreshStdoutSize();
+	}
 }

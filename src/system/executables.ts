@@ -1,6 +1,7 @@
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { win32 } from "node:path";
 
 const isWindows = process.platform === "win32";
 const isLinux = process.platform === "linux";
@@ -74,10 +75,78 @@ function executableCommand(name: string): { command: string; args: string[] } {
 	return isWindows ? { command: "cmd", args: ["/c", `where ${name}`] } : { command: "sh", args: ["-c", `command -v ${name}`] };
 }
 
+function isFileSync(candidate: string): boolean {
+	try {
+		return statSync(candidate).isFile();
+	} catch {
+		return false;
+	}
+}
+
+export type WindowsPathLookupOptions = {
+	env?: NodeJS.ProcessEnv;
+	fileExists?: (path: string) => boolean;
+};
+
+/**
+ * Pure-JS Windows executable lookup across PATH + PATHEXT without spawning
+ * `cmd /c where` (~64ms saved per lookup).
+ */
+export function resolveWindowsExecutableOnPath(
+	name: string,
+	options: WindowsPathLookupOptions = {},
+): string | undefined {
+	const trimmed = name.trim();
+	if (!trimmed) return undefined;
+
+	const env = options.env ?? process.env;
+	const fileExists = options.fileExists ?? isFileSync;
+	const rawPathext = env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD";
+	const pathext = rawPathext
+		.split(";")
+		.map((ext) => ext.trim().toLowerCase())
+		.filter(Boolean)
+		.map((ext) => (ext.startsWith(".") ? ext : `.${ext}`));
+	const lowerName = trimmed.toLowerCase();
+	const hasKnownExt = pathext.some((ext) => lowerName.endsWith(ext));
+	const candidatesFor = (basePath: string): string[] => {
+		if (hasKnownExt) return [basePath];
+		const list = pathext.map((ext) => `${basePath}${ext}`);
+		// Also accept an explicit filename with another extension or exact file match.
+		list.push(basePath);
+		return list;
+	};
+
+	if (trimmed.includes("\\") || trimmed.includes("/")) {
+		for (const candidate of candidatesFor(trimmed)) {
+			if (fileExists(candidate)) return candidate;
+		}
+		return undefined;
+	}
+
+	const rawPath = env.PATH ?? env.Path ?? "";
+	const pathDirs = rawPath
+		.split(";")
+		.map((dir) => dir.trim().replace(/^"(.*)"$/, "$1").trim())
+		.filter(Boolean);
+
+	for (const dir of pathDirs) {
+		const base = win32.join(dir, trimmed);
+		for (const candidate of candidatesFor(base)) {
+			if (fileExists(candidate)) return candidate;
+		}
+	}
+	return undefined;
+}
+
 export function resolveExecutable(name: string, fallbackPaths: string[] = []): string | undefined {
 	const fallback = findInFallbackPaths(fallbackPaths);
 	if (fallback) {
 		return fallback;
+	}
+
+	if (isWindows) {
+		return resolveWindowsExecutableOnPath(name);
 	}
 
 	const command = executableCommand(name);
@@ -105,6 +174,10 @@ export async function resolveExecutableAsync(name: string, fallbackPaths: string
 	const fallback = findInFallbackPaths(fallbackPaths);
 	if (fallback) {
 		return fallback;
+	}
+
+	if (isWindows) {
+		return resolveWindowsExecutableOnPath(name);
 	}
 
 	const command = executableCommand(name);

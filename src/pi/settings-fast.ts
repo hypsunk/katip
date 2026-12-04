@@ -1,0 +1,531 @@
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+
+import { parseJsonText } from "../config/json-file.js";
+import { getKatipStateDir } from "../config/paths.js";
+import { PI_PROVIDER_ENV_HINTS } from "../model/api-key-providers.js";
+import { migrateBareEnvApiKeys } from "../model/models-json.js";
+import {
+	BUNDLED_PI_PACKAGES,
+	getKatipPackageSources,
+	resolvePackageRoot,
+	resolveSplashGateExtensionPath,
+} from "./runtime.js";
+
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export type KatipPackageSource = string | { source: string; [key: string]: unknown };
+
+const PI_SETTING_KEYS = new Set([
+	"theme",
+	"quietStartup",
+	"collapseChangelog",
+	"hideThinkingBlock",
+	"editorPaddingX",
+	"showHardwareCursor",
+	"defaultThinkingLevel",
+]);
+
+const LEGACY_RESEARCH_TOOLS_PATTERN = /[\\/]extensions[\\/]research-tools\.ts$/;
+const LEGACY_DOCX_EXPORT_PATTERN = /[\\/]extensions[\\/]docx-export\.ts$/;
+const MANAGED_RESEARCH_TOOLS_PATTERN = /[\\/](?:dist[\\/])?extensions[\\/]research-tools\.(?:ts|js)$/;
+const MANAGED_DOCX_EXPORT_PATTERN = /[\\/](?:dist[\\/])?extensions[\\/]docx-export\.(?:ts|js)$/;
+const MANAGED_SPLASH_GATE_PATTERN = /[\\/](?:dist|src)[\\/]pi[\\/]splash-gate\.(?:js|ts)$/;
+
+const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES = [
+	"settings.json",
+	"mcp.json",
+	"extensions",
+	"skills",
+	"prompts",
+	"themes",
+	"SYSTEM.md",
+	"APPEND_SYSTEM.md",
+] as const;
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function normalizeThinkingLevel(value: string | undefined): ThinkingLevel | undefined {
+	if (!value) {
+		return undefined;
+	}
+
+	const normalized = value.toLowerCase();
+	if (
+		normalized === "off" ||
+		normalized === "minimal" ||
+		normalized === "low" ||
+		normalized === "medium" ||
+		normalized === "high" ||
+		normalized === "xhigh" ||
+		normalized === "max"
+	) {
+		return normalized;
+	}
+
+	return undefined;
+}
+
+export function readConfigObject(path: string, label: string): { source: string; value: Record<string, unknown> } {
+	const source = readFileSync(path, "utf8");
+	let value: unknown;
+	try {
+		value = parseJsonText(source);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		throw new Error(`${path} konumundaki ${label} geçersiz: ${reason}. JSON'u düzeltin veya dosyayı silin. Dosya değiştirilmedi.`);
+	}
+	if (!isRecord(value)) {
+		throw new Error(`${path} konumundaki ${label} geçersiz: bir JSON nesnesi bekleniyordu. Dosya değiştirilmedi.`);
+	}
+	return { source, value };
+}
+
+export function readSettingsJsonFast(settingsPath: string): Record<string, unknown> | undefined {
+	if (!existsSync(settingsPath)) return undefined;
+	try {
+		const parsed = parseJsonText(readFileSync(settingsPath, "utf8"));
+		return isRecord(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function getCurrentModelSpecFast(settingsPath: string): string | undefined {
+	const settings = readSettingsJsonFast(settingsPath);
+	const provider = typeof settings?.defaultProvider === "string" ? settings.defaultProvider : undefined;
+	const model = typeof settings?.defaultModel === "string" ? settings.defaultModel : undefined;
+	return provider && model ? `${provider}/${model}` : undefined;
+}
+
+export function hasCompletedSetupFast(authPath: string): boolean {
+	try {
+		const markerPath = resolve(getKatipStateDir(resolve(dirname(authPath), "..")), "setup.json");
+		if (!existsSync(markerPath)) return false;
+		const parsed = parseJsonText(readFileSync(markerPath, "utf8"));
+		return isRecord(parsed) && parsed.completed === true;
+	} catch {
+		return false;
+	}
+}
+
+export function getModelsJsonPathFast(authPath: string): string {
+	return resolve(dirname(authPath), "models.json");
+}
+
+function packageSourceName(source: string): string | undefined {
+	if (source.startsWith("npm:")) {
+		return source.slice("npm:".length).match(/^(@?[^@]+)/)?.[1];
+	}
+	const manifestPath = join(source, "package.json");
+	if (existsSync(manifestPath)) {
+		try {
+			return (JSON.parse(readFileSync(manifestPath, "utf8")) as { name?: string }).name;
+		} catch {
+			return undefined;
+		}
+	}
+	return source.match(/[\\/]node_modules[\\/](pi-btw)[\\/]?$/)?.[1];
+}
+
+// KATIP and its bundled Pi packages load as local-path packages so child
+// sessions see the same resources as the main session. Replace duplicate
+// managed entries and omit incompatible retired package presets.
+export function reconcileKatipPackages(packages: unknown, appRoot: string): KatipPackageSource[] {
+	const katipName = (JSON.parse(readFileSync(join(appRoot, "package.json"), "utf8")) as { name: string }).name;
+	const managedNames = new Set<string>([
+		katipName,
+		"@companion-ai/alpha-hub",
+		"pi-otel",
+		"pi-btw",
+		"@kaiserlich-dev/pi-session-search",
+		...BUNDLED_PI_PACKAGES,
+	]);
+	const configured = Array.isArray(packages) ? (packages as KatipPackageSource[]) : [];
+	const userPackages = configured.filter((entry) => {
+		const source = typeof entry === "string" ? entry : entry.source;
+		if (isManagedSplashGateExtension(source)) return false;
+		const name = typeof source === "string" ? packageSourceName(source) : undefined;
+		return !name || !managedNames.has(name);
+	});
+	// Append splash-gate LAST among packages (Pi rank 4, stable sort order) so
+	// every package extension (research-tools, docx-export, pi-subagents,
+	// pi-web-access, pi-docparser, user packages) loads during the splash before
+	// splash-gate pauses right ahead of InteractiveMode.init().
+	const splashGate = resolveSplashGateExtensionPath(appRoot);
+	return [...getKatipPackageSources(appRoot), ...userPackages, ...(splashGate ? [splashGate] : [])];
+}
+
+/** Reads a bundled package's own `pi.extensions` entries, resolved to absolute paths. */
+function readPiExtensionEntries(packageRoot: string): string[] {
+	const manifestPath = join(packageRoot, "package.json");
+	if (!existsSync(manifestPath)) return [];
+	try {
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { pi?: { extensions?: unknown } };
+		const entries = Array.isArray(manifest.pi?.extensions) ? manifest.pi.extensions : [];
+		return entries
+			.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+			.map((entry) => resolve(packageRoot, entry));
+	} catch {
+		return [];
+	}
+}
+
+// Foreground subagents run inside the parent process and never load its
+// extensions, so researcher and verifier lost web and paper search there.
+// pi-subagents loads these paths in every child session; they are rewritten on
+// each launch because the install path changes between versions.
+export function katipSubagentExtensions(appRoot: string): string[] {
+	const webAccess = resolvePackageRoot(appRoot, "pi-web-access");
+	// pi-docparser's tools live in its own extension entry; the child needs the
+	// file, not the package root, so document_parse/document_search stay callable.
+	const docparser = resolvePackageRoot(appRoot, "pi-docparser");
+	const docparserExtensions = docparser ? readPiExtensionEntries(docparser) : [];
+	return [
+		join(appRoot, "dist", "extensions", "research-tools.js"),
+		join(appRoot, "dist", "extensions", "docx-export.js"),
+		...(webAccess ? [webAccess] : []),
+		...docparserExtensions,
+	];
+}
+
+export function isKatipSubagentExtension(path: unknown): boolean {
+	return typeof path === "string" && (
+		MANAGED_RESEARCH_TOOLS_PATTERN.test(path) ||
+		MANAGED_DOCX_EXPORT_PATTERN.test(path) ||
+		/[\\/]pi-web-access$/.test(path) ||
+		/[\\/]pi-docparser[\\/]extensions[\\/]docparser[\\/]index\.ts$/.test(path)
+	);
+}
+
+export function migrateLegacyKatipExtensionEntry(entry: unknown, appRoot: string): unknown {
+	if (typeof entry !== "string") return entry;
+	if (LEGACY_RESEARCH_TOOLS_PATTERN.test(entry)) {
+		return join(appRoot, "dist", "extensions", "research-tools.js");
+	}
+	if (LEGACY_DOCX_EXPORT_PATTERN.test(entry)) {
+		return join(appRoot, "dist", "extensions", "docx-export.js");
+	}
+	return entry;
+}
+
+export function isManagedSplashGateExtension(entry: unknown): boolean {
+	return typeof entry === "string" && MANAGED_SPLASH_GATE_PATTERN.test(entry);
+}
+
+/**
+ * Migrates any legacy `.ts` KATIP extension entries in top-level
+ * `settings.extensions` and strips any stale splash-gate entries (splash-gate
+ * lives at the end of `packages` so it loads after all package extensions).
+ */
+export function reconcileKatipExtensions(extensions: unknown, appRoot: string): string[] {
+	const configured = Array.isArray(extensions)
+		? extensions.filter((entry): entry is string => typeof entry === "string")
+		: [];
+	return configured
+		.filter((entry) => !isManagedSplashGateExtension(entry))
+		.map((entry) => migrateLegacyKatipExtensionEntry(entry, appRoot) as string);
+}
+
+export function prepareSubagentDefaults(settingsPath: string) {
+	// cli.ts passes <agentDir>/settings.json. Do not derive this from
+	// HOME, authPath, the project cwd, or a potentially unrelated Pi env var.
+	const path = join(dirname(settingsPath), "extensions", "subagent", "config.json");
+	const existing = existsSync(path) ? readConfigObject(path, "alt ajan yapılandırması") : undefined;
+	const config = existing?.value ?? {};
+	if (config.missions !== undefined && !isRecord(config.missions)) {
+		throw new Error(`${path} konumundaki alt ajan yapılandırması geçersiz: missions bir nesne olmalıdır. Dosya değiştirilmedi.`);
+	}
+	const missions = config.missions ?? {};
+	for (const [key, value] of [
+		["missions.enabled", missions.enabled],
+		["fleetView", config.fleetView],
+		["asyncByDefault", config.asyncByDefault],
+	] as const) {
+		if (value !== undefined && typeof value !== "boolean") {
+			throw new Error(`${path} konumundaki alt ajan yapılandırması geçersiz: ${key} bir boolean olmalıdır. Dosya değiştirilmedi.`);
+		}
+	}
+	if (config.singleRunOutputBaseDir !== undefined && typeof config.singleRunOutputBaseDir !== "string") {
+		throw new Error(`${path} konumundaki alt ajan yapılandırması geçersiz: singleRunOutputBaseDir bir metin olmalıdır. Dosya değiştirilmedi.`);
+	}
+	if (
+		missions.enabled !== undefined &&
+		config.fleetView !== undefined &&
+		config.asyncByDefault !== undefined &&
+		config.singleRunOutputBaseDir !== undefined
+	) {
+		return undefined;
+	}
+	const next = {
+		...config,
+		missions: { ...missions, enabled: missions.enabled ?? false },
+		fleetView: config.fleetView ?? false,
+		asyncByDefault: config.asyncByDefault ?? true,
+		// pi-subagents otherwise saves a relative `output` such as
+		// outputs/.drafts/x.md under the session's subagent-artifacts folder, where
+		// the lead agent never looks. "." resolves against Pi's cwd, the workspace.
+		singleRunOutputBaseDir: config.singleRunOutputBaseDir ?? ".",
+	};
+	return { path, original: existing?.source, content: `${JSON.stringify(next, null, 2)}\n` };
+}
+
+export function applyNonPiSetterUpdates(
+	existing: Record<string, unknown>,
+	appRoot: string,
+	defaults: Record<string, unknown>,
+): { changed: boolean; next: Record<string, unknown> } {
+	const settings = structuredClone(existing);
+	for (const [key, value] of Object.entries(defaults)) {
+		if (key === "terminal" || PI_SETTING_KEYS.has(key)) continue;
+		if (settings[key] === undefined) settings[key] = value;
+	}
+	if (isRecord(settings.katipUi) && "autoMaximize" in settings.katipUi) {
+		delete settings.katipUi.autoMaximize;
+	}
+	// A ~/.agents/<name>.md would otherwise silently replace KATIP's agents.
+	if (settings.subagents === undefined) settings.subagents = {};
+	if (isRecord(settings.subagents) && settings.subagents.agentExcludeDirs === undefined) {
+		settings.subagents.agentExcludeDirs = ["~/.agents"];
+	}
+	if (isRecord(settings.subagents)) {
+		const current = settings.subagents.defaultSubagentOnlyExtensions;
+		if (current === undefined || (Array.isArray(current) && current.every(isKatipSubagentExtension))) {
+			settings.subagents.defaultSubagentOnlyExtensions = katipSubagentExtensions(appRoot);
+		} else if (Array.isArray(current)) {
+			settings.subagents.defaultSubagentOnlyExtensions = current.map((entry) =>
+				migrateLegacyKatipExtensionEntry(entry, appRoot),
+			);
+		}
+		if (isRecord(settings.subagents.agentOverrides)) {
+			for (const override of Object.values(settings.subagents.agentOverrides)) {
+				if (isRecord(override) && Array.isArray(override.subagentOnlyExtensions)) {
+					override.subagentOnlyExtensions = override.subagentOnlyExtensions.map((entry) =>
+						migrateLegacyKatipExtensionEntry(entry, appRoot),
+					);
+				}
+			}
+		}
+	}
+	const changed = JSON.stringify(settings) !== JSON.stringify(existing);
+	return { changed, next: settings };
+}
+
+/**
+ * Pure-JSON fast-path check for warm `katip` launches: validates that
+ * `settings.json`, `extensions/subagent/config.json`, and `models.json` are
+ * already completely reconciled and carry a configured default model.
+ * When true, `cli.ts` can skip importing `@earendil-works/pi-coding-agent`
+ * (~629ms saved on Windows).
+ */
+export function isKatipSettingsUpToDateFast(
+	settingsPath: string,
+	bundledSettingsPath: string,
+	appRoot: string,
+	defaultThinkingLevel: ThinkingLevel,
+	authPath: string,
+): boolean {
+	if (!existsSync(settingsPath)) return false;
+	// Validates subagent config (throws on invalid config just like ensureKatipSettings).
+	if (prepareSubagentDefaults(settingsPath) !== undefined) return false;
+	const current = readConfigObject(settingsPath, "KATIP ayarları").value;
+	const defaults = readConfigObject(bundledSettingsPath, "paketle gelen KATIP ayarları").value;
+	migrateBareEnvApiKeys(getModelsJsonPathFast(authPath));
+
+	for (const key of Object.keys({ ...defaults, defaultThinkingLevel })) {
+		if (PI_SETTING_KEYS.has(key) && current[key] === undefined) return false;
+	}
+	if (isRecord(defaults.terminal) && typeof defaults.terminal.showTerminalProgress === "boolean") {
+		const currentTerminal = isRecord(current.terminal) ? current.terminal : undefined;
+		if (currentTerminal?.showTerminalProgress === undefined) return false;
+	}
+	if (!current.defaultProvider || !current.defaultModel) return false;
+
+	const expectedPackages = reconcileKatipPackages(current.packages, appRoot);
+	if (JSON.stringify(expectedPackages) !== JSON.stringify(current.packages)) return false;
+
+	const expectedExtensions = reconcileKatipExtensions(current.extensions, appRoot);
+	const currentExtensions = Array.isArray(current.extensions) ? current.extensions : [];
+	if (expectedExtensions.length > 0 || current.extensions !== undefined) {
+		if (JSON.stringify(expectedExtensions) !== JSON.stringify(currentExtensions)) return false;
+	}
+
+	if (applyNonPiSetterUpdates(current, appRoot, defaults).changed) return false;
+	return true;
+}
+
+function canonicalizeDir(dir: string): string {
+	const resolved = resolve(dir);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
+/**
+ * Mirrors Pi's `hasTrustRequiringProjectResources` + `ProjectTrustStore.get`
+ * without importing `@earendil-works/pi-coding-agent`. Returns true only when
+ * Pi would need to show an interactive project-trust prompt on stdin/stdout
+ * before starting the TUI.
+ */
+export function hasUntrustedProjectResources(cwd: string, agentDir: string): boolean {
+	const homeDir = canonicalizeDir(process.env.HOME || homedir());
+	const userAgentsSkillsDir = join(homeDir, ".agents", "skills");
+	const normalizedCwd = canonicalizeDir(cwd);
+	const configDir = join(normalizedCwd, ".pi");
+
+	let requiresTrust = TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.some((entry) => existsSync(join(configDir, entry)));
+	if (!requiresTrust) {
+		let currentDir = normalizedCwd;
+		while (true) {
+			const agentsSkillsDir = join(currentDir, ".agents", "skills");
+			if (agentsSkillsDir !== userAgentsSkillsDir && existsSync(agentsSkillsDir)) {
+				requiresTrust = true;
+				break;
+			}
+			const parentDir = dirname(currentDir);
+			if (parentDir === currentDir) break;
+			currentDir = parentDir;
+		}
+	}
+	if (!requiresTrust) return false;
+
+	// If Pi's trust.json already has a decision for cwd or an ancestor, Pi won't prompt.
+	const trustPath = join(resolve(agentDir), "trust.json");
+	if (!existsSync(trustPath)) return true;
+	try {
+		const parsed = parseJsonText(readFileSync(trustPath, "utf8"));
+		if (!isRecord(parsed)) return true;
+		let currentDir = normalizedCwd;
+		while (true) {
+			const value = parsed[currentDir];
+			if (value === true || value === false) return false;
+			const parentDir = dirname(currentDir);
+			if (parentDir === currentDir) return true;
+			currentDir = parentDir;
+		}
+	} catch {
+		return true;
+	}
+}
+
+export function isSplashGateConfiguredInSettings(settingsPath: string): boolean {
+	const settings = readSettingsJsonFast(settingsPath);
+	const packages = settings?.packages;
+	if (!Array.isArray(packages)) return false;
+	return packages.some((entry) => {
+		const source = typeof entry === "string" ? entry : isRecord(entry) ? entry.source : undefined;
+		return isManagedSplashGateExtension(source);
+	});
+}
+
+const PRO_CLASS_MODEL_PATTERN = /(?:^|[-_.:/])pro(?:$|[-_.:/])/i;
+const NON_PREMIUM_PRO_MODEL_IDS = new Set([
+	"accounts/fireworks/models/deepseek-v4-pro",
+	"deepseek-ai/deepseek-v4-pro",
+	"deepseek/deepseek-v4-pro",
+	"deepseek-v4-pro",
+]);
+
+function isProClassModelSpecFast(spec: string | undefined): boolean {
+	const normalized = spec?.trim().replace(/^([^/:]+):(.+)$/, "$1/$2");
+	if (!normalized) return false;
+	const separatorIndex = normalized.indexOf("/");
+	const modelId = (separatorIndex === -1 ? normalized : normalized.slice(separatorIndex + 1)).toLowerCase();
+	if (normalized.toLowerCase() === "evren/mimo-v2.6-pro") return false;
+	if (NON_PREMIUM_PRO_MODEL_IDS.has(modelId)) return false;
+	return PRO_CLASS_MODEL_PATTERN.test(normalized);
+}
+
+function resolveInlineApiKey(raw: unknown, env: NodeJS.ProcessEnv): boolean {
+	if (typeof raw !== "string") return false;
+	const trimmed = raw.trim();
+	if (!trimmed) return false;
+	const envRef = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(trimmed);
+	if (envRef) {
+		const value = env[envRef[1]!];
+		return typeof value === "string" && value.trim().length > 0;
+	}
+	return true;
+}
+
+function hasValidAuthEntry(entry: unknown): boolean {
+	if (!isRecord(entry)) return false;
+	if (entry.type === "api_key") {
+		return typeof entry.key === "string" && entry.key.trim().length > 0;
+	}
+	if (entry.type === "oauth") {
+		return (
+			(typeof entry.access === "string" && entry.access.trim().length > 0) ||
+			(typeof entry.refresh === "string" && entry.refresh.trim().length > 0)
+		);
+	}
+	return false;
+}
+
+/**
+ * Lightweight JSON check for warm interactive launches: returns true only when
+ * setup has already been completed, `currentModelSpec` is non-Pro, `auth.json`
+ * is valid JSON, and the configured provider has valid credentials (and if
+ * defined in `models.json`, lists the model ID). Any uncertainty returns false
+ * so callers fall back to full `ModelRuntime` validation.
+ */
+export function canSkipModelRuntimeValidationFast(
+	currentModelSpec: string | undefined,
+	authPath: string,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	if (!currentModelSpec || !hasCompletedSetupFast(authPath)) return false;
+	if (isProClassModelSpecFast(currentModelSpec)) return false;
+	const slashIndex = currentModelSpec.indexOf("/");
+	if (slashIndex <= 0 || slashIndex === currentModelSpec.length - 1) return false;
+	const provider = currentModelSpec.slice(0, slashIndex);
+	const modelId = currentModelSpec.slice(slashIndex + 1);
+
+	let authData: Record<string, unknown> = {};
+	if (existsSync(authPath)) {
+		try {
+			const parsed = JSON.parse(readFileSync(authPath, "utf8")) as unknown;
+			if (!isRecord(parsed)) return false;
+			authData = parsed;
+		} catch {
+			// Malformed auth.json must fall through to ModelRuntime so the exact error is reported.
+			return false;
+		}
+	}
+
+	let modelsProvider: Record<string, unknown> | undefined;
+	const modelsPath = getModelsJsonPathFast(authPath);
+	if (existsSync(modelsPath)) {
+		try {
+			const parsed = parseJsonText(readFileSync(modelsPath, "utf8"));
+			if (isRecord(parsed) && isRecord(parsed.providers) && isRecord(parsed.providers[provider])) {
+				modelsProvider = parsed.providers[provider];
+			}
+		} catch {
+			return false;
+		}
+	}
+
+	if (modelsProvider && Array.isArray(modelsProvider.models)) {
+		const listed = modelsProvider.models.some((entry) => isRecord(entry) && entry.id === modelId);
+		if (!listed) return false;
+	}
+
+	if (hasValidAuthEntry(authData[provider])) return true;
+	if (modelsProvider && resolveInlineApiKey(modelsProvider.apiKey, env)) return true;
+
+	const envHint = PI_PROVIDER_ENV_HINTS[provider];
+	if (envHint) {
+		const candidateVars = envHint.split("/").map((part) => part.trim()).filter(Boolean);
+		if (candidateVars.some((varName) => typeof env[varName] === "string" && env[varName]!.trim().length > 0)) {
+			return true;
+		}
+	}
+
+	return false;
+}

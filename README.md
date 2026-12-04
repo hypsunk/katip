@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.2"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.2-f59e0b?style=flat-square" alt="Sürüm 0.9.2" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.3"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.3-f59e0b?style=flat-square" alt="Sürüm 0.9.3" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v080-yenilikleri">Yenilikler</a> ·
+  <a href="#v093-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,21 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.9.2 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.9.3 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v0.8.0 Yenilikleri
+## v0.9.3 Yenilikleri
 
-Tüm **29 `/` komutunu** kapsayan **58+ canlı Pi RPC oturumluk** uçtan uca denetimle doğrulandı; **64 onaylanmış düzeltme**, **1.423+ geçen test** ve **0 TypeScript / mimari ihlal** ile yayımlandı:
+Açılış performansında uçtan uca hızlandırma ve Windows Terminal ConPTY ekran düzeltmesi — **1.571 geçen test** ve **0 TypeScript / mimari ihlal** ile doğrulandı:
 
-- **P0 Kanıt-Özeti Kilitlenmesi Giderildi:** `rapor_uret` ve `teslim` özet/kanıt paketi öncelikleri hizalandı (`channelStatsSnapshot` sabitleme + `validatedEvidence` önceliği); sistematik ve derin derlemelerde `E_EVIDENCE_DIGEST_MISMATCH` kilitlenmesi tamamen ortadan kaldırıldı.
-- **Pi 1.4 RPC Korumaları ve Paket Kipi Araç Keşfi:** Tüm `ctx.ui.custom()` katmanları `canUseTuiOverlay(ctx)` ile korunarak 7 komutta `select`/rapor yedekleri açıldı; `/sonraki` ayrı `jiti` modül örnekleri arasında köprülendi; `/araclar` artık Pi 1.4 `origin: "package"` kipinde 15 KATIP `[eklenti]` aracının tamamını listeliyor; `/oturum-ozeti` canlı `cacheRead`/`cacheWrite` jetonlarını gösteriyor.
-- **Sertleştirilmiş `fetch_content` ve Kısıtlı Yerel Makbuzlar:** Sıçrama öncesi SSRF doğrulamalı manuel yönlendirme takibi (`en çok 5 sıçrama`), 2 MB akış HTML okuma sınırı, güvenli Unicode kod noktası çözümü, bot-engeli/ödeme duvarı taslak reddi, Zenodo PDF sihirli bayt algılama, arXiv LaTeXML tablo koruması ve çalışma alanıyla sınırlı yerel `read` makbuzları (`.env`, anahtarlar ve `.git` hariç).
-- **Yanlış Halüsinasyon ve Bütünlük Uyarıları Giderildi:** Crossref HTTP `429/502/503/504` üstel geri çekilme, Crossref `404` → DataCite → OpenAlex yedeği, çift dilli TR/EN başlık ve `original-title` eşleştirme, DOI'siz arXiv `10.48550/arxiv.<id>` DataCite çözümleme, Türkçe NFC + `U+0307` katlama, Zenodo kavram-DOI denkliği, kurumsal/YÖK Tez muafiyeti ve temiz TR Dizin `authorAffiliations` ayrımı.
-- **DOCX Motoru ve Çift Dilli GitHub Sayfası:** Birinci sınıf `## Öz` ayrıştırma, çift numaralı başlık (`1. 1. Giriş`) düzeltmesi, dinamik DergiPark derleme türü şeritleri, `yok-tez` için jenerik `yok-varsayilan` kapağı, tez kapak kurumsallaştırma + canlı `integrityReport` sayıları (`thesis-integrity.ts`), APA 7 tez kaynakçasında `genre`/`publisher` aktarımı, üst kapak görseli ve yenilenmiş `v0.8.0` koyu/açık tema uyumlu SVG diyagramlarıyla çift dilli (Türkçe + İngilizce) README yenilemesi.
+- **Splash + Pi Eşzamanlı Başlatma (~21–25× Daha Hızlı Geçiş):** Splash oynarken Pi arka planda IPC geçidi (`src/pi/splash-gate.ts`) arkasında hazır bekler; splash sonrası ana TUI ekranına geçiş **~3,7–4,2 sn → ~150–180 ms**'ye indi. Güvenilmeyen `.pi`/`.agents/skills` çalışma alanlarında otomatik sıralı geri dönüş korunur.
+- **Önceden Derlenmiş ve Kod Bölünmüş Uzantılar (~4,5× Pi RPC Hızlanması):** `npm run build` artık Pi uzantılarını `dist/extensions/{research-tools,docx-export}.js` olarak önceden derleyip kod böler; ağır bağımlılık zincirleri tembel yüklenir ve `header.ts` saf JS `PATH` taraması + 2 sn TTL önbelleği kullanır (**5 uzantı yüklemesi: 3.278 ms → 746 ms**).
+- **Splash Öncesi CLI Hızlandırma (~25× Sıcak Başlangıç):** Sıcak CLI başlangıcı **~1,2–1,5 sn → 53 ms**'ye düşürüldü; eski `~/.katip/agent/settings.json` uzantı yolları otomatik göç ettirilir, IDE ortamında PowerShell atlanır, saf JS `PATH` taraması kullanılır ve `buildPiEnv` `??` hatası giderildi.
+- **Windows Terminal ConPTY Tam Ekran / Alt-Screen Düzeltmesi:** Pencere büyütme (`maximizePromise`) splash ve Pi başlamadan önce tamamlanır, `waitForResize()` içindeki `_refreshSize()` ile 600 ms sabit bekleme kaldırıldı ve splash sırasında elle boyut değişiminde `win32` alt-screen kırpılması önlendi.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -434,7 +433,7 @@ Etkileşimli KATIP TUI içinde geçerlidir (istediğiniz zaman `/kisayollar` yaz
   ├── metadata/                    # Komut kataloğu (commands.mjs) ve 5 yerleşik DOCX YAML profili
   ├── assets/                      # Üst kapak görseli (banner.jpg) ve 12 koyu/açık SVG diyagramı
   ├── docs/                        # Ayrıntılı DOCX dışa aktarma belgeleri
-  ├── tests/                       # Birim ve entegrasyon testleri (node:test, 1.423+ test)
+  ├── tests/                       # Birim ve entegrasyon testleri (node:test, 1.571 test)
   └── outputs/ papers/ notes/      # Üretilen çalışma alanı çıktıları (git dışı)
   ```
 </details>
@@ -443,7 +442,7 @@ Etkileşimli KATIP TUI içinde geçerlidir (istediğiniz zaman `/kisayollar` yaz
 
 ```bash
 npm run dev                        # TypeScript kaynağından doğrudan çalıştır
-npm run build                      # dist/ altına derle ve .d.ts dosyalarını üret
+npm run build                      # src/'yi dist/ altına derle ve uzantıları dist/extensions/ içine paketle
 npm run typecheck                  # Katı TypeScript tür denetimi (tsc --noEmit)
 npm test                           # Tüm birim ve entegrasyon testleri (node:test)
 npm run architecture:check         # Modül sınırlarını ve <= 1.200 satır limitini denetle
@@ -466,4 +465,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.2`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.3`

@@ -6,9 +6,8 @@
 import { resolve } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { registerWorkflowResource } from "pi-subagents/workflow-resources";
 
-import { RUN_STAGES } from "../../../scripts/lib/research/index.mjs";
+import { RUN_STAGES } from "../../../scripts/lib/research/store.mjs";
 import { isBlockedCanonicalWrite } from "./research-run.js";
 
 export const RESEARCH_RESOURCE_NAME = "katip.research.v1";
@@ -333,7 +332,10 @@ export function registerResearchWorkflow(pi: ExtensionAPI, paths: { appRoot: str
 	const execPath = process.execPath;
 	const katipJs = resolve(paths.appRoot, "bin", "katip.js");
 
-	pi.on("session_start", (_event, ctx) => {
+	let activeSessionGen = 0;
+
+	pi.on("session_start", async (_event, ctx) => {
+		const gen = ++activeSessionGen;
 		registration?.dispose();
 		registration = undefined;
 		let sessionId: string;
@@ -343,6 +345,8 @@ export function registerResearchWorkflow(pi: ExtensionAPI, paths: { appRoot: str
 			return;
 		}
 		try {
+			const { registerWorkflowResource } = await import("pi-subagents/workflow-resources");
+			if (gen !== activeSessionGen) return;
 			registration = registerWorkflowResource({
 				sessionId,
 				definition: {
@@ -358,6 +362,7 @@ export function registerResearchWorkflow(pi: ExtensionAPI, paths: { appRoot: str
 	});
 
 	pi.on("session_shutdown", () => {
+		activeSessionGen += 1;
 		registration?.dispose();
 		registration = undefined;
 	});

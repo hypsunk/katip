@@ -16,20 +16,11 @@ import {
 } from "../../../scripts/lib/research/index.mjs";
 import { asObj, cleanStr as rawCleanStr, linkPreprintRelation } from "../../../scripts/lib/research/inventory-biblio.mjs";
 import { scienceDatabaseSearch, type ScienceDatabaseSearchParams, type ScienceDatabaseSource } from "../databases/science-databases.js";
-import { SciDbBlockedError } from "../databases/science-database-scidb.js";
 import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
 import { relaxLongQuery } from "./batch-discovery-relax.js";
 import { resolveDiscoveryChannelPlan, type DiscoveryDomainHint } from "./batch-discovery-routing.js";
-import { dedupeScrapeRecords, extractScrapeRecord, mergeScrapeInto, readResearchEnvValue } from "./batch-doi-enrich.js";
-import {
-	PUB_DATE_SORT_SUPPORTED_CHANNELS, SCRAPE_DISCOVERY_PAGE_SIZE,
-	normalizeScrapeYearBounds, runScrapeDiscoveryJobs,
-	type ScrapeChannelBucket,
-} from "./batch-scrape-discovery.js";
-import {
-	resolveMissingDoisParallel, routeVariantsForChannel, runBatchedDoiHydration,
-	type BatchHydrators, type DiscoveryVariant,
-} from "./batch-scrape-matrix.js";
+import type { ScrapeChannelBucket } from "./batch-scrape-discovery.js";
+import type { BatchHydrators, DiscoveryVariant } from "./batch-scrape-matrix.js";
 
 export { relaxLongQuery };
 
@@ -99,7 +90,7 @@ const CHANNEL_LABELS: Record<string, string> = {
 
 const cleanStr = (value: unknown): string | null => rawCleanStr(value) ?? null;
 const isSciDbBlocked = (error: unknown): boolean =>
-	error instanceof SciDbBlockedError || /DDoS-Guard|çerez|cookie|erişilemedi|ulaşılamadı|blocked/iu.test(error instanceof Error ? error.message : String(error));
+	(error instanceof Error && error.name === "SciDbBlockedError") || /DDoS-Guard|çerez|cookie|erişilemedi|ulaşılamadı|blocked/iu.test(error instanceof Error ? error.message : String(error));
 
 function isTurkishLanguage(lang: string | null | undefined): boolean {
 	if (!lang) return false;
@@ -149,6 +140,15 @@ function clampMaxPages(value?: number): number {
 /** `/scrape` çok dilli keşif, 3 işçili eksik-DOI çözümü, toplu DOI matrisi ve 5 dosya teslimini yürütür. */
 export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeDeps = {}): Promise<BatchScrapeResult> {
 	if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+	const [
+		{ dedupeScrapeRecords, extractScrapeRecord, mergeScrapeInto, readResearchEnvValue },
+		{ PUB_DATE_SORT_SUPPORTED_CHANNELS, SCRAPE_DISCOVERY_PAGE_SIZE, normalizeScrapeYearBounds, runScrapeDiscoveryJobs },
+		{ resolveMissingDoisParallel, routeVariantsForChannel, runBatchedDoiHydration },
+	] = await Promise.all([
+		import("./batch-doi-enrich.js"),
+		import("./batch-scrape-discovery.js"),
+		import("./batch-scrape-matrix.js"),
+	]);
 	const searchFn = deps.searchFn ?? scienceDatabaseSearch;
 	const workspaceRoot = resolveWorkspaceRoot(input.workspace);
 	const baseSlug = normalizeResearchSlug(input.slug, 5);

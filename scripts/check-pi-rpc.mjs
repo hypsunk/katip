@@ -102,7 +102,10 @@ const skillNames = new Set(fromPath(join(appRoot, "skills")).map((command) => co
 for (const skill of readdirSync(join(appRoot, "skills"), { withFileTypes: true }).filter((entry) => entry.isDirectory())) {
 	assert.ok(skillNames.has(`skill:${skill.name}`), `KATIP becerisi yüklenmedi: ${skill.name}`);
 }
-const extensionNames = new Set(fromPath(join(appRoot, "extensions")).filter((command) => command.source === "extension").map((command) => command.name));
+const extensionNames = new Set([
+	...fromPath(join(appRoot, "dist", "extensions")),
+	...fromPath(join(appRoot, "extensions")),
+].filter((command) => command.source === "extension").map((command) => command.name));
 for (const name of ["yardim", "baslat", "ciktilar", "araclar", "arama", "hizmet-katmani", "docx", "docx-ayar"]) {
 	assert.ok(extensionNames.has(name), `KATIP Türkçe uzantı komutu eksik: /${name}`);
 }

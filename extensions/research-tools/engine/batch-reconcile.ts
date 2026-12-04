@@ -29,13 +29,12 @@ import {
 	type ResearchInventory,
 } from "../../../scripts/lib/research/index.mjs";
 import { rankDiscoveryRecords } from "./batch-discovery-ranker.js";
-import { resolvePmcFullTextLinks, type PmcFullTextLinks } from "./batch-doi-enrich.js";
-import { reconcileWaveA, reconcileWaveB, type DoiAccessProgressInfo, type IntegrityCheckFn } from "./batch-reconcile-access.js";
-import { enrichRecordsByDoiBatch, fillMissingPubmedAbstracts, updateReconcileChannelStats, type OpenAlexBatchLookupFn } from "./batch-reconcile-abstracts.js";
+import type { PmcFullTextLinks } from "./batch-doi-enrich.js";
+import type { DoiAccessProgressInfo, IntegrityCheckFn } from "./batch-reconcile-access.js";
+import type { OpenAlexBatchLookupFn } from "./batch-reconcile-abstracts.js";
 import { isCitationLookupCandidate, resolveArxivIdsFromRecords, resolveMissingDoisByCitation } from "./batch-reconcile-citation.js";
 import { hydratePreprintAndAuthorMetadata, reconcilePreprintsAndAuthors } from "./batch-reconcile-preprints.js";
-import { resolveArxivDoisBatch, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
-import { checkIntegrity } from "../databases/science-database-integrity.js";
+import type { ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
 import { scienceDatabaseSearch, type ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 import { getSessionResearchBinding, setSessionResearchBinding } from "./research-session-state.js";
 import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
@@ -179,6 +178,19 @@ export async function runBatchReconcile(
 	if (deps.signal?.aborted) {
 		throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	}
+	const [
+		{ resolvePmcFullTextLinks },
+		{ reconcileWaveA, reconcileWaveB },
+		{ enrichRecordsByDoiBatch, fillMissingPubmedAbstracts, updateReconcileChannelStats },
+		{ resolveArxivDoisBatch },
+		{ checkIntegrity },
+	] = await Promise.all([
+		import("./batch-doi-enrich.js"),
+		import("./batch-reconcile-access.js"),
+		import("./batch-reconcile-abstracts.js"),
+		import("../databases/science-database-arxiv-doi.js"),
+		import("../databases/science-database-integrity.js"),
+	]);
 	const runStartMs = Date.now();
 	const stageTimingsMs: Record<string, number> = {};
 	const measureStage = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {

@@ -1,6 +1,6 @@
 {
   "name": "@hypsunk/katip",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "private": false,
   "publishConfig": {
     "access": "public"
@@ -43,6 +43,7 @@
     "!**/*.pyc",
     "!extensions/**/AGENTS.md",
     "!extensions/**/README.md",
+    "!extensions/**/*.ts",
     "!scripts/**/AGENTS.md",
     "!*/**/AGENTS.md",
     "!.omc/**",
@@ -53,7 +54,7 @@
   ],
   "scripts": {
     "preinstall": "node ./scripts/check-node-version.mjs",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node ./scripts/build-extensions.mjs",
     "build:native-bundle": "node ./scripts/build-native-bundle.mjs",
     "dev": "tsx src/index.ts",
     "prepack": "node ./scripts/clean-publish-artifacts.mjs && npm run build",
@@ -82,8 +83,8 @@
   },
   "pi": {
     "extensions": [
-      "./extensions/research-tools.ts",
-      "./extensions/docx-export.ts"
+      "./dist/extensions/research-tools.js",
+      "./dist/extensions/docx-export.js"
     ],
     "prompts": [
       "./prompts"

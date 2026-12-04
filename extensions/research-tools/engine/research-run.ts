@@ -8,15 +8,15 @@ import { isAbsolute, relative, resolve } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { foldTurkish } from "../../../scripts/lib/research/identity.mjs";
 import {
 	LITERATUR_MODES,
-	ResearchError,
 	createRun,
-	foldTurkish,
 	normalizeLiteraturMode as normalizeCanonicalLiteraturMode,
 	readRun,
 	resumeRun,
-} from "../../../scripts/lib/research/index.mjs";
+} from "../../../scripts/lib/research/store.mjs";
+import { ResearchError } from "../../../scripts/lib/research/workspace.mjs";
 import { detectSeedInventory, type SeedInventoryInfo } from "./discovery-seed.js";
 import { clearSessionResearchBinding, getSessionResearchBinding, setSessionResearchBinding } from "./research-session-state.js";
 

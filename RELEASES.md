@@ -4,6 +4,15 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.9.3 — 2026-12-04
+
+Açılış performansında uçtan uca hızlandırma (splash öncesi CLI, uzantı yükleme ve splash+Pi örtüştürmesi) ile Windows Terminal ConPTY tam ekran / alt-screen kırpılma düzeltmesi:
+
+- **Splash + Pi eşzamanlı başlatma (`src/pi/launch.ts`, `src/pi/splash-gate.ts`, `src/ui/splash.ts`):** Splash ekranı oynarken Pi arka planda hazır bekletilerek IPC geçidiyle devralınır; splash sonrası ana ekrana geçiş süresi ~3,7–4,2 sn'den ~150–180 ms'ye düşürüldü (~21–25× hızlanma). Güvenilmeyen `.pi` / `.agents/skills` çalışma alanı kaynakları algılandığında güvenli sıralı başlatmaya otomatik geri dönülür.
+- **Önceden derlenmiş, kod bölünmüş uzantılar ve tembel yükleme (`scripts/build-extensions.mjs`, `dist/extensions/{research-tools,docx-export}.js`, `src/docx/settings.ts`, `scripts/lib/research/{csl-formatter,reference-library-store}.mjs`, `extensions/research-tools/**`, `extensions/docx-export/**`, `extensions/research-tools/ui/header.ts`):** `npm run build` artık Pi uzantılarını `dist/extensions/` içine önceden derleyip kod böler; ağır bağımlılık zincirleri (`docx`, `@citation-js/*`, `fast-xml-parser`, `yaml`, `scidb-browser-lifecycle`) yalnızca ihtiyaç anında yüklenir ve `header.ts` alt süreç yerine saf JS `PATH` taraması + 2 sn TTL önbelleği kullanır (5 uzantı yüklemesi 3.278 ms → 746 ms, tam Pi RPC açılışı ~4,5× hızlanma).
+- **Splash öncesi CLI hızlandırma ve otomatik uzantı yolu göçü (`src/cli.ts`, `src/pi/settings-fast.ts`, `src/pi/settings.ts`, `src/pi/runtime.ts`, `src/pi/window.ts`, `src/system/executables.ts`):** Sıcak CLI başlangıcı ~1,2–1,5 sn'den 53 ms'ye indirildi; eski `~/.katip/agent/settings.json` uzantı yolları yeni `dist/extensions/` hedeflerine otomatik geçirilir, IDE ortamlarında gereksiz PowerShell çağrısı atlanır, saf JS `PATH` taraması kullanılır ve `buildPiEnv` içindeki `??` hatası giderildi.
+- **Windows Terminal ConPTY tam ekran / alt-screen kırpılma düzeltmesi (`src/pi/launch.ts`, `src/pi/window.ts`, `src/ui/splash.ts`, `src/pi/splash-gate.ts`):** `maximizePromise` splash ve Pi başlamadan önce tamamlanır; `waitForResize()` içinde `_refreshSize()` ile 600 ms sabit bekleme kaldırıldı ve splash sırasında elle pencere boyutu değiştirildiğinde `win32` alt-screen tamponu temiz biçimde sıfırlanır.
+
 ## v0.9.2 — 2026-12-04
 
 Windows 11 Windows Terminal (`ConPTY` / DefTerm) altında açılışta tam ekran pencere büyütmenin `PseudoConsoleWindow` vekil penceresine takılması düzeltildi:

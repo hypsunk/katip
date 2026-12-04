@@ -32,7 +32,7 @@ import { registerServiceTierControls } from "./research-tools/ui/service-tier.js
 import { registerSetupCommand } from "./research-tools/commands/setup-command.js";
 import { installKatipStatusLine } from "./research-tools/ui/statusline.js";
 import { registerScienceDatabaseTools } from "./research-tools/databases/science-databases.js";
-import { closeScidbBrowser } from "./research-tools/databases/scidb-browser.js";
+import { closeScidbBrowserIfOpen } from "./research-tools/databases/scidb-browser-lifecycle.js";
 import { registerSearchCommand } from "./research-tools/commands/search-command.js";
 import { registerResearchCommand } from "./research-tools/commands/research-command.js";
 import { registerReferenceCommand } from "./research-tools/commands/reference-command.js";
@@ -72,7 +72,7 @@ export default function researchTools(pi: ExtensionAPI): void {
 		await installKatipHeader(pi, ctx, cache);
 	});
 	pi.on("session_shutdown", () => {
-		void closeScidbBrowser();
+		void closeScidbBrowserIfOpen();
 	});
 
 	registerAlphaTools(pi);

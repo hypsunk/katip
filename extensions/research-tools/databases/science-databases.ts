@@ -1,25 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { runWithAdapterSignal } from "./adapter-signal.js";
-import { ArxivTopicQueryError, ArxivUnavailableError, searchArxiv } from "./science-database-arxiv.js";
 import { readDatabaseEnv } from "./database-env.js";
-import { searchCore } from "./science-database-core.js";
-import { searchDoaj } from "./science-database-doaj.js";
 import { fetchJson, fetchSemanticScholar, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError, SEMANTIC_SCHOLAR_BASE, SEMANTIC_SCHOLAR_FIELDS } from "./science-database-http.js";
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
-import { doiIntent, resolveArxivDoi } from "./science-database-arxiv-doi.js";
-import { searchUnpaywall } from "./science-database-unpaywall.js";
-import { searchOpenAlex } from "./science-database-openalex.js";
-import { searchPreprints } from "./science-database-preprints.js";
-import { searchPubMed } from "./science-database-pubmed.js";
-import { isSciDbScienceDatabaseSource, searchSciDb } from "./science-database-scidb.js";
-import { isTrDizinScienceDatabaseSource, searchTrDizin } from "./science-database-trdizin.js";
-import { isYokTezScienceDatabaseSource, searchYokTez } from "./science-database-yoktez.js";
-import { isDergiParkScienceDatabaseSource, searchDergiPark } from "./science-database-dergipark.js";
-import { citationContexts } from "./science-database-citation-contexts.js";
-import { checkIntegrity } from "./science-database-integrity.js";
-import { mergeSourceResults, type SourceResult } from "./science-database-merge.js";
-import { isEuropePmcFullTextQuery, searchEuropePmcFullText } from "./science-database-europepmc-fulltext.js";
+import type { SourceResult } from "./science-database-merge.js";
 import { createRequestPacer } from "./request-pacer.js";
 import {
 	dispatchExtendedScienceDatabaseSource,
@@ -315,7 +300,10 @@ async function searchCrossref(params: ScienceDatabaseSearchParams): Promise<Reco
 async function searchEuropePmc(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
 	const rawQuery = cleanQuery(params.query);
 	const limit = safeLimit(params.limit);
-	if (isEuropePmcFullTextQuery(rawQuery)) return searchEuropePmcFullText({ limit, query: rawQuery });
+	if (/^(?:(?:fulltext|full-text|jats|sections)(?::|\s+)|PMC\d+$|pmcid\s*:|pmid\s*:)/i.test(rawQuery)) {
+		const { isEuropePmcFullTextQuery, searchEuropePmcFullText } = await import("./science-database-europepmc-fulltext.js");
+		if (isEuropePmcFullTextQuery(rawQuery)) return searchEuropePmcFullText({ limit, query: rawQuery });
+	}
 	const abstractsMatch = /(?:^|\s)abstracts=(true|1|yes|false|0|no)(?=\s|$)/i.exec(rawQuery);
 	const includeAbstract = abstractsMatch ? /^(true|1|yes)$/i.test(abstractsMatch[1]!) : false;
 	const withoutAbstracts = rawQuery.replace(/(?:^|\s)abstracts=(?:true|1|yes|false|0|no)(?=\s|$)/gi, " ").replace(/\s+/g, " ").trim();
@@ -571,13 +559,16 @@ async function semanticScholarByArxivIds(ids: string[], signal?: AbortSignal): P
 }
 
 async function searchArxivWithFallback(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
+	const { doiIntent, resolveArxivDoi } = await import("./science-database-arxiv-doi.js");
 	const doi = doiIntent(params.query);
 	if (doi) return resolveArxivDoi(params, doi, (query) => searchArxivWithFallback({ ...params, query }));
+	const { ArxivTopicQueryError, ArxivUnavailableError, searchArxiv } = await import("./science-database-arxiv.js");
 	try {
 		return await searchArxiv(params);
 	} catch (error) {
 		if (params.signal?.aborted) throw error;
 		if (error instanceof ArxivTopicQueryError) {
+			const { searchOpenAlex } = await import("./science-database-openalex.js");
 			const result = await searchOpenAlex({ limit: params.limit, query: `semantic: ${error.topic}`, signal: params.signal, source: "openalex" });
 			return { fallbackNote: "arxiv kaynağı yalnızca kimliğe göre makale getirir; bu nedenle konu OpenAlex anlamsal aramasıyla arandı.", fallbackFrom: "arxiv", effectiveSource: "openalex", ...result };
 		}
@@ -660,6 +651,7 @@ async function mergeSearch(params: ScienceDatabaseSearchParams): Promise<Record<
 		throw new Error(`Birleştirme için hiçbir kaynak yanıt vermedi: ${failures.map((entry) => `${entry.source} (${entry.error})`).join("; ")}`);
 	}
 
+	const { mergeSourceResults } = await import("./science-database-merge.js");
 	const merged = mergeSourceResults(successes, { limit: MAX_WINDOW });
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
@@ -695,13 +687,13 @@ async function mergeSearch(params: ScienceDatabaseSearchParams): Promise<Record<
 async function dispatchScienceDatabaseSource(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
 	return runWithAdapterSignal(params.signal, async () => {
 	if (params.source === "arxiv") return searchArxivWithFallback(params);
-	if (params.source === "biorxiv") return searchPreprints(params, "biorxiv");
-	if (params.source === "medrxiv") return searchPreprints(params, "medrxiv");
-	if (params.source === "pubmed") return searchPubMed(params);
+	if (params.source === "biorxiv") return (await import("./science-database-preprints.js")).searchPreprints(params, "biorxiv");
+	if (params.source === "medrxiv") return (await import("./science-database-preprints.js")).searchPreprints(params, "medrxiv");
+	if (params.source === "pubmed") return (await import("./science-database-pubmed.js")).searchPubMed(params);
 	if (params.source === "crossref") return searchCrossref(params);
-	if (params.source === "doaj") return searchDoaj({ limit: params.limit, query: params.query, signal: params.signal });
+	if (params.source === "doaj") return (await import("./science-database-doaj.js")).searchDoaj({ limit: params.limit, query: params.query, signal: params.signal });
 	if (params.source === "core") {
-		return searchCore({
+		return (await import("./science-database-core.js")).searchCore({
 			abstractChars: params.abstractChars,
 			limit: params.limit,
 			offset: params.offset,
@@ -710,16 +702,16 @@ async function dispatchScienceDatabaseSource(params: ScienceDatabaseSearchParams
 			sort: params.sort,
 		});
 	}
-	if (params.source === "unpaywall") return searchUnpaywall({ limit: params.limit, query: params.query, signal: params.signal });
-	if (isSciDbScienceDatabaseSource(params.source)) return searchSciDb({ limit: params.limit, query: params.query, signal: params.signal, allowInteractiveBrowser: params.allowInteractiveBrowser });
-	if (isTrDizinScienceDatabaseSource(params.source)) return searchTrDizin({ abstractChars: params.abstractChars, limit: params.limit, query: params.query, sort: params.sort, signal: params.signal });
-	if (isYokTezScienceDatabaseSource(params.source)) return searchYokTez({ limit: params.limit, offset: params.offset, query: params.query, signal: params.signal });
-	if (isDergiParkScienceDatabaseSource(params.source)) return searchDergiPark({ abstractChars: params.abstractChars, limit: params.limit, offset: params.offset, query: params.query, sort: params.sort, signal: params.signal });
-	if (params.source === "citations") return citationContexts({ limit: params.limit, query: params.query });
-	if (params.source === "integrity") return checkIntegrity({ limit: params.limit, query: params.query, signal: params.signal });
+	if (params.source === "unpaywall") return (await import("./science-database-unpaywall.js")).searchUnpaywall({ limit: params.limit, query: params.query, signal: params.signal });
+	if (params.source === "scidb") return (await import("./science-database-scidb.js")).searchSciDb({ limit: params.limit, query: params.query, signal: params.signal, allowInteractiveBrowser: params.allowInteractiveBrowser });
+	if (params.source === "trdizin") return (await import("./science-database-trdizin.js")).searchTrDizin({ abstractChars: params.abstractChars, limit: params.limit, query: params.query, sort: params.sort, signal: params.signal });
+	if (params.source === "yoktez") return (await import("./science-database-yoktez.js")).searchYokTez({ limit: params.limit, offset: params.offset, query: params.query, signal: params.signal });
+	if (params.source === "dergipark") return (await import("./science-database-dergipark.js")).searchDergiPark({ abstractChars: params.abstractChars, limit: params.limit, offset: params.offset, query: params.query, sort: params.sort, signal: params.signal });
+	if (params.source === "citations") return (await import("./science-database-citation-contexts.js")).citationContexts({ limit: params.limit, query: params.query });
+	if (params.source === "integrity") return (await import("./science-database-integrity.js")).checkIntegrity({ limit: params.limit, query: params.query, signal: params.signal });
 	if (params.source === "merge") return mergeSearch(params);
 	if (isExtendedScienceDatabaseSource(params.source)) return (await dispatchExtendedScienceDatabaseSource(params))!;
-	const openAlex = () => searchOpenAlex({ limit: params.limit, query: params.query, signal: params.signal, source: "openalex", sort: params.sort });
+	const openAlex = async () => (await import("./science-database-openalex.js")).searchOpenAlex({ limit: params.limit, query: params.query, signal: params.signal, source: "openalex", sort: params.sort });
 	const semanticScholar = () => searchSemanticScholar({ ...params, source: "semanticscholar" });
 	if (params.source === "semanticscholar") {
 		return withIndexFallback("semanticscholar", semanticScholar, openAlex, (reason) => `Semantic Scholar kullanılamadı (${reason}); bu sonuçlar OpenAlex kaynağından alındı.`, params.signal);

@@ -1,20 +1,13 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { parseKatipWorkspace } from "../../../dist/docx/parser.js";
-import { checkDergiparkRuntime } from "../../../dist/docx/plugins/dergipark/index.js";
-import { formatPreflightReportTurkish } from "../../../dist/docx/preflight.js";
-import { exportLiteraturDocx } from "../../../dist/docx/registry.js";
-import { resolveActiveDocxExport } from "../../../dist/docx/settings.js";
-import { formatIntegrityReportTurkish } from "../../../scripts/lib/research/doi-integrity.mjs";
-import { verifySourcesGate } from "../../../scripts/lib/research/verify-gate.mjs";
+import { resolveKatipAppRoot } from "../../research-tools/shared.js";
 
-const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const APP_ROOT = resolveKatipAppRoot(import.meta.url);
 
 const resolveFromCwd = (cwd: string, target: string): string => (isAbsolute(target) ? target : resolve(cwd, target));
 const asJson = (value: unknown) => JSON.parse(JSON.stringify(value));
@@ -64,6 +57,7 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 			"DergiPark / TR Dizin biçimli makale DOCX ve PRISMA 2020 PNG üretmek için `katip_docx_dergipark` aracını kullanın.",
 		parameters: DERGIPARK_PARAMS,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const { checkDergiparkRuntime } = await import("../../../dist/docx/plugins/dergipark/index.js");
 			const runtime = checkDergiparkRuntime(APP_ROOT);
 			if (!runtime.ok) {
 				const message = runtime.installHint ?? "DergiPark dışa aktarma için Python çalışma zamanı hazır değil.";
@@ -75,9 +69,25 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 				};
 			}
 
+			const [
+				{ resolveActiveDocxExport },
+				{ exportLiteraturDocx },
+				{ formatPreflightReportTurkish },
+			] = await Promise.all([
+				import("../../../dist/docx/settings.js"),
+				import("../../../dist/docx/registry.js"),
+				import("../../../dist/docx/preflight.js"),
+			]);
 			const active = resolveActiveDocxExport(resolve(getAgentDir(), "settings.json"));
-			let integrityReport;
+			let integrityReport: Awaited<ReturnType<typeof import("../../../scripts/lib/research/verify-gate.mjs")["verifySourcesGate"]>>["report"] | undefined;
+			let formatIntegrityReportTurkish: ((report: NonNullable<typeof integrityReport>) => string) | undefined;
 			if (params.verify) {
+				const [{ parseKatipWorkspace }, { verifySourcesGate }, doiIntegrity] = await Promise.all([
+					import("../../../dist/docx/parser.js"),
+					import("../../../scripts/lib/research/verify-gate.mjs"),
+					import("../../../scripts/lib/research/doi-integrity.mjs"),
+				]);
+				formatIntegrityReportTurkish = doiIntegrity.formatIntegrityReportTurkish;
 				const ir = parseKatipWorkspace({ workspace: ctx.cwd, slug: params.slug, reportPath: params.reportPath });
 				const gate = await verifySourcesGate(ir.sources, {
 					strict: Boolean(params.strict),
@@ -156,7 +166,7 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 					`Boyut: ${item.validation.sizeBytes} bayt · Başlık: ${item.validation.headingCount} · Tablo: ${item.validation.tableCount} · Görsel: ${item.validation.imageCount}`,
 					`Doğrulama: ${item.validation.ok ? "Başarılı" : `Uyarılar var (${item.validation.errors.join("; ")})`} · updateFields=${item.validation.hasUpdateFields ? "evet" : "hayır"}`,
 					...(item.preflight ? [formatPreflightReportTurkish(item.preflight)] : []),
-					...(integrityReport ? [formatIntegrityReportTurkish(integrityReport)] : []),
+					...(integrityReport && formatIntegrityReportTurkish ? [formatIntegrityReportTurkish(integrityReport)] : []),
 				];
 
 				const structured = {

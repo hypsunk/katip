@@ -2,7 +2,6 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 
 import { readJsonFile } from "../config/json-file.js";
-import { exportLiteraturDocx } from "./registry.js";
 import {
 	DOCX_EXPORT_FORMATS,
 	type DocxExportFormat,
@@ -242,6 +241,7 @@ export async function exportDocxOnPublish(input: {
 	const resolvedPreflight = input.preflight ?? DEFAULT_DOCX_EXPORT_SETTINGS.preflight;
 
 	try {
+		const { exportLiteraturDocx } = await import("./registry.js");
 		const docxResult = await exportLiteraturDocx({
 			workspace: workspaceRoot,
 			slug: input.slug,

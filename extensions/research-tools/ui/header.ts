@@ -1,7 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { cpus, homedir, totalmem } from "node:os";
-import { execSync } from "node:child_process";
 import { join, resolve as resolvePath } from "node:path";
 
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, type Theme } from "@earendil-works/pi-coding-agent";
@@ -9,11 +8,12 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { resolveActiveDocxExport } from "../../../dist/docx/settings.js";
 import { readPromptSpecs } from "../../../metadata/commands.mjs";
-import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library.mjs";
+import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library-store.mjs";
 import { labelDocxModeTr } from "./labels-tr.js";
 
 import {
 	APP_ROOT,
+	hasExecutableOnPath,
 	KATIP_AGENT_LOGO,
 	KATIP_VERSION,
 } from "../shared.js";
@@ -253,26 +253,16 @@ let cachedResources: SystemResources | null = null;
 
 function detectSystemResources(): SystemResources {
 	if (cachedResources) return cachedResources;
-
-	const cores = cpus().length;
-	const totalBytes = totalmem();
-	const ramTotal = `${Math.round(totalBytes / (1024 ** 3))}GB`;
-
-	cachedResources = { cpu: "", cores, ramTotal, ramFree: "", gpu: null, docker: false };
-
-	try {
-		if (process.platform === "darwin") {
-			const out = execSync("sysctl -n machdep.cpu.brand_string 2>/dev/null", { encoding: "utf8", timeout: 1000 }).trim();
-			if (out) cachedResources.cpu = out;
-		}
-	} catch {}
-
-	try {
-		const probe = process.platform === "win32" ? "where docker" : "command -v docker";
-		execSync(probe, { timeout: 500, stdio: "ignore" });
-		cachedResources.docker = true;
-	} catch {}
-
+	const cpuList = cpus();
+	const ramTotal = `${Math.round(totalmem() / (1024 ** 3))}GB`;
+	cachedResources = {
+		cpu: cpuList[0]?.model?.trim() ?? "",
+		cores: cpuList.length,
+		ramTotal,
+		ramFree: "",
+		gpu: null,
+		docker: hasExecutableOnPath("docker"),
+	};
 	return cachedResources;
 }
 
@@ -489,13 +479,26 @@ function readHeaderUiPrefs(): { animations: boolean; compactHeader: "auto" | "al
 	}
 }
 
-function summarizeWorkspaceLive(cwd: string): {
+type WorkspaceSummary = {
 	resumableRuns: number;
 	outputFiles: number;
 	libraryCount: number;
 	docxLabel: string;
 	isEmpty: boolean;
-} {
+};
+
+const WORKSPACE_SUMMARY_TTL_MS = 2_000;
+let cachedWorkspaceSummary: { cwd: string; at: number; value: WorkspaceSummary } | null = null;
+
+function invalidateWorkspaceSummaryCache(): void {
+	cachedWorkspaceSummary = null;
+}
+
+function summarizeWorkspaceLive(cwd: string): WorkspaceSummary {
+	const now = Date.now();
+	if (cachedWorkspaceSummary && cachedWorkspaceSummary.cwd === cwd && now - cachedWorkspaceSummary.at < WORKSPACE_SUMMARY_TTL_MS) {
+		return cachedWorkspaceSummary.value;
+	}
 	let resumableRuns = 0;
 	let outputFiles = 0;
 	let libraryCount = 0;
@@ -515,7 +518,9 @@ function summarizeWorkspaceLive(cwd: string): {
 		const active = resolveActiveDocxExport(resolvePath(getAgentDir(), "settings.json"));
 		docxLabel = labelDocxModeTr(active.format);
 	} catch {}
-	return { resumableRuns, outputFiles, libraryCount, docxLabel, isEmpty: resumableRuns === 0 && outputFiles === 0 && libraryCount === 0 };
+	const value: WorkspaceSummary = { resumableRuns, outputFiles, libraryCount, docxLabel, isEmpty: resumableRuns === 0 && outputFiles === 0 && libraryCount === 0 };
+	cachedWorkspaceSummary = { cwd, at: now, value };
+	return value;
 }
 
 export function installKatipHeader(
@@ -624,6 +629,10 @@ export function installKatipHeader(
 					});
 					pi.on("session_shutdown", () => clearAnimTimer());
 				}
+			}
+			if (typeof pi.on === "function") {
+				pi.on("tool_result", invalidateWorkspaceSummaryCache);
+				pi.on("agent_end", invalidateWorkspaceSummaryCache);
 			}
 
 			const render = (width: number): string[] => {

@@ -19,8 +19,6 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { lock } from "proper-lockfile";
-
 import { writeFileAtomicSync } from "../../../scripts/lib/research/workspace.mjs";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer, pacingDisabled } from "./request-pacer.js";
@@ -260,6 +258,7 @@ function assertNotCompromised(gate: QuotaGate): void {
 // aynı anda aynı kotayı hesaplayamaz.
 async function acquireQuotaLock(statePath: string, onCompromised: (error: Error) => void): Promise<() => Promise<void>> {
 	try {
+		const { lock } = await import("proper-lockfile");
 		return await lock(statePath, {
 			realpath: false,
 			stale: 30_000,

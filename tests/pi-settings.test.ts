@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { chooseRecommendedModel } from "../src/model/catalog.js";
 import { ensureKatipSettings, normalizeThinkingLevel } from "../src/pi/settings.js";
+import { isKatipSettingsUpToDateFast } from "../src/pi/settings-fast.js";
 
 const appRoot = process.cwd();
 const bundledSettingsPath = resolve(appRoot, ".katip", "settings.json");
@@ -316,5 +317,59 @@ test("ensureKatipSettings seeds auto light/dark theme and terminal progress whil
 	assert.equal(custom.hideThinkingBlock, false);
 	assert.equal(custom.terminal?.showImages, false);
 	assert.equal(custom.terminal?.showTerminalProgress, true);
+});
+
+test("ensureKatipSettings migrates legacy extensions/*.ts paths to compiled dist/extensions/*.js and reconciles splash-gate", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "katip-settings-ext-migrate-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const settingsPath = join(root, "settings.json");
+	const authPath = join(root, "auth.json");
+	writeFileSync(authPath, "{}\n");
+	writeFileSync(
+		settingsPath,
+		JSON.stringify({
+			defaultProvider: "openai",
+			defaultModel: "gpt-5",
+			extensions: ["/old/install/extensions/research-tools.ts", "/user/custom-ext.ts"],
+			subagents: {
+				defaultSubagentOnlyExtensions: [
+					"/old/install/extensions/research-tools.ts",
+					"/old/install/extensions/docx-export.ts",
+					"/user/custom-subagent-ext.ts",
+				],
+				agentOverrides: {
+					researcher: {
+						subagentOnlyExtensions: ["/old/install/extensions/research-tools.ts", "/user/override.ts"],
+					},
+				},
+			},
+		}),
+	);
+
+	await ensureKatipSettings(settingsPath, bundledSettingsPath, appRoot, "medium", authPath);
+
+	const saved = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+		packages?: unknown[];
+		extensions?: string[];
+		subagents?: {
+			defaultSubagentOnlyExtensions?: string[];
+			agentOverrides?: Record<string, { subagentOnlyExtensions?: string[] }>;
+		};
+	};
+	const expectedResearch = join(appRoot, "dist", "extensions", "research-tools.js");
+	const expectedDocx = join(appRoot, "dist", "extensions", "docx-export.js");
+	assert.equal(saved.subagents?.defaultSubagentOnlyExtensions?.[0], expectedResearch);
+	assert.equal(saved.subagents?.defaultSubagentOnlyExtensions?.[1], expectedDocx);
+	assert.equal(saved.subagents?.defaultSubagentOnlyExtensions?.[2], "/user/custom-subagent-ext.ts");
+	assert.deepEqual(saved.subagents?.agentOverrides?.researcher?.subagentOnlyExtensions, [
+		expectedResearch,
+		"/user/override.ts",
+	]);
+	assert.deepEqual(saved.extensions, [expectedResearch, "/user/custom-ext.ts"]);
+	assert.match(String(saved.packages?.at(-1) ?? ""), /splash-gate\.(?:js|ts)$/);
+	assert.equal(
+		isKatipSettingsUpToDateFast(settingsPath, bundledSettingsPath, appRoot, "medium", authPath),
+		true,
+	);
 });
 

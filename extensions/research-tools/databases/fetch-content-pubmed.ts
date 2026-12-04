@@ -4,9 +4,6 @@
 // dönüşümü kullanılır; web paketi yamalanmaz ve ikinci bir araç kaydedilmez.
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
-import { searchBioc } from "./science-database-bioc.js";
-import { searchEuropePmcFullText } from "./science-database-europepmc-fulltext.js";
-import { searchPubMed } from "./science-database-pubmed.js";
 import { collectInputUrls, DOMAIN_POLICY_ERROR_PATTERNS, PDF_STUB_PATTERNS, stripPiWebFallbackOptions } from "./fetch-content-helpers.js";
 
 const PUBMED_HOST = "pubmed.ncbi.nlm.nih.gov";
@@ -143,6 +140,7 @@ async function fetchRecords(pmids: string[], signal?: AbortSignal): Promise<{ re
 			continue;
 		}
 		try {
+			const { searchPubMed } = await import("./science-database-pubmed.js");
 			const payload = await searchPubMed({ query: `pmid:${batch.join(",")}`, limit: batch.length, signal });
 			const results = Array.isArray(payload.results) ? payload.results : [];
 			for (const item of results) {
@@ -229,6 +227,7 @@ async function fetchPmcArticle(
 	const errors: string[] = [];
 
 	try {
+		const { searchEuropePmcFullText } = await import("./science-database-europepmc-fulltext.js");
 		const payload = await searchEuropePmcFullText({ query: `fulltext:${pmcid}`, limit: 1 });
 		const prov = asRecord(payload.provenance);
 		for (const ep of Array.isArray(prov?.endpoints) ? prov.endpoints : []) {
@@ -252,6 +251,7 @@ async function fetchPmcArticle(
 	}
 
 	try {
+		const { searchBioc } = await import("./science-database-bioc.js");
 		const biocPayload = await searchBioc({ query: pmcid, limit: 1, signal });
 		const prov = asRecord(biocPayload.provenance);
 		for (const ep of Array.isArray(prov?.endpoints) ? prov.endpoints : []) {

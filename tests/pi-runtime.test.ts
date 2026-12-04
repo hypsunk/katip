@@ -187,6 +187,49 @@ test("buildPiEnv uses pre-resolved executable paths when provided", () => {
 	assert.equal(env.PUPPETEER_EXECUTABLE_PATH, "/opt/test/bin/chrome");
 });
 
+test("buildPiEnv does not re-probe executables when pre-resolved values are undefined", () => {
+	const saved = {
+		PANDOC_PATH: process.env.PANDOC_PATH,
+		MERMAID_CLI_PATH: process.env.MERMAID_CLI_PATH,
+		PUPPETEER_EXECUTABLE_PATH: process.env.PUPPETEER_EXECUTABLE_PATH,
+	};
+	try {
+		delete process.env.PANDOC_PATH;
+		delete process.env.MERMAID_CLI_PATH;
+		delete process.env.PUPPETEER_EXECUTABLE_PATH;
+		const env = buildPiEnv(
+			{
+				appRoot: "/repo/katip",
+				workingDir: "/workspace",
+				sessionDir: "/sessions",
+				katipAgentDir: "/home/.katip/agent",
+			},
+			{ pandoc: undefined, mermaid: undefined, browser: undefined },
+		);
+		assert.equal(env.PANDOC_PATH, undefined);
+		assert.equal(env.MERMAID_CLI_PATH, undefined);
+		assert.equal(env.PUPPETEER_EXECUTABLE_PATH, undefined);
+	} finally {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+});
+
+test("validatePiInstallation accepts compiled dist/extensions/*.js entries", () => {
+	const root = mkdtempSync(join(tmpdir(), "katip-validate-compiled-"));
+	mkdirSync(join(root, "dist", "extensions"), { recursive: true });
+	mkdirSync(join(root, "prompts"), { recursive: true });
+	writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@hypsunk/katip" }));
+	writeFileSync(join(root, "dist", "extensions", "research-tools.js"), "export default () => {};\n");
+	writeFileSync(join(root, "dist", "extensions", "docx-export.js"), "export default () => {};\n");
+	const missing = validatePiInstallation(root);
+	assert.equal(missing.some((entry) => entry.includes("research-tools")), false);
+	assert.equal(missing.some((entry) => entry.includes("docx-export")), false);
+	assert.equal(missing.some((entry) => entry.endsWith("prompts")), false);
+});
+
 
 test("resolvePackageRoot follows Node lookup for hoisted installs", () => {
 	const root = mkdtempSync(join(tmpdir(), "katip-hoisted-"));

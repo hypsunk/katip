@@ -271,3 +271,124 @@ test("the scene follows a window that is maximized while it plays", async (t) =>
 	assert.equal(await done, "done");
 	t.mock.timers.reset();
 });
+
+test("aborting the splash signal stops animation immediately and restores terminal", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { io, stdin, writes, clock } = makeHarness();
+	const abort = new AbortController();
+	const result = playStartupSplash({
+		io,
+		stdin: stdin as unknown as NodeJS.ReadStream,
+		now: () => clock.value,
+		durationMs: 5000,
+		tickMs: 40,
+		signal: abort.signal,
+	});
+
+	clock.value += 40;
+	t.mock.timers.tick(40);
+	abort.abort();
+
+	assert.equal(await result, "skipped");
+	assert.equal(stdin.rawMode, false);
+	assert.equal(stdin.paused, true);
+	assert.equal(stdin.listenerCount("data"), 0);
+	assert.equal(writes.at(-1), "\x1b[?25h");
+	t.mock.timers.reset();
+});
+
+test("mid-splash resize on win32 leaves the stale alternate screen so Pi enters a fresh post-resize buffer", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const runCase = async (platform: NodeJS.Platform): Promise<string[]> => {
+		const writes: string[] = [];
+		let live = { columns: 120, rows: 30 };
+		const io = {
+			get columns(): number {
+				return live.columns;
+			},
+			get rows(): number {
+				return live.rows;
+			},
+			write: (data: string) => {
+				writes.push(data);
+			},
+		};
+		const stdin = new FakeStdin();
+		const clock = { value: 0 };
+		const done = playStartupSplash({
+			io,
+			stdin: stdin as unknown as NodeJS.ReadStream,
+			now: () => clock.value,
+			durationMs: 40,
+			tickMs: 10,
+			platform,
+		});
+		clock.value += 10;
+		t.mock.timers.tick(10);
+		live = { columns: 240, rows: 60 };
+		for (let step = 0; step < 4; step++) {
+			clock.value += 10;
+			t.mock.timers.tick(10);
+		}
+		assert.equal(await done, "done");
+		return writes;
+	};
+
+	const winWrites = await runCase("win32");
+	assert.equal(winWrites.at(-1), "\x1b[?1049l\x1b[?25h");
+
+	const linuxWrites = await runCase("linux");
+	assert.equal(linuxWrites.at(-1), "\x1b[?25h");
+	t.mock.timers.reset();
+});
+
+test("mid-splash resize detected via refreshSize on immediate keypress skip still leaves alt screen on win32", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const runSkipCase = async (platform: NodeJS.Platform): Promise<{ writes: string[]; refreshCount: number }> => {
+		const writes: string[] = [];
+		let pendingResize = false;
+		let live = { columns: 120, rows: 30 };
+		let refreshCount = 0;
+		const io: SplashIo = {
+			get columns(): number {
+				return live.columns;
+			},
+			get rows(): number {
+				return live.rows;
+			},
+			write: (data: string) => {
+				writes.push(data);
+			},
+			refreshSize: () => {
+				refreshCount += 1;
+				if (pendingResize) {
+					live = { columns: 240, rows: 60 };
+				}
+			},
+		};
+		const stdin = new FakeStdin();
+		const clock = { value: 0 };
+		const done = playStartupSplash({
+			io,
+			stdin: stdin as unknown as NodeJS.ReadStream,
+			now: () => clock.value,
+			durationMs: 5000,
+			tickMs: 40,
+			platform,
+		});
+		// Frame 0 was painted at 120x30. Now resize happens between ticks, and user
+		// skips immediately BEFORE the next paint() tick fires.
+		pendingResize = true;
+		stdin.emit("data", Buffer.from(" "));
+		assert.equal(await done, "skipped");
+		return { writes, refreshCount };
+	};
+
+	const win = await runSkipCase("win32");
+	assert.ok(win.refreshCount >= 3, `expected refreshSize before start, on paint, and on finish; got ${win.refreshCount}`);
+	assert.equal(win.writes.at(-1), "\x1b[?1049l\x1b[?25h");
+
+	const linux = await runSkipCase("linux");
+	assert.equal(linux.writes.at(-1), "\x1b[?25h");
+	t.mock.timers.reset();
+});

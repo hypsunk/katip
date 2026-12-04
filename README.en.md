@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.2"><img src="https://img.shields.io/badge/version-0.9.2-f59e0b?style=flat-square" alt="Version 0.9.2" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.3"><img src="https://img.shields.io/badge/version-0.9.3-f59e0b?style=flat-square" alt="Version 0.9.3" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v080">What's New</a> ·
+  <a href="#whats-new-in-v093">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,21 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.2 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.3 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v0.8.0
+## What's New in v0.9.3
 
-Validated through a **58+ session live Pi RPC audit** covering all **29 `/` commands**, resolving **64 verified issues** with **1,423+ passing tests** and **0 TypeScript / architecture violations**:
+End-to-end startup acceleration and Windows Terminal ConPTY resize fix — verified with **1,571 passing tests** and **0 TypeScript / architecture violations**:
 
-- **P0 Evidence-Digest Deadlock Eliminated:** Aligned `rapor_uret` and `teslim` digest/bundle precedence (`channelStatsSnapshot` pinning + `validatedEvidence` priority) so systematic and deep reviews never deadlock on `E_EVIDENCE_DIGEST_MISMATCH`.
-- **Pi 1.4 RPC Guards &amp; Package-Mode Tool Discovery:** Protected every `ctx.ui.custom()` overlay with `canUseTuiOverlay(ctx)` (`select`/report fallbacks across 7 commands), bridged `/sonraki` across isolated `jiti` module graphs, fixed `/araclar` to list all 15 KATIP-owned `[eklenti]` tools under Pi 1.4 `origin: "package"`, and added `cacheRead`/`cacheWrite` token metrics in `/oturum-ozeti`.
-- **Hardened `fetch_content` &amp; Confined Local Receipts:** Manual redirect chasing (`max 5 hops`) with pre-hop SSRF validation, 2 MB streaming HTML read cap, safe Unicode codepoint decoding, bot-challenge/paywall stub rejection, Zenodo PDF magic-byte sniffing, arXiv LaTeXML table preservation, and workspace-confined local `read` receipts (excluding `.env`, keys, and `.git`).
-- **False-Positive Hallucination &amp; Integrity Elimination:** Crossref HTTP `429/502/503/504` exponential backoff, Crossref `404` → DataCite → OpenAlex fallback, bilingual TR/EN title &amp; `original-title` matching, DOI-less arXiv `10.48550/arxiv.<id>` DataCite resolution, Turkish NFC + `U+0307` folding, Zenodo concept-DOI equivalence, institutional/YÖK Tez exemption before partial conflict, and clean TR Dizin `authorAffiliations` separation.
-- **DOCX Engine Polish &amp; Bilingual GitHub Overhaul:** First-class `## Öz` parsing, zero double-numbered headings (`1. 1. Giriş`), dynamic DergiPark review-type banners, generic `yok-varsayilan` cover on `yok-tez`, thesis cover branding + live `integrityReport` counts (`thesis-integrity.ts`), `genre`/`publisher` CSL pass-through for APA 7 theses, and full Turkish + English README overhaul with the top hero banner and refreshed `v0.8.0` dark/light adaptive SVG diagrams.
+- **Concurrent Splash + Pi Startup (~21–25× Faster Handoff):** Pi warms up in parallel behind an IPC gate (`src/pi/splash-gate.ts`) while the splash screen renders, cutting post-splash transition to the main TUI from **~3.7–4.2 s → ~150–180 ms** while automatically falling back to sequential startup on untrusted `.pi`/`.agents/skills` workspaces.
+- **Pre-Bundled, Code-Split Extensions (~4.5× Faster Pi RPC Boot):** `npm run build` now pre-bundles and code-splits Pi extensions into `dist/extensions/{research-tools,docx-export}.js`; heavy dependency chains load lazily and `header.ts` switches to pure-JS `PATH` scanning with a 2 s TTL cache (**5 extensions load in 746 ms vs 3,278 ms**).
+- **Pre-Splash CLI Fast Path (~25× Faster Warm Launch):** Warm CLI startup drops from **~1.2–1.5 s → 53 ms** with automatic migration of legacy `~/.katip/agent/settings.json` extension paths, PowerShell bypass inside IDE terminals, pure-JS `PATH` lookup, and a `buildPiEnv` `??` precedence fix.
+- **Windows Terminal ConPTY Maximize / Alt-Screen Clipping Fix:** `maximizePromise` completes before splash and Pi launch, `_refreshSize()` inside `waitForResize()` eliminates the fixed 600 ms wait, and manual resize during splash resets the `win32` alt-screen cleanly without clipping.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -437,7 +436,7 @@ Available inside the interactive KATIP TUI (run `/kisayollar` anytime). On macOS
   ├── metadata/                    # Command catalog (commands.mjs) & 5 built-in DOCX YAML profiles
   ├── assets/                      # Hero banner (banner.jpg) & 12 dark/light SVG diagrams
   ├── docs/                        # Extended DOCX export documentation
-  ├── tests/                       # Unit & integration test suite (node:test, 1,423+ tests)
+  ├── tests/                       # Unit & integration test suite (node:test, 1,571 tests)
   └── outputs/ papers/ notes/      # Generated workspace artifacts (gitignored)
   ```
 </details>
@@ -446,7 +445,7 @@ Available inside the interactive KATIP TUI (run `/kisayollar` anytime). On macOS
 
 ```bash
 npm run dev                        # Run directly from TypeScript source
-npm run build                      # Compile dist/ and emit .d.ts declarations
+npm run build                      # Compile src/ to dist/ and bundle extensions into dist/extensions/
 npm run typecheck                  # Strict TypeScript check (tsc --noEmit)
 npm test                           # Full unit & integration test suite (node:test)
 npm run architecture:check         # Verify module boundaries & <= 1,200-line file limit
@@ -469,4 +468,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.2`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.3`

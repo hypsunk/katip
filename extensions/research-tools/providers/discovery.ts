@@ -1,9 +1,8 @@
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
 import type { ExtensionAPI, ToolInfo } from "@earendil-works/pi-coding-agent";
 
-const APP_ROOT_NORMALIZED = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..")
+import { APP_ROOT } from "../shared.js";
+
+const APP_ROOT_NORMALIZED = APP_ROOT
 	.replaceAll("\\", "/")
 	.replace(/\/+$/u, "");
 
@@ -26,9 +25,13 @@ const PACKAGE_TOOL_DESCRIPTIONS: Record<string, string> = {
 function isKatipExtensionPath(normalizedPath: string): boolean {
 	return (
 		normalizedPath.endsWith("/extensions/research-tools.ts") ||
+		normalizedPath.endsWith("/dist/extensions/research-tools.js") ||
 		normalizedPath.includes("/extensions/research-tools/") ||
+		normalizedPath.includes("/dist/extensions/research-tools/") ||
 		normalizedPath.endsWith("/extensions/docx-export.ts") ||
-		normalizedPath.includes("/extensions/docx-export/")
+		normalizedPath.endsWith("/dist/extensions/docx-export.js") ||
+		normalizedPath.includes("/extensions/docx-export/") ||
+		normalizedPath.includes("/dist/extensions/docx-export/")
 	);
 }
 

@@ -9,7 +9,10 @@ import {
 	ensureKatipWorkspaceScaffold,
 	type PiRuntimeOptions,
 	resolvePiCliPath,
+	resolveSplashGateExtensionPath,
 } from "./runtime.js";
+import { hasUntrustedProjectResources, isSplashGateConfiguredInSettings } from "./settings-fast.js";
+import { SPLASH_DONE_IPC_TYPE, SPLASH_READY_IPC_TYPE } from "./splash-gate.js";
 import { ensureKatipWebSearchConfig } from "./web-access.js";
 import { readKatipUiSettings } from "./ui-settings.js";
 import { maximizeTerminalWindow } from "./window.js";
@@ -22,23 +25,54 @@ export function exitCodeFromSignal(signal: NodeJS.Signals): number {
 	return typeof signalNumber === "number" ? 128 + signalNumber : 1;
 }
 
-export async function runPi(
+type PiProcessHandle = {
+	exitPromise: Promise<number>;
+	isExited: () => boolean;
+	releaseSplashGate: () => void;
+};
+
+type StartPiHooks = {
+	onEarlyExit?: () => void;
+};
+
+export function startPiProcess(
 	options: PiRuntimeOptions,
 	args: string[],
 	env: NodeJS.ProcessEnv,
 	stdin: "inherit" | "ignore" = "inherit",
-): Promise<number> {
+	hooks: StartPiHooks = {},
+): PiProcessHandle {
 	const piCliPath = resolvePiCliPath(options.appRoot);
 	if (!piCliPath) {
 		throw new Error("Pi komut satırı bulunamadı. KATIP deposunda npm install && npm run build && npm link komutlarını çalıştırın.");
 	}
-	// The fourth channel carries only the `/kurulum` terminal handoff, never the
-	// chat protocol on stdin/stdout.
+	// The fourth channel carries the `/kurulum` terminal handoff and splash-gate
+	// synchronization, never the chat protocol on stdin/stdout.
 	const child = spawn(process.execPath, [piCliPath, ...args], {
 		cwd: options.workingDir,
 		stdio: [stdin, "inherit", "inherit", "ipc"],
 		env,
 	});
+
+	let piReadyForSplash = false;
+	let splashCompleted = false;
+	let splashReleased = false;
+	let exited = false;
+
+	const sendSplashDone = (): void => {
+		if (splashReleased || !piReadyForSplash || !splashCompleted || !child.connected) return;
+		splashReleased = true;
+		try {
+			child.send({ type: SPLASH_DONE_IPC_TYPE });
+		} catch {
+			// Channel already closed; child's disconnect handler will unblock it.
+		}
+	};
+
+	const releaseSplashGate = (): void => {
+		splashCompleted = true;
+		sendSplashDone();
+	};
 
 	// While `/kurulum` owns the terminal, the terminal's Ctrl+C must reach the
 	// setup child, not this process. Forwarding it would be worse: on Windows
@@ -50,7 +84,17 @@ export async function runPi(
 		handoffId = undefined;
 		process.off("SIGINT", ignoreSigint);
 	};
-	const onHandoffMessage = (message: unknown): void => {
+	const onChildMessage = (message: unknown): void => {
+		if (
+			typeof message === "object" &&
+			message !== null &&
+			"type" in message &&
+			(message as { type?: unknown }).type === SPLASH_READY_IPC_TYPE
+		) {
+			piReadyForSplash = true;
+			sendSplashDone();
+			return;
+		}
 		if (!isSetupHandoffMessage(message)) return;
 		if (message.active) {
 			if (handoffId) return;
@@ -68,20 +112,24 @@ export async function runPi(
 			// disconnect cleanup below.
 		}
 	};
-	child.on("message", onHandoffMessage);
+	child.on("message", onChildMessage);
 
-	return await new Promise<number>((resolvePromise, reject) => {
+	const exitPromise = new Promise<number>((resolvePromise, reject) => {
 		const finish = (): void => {
 			clearHandoff();
-			child.off("message", onHandoffMessage);
+			child.off("message", onChildMessage);
 		};
 		child.on("disconnect", finish);
 		child.on("error", (error) => {
+			exited = true;
 			finish();
+			if (!splashCompleted) hooks.onEarlyExit?.();
 			reject(error);
 		});
 		child.on("exit", (code, signal) => {
+			exited = true;
 			finish();
+			if (!splashCompleted) hooks.onEarlyExit?.();
 			if (signal) {
 				console.error(`Pi alt süreci ${signal} sinyaliyle kapandığı için KATIP sonlandırıldı.`);
 				resolvePromise(exitCodeFromSignal(signal));
@@ -90,6 +138,21 @@ export async function runPi(
 			resolvePromise(code ?? 0);
 		});
 	});
+
+	return {
+		exitPromise,
+		isExited: () => exited,
+		releaseSplashGate,
+	};
+}
+
+export async function runPi(
+	options: PiRuntimeOptions,
+	args: string[],
+	env: NodeJS.ProcessEnv,
+	stdin: "inherit" | "ignore" = "inherit",
+): Promise<number> {
+	return await startPiProcess(options, args, env, stdin).exitPromise;
 }
 
 const SETUP_HANDOFF_TYPE = "katip.setup.handoff";
@@ -142,27 +205,118 @@ export function ensureLaunchWebSearchConfig(
 	}
 }
 
-export async function launchPiChat(options: PiRuntimeOptions): Promise<void> {
+const OVERLAP_DISQUALIFYING_PI_FLAGS = new Set([
+	"--no-extensions",
+	"-ne",
+	"--resume",
+	"-r",
+	"--session",
+	"--fork",
+	"--continue",
+	"-c",
+]);
+
+/**
+ * Returns true when Pi can safely boot in the background while the splash
+ * animation plays and pause at `splash-gate` right before `InteractiveMode.init()`.
+ * Any path where Pi might prompt on stdin/stdout before extension loading
+ * (session pickers, untrusted project `.pi` resources) falls back to sequential
+ * splash → Pi startup.
+ */
+export function canOverlapSplashWithPi(
+	options: Pick<PiRuntimeOptions, "appRoot" | "workingDir" | "katipAgentDir" | "piArgs">,
+	settingsPath: string,
+	withSplash: boolean,
+): boolean {
+	if (!withSplash) return false;
+	for (const arg of options.piArgs ?? []) {
+		if (OVERLAP_DISQUALIFYING_PI_FLAGS.has(arg)) return false;
+	}
+	if (!resolveSplashGateExtensionPath(options.appRoot)) return false;
+	if (!isSplashGateConfiguredInSettings(settingsPath)) return false;
+	if (hasUntrustedProjectResources(options.workingDir, options.katipAgentDir)) return false;
+	return true;
+}
+
+export type LaunchPiChatDeps = {
+	maximizeTerminalWindow?: typeof maximizeTerminalWindow;
+	resolveAllExecutables?: typeof resolveAllExecutables;
+	shouldPlayStartupSplash?: typeof shouldPlayStartupSplash;
+	canOverlapSplashWithPi?: typeof canOverlapSplashWithPi;
+	startPiProcess?: typeof startPiProcess;
+	runPi?: typeof runPi;
+	playStartupSplash?: typeof playStartupSplash;
+	leaveSplashAltScreen?: typeof leaveSplashAltScreen;
+	stdoutIsTTY?: boolean;
+	stdinIsTTY?: boolean;
+};
+
+export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChatDeps = {}): Promise<void> {
+	const doMaximize = deps.maximizeTerminalWindow ?? maximizeTerminalWindow;
+	const doResolveExecutables = deps.resolveAllExecutables ?? resolveAllExecutables;
+	const checkSplash = deps.shouldPlayStartupSplash ?? shouldPlayStartupSplash;
+	const checkOverlap = deps.canOverlapSplashWithPi ?? canOverlapSplashWithPi;
+	const doStartPi = deps.startPiProcess ?? startPiProcess;
+	const doRunPi = deps.runPi ?? runPi;
+	const doPlaySplash = deps.playStartupSplash ?? playStartupSplash;
+	const doLeaveAltScreen = deps.leaveSplashAltScreen ?? leaveSplashAltScreen;
+	const stdoutIsTTY = deps.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
+	const stdinIsTTY = deps.stdinIsTTY ?? Boolean(process.stdin.isTTY);
+
 	const tui = options.mode !== "rpc" && options.mode !== "json" && !options.oneShotPrompt;
-	const maximizePromise = tui && process.stdout.isTTY ? maximizeTerminalWindow() : undefined;
-	const executables = await resolveAllExecutables();
+	const maximizePromise = tui && stdoutIsTTY ? doMaximize() : undefined;
+	const executables = await doResolveExecutables();
 	ensureKatipCommandShim(options.appRoot, options.katipAgentDir);
 	ensureKatipWorkspaceScaffold(options.workingDir);
 	ensureLaunchWebSearchConfig(options.katipAgentDir);
 	const explicitPrompt = Boolean(options.oneShotPrompt || options.initialPrompt);
-	const stdin = explicitPrompt && options.mode !== "rpc" && !process.stdin.isTTY ? "ignore" : "inherit";
+	const stdin = explicitPrompt && options.mode !== "rpc" && !stdinIsTTY ? "ignore" : "inherit";
 	const notice = options.preLaunchNotice ?? "";
-	if (maximizePromise) await maximizePromise;
-	const katipUi = readKatipUiSettings(resolve(options.katipAgentDir, "settings.json"));
+	const settingsPath = resolve(options.katipAgentDir, "settings.json");
+	const katipUi = readKatipUiSettings(settingsPath);
 	if (notice && !tui) process.stderr.write(`${notice}\n`);
 	const env = buildPiEnv(options, executables);
 	env.KATIP_LAUNCH_NOTICE = notice && tui ? notice : undefined;
 	if (!katipUi.animations) env.KATIP_NO_ANIM = "1";
-	const withSplash = shouldPlayStartupSplash({ ...options, katipUi }, tui);
-	if (withSplash) await playStartupSplash();
-	try {
-		process.exitCode = await runPi(options, buildPiArgs(options), env, stdin);
-	} finally {
-		if (withSplash) leaveSplashAltScreen();
+	const withSplash = checkSplash({ ...options, katipUi }, tui);
+	const piArgs = buildPiArgs(options);
+
+	// Wait for standalone terminal maximization BEFORE entering the splash
+	// alt-screen (\x1b[?1049h) or spawning Pi:
+	//  1. Prevents the half-screen → mid-splash maximize jump.
+	//  2. Prevents Windows ConPTY from locking the alt-screen viewport to the
+	//     pre-maximize size when resized while \x1b[?1049h is already active.
+	//  3. Guarantees both splash and Pi inherit final maximized dimensions from t=0.
+	// In IDE terminals, maximizeTerminalWindow() is a <0.1ms no-op.
+	if (maximizePromise) await maximizePromise;
+
+	if (checkOverlap(options, settingsPath, withSplash)) {
+		const splashAbort = new AbortController();
+		const piEnv: NodeJS.ProcessEnv = { ...env, KATIP_WAIT_SPLASH_IPC: "1" };
+		const piHandle = doStartPi(options, piArgs, piEnv, stdin, {
+			onEarlyExit: () => splashAbort.abort(),
+		});
+		try {
+			await doPlaySplash({ signal: splashAbort.signal });
+			if (!piHandle.isExited()) {
+				piHandle.releaseSplashGate();
+			}
+			process.exitCode = await piHandle.exitPromise;
+		} finally {
+			doLeaveAltScreen();
+		}
+		return;
 	}
+
+	if (withSplash) {
+		await doPlaySplash();
+		try {
+			process.exitCode = await doRunPi(options, piArgs, env, stdin);
+		} finally {
+			doLeaveAltScreen();
+		}
+		return;
+	}
+
+	process.exitCode = await doRunPi(options, piArgs, env, stdin);
 }

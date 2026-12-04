@@ -1,24 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runWithAdapterSignal } from "./adapter-signal.js";
-import { searchBioc } from "./science-database-bioc.js";
-import { searchChemRxiv } from "./science-database-chemrxiv.js";
-import { searchCitedBy } from "./science-database-cited-by.js";
-import { searchClinicalTrials } from "./science-database-clinicaltrials.js";
-import { searchDataCite } from "./science-database-datacite.js";
-import { searchDblp } from "./science-database-dblp.js";
-import { searchDimensions } from "./science-database-dimensions.js";
-import { searchEarthArxiv } from "./science-database-eartharxiv.js";
-import { searchEric } from "./science-database-eric.js";
-import { searchHarman } from "./science-database-harman.js";
-import { searchIaScholar } from "./science-database-iascholar.js";
-import { searchJournalCheck } from "./science-database-journal-check.js";
-import { searchLens } from "./science-database-lens.js";
-import { searchOpenAire } from "./science-database-openaire.js";
-import { searchOpenCitations } from "./science-database-opencitations.js";
-import { searchOrcid } from "./science-database-orcid.js";
-import { searchOsf, searchPsyArxiv, searchSocArxiv } from "./science-database-osf.js";
-import { searchZenodo } from "./science-database-zenodo.js";
 
 // Yeni açık akademik kaynak bağdaştırıcıları için modüler yönlendirici.
 // `science-databases.ts` dosyasının boyut sınırının altında kalması için
@@ -192,43 +174,43 @@ export async function dispatchExtendedScienceDatabaseSource(
 	};
 	switch (params.source) {
 		case "bioc":
-			return searchBioc(withSignal);
+			return (await import("./science-database-bioc.js")).searchBioc(withSignal);
 		case "openaire":
-			return searchOpenAire(withSignal);
+			return (await import("./science-database-openaire.js")).searchOpenAire(withSignal);
 		case "datacite":
-			return searchDataCite(withSignal);
+			return (await import("./science-database-datacite.js")).searchDataCite(withSignal);
 		case "harman":
-			return searchHarman(withSignal);
+			return (await import("./science-database-harman.js")).searchHarman(withSignal);
 		case "osf":
-			return searchOsf(withSignal);
+			return (await import("./science-database-osf.js")).searchOsf(withSignal);
 		case "psyarxiv":
-			return searchPsyArxiv(withSignal);
+			return (await import("./science-database-osf.js")).searchPsyArxiv(withSignal);
 		case "socarxiv":
-			return searchSocArxiv(withSignal);
+			return (await import("./science-database-osf.js")).searchSocArxiv(withSignal);
 		case "chemrxiv":
-			return searchChemRxiv(withSignal);
+			return (await import("./science-database-chemrxiv.js")).searchChemRxiv(withSignal);
 		case "eartharxiv":
-			return searchEarthArxiv(withSignal);
+			return (await import("./science-database-eartharxiv.js")).searchEarthArxiv(withSignal);
 		case "zenodo":
-			return searchZenodo(withSignal);
+			return (await import("./science-database-zenodo.js")).searchZenodo(withSignal);
 		case "clinicaltrials":
-			return searchClinicalTrials(withSignal);
+			return (await import("./science-database-clinicaltrials.js")).searchClinicalTrials(withSignal);
 		case "opencitations":
-			return searchOpenCitations(withSignal);
+			return (await import("./science-database-opencitations.js")).searchOpenCitations(withSignal);
 		case "dblp":
-			return searchDblp(withSignal);
+			return (await import("./science-database-dblp.js")).searchDblp(withSignal);
 		case "eric":
-			return searchEric(withSignal);
+			return (await import("./science-database-eric.js")).searchEric(withSignal);
 		case "iascholar":
-			return searchIaScholar(withSignal);
+			return (await import("./science-database-iascholar.js")).searchIaScholar(withSignal);
 		case "lens":
-			return searchLens(withSignal);
+			return (await import("./science-database-lens.js")).searchLens(withSignal);
 		case "dimensions":
-			return searchDimensions(withSignal);
+			return (await import("./science-database-dimensions.js")).searchDimensions(withSignal);
 		case "orcid":
-			return searchOrcid(withSignal);
+			return (await import("./science-database-orcid.js")).searchOrcid(withSignal);
 		case "cited_by":
-			return searchCitedBy({
+			return (await import("./science-database-cited-by.js")).searchCitedBy({
 				query: params.query,
 				...(params.limit !== undefined ? { limit: params.limit } : {}),
 				...(params.offset !== undefined ? { offset: params.offset } : {}),
@@ -237,7 +219,7 @@ export async function dispatchExtendedScienceDatabaseSource(
 				...(params.signal ? { signal: params.signal } : {}),
 			});
 		case "journal_check":
-			return searchJournalCheck({
+			return (await import("./science-database-journal-check.js")).searchJournalCheck({
 				query: params.query,
 				...(params.limit !== undefined ? { limit: params.limit } : {}),
 				...(params.signal ? { signal: params.signal } : {}),

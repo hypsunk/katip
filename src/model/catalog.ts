@@ -434,6 +434,22 @@ export async function getSupportedModelRecords(authPath: string): Promise<ModelR
 		.map((model) => ({ provider: model.provider, id: model.id, name: model.name }));
 }
 
+/** Reads supported and authenticated model records using a single ModelRuntime instance. */
+export async function getModelRecordsPair(authPath: string): Promise<{
+	supported: ModelRecord[];
+	authenticated: ModelRecord[];
+}> {
+	const modelRuntime = await createModelRuntime(authPath);
+	const magpieConfigured = isMagpieConfigured(authPath);
+	const supported = modelRuntime
+		.getModels()
+		.map((model) => ({ provider: model.provider, id: model.id, name: model.name }));
+	const authenticated = (await modelRuntime.getAvailable())
+		.filter((model) => magpieConfigured || model.provider !== MAGPIE_PROVIDER_ID)
+		.map((model) => ({ provider: model.provider, id: model.id, name: model.name }));
+	return { supported, authenticated };
+}
+
 export async function chooseRecommendedModel(authPath: string): Promise<{ spec: string; reason: string } | undefined> {
 	const preferred = choosePreferredModelRecord(await getAvailableModelRecords(authPath));
 	if (!preferred) {

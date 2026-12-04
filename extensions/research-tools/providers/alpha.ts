@@ -1,20 +1,15 @@
-import {
-	askPaper,
-	annotatePaper,
-	clearPaperAnnotation,
-	disconnect,
-	getPaper,
-	isLoggedIn,
-	listPaperAnnotations,
-	readPaperCode,
-	searchPapers,
-} from "@companion-ai/alpha-hub/lib";
+import { isLoggedIn } from "@companion-ai/alpha-hub/lib/auth";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import { extractPaperSections } from "./alpha-sections.js";
-import { searchArxiv } from "../databases/science-database-arxiv.js";
-import { searchOpenAlex } from "../databases/science-database-openalex.js";
+
+type AlphaHubLib = typeof import("@companion-ai/alpha-hub/lib");
+let alphaLibPromise: Promise<AlphaHubLib> | undefined;
+function loadAlphaLib(): Promise<AlphaHubLib> {
+	alphaLibPromise ??= import("@companion-ai/alpha-hub/lib");
+	return alphaLibPromise;
+}
 
 function formatText(value: unknown): string {
 	if (typeof value === "string") return value;
@@ -69,6 +64,8 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 	// The alphaXiv MCP client keeps a connection open; close it so print and
 	// JSON runs can exit once the session ends.
 	pi.on("session_shutdown", async () => {
+		if (!alphaLibPromise) return;
+		const { disconnect } = await alphaLibPromise;
 		await disconnect();
 	});
 	// Search, paper, Q&A, and code tools need an alphaXiv account. Without one,
@@ -89,10 +86,10 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 		}),
 		async execute(_toolCallId, params, signal) {
 			const result = await withPaperFallback(
-				() => searchPapers(params.query, params.mode?.trim() || "semantic"),
+				async () => (await loadAlphaLib()).searchPapers(params.query, params.mode?.trim() || "semantic"),
 				{
 					source: "OpenAlex anlamsal araması",
-					run: () => searchOpenAlex({ source: "openalex", query: `semantic: ${params.query}`, limit: 10, signal }),
+					run: async () => (await import("../databases/science-database-openalex.js")).searchOpenAlex({ source: "openalex", query: `semantic: ${params.query}`, limit: 10, signal }),
 				},
 				signal,
 			);
@@ -120,10 +117,10 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 			const paperInput = params.paper.trim();
 			const arxivId = ARXIV_ID.exec(paperInput)?.[1];
 			const result = await withPaperFallback(
-				() => getPaper(params.paper, { fullText: params.fullText }),
+				async () => (await loadAlphaLib()).getPaper(params.paper, { fullText: params.fullText }),
 				arxivId ? {
 					source: "arXiv üstverisi ve özeti (tam metin veya bölümler yok)",
-					run: () => searchArxiv({ query: arxivId, signal }),
+					run: async () => (await import("../databases/science-database-arxiv.js")).searchArxiv({ query: arxivId, signal }),
 				} : undefined,
 				signal,
 			);
@@ -167,10 +164,10 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 		async execute(_toolCallId, params, signal) {
 			const arxivId = ARXIV_ID.exec(params.paper.trim())?.[1];
 			const result = await withPaperFallback(
-				() => askPaper(params.paper, params.question),
+				async () => (await loadAlphaLib()).askPaper(params.paper, params.question),
 				arxivId ? {
 					source: "arXiv üstverisi ve özeti; soru yanıtlanmadı, bu yüzden özetten yanıtlayın veya arXiv PDF'sini fetch_content ile okuyun",
-					run: () => searchArxiv({ query: arxivId, signal }),
+					run: async () => (await import("../databases/science-database-arxiv.js")).searchArxiv({ query: arxivId, signal }),
 				} : undefined,
 				signal,
 			);
@@ -188,10 +185,11 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 			clear: Type.Optional(Type.Boolean({ description: "Mevcut notu temizler." })),
 		}),
 		async execute(_toolCallId, params) {
+			const lib = await loadAlphaLib();
 			const result = params.clear
-				? await clearPaperAnnotation(params.paper)
+				? await lib.clearPaperAnnotation(params.paper)
 				: params.note
-					? await annotatePaper(params.paper, params.note)
+					? await lib.annotatePaper(params.paper, params.note)
 					: (() => { throw new Error("note veya clear=true belirtin."); })();
 			return { content: [{ type: "text", text: formatText(result) }], details: result };
 		},
@@ -203,7 +201,7 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 		description: "Tüm kalıcı yerel makale notlarını listeler.",
 		parameters: Type.Object({}),
 		async execute() {
-			const result = await listPaperAnnotations();
+			const result = await (await loadAlphaLib()).listPaperAnnotations();
 			return { content: [{ type: "text", text: formatText(result) }], details: result };
 		},
 	});
@@ -217,7 +215,7 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 			path: Type.Optional(Type.String({ description: "Dosya veya dizin yolu. Varsayılan: '/'" })),
 		}),
 		async execute(_toolCallId, params) {
-			const result = await readPaperCode(params.githubUrl, params.path?.trim() || "/");
+			const result = await (await loadAlphaLib()).readPaperCode(params.githubUrl, params.path?.trim() || "/");
 			return { content: [{ type: "text", text: formatText(result) }], details: result };
 		},
 	});

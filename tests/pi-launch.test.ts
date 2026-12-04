@@ -6,7 +6,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { exitCodeFromSignal, shouldPlayStartupSplash } from "../src/pi/launch.js";
+import { EventEmitter } from "node:events";
+import {
+	canOverlapSplashWithPi,
+	exitCodeFromSignal,
+	launchPiChat,
+	shouldPlayStartupSplash,
+	startPiProcess,
+} from "../src/pi/launch.js";
+import { SPLASH_DONE_IPC_TYPE, SPLASH_READY_IPC_TYPE, waitForSplashRelease } from "../src/pi/splash-gate.js";
 
 test("exitCodeFromSignal maps POSIX signals to conventional shell exit codes", () => {
 	assert.equal(exitCodeFromSignal("SIGTERM"), 143);
@@ -137,4 +145,298 @@ test("a run without a handoff leaves SIGINT handling untouched", () => {
 	assert.ok(harness, output);
 	assert.equal(harness[1], harness[2]);
 	assert.equal(harness[1], harness[3]);
+});
+
+test("waitForSplashRelease is inert without KATIP_WAIT_SPLASH_IPC=1 and releases cleanly on IPC, disconnect, or timeout", async () => {
+	assert.equal(await waitForSplashRelease({ env: {} }), "skipped");
+	assert.equal(
+		await waitForSplashRelease({
+			env: { KATIP_WAIT_SPLASH_IPC: "1" },
+			ipc: { connected: false, on() {}, off() {} },
+		}),
+		"skipped",
+	);
+
+	// Immediate release on katip.pi.ready -> katip.splash.done
+	const emitter = new EventEmitter();
+	const sent: unknown[] = [];
+	const immediateResult = await waitForSplashRelease({
+		env: { KATIP_WAIT_SPLASH_IPC: "1" },
+		timeoutMs: 2000,
+		ipc: {
+			connected: true,
+			send(msg) {
+				sent.push(msg);
+				emitter.emit("message", { type: SPLASH_DONE_IPC_TYPE });
+			},
+			on(ev, fn) { emitter.on(ev, fn); },
+			off(ev, fn) { emitter.off(ev, fn); },
+		},
+	});
+	assert.equal(immediateResult, "released");
+	assert.deepEqual(sent, [{ type: SPLASH_READY_IPC_TYPE }]);
+	assert.equal(emitter.listenerCount("message"), 0);
+	assert.equal(emitter.listenerCount("disconnect"), 0);
+
+	// Disconnect unblocks without hanging
+	const disconnectEmitter = new EventEmitter();
+	const disconnectResult = await waitForSplashRelease({
+		env: { KATIP_WAIT_SPLASH_IPC: "1" },
+		timeoutMs: 2000,
+		ipc: {
+			connected: true,
+			send() {
+				queueMicrotask(() => disconnectEmitter.emit("disconnect"));
+			},
+			on(ev, fn) { disconnectEmitter.on(ev, fn); },
+			off(ev, fn) { disconnectEmitter.off(ev, fn); },
+		},
+	});
+	assert.equal(disconnectResult, "disconnected");
+
+	// Safety timeout unblocks without hanging
+	const timeoutEmitter = new EventEmitter();
+	const timeoutResult = await waitForSplashRelease({
+		env: { KATIP_WAIT_SPLASH_IPC: "1" },
+		timeoutMs: 30,
+		ipc: {
+			connected: true,
+			send() {},
+			on(ev, fn) { timeoutEmitter.on(ev, fn); },
+			off(ev, fn) { timeoutEmitter.off(ev, fn); },
+		},
+	});
+	assert.equal(timeoutResult, "timeout");
+});
+
+test("startPiProcess completes splash-gate IPC handshake in both ready-first and release-first orderings", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "katip-splash-ipc-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const pkgRoot = join(root, "node_modules", "@earendil-works", "pi-coding-agent");
+	mkdirSync(pkgRoot, { recursive: true });
+	writeFileSync(join(root, "package.json"), JSON.stringify({ name: "stub-app", version: "1.0.0" }), "utf8");
+	writeFileSync(
+		join(pkgRoot, "package.json"),
+		JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.0.0", bin: { pi: "cli.js" } }),
+		"utf8",
+	);
+	writeFileSync(
+		join(pkgRoot, "cli.js"),
+		`
+		const delay = Number(process.env.STUB_READY_DELAY_MS || "0");
+		const timer = setTimeout(() => process.exit(42), 5000);
+		process.on("message", (m) => {
+			if (m && m.type === ${JSON.stringify(SPLASH_DONE_IPC_TYPE)}) {
+				clearTimeout(timer);
+				process.exit(0);
+			}
+		});
+		setTimeout(() => process.send({ type: ${JSON.stringify(SPLASH_READY_IPC_TYPE)} }), delay);
+		`,
+		"utf8",
+	);
+
+	const baseOptions = { appRoot: root, workingDir: root, sessionDir: root, katipAgentDir: root };
+
+	// Ordering 1: child sends katip.pi.ready before parent releases splash
+	const handle1 = startPiProcess(baseOptions, [], { ...process.env, STUB_READY_DELAY_MS: "0" }, "ignore");
+	await new Promise((r) => setTimeout(r, 150));
+	handle1.releaseSplashGate();
+	assert.equal(await handle1.exitPromise, 0);
+
+	// Ordering 2: parent releases splash BEFORE child sends katip.pi.ready (user skipped splash early)
+	const handle2 = startPiProcess(baseOptions, [], { ...process.env, STUB_READY_DELAY_MS: "150" }, "ignore");
+	handle2.releaseSplashGate();
+	assert.equal(await handle2.exitPromise, 0);
+});
+
+test("canOverlapSplashWithPi falls back to sequential startup on session flags or untrusted .pi project resources", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "katip-overlap-check-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+	const agentDir = join(root, "agent");
+	const workDir = join(root, "work");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(workDir, { recursive: true });
+	const settingsPath = join(agentDir, "settings.json");
+	writeFileSync(
+		settingsPath,
+		JSON.stringify({ packages: [join(repoRoot, "src", "pi", "splash-gate.ts")] }),
+		"utf8",
+	);
+
+	const opts = { appRoot: repoRoot, workingDir: workDir, katipAgentDir: agentDir, piArgs: [] as string[] };
+	assert.equal(canOverlapSplashWithPi(opts, settingsPath, true), true);
+	assert.equal(canOverlapSplashWithPi(opts, settingsPath, false), false);
+	assert.equal(canOverlapSplashWithPi({ ...opts, piArgs: ["--resume"] }, settingsPath, true), false);
+	assert.equal(canOverlapSplashWithPi({ ...opts, piArgs: ["--no-extensions"] }, settingsPath, true), false);
+
+	// Untrusted .pi/settings.json disables overlap until trusted in trust.json
+	mkdirSync(join(workDir, ".pi"), { recursive: true });
+	writeFileSync(join(workDir, ".pi", "settings.json"), "{}\n", "utf8");
+	assert.equal(canOverlapSplashWithPi(opts, settingsPath, true), false);
+});
+
+test("waitForSplashRelease refreshes stdout dimensions before resolving so child Pi sees post-splash size on Windows", async () => {
+	const emitter = new EventEmitter();
+	let refreshed = 0;
+	const result = await waitForSplashRelease({
+		env: { KATIP_WAIT_SPLASH_IPC: "1" },
+		timeoutMs: 2000,
+		stdout: {
+			_refreshSize() {
+				refreshed += 1;
+			},
+		},
+		ipc: {
+			connected: true,
+			send() {
+				emitter.emit("message", { type: SPLASH_DONE_IPC_TYPE });
+			},
+			on(ev, fn) { emitter.on(ev, fn); },
+			off(ev, fn) { emitter.off(ev, fn); },
+		},
+	});
+	assert.equal(result, "released");
+	assert.equal(refreshed, 1);
+});
+
+test("launchPiChat awaits maximizeTerminalWindow BEFORE starting splash and Pi in both overlapped and sequential paths", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "katip-launch-order-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+	const agentDir = join(root, "agent");
+	const workDir = join(root, "work");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(workDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+
+	const baseOptions = {
+		appRoot: repoRoot,
+		workingDir: workDir,
+		sessionDir,
+		katipAgentDir: agentDir,
+		piArgs: [] as string[],
+	};
+
+	const emptyExecutables = {
+		browser: undefined,
+		chrome: undefined,
+		python: undefined,
+		pandoc: undefined,
+		mermaid: undefined,
+	};
+
+	// 1. Overlapped splash + Pi path: maximize MUST settle before BOTH startPiProcess and playStartupSplash.
+	{
+		const events: string[] = [];
+		let resolveMaximize!: () => void;
+		const maximizePromise = new Promise<void>((r) => {
+			resolveMaximize = () => {
+				events.push("maximize:done");
+				r();
+			};
+		});
+		let resolvePiExit!: (code: number) => void;
+		const launchPromise = launchPiChat(baseOptions, {
+			stdoutIsTTY: true,
+			stdinIsTTY: true,
+			maximizeTerminalWindow: () => {
+				events.push("maximize:start");
+				return maximizePromise;
+			},
+			resolveAllExecutables: async () => emptyExecutables as never,
+			shouldPlayStartupSplash: () => true,
+			canOverlapSplashWithPi: () => true,
+			startPiProcess: () => {
+				events.push("pi:start");
+				return {
+					exitPromise: new Promise<number>((r) => {
+						resolvePiExit = r;
+					}),
+					isExited: () => false,
+					releaseSplashGate: () => {
+						events.push("pi:release-splash-gate");
+						resolvePiExit(0);
+					},
+				};
+			},
+			playStartupSplash: async () => {
+				events.push("splash:start");
+				await new Promise((r) => setTimeout(r, 10));
+				events.push("splash:done");
+				return "done";
+			},
+			leaveSplashAltScreen: () => {
+				events.push("alt-screen:leave");
+			},
+		});
+
+		await new Promise((r) => setTimeout(r, 25));
+		assert.deepEqual(events, ["maximize:start"], "neither splash nor Pi may start before maximize settles");
+
+		resolveMaximize();
+		await launchPromise;
+
+		assert.deepEqual(events, [
+			"maximize:start",
+			"maximize:done",
+			"pi:start",
+			"splash:start",
+			"splash:done",
+			"pi:release-splash-gate",
+			"alt-screen:leave",
+		]);
+	}
+
+	// 2. Sequential splash path: maximize MUST settle before playStartupSplash and runPi.
+	{
+		const events: string[] = [];
+		let resolveMaximize!: () => void;
+		const maximizePromise = new Promise<void>((r) => {
+			resolveMaximize = () => {
+				events.push("maximize:done");
+				r();
+			};
+		});
+		const launchPromise = launchPiChat(baseOptions, {
+			stdoutIsTTY: true,
+			stdinIsTTY: true,
+			maximizeTerminalWindow: () => {
+				events.push("maximize:start");
+				return maximizePromise;
+			},
+			resolveAllExecutables: async () => emptyExecutables as never,
+			shouldPlayStartupSplash: () => true,
+			canOverlapSplashWithPi: () => false,
+			playStartupSplash: async () => {
+				events.push("splash:start");
+				events.push("splash:done");
+				return "done";
+			},
+			runPi: async () => {
+				events.push("pi:run");
+				return 0;
+			},
+			leaveSplashAltScreen: () => {
+				events.push("alt-screen:leave");
+			},
+		});
+
+		await new Promise((r) => setTimeout(r, 25));
+		assert.deepEqual(events, ["maximize:start"], "sequential splash must wait for maximize to settle");
+
+		resolveMaximize();
+		await launchPromise;
+
+		assert.deepEqual(events, [
+			"maximize:start",
+			"maximize:done",
+			"splash:start",
+			"splash:done",
+			"pi:run",
+			"alt-screen:leave",
+		]);
+	}
 });
