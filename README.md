@@ -25,9 +25,9 @@
 </p>
 
 <p align="center">
-  <a href="#highlights">Highlights</a> ·
+  <a href="#overview">Overview</a> ·
   <a href="#whats-new-in-v080">What's New</a> ·
-  <a href="#how-it-works--live-showcase">How It Works</a> ·
+  <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
   <a href="#installation--first-time-setup">Installation</a> ·
@@ -42,26 +42,15 @@
 
 ---
 
-## Highlights
+## Overview
 
-Real captures from live **KATIP v0.8.0** sessions and generated publication outputs — click any screenshot to inspect full HiDPI detail.
-
-<table>
-  <tr>
-    <td align="center" width="33.3%">
-      <img src="assets/screenshots/rpc-commands-dark.png" alt="2x2 showcase of live KATIP --mode rpc slash commands: /araclar with 22 tools, OpenAlex /arama --oku 1 --kaydet, APA 7 tr-TR /kaynak liste, and /oturum-ozeti with cacheRead 51.712 tokens" width="100%" /><br />
-      <sub><strong>Live RPC &amp; Slash Commands</strong> (<code>1800×1140</code>)<br /><code>/araclar</code> (22 tools), OpenAlex <code>/arama</code>, APA 7 <code>/kaynak liste</code> &amp; <code>cacheRead 51.712</code></sub>
-    </td>
-    <td align="center" width="33.3%">
-      <img src="assets/screenshots/prisma-2020-flow.png" alt="Authentic matplotlib PRISMA 2020 systematic review flow diagram from /literatur kip:sistemli showing n=258 identified, 195 screened, and 17 included with all 12 cells populated" width="100%" /><br />
-      <sub><strong>Real PRISMA 2020 Flowchart</strong> (<code>1600×1336</code>)<br />Live <code>/literatur kip:sistemli</code> diagram (<code>n=258 → 195 → 17</code>, 12/12 cells)</sub>
-    </td>
-    <td align="center" width="33.3%">
-      <img src="assets/screenshots/docx-preview-light.png" alt="Side-by-side preview extracted verbatim from generated OpenXML word/document.xml: DergiPark manuscript (280 KB, 170 paragraphs, 11 tables) and YÖK Tez doctoral thesis (67 KB, 317 paragraphs, 21/21 DOI/arXiv verified)" width="100%" /><br />
-      <sub><strong>Publication-Ready DOCX Output</strong> (<code>1800×1155</code>)<br /><code>dergipark.docx</code> (280 KB, 11 tables) &amp; <code>yok-tez.docx</code> (21/21 verified)</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.8.0 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+  </picture>
+</p>
 
 ---
 
@@ -73,16 +62,20 @@ Validated through a **58+ session live Pi RPC audit** covering all **29 `/` comm
 - **Pi 1.4 RPC Guards &amp; Package-Mode Tool Discovery:** Protected every `ctx.ui.custom()` overlay with `canUseTuiOverlay(ctx)` (`select`/report fallbacks across 7 commands), bridged `/sonraki` across isolated `jiti` module graphs, fixed `/araclar` to list all 15 KATIP-owned `[eklenti]` tools under Pi 1.4 `origin: "package"`, and added `cacheRead`/`cacheWrite` token metrics in `/oturum-ozeti`.
 - **Hardened `fetch_content` &amp; Confined Local Receipts:** Manual redirect chasing (`max 5 hops`) with pre-hop SSRF validation, 2 MB streaming HTML read cap, safe Unicode codepoint decoding, bot-challenge/paywall stub rejection, Zenodo PDF magic-byte sniffing, arXiv LaTeXML table preservation, and workspace-confined local `read` receipts (excluding `.env`, keys, and `.git`).
 - **False-Positive Hallucination &amp; Integrity Elimination:** Crossref HTTP `429/502/503/504` exponential backoff, Crossref `404` → DataCite → OpenAlex fallback, bilingual TR/EN title &amp; `original-title` matching, DOI-less arXiv `10.48550/arxiv.<id>` DataCite resolution, Turkish NFC + `U+0307` folding, Zenodo concept-DOI equivalence, institutional/YÖK Tez exemption before partial conflict, and clean TR Dizin `authorAffiliations` separation.
-- **DOCX Engine Polish &amp; Bilingual GitHub Overhaul:** First-class `## Öz` parsing, zero double-numbered headings (`1. 1. Giriş`), dynamic DergiPark review-type banners, generic `yok-varsayilan` cover on `yok-tez`, thesis cover branding + live `integrityReport` counts (`thesis-integrity.ts`), `genre`/`publisher` CSL pass-through for APA 7 theses, and full English + Turkish README overhaul with refreshed `v0.8.0` dark/light SVGs, AI artwork, and live screenshots.
+- **DOCX Engine Polish &amp; Bilingual GitHub Overhaul:** First-class `## Öz` parsing, zero double-numbered headings (`1. 1. Giriş`), dynamic DergiPark review-type banners, generic `yok-varsayilan` cover on `yok-tez`, thesis cover branding + live `integrityReport` counts (`thesis-integrity.ts`), `genre`/`publisher` CSL pass-through for APA 7 theses, and full English + Turkish README overhaul with the top hero banner and refreshed `v0.8.0` dark/light adaptive SVG diagrams.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
 ---
 
-## How It Works &amp; Live Showcase
+## How It Works
 
 <p align="center">
-  <img src="assets/studio.jpg" alt="Research-to-publication prism artwork — blue and teal academic source papers flowing into a glowing amber verification shield prism and refracting golden beams into a bound thesis volume, journal manuscript pages with chart, and a dark terminal window" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-pipeline-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-pipeline-light.svg" />
+    <img src="assets/katip-pipeline-dark.svg" alt="KATIP end-to-end research, verification, and publication pipeline diagram" width="100%" />
+  </picture>
 </p>
 
 KATIP wraps the [Pi coding agent](https://github.com/earendil-works/pi) with deterministic research machinery (zero model calls inside the verification/export engine itself):
@@ -91,53 +84,6 @@ KATIP wraps the [Pi coding agent](https://github.com/earendil-works/pi) with det
 2. **Stage-gated evidence &amp; subagents** — Orchestrates 3 bundled Pi subagents (`.katip/agents/*.md`): `researcher` (parallel evidence collection + `gorev=kimlik-erisim-uzlastir`), `verifier` (verbatim quote positioning, URL re-fetch, DOI/retraction checks, `.claims.validated.json`), and `reviewer` (adversarial `FATAL`/`MAJOR`/`MINOR` audit). Synthesis drafting always stays on the coordinator agent.
 3. **Deterministic rendering, provenance &amp; lint** — Compiles structured `synthesis` or auxiliary JSON payloads into audited Markdown, `.provenance.md` sidecars, `.verification.md` reports, and deduplicated `outputs/.library/references.json` entries — checking citation bounds, heading structure, and placeholder hygiene (`output-linter.mjs`).
 4. **Publication-ready DOCX &amp; CSL output** — Exports directly to **KAEÜ Tez** (`kaeu`), **YÖK Tez** (`yok-tez`), and **DergiPark / TR Dizin** (`dergipark`) Word files with real CSL styles, Word `SEQ`/`REF` fields, PRISMA 2020 figures, preflight checks (`--on-kontrol`), blind review scrubbing (`--kor-hakem`), and strict integrity gates (`--dogrula --kati`).
-
-### Live Terminal &amp; Session Captures
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/cli-status-dark.png" alt="Live dark terminal output of katip durum and katip docx durum showing 76 verified models across 4 providers, 4/4 research keys, 5/5 YAML DOCX profiles, and CSL styles" width="100%" /><br />
-      <sub><strong><code>katip durum</code> &amp; <code>katip docx durum</code></strong> (<code>1680×1122</code>) — 76 verified models, 4/4 research keys &amp; 5/5 YAML DOCX profiles</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/cli-doctor-dark.png" alt="Full 55-line dark terminal output of katip tani environment diagnostics verifying models, Pandoc 3.9.0.2, Python 3.13.7 + matplotlib, 5/5 YAML profiles, CSL locales, Scrapling TLS, and Pi runtime" width="100%" /><br />
-      <sub><strong><code>katip tani</code></strong> (<code>1830×1178</code>) — 55-line diagnostics: Pandoc, Python + matplotlib, YAML profiles, CSL locales &amp; Pi runtime</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/cli-help-dark.png" alt="Complete dark terminal output of katip yardim --tumu generated from metadata/commands.mjs with 8 command groups and all 15 research workflows" width="100%" /><br />
-      <sub><strong><code>katip yardim --tumu</code></strong> (<code>1708×1162</code>) — Full catalog across 8 command groups &amp; all 15 research workflows</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/session-export-light.png" alt="Real katip --export interactive HTML session transcript in light theme from a completed /ozetle run on Mistral 7B (arXiv:2310.06825v1) showing 31-node session tree and RLM-lite Turkish synthesis" width="100%" /><br />
-      <sub><strong><code>katip --export</code></strong> (<code>1792×1092</code>) — Mistral 7B (<code>arXiv:2310.06825v1</code>) 31-node interactive HTML transcript &amp; token summary</sub>
-    </td>
-  </tr>
-</table>
-
-<details>
-  <summary><strong>View SVG architectural overview &amp; end-to-end pipeline (Dark / Light adaptive)</strong></summary>
-
-  <br />
-
-  <p align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-      <img src="assets/katip-hero-dark.svg" alt="KATIP v0.8.0 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
-    </picture>
-  </p>
-
-  <p align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/katip-pipeline-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/katip-pipeline-light.svg" />
-      <img src="assets/katip-pipeline-dark.svg" alt="KATIP end-to-end research, verification, and publication pipeline diagram" width="100%" />
-    </picture>
-  </p>
-</details>
 
 ---
 
@@ -207,19 +153,13 @@ Every factual claim is routed through real scholarly APIs via `katip_science_dat
 
 ## Installation &amp; First-Time Setup
 
-<details>
-  <summary><strong>View 3-step onboarding diagram (SVG, Dark / Light adaptive)</strong></summary>
-
-  <br />
-
-  <p align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/katip-onboarding-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/katip-onboarding-light.svg" />
-      <img src="assets/katip-onboarding-dark.svg" alt="KATIP 3-step quickstart diagram: Install, Configure, Research" width="100%" />
-    </picture>
-  </p>
-</details>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-onboarding-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-onboarding-light.svg" />
+    <img src="assets/katip-onboarding-dark.svg" alt="KATIP 3-step quickstart diagram: Install, Configure, Research" width="100%" />
+  </picture>
+</p>
 
 ### Option 1 — Global npm Install *(Recommended)*
 
@@ -345,19 +285,13 @@ rm -rf ~/.katip        # PowerShell: Remove-Item -Recurse -Force "$env:USERPROFI
 
 ## Complete Command Reference
 
-<details>
-  <summary><strong>View interactive TUI &amp; 3-subagent architecture diagram (SVG, Dark / Light adaptive)</strong></summary>
-
-  <br />
-
-  <p align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/katip-tui-showcase-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/katip-tui-showcase-light.svg" />
-      <img src="assets/katip-tui-showcase-dark.svg" alt="KATIP interactive TUI command guide and 3 specialized subagents (researcher, reviewer, verifier)" width="100%" />
-    </picture>
-  </p>
-</details>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-tui-showcase-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-tui-showcase-light.svg" />
+    <img src="assets/katip-tui-showcase-dark.svg" alt="KATIP interactive TUI command guide and 3 specialized subagents (researcher, reviewer, verifier)" width="100%" />
+  </picture>
+</p>
 
 ### Top-Level CLI Commands
 
@@ -501,7 +435,7 @@ Available inside the interactive KATIP TUI (run `/kisayollar` anytime). On macOS
   ├── skills/                      # 15 bundled skill definitions (SKILL.md)
   ├── .katip/                      # SYSTEM.md, 3 subagents (researcher, reviewer, verifier), themes
   ├── metadata/                    # Command catalog (commands.mjs) & 5 built-in DOCX YAML profiles
-  ├── assets/                      # Hero/studio artwork, 12 dark/light SVGs & live PNG screenshots
+  ├── assets/                      # Hero banner (banner.jpg) & 12 dark/light SVG diagrams
   ├── docs/                        # Extended DOCX export documentation
   ├── tests/                       # Unit & integration test suite (node:test, 1,423+ tests)
   └── outputs/ papers/ notes/      # Generated workspace artifacts (gitignored)

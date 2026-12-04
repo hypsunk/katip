@@ -118,11 +118,10 @@ test("2.2 .gitignore and npm pack tarball exclude docxdeneme, pycache, .pyc, .om
 		"tarball must not include nested **/AGENTS.md files",
 	);
 	assert.equal(paths.includes("assets/banner.jpg"), false, "tarball must exclude GitHub-only assets/banner.jpg");
-	assert.equal(paths.includes("assets/studio.jpg"), false, "tarball must exclude GitHub-only assets/studio.jpg");
 	assert.deepEqual(
 		paths.filter((p) => p.startsWith("assets/screenshots/")),
 		[],
-		"tarball must exclude GitHub-only assets/screenshots/**",
+		"tarball must not include assets/screenshots/**",
 	);
 });
 

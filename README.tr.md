@@ -25,12 +25,12 @@
 </p>
 
 <p align="center">
-  <a href="#öne-çıkanlar">Öne Çıkanlar</a> ·
+  <a href="#genel-bakış">Genel Bakış</a> ·
   <a href="#v080-yenilikleri">Yenilikler</a> ·
-  <a href="#nasıl-çalışır-ve-canlı-vitrini">Nasıl Çalışır?</a> ·
+  <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
-  <a href="#kurulum-ve-ilk-yapılandırma">Kurulum</a> ·
+  <a href="#kurulum-ve-yapılandırma">Kurulum</a> ·
   <a href="#komut-referansı">Komutlar</a> ·
   <a href="#klavye-kısayolları">Kısayollar</a> ·
   <a href="#sorun-giderme">Sorun Giderme</a> ·
@@ -39,26 +39,15 @@
 
 ---
 
-## Öne Çıkanlar
+## Genel Bakış
 
-Canlı **KATIP v0.8.0** oturumlarından ve üretilen gerçek yayın çıktılarından yakalanan görüntüler — tam HiDPI ayrıntı için herhangi bir görsele tıklayabilirsiniz.
-
-<table>
-  <tr>
-    <td align="center" width="33.3%">
-      <img src="assets/screenshots/rpc-commands-dark.png" alt="Canlı KATIP --mode rpc eğik çizgi komutları 2x2 vitrini: 22 araçlı /araclar, OpenAlex /arama --oku 1 --kaydet, APA 7 tr-TR /kaynak liste ve cacheRead 51.712 jetonlu /oturum-ozeti" width="100%" /><br />
-      <sub><strong>Canlı RPC ve Slash Komutları</strong> (<code>1800×1140</code>)<br /><code>/araclar</code> (22 araç), OpenAlex <code>/arama</code>, APA 7 <code>/kaynak liste</code> ve <code>cacheRead 51.712</code></sub>
-    </td>
-    <td align="center" width="33.3%">
-      <img src="assets/screenshots/prisma-2020-flow.png" alt="/literatur kip:sistemli çalıştırmasından üretilen, 12/12 hücresi dolu gerçek matplotlib PRISMA 2020 akış şeması (n=258 → 195 → 17 dâhil)" width="100%" /><br />
-      <sub><strong>Gerçek PRISMA 2020 Akış Şeması</strong> (<code>1600×1336</code>)<br />Canlı <code>/literatur kip:sistemli</code> şeması (<code>n=258 → 195 → 17</code>, 12/12 hücre)</sub>
-    </td>
-    <td align="center" width="33.3%">
-      <img src="assets/screenshots/docx-preview-light.png" alt="Üretilen OpenXML word/document.xml dosyalarından yan yana önizleme: DergiPark makalesi (280 KB, 170 paragraf, 11 tablo) ve YÖK Tez doktora tezi (67 KB, 317 paragraf, 21/21 DOI/arXiv doğrulandı)" width="100%" /><br />
-      <sub><strong>Yayına Hazır DOCX Çıktıları</strong> (<code>1800×1155</code>)<br /><code>dergipark.docx</code> (280 KB, 11 tablo) ve <code>yok-tez.docx</code> (21/21 doğrulandı)</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.8.0 mimari kartı" width="100%" />
+  </picture>
+</p>
 
 ---
 
@@ -70,16 +59,20 @@ Tüm **29 `/` komutunu** kapsayan **58+ canlı Pi RPC oturumluk** uçtan uca den
 - **Pi 1.4 RPC Korumaları ve Paket Kipi Araç Keşfi:** Tüm `ctx.ui.custom()` katmanları `canUseTuiOverlay(ctx)` ile korunarak 7 komutta `select`/rapor yedekleri açıldı; `/sonraki` ayrı `jiti` modül örnekleri arasında köprülendi; `/araclar` artık Pi 1.4 `origin: "package"` kipinde 15 KATIP `[eklenti]` aracının tamamını listeliyor; `/oturum-ozeti` canlı `cacheRead`/`cacheWrite` jetonlarını gösteriyor.
 - **Sertleştirilmiş `fetch_content` ve Kısıtlı Yerel Makbuzlar:** Sıçrama öncesi SSRF doğrulamalı manuel yönlendirme takibi (`en çok 5 sıçrama`), 2 MB akış HTML okuma sınırı, güvenli Unicode kod noktası çözümü, bot-engeli/ödeme duvarı taslak reddi, Zenodo PDF sihirli bayt algılama, arXiv LaTeXML tablo koruması ve çalışma alanıyla sınırlı yerel `read` makbuzları (`.env`, anahtarlar ve `.git` hariç).
 - **Yanlış Halüsinasyon ve Bütünlük Uyarıları Giderildi:** Crossref HTTP `429/502/503/504` üstel geri çekilme, Crossref `404` → DataCite → OpenAlex yedeği, çift dilli TR/EN başlık ve `original-title` eşleştirme, DOI'siz arXiv `10.48550/arxiv.<id>` DataCite çözümleme, Türkçe NFC + `U+0307` katlama, Zenodo kavram-DOI denkliği, kurumsal/YÖK Tez muafiyeti ve temiz TR Dizin `authorAffiliations` ayrımı.
-- **DOCX Motoru ve Çift Dilli GitHub Sayfası:** Birinci sınıf `## Öz` ayrıştırma, çift numaralı başlık (`1. 1. Giriş`) düzeltmesi, dinamik DergiPark derleme türü şeritleri, `yok-tez` için jenerik `yok-varsayilan` kapağı, tez kapak kurumsallaştırma + canlı `integrityReport` sayıları (`thesis-integrity.ts`), APA 7 tez kaynakçasında `genre`/`publisher` aktarımı, yenilenmiş `v0.8.0` koyu/açık SVG'ler, yapay zekâ kapak görselleri ve canlı ekran görüntüleri.
+- **DOCX Motoru ve Çift Dilli GitHub Sayfası:** Birinci sınıf `## Öz` ayrıştırma, çift numaralı başlık (`1. 1. Giriş`) düzeltmesi, dinamik DergiPark derleme türü şeritleri, `yok-tez` için jenerik `yok-varsayilan` kapağı, tez kapak kurumsallaştırma + canlı `integrityReport` sayıları (`thesis-integrity.ts`), APA 7 tez kaynakçasında `genre`/`publisher` aktarımı, üst kapak görseli ve yenilenmiş `v0.8.0` koyu/açık tema uyumlu SVG diyagramlarıyla çift dilli (İngilizce + Türkçe) README yenilemesi.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
 ---
 
-## Nasıl Çalışır ve Canlı Vitrini
+## Nasıl Çalışır?
 
 <p align="center">
-  <img src="assets/studio.jpg" alt="Araştırmadan yayına prizma görseli — mavi ve turkuaz akademik kaynak belgelerinin ortadaki parlayan kehribar doğrulama kalkanı prizmasına akıp ciltli tez kitabı, grafikli dergi makalesi ve koyu terminal penceresine dönüşmesi" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-pipeline-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-pipeline-light.svg" />
+    <img src="assets/katip-pipeline-dark.svg" alt="KATIP uçtan uca araştırma, doğrulama ve yayın hattı diyagramı" width="100%" />
+  </picture>
 </p>
 
 KATIP, [Pi kodlama ajanını](https://github.com/earendil-works/pi) deterministik araştırma motoruyla sarmalar (doğrulama ve dışa aktarma motoru kendi başına model çağırmaz):
@@ -88,53 +81,6 @@ KATIP, [Pi kodlama ajanını](https://github.com/earendil-works/pi) deterministi
 2. **Aşama kapılı kanıt ve 3 uzman alt-ajan** — Paketle gelen 3 Pi alt-ajanını (`.katip/agents/*.md`) yönetir: `researcher` (paralel kanıt toplama + `gorev=kimlik-erisim-uzlastir`), `verifier` (birebir pasaj konumlandırma, URL yeniden getirme, DOI/geri çekme kontrolü, `.claims.validated.json`) ve `reviewer` (karşıt görüşlü `FATAL`/`MAJOR`/`MINOR` denetimi). Sentez yazımı her zaman ana ajanda kalır.
 3. **Deterministik üretim, kaynak kökeni ve linter** — Yapılandırılmış `synthesis` veya yardımcı belge JSON yüklerini denetlenmiş Markdown'a, `.provenance.md` yan dosyalarına, `.verification.md` raporlarına ve tekilleştirilmiş `outputs/.library/references.json` kütüphanesine dönüştürür; atıf sınırlarını, başlık yapısını ve yer tutucu temizliğini denetler (`output-linter.mjs`).
 4. **Yayına hazır DOCX ve CSL çıktısı** — Doğrudan **KAEÜ Tez** (`kaeu`), **YÖK Tez** (`yok-tez`) ve **DergiPark / TR Dizin** (`dergipark`) Word belgeleri üretir; gerçek CSL stilleri, Word `SEQ`/`REF` çapraz referansları, PRISMA 2020 şemaları, ön kontrol (`--on-kontrol`), kör hakem temizliği (`--kor-hakem`) ve katı bütünlük kapısı (`--dogrula --kati`) sunar.
-
-### Canlı Terminal ve Oturum Yakalamaları
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/cli-status-dark.png" alt="4 sağlayıcıda 76 doğrulanmış model, 4/4 araştırma anahtarı, 5/5 YAML DOCX profili ve CSL stillerini gösteren canlı katip durum ve katip docx durum koyu terminal çıktısı" width="100%" /><br />
-      <sub><strong><code>katip durum</code> ve <code>katip docx durum</code></strong> (<code>1680×1122</code>) — 76 doğrulanmış model, 4/4 anahtar ve 5/5 YAML DOCX profili</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/cli-doctor-dark.png" alt="Modeller, Pandoc 3.9.0.2, Python 3.13.7 + matplotlib, 5/5 YAML profili, CSL yerelleri, Scrapling TLS ve Pi ortamını doğrulayan tam 55 satırlık katip tani koyu terminal çıktısı" width="100%" /><br />
-      <sub><strong><code>katip tani</code></strong> (<code>1830×1178</code>) — 55 satırlık ortam tanısı: Pandoc, Python + matplotlib, YAML profiller, CSL ve Pi</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/cli-help-dark.png" alt="metadata/commands.mjs kaynağından üretilen 8 komut grubu ve 15 araştırma iş akışını gösteren tam katip yardim --tumu koyu terminal çıktısı" width="100%" /><br />
-      <sub><strong><code>katip yardim --tumu</code></strong> (<code>1708×1162</code>) — 8 komut grubu ve 15 iş akışıyla tam CLI kataloğu</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/session-export-light.png" alt="Mistral 7B (arXiv:2310.06825v1) /ozetle çalıştırmasından açık temada dışa aktarılan 31 düğümlü oturum ağaçlı ve RLM-lite Türkçe sentezli gerçek katip --export HTML oturumu" width="100%" /><br />
-      <sub><strong><code>katip --export</code></strong> (<code>1792×1092</code>) — Mistral 7B (<code>arXiv:2310.06825v1</code>) 31 düğümlü HTML oturum dökümü ve jeton özeti</sub>
-    </td>
-  </tr>
-</table>
-
-<details>
-  <summary><strong>SVG mimari genel bakış ve uçtan uca akış diyagramını görüntüle (Koyu / Açık uyumlu)</strong></summary>
-
-  <br />
-
-  <p align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-      <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.8.0 mimari kartı" width="100%" />
-    </picture>
-  </p>
-
-  <p align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/katip-pipeline-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/katip-pipeline-light.svg" />
-      <img src="assets/katip-pipeline-dark.svg" alt="KATIP uçtan uca araştırma, doğrulama ve yayın hattı diyagramı" width="100%" />
-    </picture>
-  </p>
-</details>
 
 ---
 
@@ -202,21 +148,15 @@ Her olgusal iddia `katip_science_database_search`, `katip_kesif_yurut` (`domainH
 
 ---
 
-## Kurulum ve İlk Yapılandırma
+## Kurulum ve Yapılandırma
 
-<details>
-  <summary><strong>3 adımlı hızlı başlangıç diyagramını görüntüle (SVG, Koyu / Açık uyumlu)</strong></summary>
-
-  <br />
-
-  <p align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/katip-onboarding-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/katip-onboarding-light.svg" />
-      <img src="assets/katip-onboarding-dark.svg" alt="KATIP 3 adımda hızlı başlangıç diyagramı: Kur, Yapılandır, Araştır" width="100%" />
-    </picture>
-  </p>
-</details>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-onboarding-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-onboarding-light.svg" />
+    <img src="assets/katip-onboarding-dark.svg" alt="KATIP 3 adımda hızlı başlangıç diyagramı: Kur, Yapılandır, Araştır" width="100%" />
+  </picture>
+</p>
 
 ### Yöntem 1 — npm ile Global Kurulum *(Önerilen)*
 
@@ -342,19 +282,13 @@ rm -rf ~/.katip        # PowerShell: Remove-Item -Recurse -Force "$env:USERPROFI
 
 ## Komut Referansı
 
-<details>
-  <summary><strong>Etkileşimli TUI ve 3 alt-ajan mimari diyagramını görüntüle (SVG, Koyu / Açık uyumlu)</strong></summary>
-
-  <br />
-
-  <p align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/katip-tui-showcase-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/katip-tui-showcase-light.svg" />
-      <img src="assets/katip-tui-showcase-dark.svg" alt="KATIP etkileşimli TUI komut rehberi ve 3 uzman alt-ajan mimarisi (researcher, reviewer, verifier)" width="100%" />
-    </picture>
-  </p>
-</details>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-tui-showcase-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-tui-showcase-light.svg" />
+    <img src="assets/katip-tui-showcase-dark.svg" alt="KATIP etkileşimli TUI komut rehberi ve 3 uzman alt-ajan mimarisi (researcher, reviewer, verifier)" width="100%" />
+  </picture>
+</p>
 
 ### Üst Düzey Terminal Komutları
 
@@ -498,7 +432,7 @@ Etkileşimli KATIP TUI içinde geçerlidir (istediğiniz zaman `/kisayollar` yaz
   ├── skills/                      # 15 beceri tanımı (SKILL.md)
   ├── .katip/                      # SYSTEM.md, 3 alt-ajan (researcher, reviewer, verifier), temalar
   ├── metadata/                    # Komut kataloğu (commands.mjs) ve 5 yerleşik DOCX YAML profili
-  ├── assets/                      # Kapak/stüdyo görselleri, 12 koyu/açık SVG ve canlı PNG ekran görüntüleri
+  ├── assets/                      # Üst kapak görseli (banner.jpg) ve 12 koyu/açık SVG diyagramı
   ├── docs/                        # Ayrıntılı DOCX dışa aktarma belgeleri
   ├── tests/                       # Birim ve entegrasyon testleri (node:test, 1.423+ test)
   └── outputs/ papers/ notes/      # Üretilen çalışma alanı çıktıları (git dışı)

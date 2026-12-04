@@ -48,9 +48,7 @@
     "!.omo/**",
     "!.senpi/**",
     "!docxdeneme/**",
-    "!assets/banner.jpg",
-    "!assets/studio.jpg",
-    "!assets/screenshots/**"
+    "!assets/banner.jpg"
   ],
   "scripts": {
     "preinstall": "node ./scripts/check-node-version.mjs",
