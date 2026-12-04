@@ -26,6 +26,36 @@ const scienceDbHttpExempt = new Set([
 	"extensions/research-tools/databases/science-database-europepmc-http.ts",
 ]);
 
+// Dondurulmuş eski >800 satır tabanı: mevcut dosyalar uyarı üretir (>1200 hata);
+// bu liste dışındaki herhangi bir dosyanın 800 satırı aşması denetimi düşürür.
+const LEGACY_OVER_800_FILES = new Set([
+	"extensions/docx-export/commands/docx-commands.ts",
+	"extensions/research-tools/commands/search-command.ts",
+	"extensions/research-tools/databases/fetch-content-fallback.ts",
+	"extensions/research-tools/databases/science-database-scidb.ts",
+	"extensions/research-tools/databases/science-databases.ts",
+	"extensions/research-tools/engine/batch-discovery.ts",
+	"extensions/research-tools/engine/research-bundle-tool.ts",
+	"extensions/research-tools/engine/research-engine.ts",
+	"extensions/research-tools/ui/command-wizard.ts",
+	"extensions/research-tools/ui/web-doc-tool-renderers.ts",
+	"scripts/lib/research/doi-integrity.mjs",
+	"scripts/lib/research/evidence.mjs",
+	"scripts/lib/research/publication.mjs",
+	"scripts/lib/research/reference-library.mjs",
+	"scripts/lib/research/render.mjs",
+	"scripts/lib/research/store.mjs",
+	"src/cli.ts",
+	"src/docx/parser.ts",
+	"src/docx/plugins/yok-tez/helpers.ts",
+	"tests/db-tools-audit-fixes.test.ts",
+	"tests/deep-engine-audit-fixes.test.ts",
+	"tests/refs-lint-prompts-audit-fixes.test.ts",
+	"tests/research-batch-tools.test.ts",
+	"tests/science-database-turkish.test.ts",
+	"tests/tui-enhancements.test.ts",
+]);
+
 function extensionOf(path) {
 	const match = path.match(/(\.[^.]+)$/);
 	return match ? match[1] : "";
@@ -141,7 +171,10 @@ function checkFileSize(rel, lineCount) {
 	if (lineCount > failureLineLimit) {
 		return { kind: "fail", reason: `${failureLineLimit} satırı aşıyor` };
 	}
-	return { kind: "warn", reason: `${warningLineLimit} satırı aşıyor` };
+	if (LEGACY_OVER_800_FILES.has(rel)) {
+		return { kind: "warn", reason: `${warningLineLimit} satırı aşıyor` };
+	}
+	return { kind: "fail", reason: `yeni dosya ${warningLineLimit} satır sınırını aşıyor (LEGACY_OVER_800_FILES dışında)` };
 }
 
 function checkPackageManifest(failures) {
@@ -160,6 +193,7 @@ function checkPackageManifest(failures) {
 const files = sourceRoots.flatMap((root) => walk(resolve(appRoot, root))).sort();
 const failures = [];
 const warnings = [];
+const lineCountsByRel = new Map();
 
 checkPackageManifest(failures);
 
@@ -168,6 +202,7 @@ for (const file of files) {
 	const text = readFileSync(file, "utf8");
 	const code = stripComments(text);
 	const lineCount = countLines(text);
+	lineCountsByRel.set(rel, lineCount);
 	const sizeCheck = checkFileSize(rel, lineCount);
 	if (sizeCheck.kind === "fail") {
 		failures.push(`${rel}: ${lineCount} lines (${sizeCheck.reason})`);
@@ -268,6 +303,18 @@ for (const file of files) {
 
 	if ((rel.startsWith("src/") || rel.startsWith("extensions/")) && /\bspawn(?:Sync)?\s*\(\s*["']python3?["']/i.test(code)) {
 		failures.push(`${rel}: sabit "python"/"python3" spawn yasak; platforma göre çözümlenmiş yürütülebilir kullanın`);
+	}
+}
+
+const prunableLegacy = [...LEGACY_OVER_800_FILES].filter((rel) => {
+	const count = lineCountsByRel.get(rel);
+	return count === undefined || count <= warningLineLimit;
+});
+if (prunableLegacy.length > 0) {
+	console.log("[katip:mimari] ipucu — LEGACY_OVER_800_FILES listesinden çıkarılabilecek dosyalar:");
+	for (const rel of prunableLegacy) {
+		const count = lineCountsByRel.get(rel);
+		console.log(`  - ${rel}: ${count === undefined ? "silinmiş" : `${count} lines (<= ${warningLineLimit})`}`);
 	}
 }
 

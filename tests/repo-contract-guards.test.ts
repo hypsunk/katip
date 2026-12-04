@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { EXTENDED_SCIENCE_DATABASE_SOURCE_IDS } from "../extensions/research-tools/databases/science-database-dispatch.js";
 import {
@@ -106,13 +107,92 @@ test("package.json pack rules cover render_dergipark.py and exclude dev-only ext
 	assert.ok(files.includes("!extensions/**/README.md"), "package.json files must exclude !extensions/**/README.md");
 });
 
-test("every scripts/lib/**/*.mjs has a matching sibling .d.mts file", () => {
-	const libMjs = walkFiles(resolve(appRoot, "scripts", "lib")).filter((file) => file.endsWith(".mjs"));
+function stripDtsComments(text: string): string {
+	return text
+		.replace(/\/\*[\s\S]*?\*\//g, "")
+		.replace(/^[ \t]*\/\/.*$/gm, "")
+		.replace(/([ \t])\/\/[^\n]*$/gm, "$1");
+}
+
+function resolveDtsTarget(fromDeclPath: string, specifier: string): string | null {
+	if (!specifier.startsWith(".")) return null;
+	const base = resolve(dirname(fromDeclPath), specifier);
+	const candidates = [
+		base.replace(/\.mjs$/i, ".d.mts"),
+		base.replace(/\.js$/i, ".d.ts"),
+		base.endsWith(".d.mts") ? base : `${base}.d.mts`,
+		base.endsWith(".d.ts") ? base : `${base}.d.ts`,
+		base,
+	];
+	for (const candidate of candidates) {
+		if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+	}
+	return null;
+}
+
+function parseDtsValueExports(declPath: string, visited = new Set<string>()): Set<string> {
+	const abs = resolve(declPath);
+	if (visited.has(abs) || !existsSync(abs)) return new Set();
+	visited.add(abs);
+	const text = stripDtsComments(readFileSync(abs, "utf8"));
+	const names = new Set<string>();
+
+	const declRe =
+		/^[ \t]*export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|const|let|var|class|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
+	for (const match of text.matchAll(declRe)) names.add(match[1]);
+
+	if (/^[ \t]*export\s+(?:declare\s+)?default\b/m.test(text)) names.add("default");
+
+	const braceRe = /^[ \t]*export\s+(?!type\s*\{)\{([^}]*)\}(?:\s*from\s*["']([^"']+)["'])?/gm;
+	for (const match of text.matchAll(braceRe)) {
+		for (const rawItem of match[1].split(",")) {
+			const item = rawItem.trim();
+			if (!item || /^type\s+/.test(item)) continue;
+			const asMatch = item.match(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/);
+			const exported = asMatch ? asMatch[2] : item.match(/^([A-Za-z_$][\w$]*)/)?.[1];
+			if (exported) names.add(exported);
+		}
+	}
+
+	const starAsRe = /^[ \t]*export\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']/gm;
+	for (const match of text.matchAll(starAsRe)) names.add(match[1]);
+
+	const starRe = /^[ \t]*export\s+\*\s+from\s*["']([^"']+)["']/gm;
+	for (const match of text.matchAll(starRe)) {
+		const target = resolveDtsTarget(abs, match[1]);
+		if (!target) continue;
+		for (const name of parseDtsValueExports(target, visited)) {
+			if (name !== "default") names.add(name);
+		}
+	}
+
+	return names;
+}
+
+test("every scripts/lib/**/*.mjs has a matching sibling .d.mts file declaring all runtime exports", async () => {
+	const libMjs = walkFiles(resolve(appRoot, "scripts", "lib")).filter((file) => file.endsWith(".mjs")).sort();
 	assert.ok(libMjs.length > 0, "expected scripts/lib/**/*.mjs modules");
-	const missing = libMjs
-		.filter((file) => !existsSync(`${file.slice(0, -4)}.d.mts`))
-		.map((file) => relative(appRoot, file).replaceAll("\\", "/"));
-	assert.deepEqual(missing, [], `missing sibling .d.mts declarations: ${missing.join(", ")}`);
+	const missingFiles: string[] = [];
+	const missingExports: string[] = [];
+
+	for (const mjsPath of libMjs) {
+		const dmtsPath = `${mjsPath.slice(0, -4)}.d.mts`;
+		const relMjs = relative(appRoot, mjsPath).replaceAll("\\", "/");
+		if (!existsSync(dmtsPath)) {
+			missingFiles.push(relMjs);
+			continue;
+		}
+		const mod = (await import(pathToFileURL(mjsPath).href)) as Record<string, unknown>;
+		const runtimeNames = Object.keys(mod).sort();
+		const declaredNames = parseDtsValueExports(dmtsPath);
+		const undeclared = runtimeNames.filter((name) => !declaredNames.has(name));
+		if (undeclared.length > 0) {
+			missingExports.push(`${relMjs.slice(0, -4)}.d.mts: ${undeclared.join(", ")}`);
+		}
+	}
+
+	assert.deepEqual(missingFiles, [], `missing sibling .d.mts declarations: ${missingFiles.join(", ")}`);
+	assert.deepEqual(missingExports, [], `undeclared runtime exports in .d.mts:\n${missingExports.join("\n")}`);
 });
 
 test("research slug, provenance path, and workspace containment contracts hold", () => {

@@ -14,6 +14,8 @@ export declare const DEFAULT_REQUEST_TIMEOUT_MS: number;
 export declare const EUROPE_PMC_INTEGRITY_TIMEOUT_MS: number;
 export declare const CROSSREF_BATCH_CHUNK_SIZE: number;
 export declare const CROSSREF_BATCH_CONCURRENCY: number;
+export declare const DATACITE_CONCURRENCY: number;
+export declare const OPENALEX_DOI_CHUNK_SIZE: number;
 export declare const EUROPE_PMC_BATCH_CHUNK_SIZE: number;
 export declare const NON_CROSSREF_DOI_PREFIXES: readonly string[];
 export declare const BIOMEDICAL_INTEGRITY_SOURCES: ReadonlySet<string>;
