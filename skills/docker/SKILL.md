@@ -6,81 +6,10 @@ allowed-tools: Bash(docker:*)
 
 # Docker Çalışma Ortamı
 
-KATIP ana makinede kalırken araştırma kodunu Docker kapsayıcılarında çalıştır. Kapsayıcı proje dosyalarına erişir, komutları çalıştırır ve sonuçlar bağlı dizine yazılır.
+KATIP ana makinede kalırken araştırma kodunu Docker kapsayıcılarında çalıştır; proje dizinini `/workspace` olarak bağlayıp sonuçları ana makineye yaz.
 
-Kullanıcı açıkça başka bir dil istemedikçe yanıtları ve raporları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve teknik kimlikleri özgün biçimleriyle koru.
+Dil: Aksi istenmedikçe Türkçe yaz; özgün başlık, yazar, alıntı ve kimlikleri koru.
 
-## Ne Zaman Kullanılır?
-
-- Kullanıcı `/tekrarla` veya `/deney` iş akışında Docker ortamını seçtiğinde
-- Bir makalenin deposundaki güvenilmeyen kodu çalıştırırken
-- Paket kuran veya sistem durumunu değiştiren deneylerde
-- Kullanıcı KATIP araştırma kodunu yalıtılmış bir ortamda çalıştırmak istediğinde
-
-## Nasıl Çalışır?
-
-1. Araştırma koduna uygun temel imajı oluştur veya indir
-2. Proje dizinini kapsayıcıya bağla
-3. Deney komutlarını kapsayıcının içinde çalıştır
-4. Sonuçları bağlı dizine yaz
-
-## Kapsayıcıda Komut Çalıştırma
-
-En yaygın durum olan Python araştırma kodu için:
-
-```bash
-docker run --rm -v "$(pwd)":/workspace -w /workspace python:3.11 bash -c "
-  pip install -r requirements.txt &&
-  python train.py
-"
-```
-
-Dockerfile içeren projeler için:
-
-```bash
-docker build -t katip-experiment .
-docker run --rm -v "$(pwd)/results":/workspace/results katip-experiment
-```
-
-GPU işleri için:
-
-```bash
-docker run --rm --gpus all -v "$(pwd)":/workspace -w /workspace pytorch/pytorch:latest bash -c "
-  pip install -r requirements.txt &&
-  python train.py
-"
-```
-
-## Temel İmaj Seçimi
-
-| Araştırma türü | Temel imaj |
-| --- | --- |
-| Python ML/DL | `pytorch/pytorch:latest` veya `tensorflow/tensorflow:latest-gpu` |
-| Genel Python | `python:3.11` |
-| Node.js | `node:20` |
-| R / istatistik | `rocker/r-ver:4` |
-| Julia | `julia:1.10` |
-| Birden çok dil | `ubuntu:24.04` ve elle paket kurulumu |
-
-## Kalıcı Kapsayıcılar
-
-`/deney` gibi yinelemeli deneylerde `--rm` yerine adlandırılmış kapsayıcı oluştur. Deneye uygun, açıklayıcı bir ad seç:
-
-```bash
-docker create --name <ad> -v "$(pwd)":/workspace -w /workspace python:3.11 tail -f /dev/null
-docker start <ad>
-docker exec <ad> bash -c "pip install -r requirements.txt"
-docker exec <ad> bash -c "python train.py"
-```
-
-Böylece kurulan paketler yinelemeler arasında korunur. İş bitince temizlemek için:
-
-```bash
-docker stop <ad> && docker rm <ad>
-```
-
-## Notlar
-
-- Bağlı çalışma dizini sonuçları otomatik olarak ana makineye taşır
-- Kapsayıcıların ağı varsayılan olarak açıktır; ağı kapatmak için `--network none` ekle
-- GPU erişimi için Docker'ın NVIDIA Container Toolkit ile yapılandırılmış olması gerekir
+- **Ne zaman:** `/tekrarla` veya `/deney` ortam seçiminde Docker seçildiğinde, güvenilmeyen depo kodu çalıştırılırken ya da sistem durumunu değiştiren paket kurulumlarında.
+- **Tek seferlik vs. yinelemeli:** Tek koşuda `docker run --rm -v "$(pwd)":/workspace -w /workspace <imaj> ...` kullan; `/deney` gibi yinelemeli döngülerde paketleri korumak için adlandırılmış kapsayıcı (`docker create` / `start` / `exec`) aç ve iş bitince `docker stop && docker rm` ile temizle.
+- **Yalıtım ve GPU:** Ağı kapatmak için `--network none` ekle; `--gpus all` için ana makinede NVIDIA Container Toolkit gerekir. Node.js projelerinde KATIP ile uyumlu olarak `node:22` tercih et.

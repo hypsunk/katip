@@ -7,7 +7,7 @@ description: Bilimsel PDF'leri ayrıştır, parçala, yöntem/tablo/şekil kanı
 
 Tam belge özeti için kanonik `/ozetle`, yapılandırılmış eleştirel değerlendirme için `/incele` iş akışını çalıştır.
 
-Kullanıcı açıkça başka bir dil istemedikçe yanıtları ve notları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve teknik kimlikleri özgün biçimleriyle koru.
+Dil: Aksi istenmedikçe Türkçe yaz; özgün başlık, yazar, alıntı ve kimlikleri koru.
 
 Hedefli PDF çıkarma adımları:
 1. Yerel PDF metnini `document_parse` ile çıkar; araç çalışırken kabuktan `pdftotext` veya özel Python betiği yazma.

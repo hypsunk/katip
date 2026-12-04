@@ -33,6 +33,7 @@ experiments/*
 docxdeneme/
 .omc/
 .omo/
+.omx/
 .senpi/
 
 # Python önbellek dosyaları

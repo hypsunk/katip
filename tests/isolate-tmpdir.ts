@@ -9,6 +9,8 @@ process.env.TMPDIR = process.env.TEMP = process.env.TMP = root;
 if (!process.env.KATIP_HOME) {
 	process.env.KATIP_HOME = join(root, "katip-home");
 }
+process.env.PI_OFFLINE ??= "1";
+process.env.PI_TELEMETRY ??= "0";
 process.on("exit", () => {
 	try {
 		rmSync(root, { recursive: true, force: true });

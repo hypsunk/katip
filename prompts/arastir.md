@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu konu için hızlı kaynak taraması, tam metin okuma ve açıklayıcı sentez yap: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe ara düşünceler dışındaki tüm yanıtları, başlıkları, özetleri ve çıkarımları ilk turdan itibaren doğal, akıcı Türkçe ile yaz. Kaynak/yayın başlıklarını, yazar adlarını ve yerleşik teknik terimleri özgün biçimiyle koru.
-
 Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hızlı araştırma sürümüdür. Plan dosyası, onay kapısı, alt ajan ve taslak/atıf/inceleme turu yoktur. Mekanik keşif, Türkçe 3'lü sorgu, DOI/arXiv/SciDB/Unpaywall/Integrity uzlaştırması, kapsam/sorgu tabloları ve `outputs/<slug>-hizli.md` + `outputs/<slug>-hizli.provenance.md` dosyalarının yazımı motor tarafından yapılır; bu dosyaları kendin oluşturma.
 
 ## 5 Adımlı Akış
@@ -25,7 +23,7 @@ Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hı
 2. **Toplu keşif ve paralel web aramasını çalıştır (`katip_kesif_yurut` + `web_search`):**
    - Aynı `slug` için daha önce `/scrape` ile üretilmiş `outputs/<slug>-scrape.json` (veya `--tohum <slug>` ile belirtilen tohum) varsa `katip_kesif_yurut` mevcut kayıtları otomatik tohum olarak devralır; sıfırdan taramak yerine eksik kanalları ve güncel web sonuçlarını tamamla.
    - İlk keşif turunda `katip_kesif_yurut` (`{ slug, topic, englishQuery, extraEnglishQueries, turkishDirect, turkishSynonym, domainHint? }`) ile 2–3 sorguluk `web_search` çağrısını **koşulsuz olarak aynı anda (paralel)** çalıştır; bilgisayar bilimleri, yapay zekâ veya makine öğrenmesi (`CS/AI/ML`) konularında oturumda `alpha_search` varsa onu da aynı turda paralel çalıştır. Web aramasından çıkan önemli sayfaları `fetch_content` ile aç.
-   - `domainHint` isteğe bağlıdır: varsayılan `"auto"` dar uzmanlık silolarını (`dblp`, `eric`, `clinicaltrials`, `osf`) konuya göre otomatik seçer; konu açıkça belirli bir alana aitse `"biomed"`, `"cs"`, `"education"` veya `"social"` geçebilir, tüm 20 kanalı zorlamak gerektiğinde `"general"` kullanabilirsin.
+   - `domainHint` isteğe bağlıdır: varsayılan `"auto"` dar uzmanlık silolarını (`dblp`, `eric`, `clinicaltrials`, `osf`) konuya göre otomatik seçer; konu açıkça belirli bir alana aitse `"biomed"`, `"cs"`, `"education"`, `"social"` veya `"engineering"` geçebilir, tüm 20 kanalı zorlamak gerektiğinde `"general"` kullanabilirsin.
    - `yearFrom` / `yearTo` alanlarını **yalnızca** kullanıcı açıkça tarih aralığı istediyse veya konunun doğası gereği güncellik merkeziyse geçir; öncü eski çalışmaları gereksiz yere kesme. Araç konu kanallarını (global dizinler, açık erişim, ön baskılar, alan depoları ve 4 Türkçe kanal: `trdizin`, `yoktez`, `dergipark`, `harman` için EN + 2 TR sorgusu) paralel tarayıp alaka sırasına göre tekilleştirir.
 
 3. **Kimlik, erişim ve bütünlüğü uzlaştır (`katip_kimlik_uzlastir`):**

@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu hedef için tekrarlama planı tasarla: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları, planları, ortam seçimi sorularını, bölüm başlıklarını ve raporları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve URL/DOI/arXiv kimliklerini özgün biçimleriyle koru. Dosya yollarını, araç API'lerini ve makinece kullanılan durum belirteçlerini değiştirme.
-
 ## İş Akışı
 
 1. **Çıkar** — Çalışma alanında aynı konuya ait önceki `outputs/<slug>-audit.md`, `outputs/<slug>-summary.md`, `outputs/<slug>-hizli.md` veya `outputs/<slug>.md` çıktıları varsa önce bunları oku; eksik uygulama ayrıntılarını hedef makaleden ve bağlantılı koddan çekmek için `researcher` alt-ajanını kullan. `CHANGELOG.md` varsa planlamadan veya sürdürmeden önce en son ilgili kayıtları oku.

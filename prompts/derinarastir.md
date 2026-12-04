@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu konu için derin araştırma yap: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları, planları, bölüm başlıklarını ve raporları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve URL/DOI/arXiv kimliklerini özgün biçimleriyle koru. Aşağıdaki başlıklar biçim örneğidir; dosya yollarını, araç API'lerini, JSON alanlarını ve `Verification: BLOCKED`, `PASS WITH NOTES`, FATAL/MAJOR/MINOR gibi durum belirteçlerini değiştirme.
-
 ## Adım 0: Araçları aç
 
 Oturumun araç listesinde `web_search`, `fetch_content` veya `source_check` yoksa `web_enable({})` çağır. `subagent` yoksa `subagents_enable({})` çağır. Bu araçlar açılmadan derin araştırma başlatma; açılamıyorsa `Verification: BLOCKED` ile kısmi çıktı üret ve eksik aracı yaz. Araçlar zaten görünüyorsa enable çağrısını tekrarlama.
@@ -200,7 +198,7 @@ Her researcher çıktısı için asgari derinlik kapısı:
 
 Bu eşikleri karşılamayan çıktıyı kabul etme; aynı görevi daha dar bir alt soruyla yeniden çalıştır. Erişilemeyen tam metinleri `blocked` olarak açıkça kaydet; sessizce atlama.
 
-Evidence aşaması commit'ine `channelCoverage` dizisini ekle. Her öğe `{ channel, status, query, results, used, reason }` alanlarını taşır; `status` değeri `ok`, `empty`, `error`, `blocked` veya `n/a` olur. Dizi zorunlu temel olarak 18 `katip_science_database_search` kanalının tamamını ve `web_search` kaydını içerir; ek olarak taranan genişletilmiş 10 kaynağı (`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar` — 38 kayıtlı akademik kaynak / 20 varsayılan konu kanalı) da açıkça dahil eder. En az 5 farklı konu kanalı ve toplamda en az 8 kanal denenmiş olmalıdır; `n/a` ve `blocked` kanallar gerekçe taşır.
+Evidence aşaması commit'ine `channelCoverage` dizisini ekle. Her öğe `{ channel, status, query, results, used, reason }` alanlarını taşır; `status` değeri `ok`, `empty`, `error`, `blocked` veya `n/a` olur. Dizi zorunlu temel olarak 18 `katip_science_database_search` kanalının tamamını ve `web_search` kaydını içerir; ek olarak taranan genişletilmiş 11 kaynağı (`bioc`, `openaire`, `datacite`, `harman`, `osf`, `zenodo`, `clinicaltrials`, `opencitations`, `dblp`, `eric`, `iascholar` — 38 kayıtlı akademik kaynak / 20 varsayılan konu kanalı) da açıkça dahil eder. En az 5 farklı konu kanalı ve toplamda en az 8 kanal denenmiş olmalıdır; `n/a` ve `blocked` kanallar gerekçe taşır.
 
 Commit'ten önce `katip_arastirma` aracını `{"islem":"kanal_durum","slug":"<slug>"}` ile çağır (veya `katip arastirma kanal_durum <slug>` çalıştır) ve beyan edeceğin her `ok` kanalın makbuzda görünmesini sağla. Makbuzu olmayan kanalı kendin `katip_science_database_search` ile ara; hâlâ yoksa `n/a` veya `error` yaz. Motor `channelCoverage` ile gerçek makbuzları `teslim` öncesi eşleştirir; eksik beyan `E_CHANNEL_COVERAGE`, makbuzsuz beyan `E_CHANNEL_RECEIPTS` ile durur.
 

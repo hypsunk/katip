@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu konu için Türkçe ve İngilizce kaynak taraması yap ve toplanan kaynak verisini teslim et: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtı Türkçe yaz; özgün yayın başlıklarını, yazarları ve kimlikleri koru.
-
 ## Adım 1: Girdi kapısı
 
 Konu boşsa veya yalnızca boşluksa hiçbir araç çağrısı yapma ve dosya yazma; tek bir kısa soruyla kullanıcıdan konuyu iste.

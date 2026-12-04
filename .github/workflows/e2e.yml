@@ -78,6 +78,11 @@ jobs:
           node bin/katip.js ara durum
       - name: Gerçek Pi RPC komut kaydını denetle
         run: node scripts/check-pi-rpc.mjs
+      - name: Paket boyut bütçesini denetle (dry-run)
+        if: runner.os == 'Linux'
+        run: |
+          npm pack --dry-run --ignore-scripts --json > "$RUNNER_TEMP/pack-dry-run.json"
+          node scripts/verify-package-budget.mjs "$RUNNER_TEMP/pack-dry-run.json"
 
   local-package:
     name: Elle başlatılan paket denetimi

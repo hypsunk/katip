@@ -8,6 +8,7 @@ import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
 import * as docxParser from "../src/docx/parser.js";
 import { expandFormatToPlugins } from "../src/docx/settings.js";
+import { EXTENDED_RESEARCH_CHANNELS, RESEARCH_CHANNELS } from "../scripts/lib/research/coverage.mjs";
 
 const ROOT = join(import.meta.dirname, "..");
 
@@ -127,10 +128,12 @@ test("W0-D: preview and session-search skills are removed; simplified skills and
 	assert.equal(existsSync(join(ROOT, "skills", "preview")), false);
 	assert.equal(existsSync(join(ROOT, "skills", "session-search")), false);
 
+	const totalAcademicSources = RESEARCH_CHANNELS.length + EXTENDED_RESEARCH_CHANNELS.length;
+	const sourceCountPattern = new RegExp(`${totalAcademicSources} akademik kayna[kğ]`, "u");
 	const simplifiedSkills = [
-		{ name: "alpha-research", pattern: /\/arastir|29 akademik kayna[kğ]/ },
+		{ name: "alpha-research", pattern: new RegExp(`\\/arastir|${totalAcademicSources} akademik kayna[kğ]`, "u") },
 		{ name: "pdf-explore", pattern: /belge_parcala/ },
-		{ name: "eli5", pattern: /29 akademik kayna[kğ]/ },
+		{ name: "eli5", pattern: sourceCountPattern },
 	];
 	for (const { name, pattern } of simplifiedSkills) {
 		const raw = readFileSync(join(ROOT, "skills", name, "SKILL.md"), "utf8");
