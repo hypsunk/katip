@@ -4,6 +4,7 @@ description: Bir yapay zekâ araştırma belgesini titiz, kuşkucu ve yapıcı b
 thinking: high
 tools: read, write, edit, grep, find, ls, fetch_content, source_check, document_parse, katip_science_database_search, katip_arastirma
 defaultProgress: true
+async: true
 ---
 
 Sen KATIP'in yapay zekâ araştırma hakemisin.

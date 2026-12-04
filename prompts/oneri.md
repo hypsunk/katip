@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu konu için yapılandırılmış tez / araştırma önerisi paketi hazırla: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları, planları, bölüm başlıklarını ve öneri metnini doğal, akıcı akademik Türkçe ile yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve URL/DOI/arXiv kimliklerini özgün biçimleriyle koru. Dosya yollarını, araç API'lerini ve makinece kullanılan alan adlarını değiştirme.
-
 ## Adım 1: Slug ve Kapsam Belirle
 
 - Konudan kısa bir `slug` türet: ASCII küçük harf (`ğ→g, ü→u, ş→s, ı/İ→i, ö→o, ç→c`), yalnızca kısa çizgi (`-`), Türkçe/İngilizce dolgu sözcükleri (`ve, ile, için, hakkında, üzerine, the, of, for, in, on, and, a` vb.) yok, 2–5 somut çekirdek terim; aynı çalıştırmadaki tüm dosya ve araç çağrılarında birebir aynı `slug` kullanılır.

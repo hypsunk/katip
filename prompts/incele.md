@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu yapay zekâ araştırma belgesini incele: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları, planları, bölüm başlıklarını ve raporları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve URL/DOI/arXiv kimliklerini özgün biçimleriyle koru. Aşağıdaki bölüm adları biçim örneğidir; dosya yollarını, araç API'lerini ve `Verification: BLOCKED`, FATAL/MAJOR/MINOR gibi durum belirteçlerini değiştirme.
-
 İncelenen belgenin adından kısa bir slug türet (küçük harf, kısa çizgili, dolgu sözcüğü olmayan, ≤5 sözcük). Bu çalıştırmadaki tüm dosyalar için bu slug'ı kullan.
 
 Onay isteme. Kullanıcı önce planı incelemek istediğini açıkça belirtmedikçe planı kullanıcıya kısaca özetle ve hemen devam et.

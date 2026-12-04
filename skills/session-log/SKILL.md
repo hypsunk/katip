@@ -5,8 +5,8 @@ description: Tamamlanan işleri, bulguları, açık soruları ve sonraki adımla
 
 # Oturum Günlüğü
 
-KATIP'in `/gunluk` iş akışını çalıştır. Slash komutu, bütün iş akışı talimatlarını etkin oturumda açar; kurulu beceri dizininden göreli bir şablon dosyası okumaya çalışma.
+KATIP'in `/gunluk` iş akışını çalıştır; kurulu beceri dizininden göreli şablon okuma.
 
-Kullanıcı açıkça başka bir dil istemedikçe yanıtları ve günlüğü Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve teknik kimlikleri özgün biçimleriyle koru.
+Dil: Aksi istenmedikçe Türkçe yaz; özgün başlık, yazar, alıntı ve kimlikleri koru.
 
 Çıktı: `notes/session-logs/` altında oturum günlüğü.

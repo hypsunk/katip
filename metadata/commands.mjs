@@ -2,11 +2,11 @@ import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 
 function parseFrontmatter(text) {
-	const match = text.match(/^---\n([\s\S]*?)\n---\n?/);
+	const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
 	if (!match) return {};
 
 	const frontmatter = {};
-	for (const line of match[1].split("\n")) {
+	for (const line of match[1].split(/\r?\n/)) {
 		const separator = line.indexOf(":");
 		if (separator === -1) continue;
 		const key = line.slice(0, separator).trim();

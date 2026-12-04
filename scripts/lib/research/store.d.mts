@@ -67,3 +67,4 @@ export declare function updateRunMetadata(
 	input: { workspace: string; slug: string },
 	mutate: (state: RunState) => void,
 ): Promise<RunState>;
+export { acquireClaim } from "./lock.mjs";

@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu girdi için literatür taraması yap: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları, planları, bölüm başlıklarını ve raporları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları, dergi adlarını ve URL/DOI/arXiv kimliklerini özgün biçimleriyle koru. Dosya yollarını, araç API'lerini, JSON alanlarını ve `Verification: PASS`, `PASS WITH NOTES`, `BLOCKED`, `N/A` gibi makinece kullanılan belirteçleri değiştirme.
-
 Konudan kısa bir `slug` türet: ASCII küçük harf (`ğ→g, ü→u, ş→s, ı/İ→i, ö→o, ç→c`), yalnızca kısa çizgi (`-`), Türkçe/İngilizce dolgu sözcükleri (`ve, ile, için, hakkında, üzerine, the, of, for, in, on, and, a` vb.) yok, 2–5 somut çekirdek terim. Bu çalıştırmadaki tüm dosyalar ve araç çağrıları için birebir aynı `slug` kullanılır.
 
 ## Kip seçimi

@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu konu veya çalışma adı için çok bölümlü tez iş akışını yürüt: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları, planları, bölüm başlıklarını ve tez metnini Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve URL/DOI/arXiv kimliklerini özgün biçimleriyle koru. Dosya yollarını, araç API'lerini ve makinece kullanılan durum belirteçlerini değiştirme.
-
 Slug kuralı: Konudan 2–5 somut çekirdek terim seç, Türkçe harfleri ASCII'ye dönüştür (ğ→g, ü→u, ş→s, ı/İ→i, ö→o, ç→c), küçük harf ve kısa çizgi kullan (ör. `derin-ogrenme-tibbi-goruntu`). Kullanıcı zaten bir slug verdiyse onu koru.
 
 ## Çalışma Alanı Sözleşmesi

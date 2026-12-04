@@ -6,6 +6,8 @@ import type { PrismaCounts } from "./profiles.mjs";
 
 export declare const SYNTHESIS_SCHEMA_VERSION: 1;
 export declare const BLOCK_KINDS: readonly string[];
+export declare const SNAPSHOT_SCOPE_LABELS: Record<string, string>;
+export declare function normalizePrismaCounts(prisma: unknown): Record<string, unknown>;
 
 export interface SynthesisBlock {
 	kind: "claim" | "context" | "limitation";

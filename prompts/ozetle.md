@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu araştırma kaynağını özetle: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları, ilerleme açıklamalarını, bölüm başlıklarını ve özeti Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve URL/DOI/arXiv kimliklerini özgün biçimleriyle koru. Dosya yollarını, araç API'lerini, JSON alanlarını ve makinece kullanılan durum belirteçlerini değiştirme.
-
 Kaynak dosya adından veya URL alan adından kısa bir slug türet (küçük harf, kısa çizgili, dolgu sözcüğü olmayan, ≤5 sözcük; ör. `attention-is-all-you-need`). Bu çalıştırmadaki tüm dosyalar için bu slug'ı kullan.
 
 ## Bu iş akışı neden RLM kalıbını kullanır?

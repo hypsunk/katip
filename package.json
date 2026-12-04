@@ -42,6 +42,7 @@
     "!**/__pycache__/**",
     "!**/*.pyc",
     "!extensions/**/AGENTS.md",
+    "!extensions/**/README.md",
     "!scripts/**/AGENTS.md",
     "!*/**/AGENTS.md",
     "!.omc/**",

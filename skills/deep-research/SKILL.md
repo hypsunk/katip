@@ -5,18 +5,12 @@ description: Bir konuyu çok sayıda birincil kaynakla kapsamlı biçimde araşt
 
 # Derin Araştırma
 
-KATIP'in `/derinarastir` iş akışını çalıştır. Slash komutu, bütün iş akışı talimatlarını etkin oturumda açar; kurulu beceri dizininden göreli bir şablon dosyası okumaya çalışma.
+KATIP'in `/derinarastir` iş akışını çalıştır; kurulu beceri dizininden göreli şablon okuma.
 
-Kullanıcı açıkça başka bir dil istemedikçe yanıtları ve raporları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve teknik kimlikleri özgün biçimleriyle koru.
+Dil: Aksi istenmedikçe Türkçe yaz; özgün başlık, yazar, alıntı ve kimlikleri koru.
 
 Kullanılan ajanlar: `researcher`, `verifier`, `reviewer`
 
-Çıktı: `outputs/` altında atıflı rapor ve yanında `.provenance.md` kaynak kökeni dosyası.
-
-## İki fazlı kanıt
-
-Geniş keşfi ana ajan yürütür. Keşif araştırmacıları devredilen envanter ve `queryLog` üzerinden kendi alt sorularındaki eksikleri tarar ve envanteri kanıt tablosundan ayrı tutar; küresel DOI erişim taramasını başlatmazlar. Keşif bittikten sonra tek bir `researcher` görevi `gorev=kimlik-erisim-uzlastir` etiketiyle çalışır: DOI yoksa arXiv kimliği → `crossref` → `openalex` künye çözümü, her DOI için `scidb` ve `unpaywall`, envanter tekilleştirmesi ve evidence önerisinin tek yazarlığı bu görevdedir. Evidence commit'i yalnız bu görev `ready` döndürdükten sonra çalışır; taslak, doğrulama ve inceleme `artifacts.evidence` yolundaki commit edilmiş `markdown` alanını kullanır.
-
-## Doğrulama devri
-
-Doğrulayıcı devrinde kanıt paketi zorunludur: `verifier` alt-ajanı birincil yol olarak `katip_arastirma(islem: "kanit_paketi_kur")` aracını çağırır; motor kaynak snapshot'larını kurar, alıntıları konumlandırır ve `<belge>.claims.proposed.json`, `<belge>.claims.validated.json` ile `<belge>.verification.md` dosyalarını üretir. Proposed dosyayı validated diye adlandırma; motor hükmü yalnız kayıt/pasaj/kapsam denetimidir, bilimsel doğruluk sertifikası değildir.
+- **Kanıt akışı:** Geniş keşfi ana ajan yürütür; keşif alt-ajanları alt soru eksiklerini tamamlar, küresel DOI/erişim uzlaştırmasını ve evidence önerisini tek `researcher` (`gorev=kimlik-erisim-uzlastir`) yazar.
+- **Doğrulama:** `verifier` kanıt paketini `katip_arastirma(islem: "kanit_paketi_kur")` ile üretir (ayrıntılar `verifier` tanımındadır).
+- **Çıktı:** `outputs/<slug>.md` ve `outputs/<slug>.provenance.md`.

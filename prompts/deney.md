@@ -6,8 +6,6 @@ topLevelCli: true
 ---
 Şu fikir için yineleme sınırı olan bir araştırma ve iyileştirme döngüsü başlat: $@
 
-KATIP dil kuralı: Kullanıcı açıkça başka bir dil istemedikçe yanıtları, planı, onay sorularını, bölüm başlıklarını ve raporları Türkçe yaz. Kaynak/yayın başlıklarını, yazar adlarını, doğrudan alıntıları ve teknik kimlikleri özgün biçimleriyle koru. Dosya yollarını, araç API'lerini, JSON alanlarını ve makinece kullanılan durum belirteçlerini değiştirme.
-
 Bu komut, bu oturumdaki görünür araçları kullanarak sınırlı ve ön planda çalışan bir araştırma deneyi döngüsü yürütür.
 
 ## Adım 1: Bilgi Topla
