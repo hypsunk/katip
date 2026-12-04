@@ -23,22 +23,31 @@ function formatText(value: unknown): string {
 
 // alphaXiv's API has changed without notice before; when a call fails, point
 // the model at the other paper sources instead of leaving it on a broken tool.
-const ARXIV_ID = /(?:^|arxiv\.org\/(?:abs|pdf|html)\/|alphaxiv\.org\/(?:abs|overview)\/)(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?\/\d{7}(?:v\d+)?)/i;
+const ARXIV_ID = /(?:^|(?:^|\b)arxiv:\s*|arxiv\.org\/(?:abs|pdf|html)\/|alphaxiv\.org\/(?:abs|overview)\/)(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?\/\d{7}(?:v\d+)?)/i;
 
 // When alphaXiv does not answer (expired login, outage), answer from another
 // paper source and say so first, instead of failing the research step.
 async function withPaperFallback<T>(
 	run: () => Promise<T>,
 	fallback?: { source: string; run: () => Promise<Record<string, unknown>> },
+	signal?: AbortSignal,
 ): Promise<T | Record<string, unknown>> {
+	if (signal?.aborted) {
+		throw signal.reason instanceof Error
+			? signal.reason
+			: Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+	}
 	try {
 		return await run();
 	} catch (error) {
+		if (signal?.aborted) throw error;
 		const message = error instanceof Error ? error.message : String(error);
 		if (fallback) {
 			try {
 				return { fallbackNote: `alphaXiv yanıt vermedi (${message}); bu sonuçlar ${fallback.source} kaynağından alındı.`, ...(await fallback.run()) };
-			} catch {}
+			} catch (fallbackError) {
+				if (signal?.aborted) throw fallbackError;
+			}
 		}
 		throw new Error(
 			`${message}\nalphaXiv bu çağrıya yanıt vermedi. Bunun yerine katip_science_database_search (source "arxiv" veya "semanticscholar") ya da https://arxiv.org/abs/<id> üzerinde fetch_content kullanın.`,
@@ -78,11 +87,15 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 				Type.String({ description: "Arama kipi: semantic, keyword, both, agentic veya all." }),
 			),
 		}),
-		async execute(_toolCallId, params) {
-			const result = await withPaperFallback(() => searchPapers(params.query, params.mode?.trim() || "semantic"), {
-				source: "OpenAlex anlamsal araması",
-				run: () => searchOpenAlex({ source: "openalex", query: `semantic: ${params.query}`, limit: 10 }),
-			});
+		async execute(_toolCallId, params, signal) {
+			const result = await withPaperFallback(
+				() => searchPapers(params.query, params.mode?.trim() || "semantic"),
+				{
+					source: "OpenAlex anlamsal araması",
+					run: () => searchOpenAlex({ source: "openalex", query: `semantic: ${params.query}`, limit: 10, signal }),
+				},
+				signal,
+			);
 			return { content: [{ type: "text", text: formatText(result) }], details: result };
 		},
 	});
@@ -103,13 +116,17 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 			),
 			sections: Type.Optional(paperSectionsSchema),
 		}),
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, signal) {
 			const paperInput = params.paper.trim();
 			const arxivId = ARXIV_ID.exec(paperInput)?.[1];
-			const result = await withPaperFallback(() => getPaper(params.paper, { fullText: params.fullText }), arxivId ? {
-				source: "arXiv üstverisi ve özeti (tam metin veya bölümler yok)",
-				run: () => searchArxiv({ query: arxivId }),
-			} : undefined);
+			const result = await withPaperFallback(
+				() => getPaper(params.paper, { fullText: params.fullText }),
+				arxivId ? {
+					source: "arXiv üstverisi ve özeti (tam metin veya bölümler yok)",
+					run: () => searchArxiv({ query: arxivId, signal }),
+				} : undefined,
+				signal,
+			);
 			if ("fallbackNote" in result) {
 				const fallbackDetails = {
 					...result,
@@ -147,12 +164,16 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 			paper: Type.String({ description: "arXiv kimliği, arXiv URL'si veya alphaXiv URL'si." }),
 			question: Type.String({ description: "Makale hakkındaki soru." }),
 		}),
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, signal) {
 			const arxivId = ARXIV_ID.exec(params.paper.trim())?.[1];
-			const result = await withPaperFallback(() => askPaper(params.paper, params.question), arxivId ? {
-				source: "arXiv üstverisi ve özeti; soru yanıtlanmadı, bu yüzden özetten yanıtlayın veya arXiv PDF'sini fetch_content ile okuyun",
-				run: () => searchArxiv({ query: arxivId }),
-			} : undefined);
+			const result = await withPaperFallback(
+				() => askPaper(params.paper, params.question),
+				arxivId ? {
+					source: "arXiv üstverisi ve özeti; soru yanıtlanmadı, bu yüzden özetten yanıtlayın veya arXiv PDF'sini fetch_content ile okuyun",
+					run: () => searchArxiv({ query: arxivId, signal }),
+				} : undefined,
+				signal,
+			);
 			return { content: [{ type: "text", text: formatText(result) }], details: result };
 		},
 	});

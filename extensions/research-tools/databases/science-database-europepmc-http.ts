@@ -6,8 +6,11 @@
 // eşlemesinin birinde bozulması demek. Retry-After ayrıştırması burada
 // tekrarlanmaz, ortak HTTP katmanından gelir.
 
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 import { pacingDisabled } from "./request-pacer.js";
+
+const NEVER_ABORTED = new AbortController().signal;
 
 export const EUROPE_PMC_REST_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest";
 export const EUROPE_PMC_DOCS = "https://europepmc.org/RestfulWebService";
@@ -135,6 +138,9 @@ function stringValue(value: unknown): string | undefined {
 // Zaman aşımı fetch tarafından çıplak "This operation was aborted" olarak
 // bildirilir; çağıranlar bu adı koruyarak ayırt ediyor.
 function failureFor(error: unknown): Failure {
+	if (error instanceof ScienceDatabaseRequestError) {
+		return { error, retryable: false, waitMs: retryDelayMs };
+	}
 	return { error, retryable: true, waitMs: retryDelayMs };
 }
 
@@ -197,22 +203,25 @@ async function send<T>(
 	acceptStatuses: ReadonlySet<number> = NO_EXTRA_STATUSES,
 	init: { method?: "GET" | "POST"; contentType?: string; body?: string; signal?: AbortSignal } = {},
 ): Promise<T> {
+	const combinedCaller = combineAdapterSignal(NEVER_ABORTED, init.signal);
+	const effectiveSignal = combinedCaller === NEVER_ABORTED ? undefined : combinedCaller;
+	const effectiveInit = effectiveSignal ? { ...init, signal: effectiveSignal } : init;
 	let failure: Failure | undefined;
 	for (let attemptIndex = 1; attemptIndex <= MAX_ATTEMPTS; attemptIndex += 1) {
-		if (init.signal?.aborted) throw abortErrorFor(init.signal);
-		await acquireSlot(init.signal);
+		if (effectiveSignal?.aborted) throw abortErrorFor(effectiveSignal);
+		await acquireSlot(effectiveSignal);
 		let outcome: Outcome<T>;
 		try {
-			await paceDispatch(init.signal);
-			outcome = await attempt(url, accept, acceptStatuses, read, init);
+			await paceDispatch(effectiveSignal);
+			outcome = await attempt(url, accept, acceptStatuses, read, effectiveInit);
 		} finally {
 			releaseSlot();
 		}
 		if ("value" in outcome) return outcome.value;
 		failure = outcome.failure;
-		if (init.signal?.aborted) break;
+		if (effectiveSignal?.aborted) break;
 		if (!failure.retryable || attemptIndex === MAX_ATTEMPTS) break;
-		await sleep(failure.waitMs, init.signal);
+		await sleep(failure.waitMs, effectiveSignal);
 	}
 	throw failure!.error;
 }
@@ -229,6 +238,28 @@ function assertNoErrorEnvelope(payload: Record<string, unknown>): void {
 	throw new ScienceDatabaseRequestError(`Europe PMC isteği reddedildi (errCode: ${code}): ${message}`, 400);
 }
 
+function decodeSafeEntity(match: string): string {
+	const hex = /^&#x([0-9a-f]+);$/i.exec(match);
+	if (hex?.[1]) {
+		const cp = Number.parseInt(hex[1], 16);
+		return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : match;
+	}
+	const dec = /^&#(\d+);$/.exec(match);
+	if (dec?.[1]) {
+		const cp = Number.parseInt(dec[1], 10);
+		return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : match;
+	}
+	switch (match.toLowerCase()) {
+		case "&lt;": return "<";
+		case "&gt;": return ">";
+		case "&amp;": return "&";
+		case "&quot;": return '"';
+		case "&apos;": return "'";
+		case "&nbsp;": return " ";
+		default: return match;
+	}
+}
+
 /**
  * JATS/HTML etiketlerini temizlerken `(<i>p</i> < 0.05)` veya `p<0.01` gibi
  * matematiksel eşitsizlikleri korur.
@@ -236,20 +267,31 @@ function assertNoErrorEnvelope(payload: Record<string, unknown>): void {
 export function stripXmlTagsPreservingInequalities(raw: string): string {
 	return raw
 		.replace(/<!--[\s\S]*?-->/g, " ")
-		.replace(/<\/?(?:h[1-6]|p|div|sec|title|br|li|tr)(?:\s[^<>]*)?\/?>/gi, " ")
+		.replace(/<\/?(?:h[1-6]|p|div|sec|title|br|break|li|list-item|tr|td|th)(?:\s[^<>]*)?\/?>/gi, " ")
 		.replace(/<\/?[a-zA-Z!?][a-zA-Z0-9:_-]*(?:\s[^<>]*)?\/?>/g, "")
-		.replace(/&lt;/g, "<")
-		.replace(/&gt;/g, ">")
-		.replace(/&amp;/g, "&")
-		.replace(/&quot;/g, '"')
-		.replace(/&#39;|&apos;/g, "'")
-		.replace(/&nbsp;/g, " ")
+		.replace(/&#x[0-9a-f]+;|&#\d+;|&(?:lt|gt|amp|quot|apos|nbsp);/gi, decodeSafeEntity)
 		.replace(/\s+/g, " ")
 		.trim();
 }
 
+async function readEuropePmcJson(response: Response): Promise<Record<string, unknown>> {
+	const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+	const text = await response.text();
+	const trimmed = text.trimStart();
+	if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+		throw new ScienceDatabaseRequestError("Europe PMC JSON yerine HTML yanıtı döndürdü.", response.status);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(trimmed);
+	} catch {
+		throw new ScienceDatabaseRequestError("Europe PMC yanıtı geçerli JSON değil.", response.status);
+	}
+	return recordValue(parsed);
+}
+
 export async function fetchEuropePmcJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
-	const payload = await send(url, "application/json", async (response) => recordValue(await response.json()), NO_EXTRA_STATUSES, { signal });
+	const payload = await send(url, "application/json", readEuropePmcJson, NO_EXTRA_STATUSES, { signal });
 	assertNoErrorEnvelope(payload);
 	return payload;
 }
@@ -258,7 +300,7 @@ export async function fetchEuropePmcPostJson(url: URL, formParams: Record<string
 	const payload = await send(
 		url,
 		"application/json",
-		async (response) => recordValue(await response.json()),
+		readEuropePmcJson,
 		NO_EXTRA_STATUSES,
 		{
 			method: "POST",
@@ -273,13 +315,18 @@ export async function fetchEuropePmcPostJson(url: URL, formParams: Record<string
 
 // fullTextXML 404'ü kayıt yokluğudur; çağıranlar bunu `xml_not_available`
 // durumuna eşler, hata saymaz.
-export async function fetchEuropePmcText(url: URL): Promise<{ status: number; text?: string }> {
+export async function fetchEuropePmcText(url: URL, signal?: AbortSignal): Promise<{ status: number; text?: string }> {
 	return send(
 		url,
 		"application/xml,text/xml,*/*",
-		async (response) => (response.status === 404
-			? { status: 404 }
-			: { status: response.status, text: await response.text() }),
+		async (response) => {
+			if (response.status === 404) {
+				await response.body?.cancel?.().catch(() => {});
+				return { status: 404 };
+			}
+			return { status: response.status, text: await response.text() };
+		},
 		NOT_FOUND_STATUSES,
+		{ signal },
 	);
 }

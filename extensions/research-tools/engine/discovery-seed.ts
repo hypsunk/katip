@@ -1,8 +1,7 @@
 // `/arastir`, `/derinarastir` ve `/literatur` için ortak tohum envanter/tarama okuyucusu.
 // Çakışma sonekli (`-<8hex>`) veya `-guncel` slug'larda temel slug tohumunu da bulur ve
 // CSL-JSON `custom.katip` zengin erişim alanlarını korur.
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 
 import {
 	extractCanonicalRow,
@@ -20,12 +19,20 @@ export interface SeedInventoryInfo {
 	recordCount: number;
 }
 
+const SAFE_SEED_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/iu;
+
+function sanitizeSeedSlug(raw: string | null | undefined): string {
+	const trimmed = typeof raw === "string" ? raw.trim() : "";
+	return SAFE_SEED_SLUG_RE.test(trimmed) ? trimmed : "";
+}
+
 function candidateSlugs(slug: string, options?: { explicitSeedSlug?: string | null; parentSlug?: string | null }): string[] {
+	const cleanSlug = sanitizeSeedSlug(slug);
 	const raw = [
-		options?.explicitSeedSlug?.trim() || "",
-		slug.trim(),
-		options?.parentSlug?.trim() || "",
-		stripSlugRunSuffix(slug),
+		sanitizeSeedSlug(options?.explicitSeedSlug),
+		cleanSlug,
+		sanitizeSeedSlug(options?.parentSlug),
+		cleanSlug ? sanitizeSeedSlug(stripSlugRunSuffix(cleanSlug)) : "",
 	].filter(Boolean);
 	return [...new Set(raw)];
 }
@@ -43,10 +50,9 @@ export function detectSeedInventory(
 		candidates.push({ rel: `outputs/${s}-scrape.json`, kind: "scrape" });
 	}
 	for (const candidate of candidates) {
-		const abs = resolve(cwd, candidate.rel);
-		if (!existsSync(abs)) continue;
 		try {
-			const parsed = JSON.parse(readFileSync(abs, "utf8")) as unknown;
+			const resolved = resolveWorkspacePath({ workspaceRoot: cwd, target: candidate.rel, mustExist: true, label: "tohum envanteri" });
+			const parsed = readJsonFile(resolved.absolute) as unknown;
 			const records =
 				candidate.kind === "inventory"
 					? (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray((parsed as { records?: unknown[] }).records)
@@ -54,10 +60,10 @@ export function detectSeedInventory(
 						: null)
 					: (Array.isArray(parsed) ? parsed : null);
 			if (records && records.length > 0) {
-				return { path: candidate.rel, kind: candidate.kind, recordCount: records.length };
+				return { path: resolved.relative, kind: candidate.kind, recordCount: records.length };
 			}
 		} catch {
-			// Bozuk veya yarım tohum dosyası yoksayılır.
+			// Eksik, kaçışlı, symlink veya bozuk tohum dosyası yoksayılır.
 		}
 	}
 	return null;
@@ -79,18 +85,28 @@ function enrichCanonicalFromKatipCustom(canonical: CanonicalRecord, rawCsl: unkn
 	];
 
 	const pdfs = mergeUrls(out.pdfUrls, katip.pdfUrls);
-	if (pdfs.length > 0) out.pdfUrls = pdfs;
+	if (pdfs.length > 0) {
+		out.pdfUrls = pdfs;
+		if (!out.openAccessPdf) out.openAccessPdf = pdfs[0];
+	}
 	const fullTexts = mergeUrls(out.fullTextUrls, katip.fullTextUrls);
-	if (fullTexts.length > 0) out.fullTextUrls = fullTexts;
+	if (fullTexts.length > 0) {
+		out.fullTextUrls = fullTexts;
+		if (!out.oaLandingUrl) out.oaLandingUrl = fullTexts[0];
+	}
 	const repos = mergeUrls(out.repositoryUrls, katip.repositoryUrls);
 	if (repos.length > 0) out.repositoryUrls = repos;
 	const sources = mergeUrls(out.sources, katip.sources);
 	if (sources.length > 0) out.sources = sources;
 
-	for (const key of ["arxivId", "oaStatus", "license", "preprintOfDoi", "publishedVersionDoi", "integrity"] as const) {
+	for (const key of ["arxivId", "oaStatus", "license", "preprintOfDoi", "publishedVersionDoi"] as const) {
 		if (!out[key] && typeof katip[key] === "string" && (katip[key] as string).trim()) {
 			out[key] = (katip[key] as string).trim();
 		}
+	}
+	if ((!out.integrity || out.integrity === "unknown") && typeof katip.integrity === "string" && katip.integrity.trim()) {
+		const rawIntegrity = katip.integrity.trim().toLowerCase();
+		out.integrity = rawIntegrity === "concern" ? "expression_of_concern" : rawIntegrity;
 	}
 	return out as unknown as CanonicalRecord;
 }
@@ -109,6 +125,16 @@ function readScrapeSeedFile(workspaceRoot: string, relPath: string): CanonicalRe
 	}
 }
 
+function readInventorySeedFile(workspaceRoot: string, target: string): CanonicalRecord[] {
+	try {
+		const resolved = resolveWorkspacePath({ workspaceRoot, target, mustExist: true, label: "tohum envanteri" });
+		const inventory = readJsonFile(resolved.absolute) as ResearchInventory;
+		return Array.isArray(inventory?.records) && inventory.records.length > 0 ? inventory.records : [];
+	} catch {
+		return [];
+	}
+}
+
 /**
  * Yönetilen koşularda (`derinarastir`/`literatur`) hem envanter hem `-scrape.json`,
  * hızlı taramada (`/arastir`, `managed: false`) eşleşen `-scrape.json` tohumunu okur.
@@ -121,27 +147,26 @@ export function readDiscoverySeed(
 ): CanonicalRecord[] {
 	const slugs = candidateSlugs(slug, options);
 	const managed = options.managed !== false;
-
-	if (managed) {
-		const invPaths = [
-			inventoryPath,
-			...slugs.map((s) => resolve(workspaceRoot, "outputs", ".drafts", `${s}-inventory.json`)),
-		];
-		for (const absPath of [...new Set(invPaths)]) {
-			if (!existsSync(absPath)) continue;
-			try {
-				const inventory = readJsonFile(absPath) as ResearchInventory;
-				if (Array.isArray(inventory?.records) && inventory.records.length > 0) {
-					return inventory.records;
-				}
-			} catch {
-				// Bozuk tohum dosyası yeni keşfi durdurmaz.
-			}
+	const explicit = sanitizeSeedSlug(options.explicitSeedSlug);
+	const trySlug = (s: string): CanonicalRecord[] => {
+		if (managed) {
+			const inv = readInventorySeedFile(workspaceRoot, join("outputs", ".drafts", `${s}-inventory.json`));
+			if (inv.length > 0) return inv;
 		}
-	}
+		return readScrapeSeedFile(workspaceRoot, join("outputs", `${s}-scrape.json`));
+	};
 
+	if (explicit) {
+		const fromExplicit = trySlug(explicit);
+		if (fromExplicit.length > 0) return fromExplicit;
+	}
+	if (managed && inventoryPath) {
+		const fromDirect = readInventorySeedFile(workspaceRoot, inventoryPath);
+		if (fromDirect.length > 0) return fromDirect;
+	}
 	for (const s of slugs) {
-		const records = readScrapeSeedFile(workspaceRoot, join("outputs", `${s}-scrape.json`));
+		if (s === explicit) continue;
+		const records = trySlug(s);
 		if (records.length > 0) return records;
 	}
 	return [];

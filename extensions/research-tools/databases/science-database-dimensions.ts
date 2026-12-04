@@ -40,6 +40,7 @@ const USER_AGENT = "katip-science-database-search/1.0 (https://github.com/hypsun
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 100;
 const DEFAULT_ABSTRACT_CHARS = 1_500;
+const MAX_AUTHORS = 25;
 const DEFAULT_RETRY_DELAY_MS = 1_500;
 const MAX_SERVER_RETRY_MS = 10_000;
 const MAX_ATTEMPTS = 2;
@@ -201,6 +202,9 @@ function parseDimensionsQuery(rawQuery: string): ParsedDimensionsQuery {
 		.replace(/\s+/g, " ")
 		.trim();
 
+	if (yearFrom !== undefined && yearTo !== undefined && yearFrom > yearTo) {
+		throw new Error("Dimensions aramasında başlangıç yılı bitiş yılından büyük olamaz.");
+	}
 	if (!searchText) {
 		throw new Error("Dimensions araması için aranacak bir konu, başlık veya DOI girin.");
 	}
@@ -289,11 +293,16 @@ async function runDimensionsRequest(
 						response.status,
 					);
 				}
+				let parsed: unknown;
 				try {
-					return { kind: "ok" as const, payload: recordValue(JSON.parse(text)) };
+					parsed = JSON.parse(text);
 				} catch {
 					throw new ScienceDatabaseRequestError(`${options.label} geçerli JSON döndürmedi.`, response.status);
 				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError(`${options.label} beklenmeyen JSON kök yapısı döndürdü.`, response.status);
+				}
+				return { kind: "ok" as const, payload: parsed as Record<string, unknown> };
 			} catch (error) {
 				if (options.signal?.aborted) throw error;
 				if (error instanceof ScienceDatabaseRequestError) throw error;
@@ -373,14 +382,13 @@ function extractDimensionsAuthors(rawAuthors: unknown): {
 	const authors: string[] = [];
 	const authorProfiles: Array<{ name: string; orcid?: string; orcidUrl?: string }> = [];
 	for (const entry of arrayValue(rawAuthors)) {
+		if (authors.length >= MAX_AUTHORS) break;
 		const rec = recordValue(entry);
 		const name = cleanText(
 			stringValue(rec.name)
 			?? ([stringValue(rec.first_name), stringValue(rec.last_name)].filter(Boolean).join(" ").trim() || undefined),
 		);
 		if (!name) continue;
-		if (!authors.includes(name)) authors.push(name);
-
 		const orcidCandidates = Array.isArray(rec.orcid) ? rec.orcid : [rec.orcid];
 		let orcid: string | undefined;
 		for (const candidate of orcidCandidates) {
@@ -390,6 +398,14 @@ function extractDimensionsAuthors(rawAuthors: unknown): {
 				break;
 			}
 		}
+		const existingIdx = authors.indexOf(name);
+		if (existingIdx >= 0) {
+			if (orcid && !authorProfiles[existingIdx]?.orcid) {
+				authorProfiles[existingIdx] = { name, orcid, orcidUrl: `https://orcid.org/${orcid}` };
+			}
+			continue;
+		}
+		authors.push(name);
 		authorProfiles.push({
 			name,
 			...(orcid ? { orcid, orcidUrl: `https://orcid.org/${orcid}` } : {}),

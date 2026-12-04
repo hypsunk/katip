@@ -1,5 +1,5 @@
-import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
-import { combineAdapterSignal } from "./adapter-signal.js";
+import { foldTurkish, normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { REQUEST_TIMEOUT_MS } from "./science-database-http.js";
@@ -78,21 +78,9 @@ function safeAbstractChars(value: number | undefined): number {
 	return Math.max(0, Math.floor(value));
 }
 
-function decodeNumericEntities(text: string): string {
-	return text
-		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => {
-			const code = Number.parseInt(hex, 16);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
-		})
-		.replace(/&#(\d+);/g, (_match, dec: string) => {
-			const code = Number(dec);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
-		});
-}
-
 function cleanText(raw: string | undefined): string | undefined {
 	if (!raw) return undefined;
-	const stripped = decodeNumericEntities(stripXmlTagsPreservingInequalities(raw)).replace(/\s+/g, " ").trim();
+	const stripped = stripXmlTagsPreservingInequalities(raw).replace(/\s+/g, " ").trim();
 	return stripped || undefined;
 }
 
@@ -172,16 +160,20 @@ function extractHarmanDoi(identifiers: string[]): string | undefined {
 }
 
 function parseHarmanRights(rightsRaw: unknown): { isOpenAccess?: boolean; oaStatus?: string } {
-	const entries = arrayValue(rightsRaw).map((item) => stringValue(item)?.toLowerCase()).filter((v): v is string => v !== undefined);
+	const rawList = Array.isArray(rightsRaw) ? rightsRaw : rightsRaw !== undefined && rightsRaw !== null ? [rightsRaw] : [];
+	const entries = rawList
+		.map((item) => stringValue(item))
+		.filter((v): v is string => v !== undefined)
+		.map((v) => foldTurkish(v).replace(/\s+/g, " ").trim());
 	for (const entry of entries) {
-		if (entry.includes("openaccess") || entry === "open" || entry === "açık erişim") {
+		if (entry.includes("openaccess") || entry === "open" || entry.includes("open access") || entry.includes("acik erisim")) {
 			return { isOpenAccess: true, oaStatus: "open" };
 		}
 	}
 	for (const entry of entries) {
-		if (entry.includes("embargo")) return { isOpenAccess: false, oaStatus: "embargoed" };
-		if (entry.includes("restricted")) return { isOpenAccess: false, oaStatus: "restricted" };
-		if (entry.includes("closedaccess") || entry === "closed") return { isOpenAccess: false, oaStatus: "closed" };
+		if (entry.includes("embargo") || entry.includes("ambargo")) return { isOpenAccess: false, oaStatus: "embargoed" };
+		if (entry.includes("restricted") || entry.includes("kisitli")) return { isOpenAccess: false, oaStatus: "restricted" };
+		if (entry.includes("closedaccess") || entry === "closed" || entry.includes("kapali erisim")) return { isOpenAccess: false, oaStatus: "closed" };
 	}
 	return {};
 }
@@ -192,7 +184,7 @@ function normalizeHarmanRecord(item: unknown, abstractChars: number): Record<str
 	const meta = recordValue(source.metadata);
 	const repo = recordValue(source.repo);
 	const harmanId = stringValue(hit._id);
-	const title = stringValue(meta.primary_title) ?? firstString(meta.title);
+	const title = cleanText(stringValue(meta.primary_title) ?? firstString(meta.title));
 	if (!harmanId && !title) return {};
 
 	const rawCreators = arrayValue(meta.creator).map(stringValue).filter((v): v is string => v !== undefined);
@@ -223,7 +215,7 @@ function normalizeHarmanRecord(item: unknown, abstractChars: number): Record<str
 		const clean = parsedUrl.toString();
 		if (!filteredUrls.includes(clean)) filteredUrls.push(clean);
 		const isPdfPath = parsedUrl.pathname.toLowerCase().endsWith(".pdf");
-		if (isPdfPath || (hasPdfFormat && /\/bitstream\//i.test(parsedUrl.pathname))) {
+		if (isPdfPath || (hasPdfFormat && /\/bitstreams?\//i.test(parsedUrl.pathname))) {
 			if (!pdfUrls.includes(clean)) pdfUrls.push(clean);
 		}
 	}
@@ -282,42 +274,49 @@ function blockedEnvelope(query: string, sort: string, endpoint: string, blockedR
 }
 
 async function fetchHarmanPayload(url: URL): Promise<{ ok: true; payload: Record<string, unknown> } | { ok: false; reason: string }> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-	try {
-		const response = await harmanPacer(HARMAN_MIN_GAP_MS, () => fetch(url, {
-			headers: { accept: "application/json" },
-			signal: combineAdapterSignal(controller.signal),
-		}));
-		if (!response.ok) {
-			await response.body?.cancel();
-			return { ok: false, reason: `HTTP ${response.status} ${response.statusText}`.trim() };
+	return harmanPacer(HARMAN_MIN_GAP_MS, async () => {
+		const controller = new AbortController();
+		const combined = combineAdapterSignal(controller.signal);
+		if (combined.aborted && !controller.signal.aborted) {
+			throw combined.reason instanceof Error ? combined.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
 		}
-		const text = await response.text();
-		const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-		const trimmed = text.trimStart();
-		if (contentType.includes("html") || trimmed.startsWith("<")) {
-			return { ok: false, reason: "HTML yanıtı döndü (JSON bekleniyordu)" };
-		}
-		let parsed: unknown;
+		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 		try {
-			parsed = JSON.parse(text);
-		} catch {
-			return { ok: false, reason: "Geçersiz veya eksik JSON yanıtı" };
+			const response = await fetch(url, {
+				headers: { accept: "application/json" },
+				signal: combined,
+			});
+			if (!response.ok) {
+				await response.body?.cancel();
+				return { ok: false, reason: `HTTP ${response.status} ${response.statusText}`.trim() };
+			}
+			const text = await response.text();
+			const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+			const trimmed = text.trimStart();
+			if (contentType.includes("html") || trimmed.startsWith("<")) {
+				return { ok: false, reason: "HTML yanıtı döndü (JSON bekleniyordu)" };
+			}
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(text);
+			} catch {
+				return { ok: false, reason: "Geçersiz veya eksik JSON yanıtı" };
+			}
+			const payload = recordValue(parsed);
+			if (!payload.hits || typeof payload.hits !== "object" || Array.isArray(payload.hits)) {
+				return { ok: false, reason: "Beklenen Harman hits yapısı bulunamadı" };
+			}
+			return { ok: true, payload };
+		} catch (error) {
+			if (combined.aborted && !controller.signal.aborted) throw error;
+			if (error instanceof Error && error.name === "AbortError") {
+				return { ok: false, reason: "İstek zaman aşımına uğradı" };
+			}
+			return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+		} finally {
+			clearTimeout(timeout);
 		}
-		const payload = recordValue(parsed);
-		if (!payload.hits || typeof payload.hits !== "object" || Array.isArray(payload.hits)) {
-			return { ok: false, reason: "Beklenen Harman hits yapısı bulunamadı" };
-		}
-		return { ok: true, payload };
-	} catch (error) {
-		if (error instanceof Error && error.name === "AbortError") {
-			return { ok: false, reason: "İstek zaman aşımına uğradı" };
-		}
-		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
-	} finally {
-		clearTimeout(timeout);
-	}
+	});
 }
 
 export function isHarmanScienceDatabaseSource(source: string): source is HarmanScienceDatabaseSource {
@@ -325,6 +324,7 @@ export function isHarmanScienceDatabaseSource(source: string): source is HarmanS
 }
 
 export async function searchHarman(params: HarmanSearchParams): Promise<Record<string, unknown>> {
+	return runWithAdapterSignal(params.signal, async () => {
 	const raw = params.query.trim();
 	if (!raw) throw new Error("ULAKBİM Harman araması için boş olmayan bir sorgu gerekir.");
 	const parsed = parseHarmanQuery(raw);
@@ -334,7 +334,7 @@ export async function searchHarman(params: HarmanSearchParams): Promise<Record<s
 	const abstractChars = safeAbstractChars(params.abstractChars);
 	const sort = params.sort ?? "relevance";
 	const hasClientFilter = parsed.yearFrom !== undefined || parsed.yearTo !== undefined || parsed.openAccessOnly !== undefined;
-	const fetchLimit = hasClientFilter ? Math.min(MAX_LIMIT, Math.max(limit * 3, 25)) : limit;
+	const fetchLimit = sort === "pub_date" ? MAX_LIMIT : hasClientFilter ? Math.min(MAX_LIMIT, Math.max(limit * 3, 25)) : limit;
 
 	const url = new URL(HARMAN_SEARCH_URL);
 	url.searchParams.set("q", parsed.query);
@@ -394,10 +394,15 @@ export async function searchHarman(params: HarmanSearchParams): Promise<Record<s
 		hasMore,
 		returned: results.length,
 		results,
-		...(results.length ? {} : { not_found: [parsed.query], note: "ULAKBİM Harman bu sorgu için kayıt döndürmedi." }),
+		...(results.length
+			? {}
+			: hasMore
+				? { note: `İlk ${fetchLimit} Harman kaydında süzgeçle eşleşen sonuç bulunamadı; daha fazla kayıt dizinde mevcut olabilir.` }
+				: { not_found: [parsed.query], note: "ULAKBİM Harman bu sorgu için kayıt döndürmedi." }),
 		provenance: {
 			docs: HARMAN_DOCS,
 			endpoints: [url.toString()],
 		},
 	};
+	});
 }

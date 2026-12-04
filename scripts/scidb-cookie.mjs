@@ -8,13 +8,45 @@
 // Gizlilik: çerez DEĞERİ hiçbir koşulda yazdırılmaz; yalnızca çerez adları ve
 // toplam uzunluk basılır.
 
+import { BlockList, isIP } from "node:net";
+
 const DEFAULT_BASE = "https://annas-archive.gl";
 const DEFAULT_USER_AGENT =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const PROBE_PATH = "/scidb/10.1038/nature14539";
 const MAX_REDIRECTS = 6;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const TIMEOUT_MS = 15_000;
 const CHALLENGE_MARKERS = [/DDoS-Guard/i, /Checking your browser/i, /\.well-known\/ddos-guard/i];
+
+const BLOCKED_IPS = new BlockList();
+for (const [netAddr, prefix] of [
+	["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+	["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+	["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24],
+	["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
+]) BLOCKED_IPS.addSubnet(netAddr, prefix, "ipv4");
+for (const [netAddr, prefix] of [
+	["::", 96], ["::ffff:0:0:0", 96], ["64:ff9b::", 96], ["64:ff9b:1::", 48],
+	["100::", 64], ["2001::", 32], ["2001:2::", 48], ["2001:db8::", 32],
+	["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
+]) BLOCKED_IPS.addSubnet(netAddr, prefix, "ipv6");
+
+function isSafeHttpsUrl(raw) {
+	try {
+		const url = new URL(raw);
+		if (url.protocol !== "https:") return null;
+		const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+		if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return null;
+		const ipVer = isIP(host);
+		if (ipVer === 4 && BLOCKED_IPS.check(host, "ipv4")) return null;
+		if (ipVer === 6 && BLOCKED_IPS.check(host, "ipv6")) return null;
+		return url;
+	} catch {
+		return null;
+	}
+}
 
 // Node'un loadEnvFile() çağrısı var olan ortam değişkenini geçersiz kılmaz:
 // kabukta tanımlı boş/eski bir değer .env dosyasındakini yok saydırır. Bu yüzden
@@ -28,7 +60,11 @@ function loadEnv() {
 	try {
 		if (explicit) process.loadEnvFile(explicit);
 		else process.loadEnvFile();
-	} catch {
+	} catch (error) {
+		if (explicit) {
+			console.log(`HATA: belirtilen --env dosyası yüklenemedi (${explicit}): ${error instanceof Error ? error.message : String(error)}`);
+			process.exit(2);
+		}
 		// .env yoksa veya okunamıyorsa ortam değişkenleriyle devam edilir.
 	}
 	if (fromShell) cookieSource = "kabuk";
@@ -38,23 +74,21 @@ function loadEnv() {
 function scidbBase() {
 	const raw = process.env.ANNAS_ARCHIVE_MIRROR?.trim() || DEFAULT_BASE;
 	const base = raw.replace(/\/+$/, "");
-	try {
-		const url = new URL(base);
-		if (url.protocol !== "https:") throw new Error("not https");
-		return url.toString().replace(/\/+$/, "");
-	} catch {
-		console.log(`ANNAS_ARCHIVE_MIRROR geçerli bir https adresi olmalı (örneğin ${DEFAULT_BASE}).`);
+	const url = isSafeHttpsUrl(base);
+	if (!url) {
+		console.log(`ANNAS_ARCHIVE_MIRROR geçerli ve herkese açık bir https adresi olmalı (örneğin ${DEFAULT_BASE}).`);
 		process.exit(2);
 	}
+	return url.toString().replace(/\/+$/, "");
 }
 
 // Modüldeki scidbCookie() ile aynı temizlik + kopyala-yapıştır artıkları
 // (çift tırnak, satır sonu, "Cookie:" öneki).
 function scidbCookie() {
-	const raw = process.env.ANNAS_ARCHIVE_COOKIE?.replace(/[\r\n]+/g, " ").trim();
+	const raw = process.env.ANNAS_ARCHIVE_COOKIE?.replace(/[\r\n]+/g, " ").replace(/[\x00-\x1f\x7f]+/g, "").trim();
 	if (!raw) return undefined;
-	const withoutPrefix = raw.replace(/^cookie:\s*/i, "");
-	const unquoted = withoutPrefix.replace(/^"(.*)"$/s, "$1").replace(/^'(.*)'$/s, "$1");
+	const withoutPrefix = raw.replace(/^cookie:\s*/i, "").trim();
+	const unquoted = withoutPrefix.replace(/^"(.*)"$/s, "$1").replace(/^'(.*)'$/s, "$1").trim().replace(/^cookie:\s*/i, "");
 	return unquoted.trim() || undefined;
 }
 
@@ -91,16 +125,21 @@ function diagnosis() {
 	console.log("  d) Yalnızca __ddg8_ kopyalanmış → __ddg1_, __ddg5_, __ddg8_ çerezlerinin hepsi gerekir.");
 }
 
+function safeCodePoint(code, fallback) {
+	if (!Number.isInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return fallback;
+	return String.fromCodePoint(code);
+}
+
+const NAMED_ENTITIES = { nbsp: " ", quot: "\"", apos: "'", lt: "<", gt: ">", amp: "&" };
+
 function decodeEntities(text) {
-	return text
-		.replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-		.replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number(dec)))
-		.replace(/&nbsp;/gi, " ")
-		.replace(/&quot;/gi, "\"")
-		.replace(/&apos;/gi, "'")
-		.replace(/&lt;/gi, "<")
-		.replace(/&gt;/gi, ">")
-		.replace(/&amp;/gi, "&");
+	return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+		const lower = entity.toLowerCase();
+		if (Object.hasOwn(NAMED_ENTITIES, lower)) return NAMED_ENTITIES[lower];
+		if (lower.startsWith("#x")) return safeCodePoint(Number.parseInt(lower.slice(2), 16), match);
+		if (lower.startsWith("#")) return safeCodePoint(Number.parseInt(lower.slice(1), 10), match);
+		return match;
+	});
 }
 
 function titleOf(html) {
@@ -111,21 +150,63 @@ function titleOf(html) {
 	return text.length > 120 ? `${text.slice(0, 117).trimEnd()}…` : text;
 }
 
-function absorbSetCookies(headers, jar) {
+function absorbSetCookies(headers, jar, origin) {
 	const values = typeof headers.getSetCookie === "function" ? headers.getSetCookie() : [headers.get("set-cookie") ?? ""].filter(Boolean);
+	if (!values.length) return;
+	let cookies = jar.get(origin);
+	if (!cookies) {
+		cookies = new Map();
+		jar.set(origin, cookies);
+	}
 	for (const value of values) {
 		const pair = value.split(";")[0] ?? "";
 		const index = pair.indexOf("=");
 		if (index <= 0) continue;
 		const name = pair.slice(0, index).trim();
 		const cookieValue = pair.slice(index + 1).trim();
-		if (name && cookieValue) jar.set(name, cookieValue);
+		if (name && cookieValue) cookies.set(name, cookieValue);
+		else if (name) cookies.delete(name);
 	}
 }
 
-function jarHeader(jar) {
-	if (!jar.size) return undefined;
-	return [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
+function jarHeader(jar, origin) {
+	const cookies = jar.get(origin);
+	if (!cookies?.size) return undefined;
+	return [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
+}
+
+async function readBoundedText(response, maxBytes) {
+	if (response.body && typeof response.body.getReader === "function") {
+		const reader = response.body.getReader();
+		const chunks = [];
+		let total = 0;
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value || value.byteLength === 0) continue;
+				const take = Math.min(value.byteLength, maxBytes - total);
+				if (take > 0) {
+					chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+					total += take;
+				}
+				if (total >= maxBytes) {
+					await reader.cancel().catch(() => {});
+					break;
+				}
+			}
+		} finally {
+			reader.releaseLock();
+		}
+		const merged = new Uint8Array(total);
+		let pos = 0;
+		for (const c of chunks) {
+			merged.set(c, pos);
+			pos += c.byteLength;
+		}
+		return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+	}
+	return (await response.text()).slice(0, maxBytes);
 }
 
 async function main() {
@@ -144,14 +225,17 @@ async function main() {
 		return;
 	}
 
+	const baseOrigin = new URL(base).origin;
 	const jar = new Map();
+	const seedCookies = new Map();
 	for (const entry of cookie.split(";")) {
 		const index = entry.indexOf("=");
 		if (index <= 0) continue;
 		const name = entry.slice(0, index).trim();
 		const value = entry.slice(index + 1).trim();
-		if (name && value && !jar.has(name)) jar.set(name, value);
+		if (name) seedCookies.set(name, value);
 	}
+	if (seedCookies.size) jar.set(baseOrigin, seedCookies);
 
 	const sourceLabel = cookieSource === "kabuk" ? "kabuk ortamı (ANNAS_ARCHIVE_COOKIE)" : cookieSource === "dosya" ? ".env dosyası" : "bilinmiyor";
 	console.log(`Çerez okundu: ${cookieNames(cookie).join(", ") || "(ad bulunamadı)"} (${cookie.length} karakter).`);
@@ -165,10 +249,12 @@ async function main() {
 	let current = target;
 	let status = 0;
 	let body = "";
+	let completed = false;
 
 	try {
 		for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-			const cookieHeader = jarHeader(jar);
+			const origin = new URL(current).origin;
+			const cookieHeader = jarHeader(jar, origin);
 			const response = await fetch(current, {
 				headers: {
 					accept: "text/html,application/xhtml+xml",
@@ -180,14 +266,23 @@ async function main() {
 				redirect: "manual",
 				signal,
 			});
-			absorbSetCookies(response.headers, jar);
+			absorbSetCookies(response.headers, jar, origin);
 			status = response.status;
-			const location = response.headers.get("location");
-			if (status >= 300 && status < 400 && location) {
-				current = new URL(location, current).toString();
+			const location = response.headers.get("location")?.trim();
+			if (REDIRECT_STATUSES.has(status) && location) {
+				await response.body?.cancel().catch(() => {});
+				const nextUrl = new URL(location, current).toString();
+				const safeNext = isSafeHttpsUrl(nextUrl);
+				if (!safeNext || safeNext.origin !== baseOrigin) {
+					console.log(`GÜVENLİK ENGELİ: farklı kökene veya güvensiz adrese yönlendirme reddedildi (${nextUrl}). Çerez gönderilmedi.`);
+					process.exitCode = 2;
+					return;
+				}
+				current = safeNext.toString();
 				continue;
 			}
-			body = await response.text();
+			body = await readBoundedText(response, MAX_BODY_BYTES);
+			completed = true;
 			break;
 		}
 	} catch (error) {
@@ -197,7 +292,7 @@ async function main() {
 		return;
 	}
 
-	if (status === 0) {
+	if (!completed) {
 		console.log(`YÖNLENDİRME DÖNGÜSÜ: ${MAX_REDIRECTS} yönlendirmeden sonra sayfa açılmadı (son adres: ${current}).`);
 		diagnosis();
 		process.exitCode = 1;

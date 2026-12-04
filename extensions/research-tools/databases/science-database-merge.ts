@@ -8,7 +8,14 @@ import {
 	unifyAuthors,
 	type AuthorProfile,
 } from "../../../scripts/lib/research/author-identity.mjs";
-import { recordFingerprint } from "../../../scripts/lib/research/identity.mjs";
+import {
+	foldTurkish,
+	normalizeArxivId,
+	normalizeDoi,
+	normalizePmcid,
+	normalizePmid,
+	recordFingerprint,
+} from "../../../scripts/lib/research/identity.mjs";
 import {
 	collapsePreprintPairs,
 	type PreprintVersionEntry,
@@ -30,6 +37,115 @@ function numberValue(value: unknown): number | undefined {
 	if (typeof value === "number" && Number.isFinite(value)) return value;
 	if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
 	return undefined;
+}
+
+const MERGE_TITLE_STOPWORDS = new Set([
+	"a", "an", "the", "of", "on", "in", "for", "and", "or", "to", "with", "from",
+	"bir", "ve", "ile", "icin", "uzerine", "uzerinde", "de", "da",
+]);
+
+function fullTitleTokens(row: Record<string, unknown>): string[] {
+	const raw = typeof row.title === "string" ? row.title : typeof row.orderTitle === "string" ? row.orderTitle : "";
+	if (!raw.trim()) return [];
+	return foldTurkish(raw)
+		.replace(/[^\p{L}\p{N}\s]/gu, " ")
+		.split(/\s+/)
+		.filter((w) => w && !MERGE_TITLE_STOPWORDS.has(w));
+}
+
+function extractStrongKeys(row: Record<string, unknown>): string[] {
+	const keys: string[] = [];
+	const doi = normalizeDoi(row.doi) ?? normalizeDoi(row.doiUrl) ?? normalizeDoi(row.DOI);
+	if (doi) keys.push(`doi:${doi}`);
+	else {
+		const rawDoi = typeof row.doi === "string" ? row.doi.trim().toLowerCase() : typeof row.DOI === "string" ? row.DOI.trim().toLowerCase() : "";
+		if (rawDoi.startsWith("10.") && rawDoi.includes("/") && !/\s/.test(rawDoi)) keys.push(`rawdoi:${rawDoi}`);
+	}
+	const arxiv = normalizeArxivId(row.arxivId) ?? normalizeArxivId(row.arxiv_id);
+	if (arxiv) keys.push(`arxiv:${arxiv}`);
+	const pmid = normalizePmid(row.pmid);
+	if (pmid) keys.push(`pmid:${pmid}`);
+	const pmcid = normalizePmcid(row.pmcid);
+	if (pmcid) keys.push(`pmcid:${pmcid}`);
+	return keys;
+}
+
+function hasConflictingStrongKeys(keysA: string[], keysB: string[]): boolean {
+	if (!keysA.length || !keysB.length) return false;
+	const byKind = new Map<string, string>();
+	for (const k of keysA) {
+		const sep = k.indexOf(":");
+		if (sep <= 0) continue;
+		const kind = k.slice(0, sep) === "rawdoi" ? "doi" : k.slice(0, sep);
+		byKind.set(kind, k.slice(sep + 1));
+	}
+	for (const k of keysB) {
+		const sep = k.indexOf(":");
+		if (sep <= 0) continue;
+		const kind = k.slice(0, sep) === "rawdoi" ? "doi" : k.slice(0, sep);
+		const prev = byKind.get(kind);
+		if (prev !== undefined && prev !== k.slice(sep + 1)) return true;
+	}
+	return false;
+}
+
+function rowYear(row: Record<string, unknown>): number | undefined {
+	const direct = numberValue(row.year) ?? numberValue(row.publicationYear) ?? numberValue(row.pubYear);
+	if (direct !== undefined && direct >= 1500 && direct <= 3000) return Math.trunc(direct);
+	const pubDate = typeof row.publicationDate === "string" ? row.publicationDate : typeof row.date === "string" ? row.date : "";
+	const m = /^(\d{4})\b/.exec(pubDate.trim());
+	return m ? Number(m[1]) : undefined;
+}
+
+function rowCitations(row: Record<string, unknown>): number {
+	return numberValue(row.citationCount) ?? numberValue(row.citedByCount) ?? 0;
+}
+
+function nativeRowId(row: Record<string, unknown>): string | undefined {
+	for (const key of ["harmanId", "tezNo", "trDizinId", "paperId", "openalexId", "id"] as const) {
+		const val = row[key];
+		if (typeof val === "string" && val.trim()) return `${key}:${val.trim()}`;
+		if (typeof val === "number" && Number.isFinite(val)) return `${key}:${val}`;
+	}
+	return undefined;
+}
+
+function isMissingField(value: unknown): boolean {
+	return value === undefined || value === null || (typeof value === "string" && value.trim() === "");
+}
+
+const BACKFILL_KEYS = [
+	"doi", "doiUrl", "pdfUrl", "openAccessPdf", "pdfViewerUrl", "oaStatus",
+	"abstract", "abstractTr", "abstractEn", "venue", "journal", "container",
+	"year", "publicationYear", "publicationDate", "pmid", "pmcid", "arxivId",
+	"keywords", "publishedVersionDoi", "preprintOfDoi",
+] as const;
+
+const MAX_COUNT_KEYS = ["citationCount", "influentialCitationCount", "citedByCount"] as const;
+
+const PREPRINT_OMIT_BACKFILL_KEYS: ReadonlySet<string> = new Set([
+	"doi", "doiUrl", "publishedVersionDoi", "preprintOfDoi",
+]);
+
+function backfillFields(
+	target: Record<string, unknown>,
+	incoming: Record<string, unknown>,
+	omitKeys?: ReadonlySet<string>,
+): void {
+	if (incoming.isRetracted === true) target.isRetracted = true;
+	if (incoming.isOpenAccess === true) target.isOpenAccess = true;
+	else if (target.isOpenAccess === undefined && typeof incoming.isOpenAccess === "boolean") target.isOpenAccess = incoming.isOpenAccess;
+	for (const key of MAX_COUNT_KEYS) {
+		const incNum = numberValue(incoming[key]);
+		if (incNum === undefined) continue;
+		const curNum = numberValue(target[key]);
+		if (curNum === undefined || incNum > curNum) target[key] = incNum;
+	}
+	for (const key of BACKFILL_KEYS) {
+		if (omitKeys?.has(key)) continue;
+		const val = incoming[key];
+		if (isMissingField(target[key]) && !isMissingField(val)) target[key] = val;
+	}
 }
 
 export type MergedRecord = Record<string, unknown> & {
@@ -71,6 +187,8 @@ export function mergeSourceResults(
 	totalCounts: Record<string, number | undefined>;
 } {
 	const byFingerprint = new Map<string, MergedRecord>();
+	const keyToPrimary = new Map<string, string>();
+	const byFullTitle = new Map<string, MergedRecord[]>();
 	// Channel labels are what the model asked for; the index behind a channel is what
 	// supports the record. A preprint topic row arrives through Europe PMC, so a DOI
 	// seen as `europepmc` and as `biorxiv` is one index, not two.
@@ -78,6 +196,7 @@ export function mergeSourceResults(
 	const bySource: Record<string, number> = {};
 	const totalCounts: Record<string, number | undefined> = {};
 	let duplicates = 0;
+	let collisionSeq = 0;
 
 	for (const source of sources) {
 		const rows = Array.isArray(source.results) ? source.results : [];
@@ -85,32 +204,52 @@ export function mergeSourceResults(
 		if (typeof source.totalCount === "number") totalCounts[source.source] = source.totalCount;
 		bySource[source.source] = Array.isArray(source.results) ? source.results.length : 0;
 		for (const row of rows) {
-			const fingerprint = recordFingerprint(row);
-			if (!fingerprint) continue;
+			const baseFingerprint = recordFingerprint(row);
+			if (!baseFingerprint) continue;
 			const rowObj = recordValue(row);
-			const existing = byFingerprint.get(fingerprint);
+			const strongKeys = extractStrongKeys(rowObj);
+			if (baseFingerprint.startsWith("doi:")) strongKeys.unshift(baseFingerprint);
+			const tokens = fullTitleTokens(rowObj);
+			const fullTitle = tokens.join(" ");
+			const isStrongTitle = tokens.length >= 2 || fullTitle.length >= 12;
+
+			let existing: MergedRecord | undefined;
+			for (const k of strongKeys) {
+				const pk = keyToPrimary.get(k);
+				if (pk) { existing = byFingerprint.get(pk); break; }
+			}
+			if (!existing && fullTitle && isStrongTitle) {
+				const incYear = rowYear(rowObj);
+				const incFirst = extractAuthorProfiles(rowObj)[0];
+				const incNative = nativeRowId(rowObj);
+				for (const cand of byFullTitle.get(fullTitle) ?? []) {
+					if (hasConflictingStrongKeys(strongKeys, extractStrongKeys(cand))) continue;
+					const cYear = rowYear(cand);
+					if (incYear !== undefined && cYear !== undefined && incYear !== cYear) continue;
+					const cFirst = cand.authorProfiles?.[0];
+					if (incFirst && cFirst && !authorsMatch(incFirst, cFirst, { allowSurnameOnly: true })) continue;
+					const cNative = nativeRowId(cand);
+					if (cand.sources.includes(source.source) && incNative && cNative && incNative !== cNative) continue;
+					existing = cand;
+					break;
+				}
+			}
+
 			if (existing) {
 				duplicates += 1;
 				if (!existing.sources.includes(source.source)) existing.sources.push(source.source);
-				indexIdsByFingerprint.get(fingerprint)?.add(indexId);
-				// A later index may know a DOI or metadata field the first record lacked.
-				for (const key of [
-					"doi",
-					"doiUrl",
-					"pdfUrl",
-					"isOpenAccess",
-					"abstract",
-					"citationCount",
-					"influentialCitationCount",
-					"publishedVersionDoi",
-					"preprintOfDoi",
-				]) {
-					const incoming = rowObj[key];
-					if (existing[key] === undefined && incoming !== undefined) existing[key] = incoming;
+				indexIdsByFingerprint.get(existing.fingerprint)?.add(indexId);
+				for (const k of strongKeys) keyToPrimary.set(k, existing.fingerprint);
+				if (fullTitle) {
+					const bucket = byFullTitle.get(fullTitle);
+					if (!bucket) byFullTitle.set(fullTitle, [existing]);
+					else if (!bucket.includes(existing)) bucket.push(existing);
 				}
+				backfillFields(existing, rowObj);
 				mergeAuthorsOnRecord(existing, rowObj);
 				continue;
 			}
+			const fingerprint = byFingerprint.has(baseFingerprint) ? `${baseFingerprint}#${++collisionSeq}` : baseFingerprint;
 			const profiles = extractAuthorProfiles(rowObj);
 			const merged: MergedRecord = {
 				...rowObj,
@@ -120,6 +259,12 @@ export function mergeSourceResults(
 				alsoIn: [],
 			};
 			byFingerprint.set(fingerprint, merged);
+			for (const k of strongKeys) keyToPrimary.set(k, fingerprint);
+			if (fullTitle) {
+				const bucket = byFullTitle.get(fullTitle);
+				if (bucket) bucket.push(merged);
+				else byFullTitle.set(fullTitle, [merged]);
+			}
 			indexIdsByFingerprint.set(fingerprint, new Set([indexId]));
 		}
 	}
@@ -130,11 +275,7 @@ export function mergeSourceResults(
 		if (pubIndexes && preIndexes) {
 			for (const idx of preIndexes) pubIndexes.add(idx);
 		}
-		for (const key of ["pdfUrl", "isOpenAccess", "abstract", "citationCount", "influentialCitationCount"]) {
-			if (published[key] === undefined && preprint[key] !== undefined) {
-				published[key] = preprint[key];
-			}
-		}
+		backfillFields(published, preprint, PREPRINT_OMIT_BACKFILL_KEYS);
 	});
 
 	const preprintsCollapsed = collapsed.collapsedCount;
@@ -151,16 +292,21 @@ export function mergeSourceResults(
 	merged.sort((left, right) => {
 		const coverage = (indexIdsByFingerprint.get(right.fingerprint)?.size ?? 0) - (indexIdsByFingerprint.get(left.fingerprint)?.size ?? 0);
 		if (coverage !== 0) return coverage;
-		const citations = (numberValue(right.citationCount) ?? 0) - (numberValue(left.citationCount) ?? 0);
+		const citations = rowCitations(right) - rowCitations(left);
 		if (citations !== 0) return citations;
-		const year = (numberValue(right.year) ?? 0) - (numberValue(left.year) ?? 0);
+		const year = (rowYear(right) ?? 0) - (rowYear(left) ?? 0);
 		if (year !== 0) return year;
 		return String(left.title ?? "").localeCompare(String(right.title ?? ""), "tr");
 	});
 
-	const limit = options.limit && options.limit > 0 ? Math.floor(options.limit) : undefined;
+	const hasFiniteLimit = options.limit !== undefined && Number.isFinite(options.limit);
+	const results = hasFiniteLimit
+		? options.limit! <= 0
+			? []
+			: merged.slice(0, Math.floor(options.limit!))
+		: merged;
 	return {
-		results: limit ? merged.slice(0, limit) : merged,
+		results,
 		duplicates,
 		preprintsCollapsed,
 		bySource,

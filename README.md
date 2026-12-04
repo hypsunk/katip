@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.8.0-f59e0b?style=flat-square" alt="Sürüm 0.8.0" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.0-f59e0b?style=flat-square" alt="Sürüm 0.9.0" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -466,4 +466,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.8.0`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.0`

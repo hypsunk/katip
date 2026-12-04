@@ -1,14 +1,15 @@
 import {
 	buildDoiIntegrityResult,
+	EUROPE_PMC_BATCH_CHUNK_SIZE,
 	fetchCrossrefBatch,
 	fetchCrossrefMessage,
 	fetchEuropePmcBatch,
 	fetchEuropePmcResult,
 	fetchOpenAlexDoiBatch,
 	loadRetractionWatch,
+	normalizeIntegrityDoi,
 	parseDois,
 	type IntegrityStatus,
-	type RetractionWatchEntry,
 } from "../../../scripts/lib/research/doi-integrity.mjs";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
@@ -22,6 +23,7 @@ import { fetchEuropePmcJson, fetchEuropePmcPostJson } from "./science-database-e
 export type IntegrityParams = {
 	limit?: number;
 	query: string;
+	signal?: AbortSignal;
 	biomedicalDois?: ReadonlySet<string> | readonly string[];
 	europePmcTimeoutMs?: number;
 	allowAllUnknown?: boolean;
@@ -71,21 +73,39 @@ function isSoftTimeoutError(error: unknown): boolean {
 	return error.name === "AbortError" || error.name === "TimeoutError" || /aborted|timed?\s*out|zaman aşımı/iu.test(error.message);
 }
 
+function abortErr(signal: AbortSignal): Error {
+	return signal.reason instanceof Error ? signal.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+}
+
+function scrubEndpoint(raw: string): string {
+	try {
+		const u = new URL(raw);
+		if (u.searchParams.has("api_key")) u.searchParams.set("api_key", "[redacted]");
+		return u.toString();
+	} catch {
+		return raw;
+	}
+}
+
 async function runWithEuropePmcSoftTimeout<T>(
 	timeoutMs: number,
 	run: (signal: AbortSignal) => Promise<T>,
 	fallback: T,
 	onTimeout: () => void,
+	externalSignal?: AbortSignal,
 ): Promise<T> {
+	if (externalSignal?.aborted) throw abortErr(externalSignal);
 	const controller = new AbortController();
 	let timedOut = false;
 	const timer = setTimeout(() => {
 		timedOut = true;
 		controller.abort(new Error(`Europe PMC bütünlük sorgusu ${timeoutMs} ms sınırını aştı.`));
 	}, timeoutMs);
+	const combined = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
 	try {
-		return await run(controller.signal);
+		return await run(combined);
 	} catch (error) {
+		if (externalSignal?.aborted) throw error;
 		if (timedOut || isSoftTimeoutError(error)) {
 			onTimeout();
 			return fallback;
@@ -106,13 +126,15 @@ function normalizeBiomedicalSet(input: ReadonlySet<string> | readonly string[] |
 	if (input === undefined) return undefined;
 	const set = new Set<string>();
 	for (const doi of input) {
-		const clean = doi.trim().toLowerCase();
+		const clean = normalizeIntegrityDoi(doi) ?? doi.trim().toLowerCase();
 		if (clean) set.add(clean);
 	}
 	return set;
 }
 
 export async function checkIntegrity(params: IntegrityParams): Promise<Record<string, unknown>> {
+	const extSignal = params.signal;
+	if (extSignal?.aborted) throw abortErr(extSignal);
 	const query = params.query.trim();
 	if (!query) throw new Error("Bütünlük denetimi için boş olmayan bir DOI sorgusu gerekir.");
 	const dois = parseDois(query);
@@ -141,18 +163,20 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 			: EUROPE_PMC_SOFT_TIMEOUT_MS;
 	let epmcTimedOut = false;
 	let nonCrossrefOpenAlexError: unknown;
+	let crossrefDeferredError: Error | undefined;
 
 	const crossrefPromise: Promise<Map<string, Record<string, unknown>>> =
 		crossrefDois.length === 0
 			? Promise.resolve(new Map())
 			: (crossrefDois.length === 1
-					? fetchCrossrefMessage(crossrefDois[0]!, { endpoints, mailto, pacer: crossrefPacer }).then((msg) => {
+					? fetchCrossrefMessage(crossrefDois[0]!, { endpoints, mailto, pacer: crossrefPacer, signal: extSignal }).then((msg) => {
 							const map = new Map<string, Record<string, unknown>>();
 							if (msg) map.set(crossrefDois[0]!.toLowerCase(), msg);
 							return map;
 						})
-					: fetchCrossrefBatch(crossrefDois, { endpoints, mailto, pacer: crossrefPacer })
+					: fetchCrossrefBatch(crossrefDois, { endpoints, mailto, pacer: crossrefPacer, signal: extSignal })
 				).catch(async (crError) => {
+					if (extSignal?.aborted) throw crError;
 					let oaReturnedEmpty = false;
 					let oaFailure: unknown;
 					try {
@@ -160,6 +184,7 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 							endpoints,
 							mailto,
 							openAlexApiKey,
+							signal: extSignal,
 						});
 						if (oaMap.size > 0) {
 							notes.push(`Crossref erişim hatası nedeniyle ${oaMap.size}/${crossrefDois.length} DOI için OpenAlex bütünlük yedeği kullanıldı.`);
@@ -167,19 +192,21 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 						}
 						oaReturnedEmpty = true;
 					} catch (error) {
+						if (extSignal?.aborted) throw error;
 						oaFailure = error;
 					}
 					const crMsg = crError instanceof Error ? crError.message : String(crError);
 					if (oaReturnedEmpty) {
-						throw new Error(
+						crossrefDeferredError = new Error(
 							`Crossref erişim hatası (${crMsg}); OpenAlex yedeğinde de istenen DOI'ler için kayıt bulunamadı (${crossrefDois.join(", ")}). DOI mevcut olmayabilir veya Crossref geçici hız sınırı uyguluyor olabilir.`,
 						);
-					}
-					if (oaFailure) {
+					} else if (oaFailure) {
 						const oaMsg = oaFailure instanceof Error ? oaFailure.message : String(oaFailure);
-						throw new Error(`${crMsg} OpenAlex yedeği de başarısız oldu: ${oaMsg}`);
+						crossrefDeferredError = new Error(`${crMsg} OpenAlex yedeği de başarısız oldu: ${oaMsg}`);
+					} else {
+						crossrefDeferredError = crError instanceof Error ? crError : new Error(crMsg);
 					}
-					throw crError;
+					return new Map<string, Record<string, unknown>>();
 				});
 
 	const nonCrossrefPromise: Promise<Map<string, Record<string, unknown>>> =
@@ -189,6 +216,7 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 					endpoints,
 					mailto,
 					openAlexApiKey,
+					signal: extSignal,
 				})
 					.then((oaMap) => {
 						if (oaMap.size > 0) {
@@ -197,6 +225,7 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 						return oaMap;
 					})
 					.catch((oaError) => {
+						if (extSignal?.aborted) throw oaError;
 						nonCrossrefOpenAlexError = oaError;
 						const oaMsg = oaError instanceof Error ? oaError.message : String(oaError);
 						notes.push(`DataCite/arXiv DOI'leri için OpenAlex bütünlük sorgusu başarısız oldu (${oaMsg}).`);
@@ -222,18 +251,29 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 						() => {
 							epmcTimedOut = true;
 						},
+						extSignal,
 					)
 				: runWithEuropePmcSoftTimeout(
 						epmcTimeoutMs,
-						(signal) =>
-							fetchEuropePmcBatch(epmcDois, {
-								endpoints,
-								fetchPostJsonFn: (url, formParams) => fetchEuropePmcPostJson(url, { ...formParams, synonym: "FALSE" }, signal),
-							}),
+						async (signal) => {
+							const merged = new Map<string, Record<string, unknown>>();
+							for (let i = 0; i < epmcDois.length; i += EUROPE_PMC_BATCH_CHUNK_SIZE) {
+								const chunk = epmcDois.slice(i, i + EUROPE_PMC_BATCH_CHUNK_SIZE);
+								const part = await fetchEuropePmcBatch(chunk, {
+									endpoints,
+									fetchPostJsonFn: (url, formParams) => fetchEuropePmcPostJson(url, { ...formParams, synonym: "FALSE" }, signal),
+									signal,
+									timeoutMs: epmcTimeoutMs,
+								});
+								for (const [k, v] of part) merged.set(k, v);
+							}
+							return merged;
+						},
 						new Map<string, Record<string, unknown>>(),
 						() => {
 							epmcTimedOut = true;
 						},
+						extSignal,
 					);
 
 	const [crossrefMap, nonCrossrefMap, europePmcMap] = await Promise.all([crossrefPromise, nonCrossrefPromise, epmcPromise]);
@@ -249,6 +289,14 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 		const { found, result } = buildDoiIntegrityResult(doi, primaryMap.get(key), europePmcMap.get(key), rw.index);
 		results.push(result);
 		if (!found) notFound.push(doi);
+	}
+	if (crossrefDeferredError) {
+		const hasAnyCrossrefEvidence = crossrefDois.some((d) => {
+			const k = d.toLowerCase();
+			return europePmcMap.has(k) || Boolean(rw.index?.has(k));
+		});
+		if (!hasAnyCrossrefEvidence && nonCrossrefMap.size === 0) throw crossrefDeferredError;
+		notes.push(crossrefDeferredError.message);
 	}
 	if (!params.allowAllUnknown && (crossrefDois.length > 0 || nonCrossrefDois.length > 0 || epmcDois.length > 0) && results.every((result) => result.status === "unknown")) {
 		if (crossrefDois.length === 0 && nonCrossrefOpenAlexError) {
@@ -272,7 +320,7 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 			docs: usedOpenAlex
 				? "https://www.crossref.org/documentation/retrieve-metadata/rest-api/, https://docs.openalex.org/ ve https://europepmc.org/RestfulWebService"
 				: "https://www.crossref.org/documentation/retrieve-metadata/rest-api/ ve https://europepmc.org/RestfulWebService",
-			endpoints,
+			endpoints: endpoints.map(scrubEndpoint),
 			...(note ? { note } : {}),
 		},
 		...(notFound.length ? { not_found: notFound } : {}),

@@ -7,7 +7,7 @@ import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-cod
 import { searchBioc } from "./science-database-bioc.js";
 import { searchEuropePmcFullText } from "./science-database-europepmc-fulltext.js";
 import { searchPubMed } from "./science-database-pubmed.js";
-import { collectInputUrls, stripPiWebFallbackOptions } from "./fetch-content-helpers.js";
+import { collectInputUrls, DOMAIN_POLICY_ERROR_PATTERNS, PDF_STUB_PATTERNS, stripPiWebFallbackOptions } from "./fetch-content-helpers.js";
 
 const PUBMED_HOST = "pubmed.ncbi.nlm.nih.gov";
 const PUBMED_PATH = /^\/(\d+)\/?$/;
@@ -45,6 +45,7 @@ function pubmedPmid(url: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
 	if (parsed.hostname.toLowerCase() !== PUBMED_HOST) return undefined;
 	return PUBMED_PATH.exec(parsed.pathname)?.[1];
 }
@@ -57,6 +58,7 @@ export function pmcIdFromUrl(url: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
 	const host = parsed.hostname.toLowerCase();
 	if (!PMC_HOSTS.has(host)) return undefined;
 	const match = PMC_ARTICLE_PATH.exec(parsed.pathname);
@@ -66,6 +68,7 @@ export function pmcIdFromUrl(url: string): string | undefined {
 }
 
 function looksLikeBotShell(content: string): boolean {
+	if (content.length >= 1_500) return false;
 	const lower = content.toLowerCase();
 	return BOT_SHELL_MARKERS.some((marker) => lower.includes(marker.toLowerCase()));
 }
@@ -73,8 +76,10 @@ function looksLikeBotShell(content: string): boolean {
 /** Kayıt yoksa, hata taşıyorsa, gövde boş/kısaysa ya da tarayıcı doğrulama kabuğuysa onarım gerekir. */
 function needsRepair(entry: FetchEntry | undefined, mode?: string, eventIsError?: boolean): boolean {
 	if (!entry) return true;
-	if (stringField(entry, "error")) return true;
+	const error = stringField(entry, "error");
+	if (error) return !DOMAIN_POLICY_ERROR_PATTERNS.some((p) => p.test(error));
 	const content = typeof entry.content === "string" ? entry.content : "";
+	if (PDF_STUB_PATTERNS.some((p) => p.test(content))) return false;
 	if (looksLikeBotShell(content)) return true;
 	if (mode === "answer") {
 		return Boolean(eventIsError && content.length < MIN_HEALTHY_CONTENT_CHARS);
@@ -127,12 +132,16 @@ function recordContent(record: Record<string, unknown>): string {
 }
 
 /** Onarım gereken PMID'ler için tek toplu efetch; kayıtlar dönen `pmid` ile eşlenir. */
-async function fetchRecords(pmids: string[], signal?: AbortSignal): Promise<{ records: Map<string, Record<string, unknown>>; endpoints: string[]; error?: string }> {
+async function fetchRecords(pmids: string[], signal?: AbortSignal): Promise<{ records: Map<string, Record<string, unknown>>; endpoints: string[]; failedPmids: Map<string, string> }> {
 	const records = new Map<string, Record<string, unknown>>();
 	const endpoints: string[] = [];
-	const errors: string[] = [];
+	const failedPmids = new Map<string, string>();
 	for (let index = 0; index < pmids.length; index += PMID_BATCH_SIZE) {
 		const batch = pmids.slice(index, index + PMID_BATCH_SIZE);
+		if (signal?.aborted) {
+			for (const id of batch) failedPmids.set(id, "İstek iptal edildi");
+			continue;
+		}
 		try {
 			const payload = await searchPubMed({ query: `pmid:${batch.join(",")}`, limit: batch.length, signal });
 			const results = Array.isArray(payload.results) ? payload.results : [];
@@ -146,11 +155,11 @@ async function fetchRecords(pmids: string[], signal?: AbortSignal): Promise<{ re
 				if (typeof endpoint === "string" && !endpoints.includes(endpoint)) endpoints.push(endpoint);
 			}
 		} catch (error) {
-			errors.push(error instanceof Error ? error.message : String(error));
-			if (signal?.aborted) break;
+			const msg = error instanceof Error ? error.message : String(error);
+			for (const id of batch) failedPmids.set(id, msg);
 		}
 	}
-	return errors.length ? { records, endpoints, error: errors.join("; ") } : { records, endpoints };
+	return { records, endpoints, failedPmids };
 }
 
 /** Modelin gördüğü metin: her URL için tek satır, ardından başarılı her gövdenin tamamı. */
@@ -213,6 +222,7 @@ function formatPmcSections(record: Record<string, unknown>, sourceLabel: string)
 
 async function fetchPmcArticle(
 	pmcid: string,
+	signal?: AbortSignal,
 ): Promise<{ title?: string; content: string; contentScope: "fulltext" | "abstract"; endpoints: string[]; note: string } | { error: string }> {
 	const endpoints: string[] = [];
 	let epmcRecord: Record<string, unknown> | undefined;
@@ -242,7 +252,7 @@ async function fetchPmcArticle(
 	}
 
 	try {
-		const biocPayload = await searchBioc({ query: pmcid, limit: 1 });
+		const biocPayload = await searchBioc({ query: pmcid, limit: 1, signal });
 		const prov = asRecord(biocPayload.provenance);
 		for (const ep of Array.isArray(prov?.endpoints) ? prov.endpoints : []) {
 			if (typeof ep === "string" && !endpoints.includes(ep)) endpoints.push(ep);
@@ -290,12 +300,27 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 		const rawEntries = Array.isArray(structured?.urls) ? structured.urls : [];
 		const entries: FetchEntry[] = rawEntries.map((raw) => ({ ...(asRecord(raw) ?? {}) }));
 
-		// Girdi listesinde olup yanıtta hiç görünmeyen PubMed ve PMC URL'leri de onarılır.
-		const knownUrls = new Set(entries.map((entry) => stringField(entry, "url")).filter((url): url is string => Boolean(url)));
+		// Girdi listesinde olup yanıtta hiç görünmeyen PubMed ve PMC URL'leri de onarılır (kanonik yönlendirmeler yinelenmez).
+		const knownUrls = new Set<string>();
+		const knownPmids = new Set<string>();
+		const knownPmcids = new Set<string>();
+		for (const entry of entries) {
+			const existingUrl = stringField(entry, "url");
+			if (!existingUrl) continue;
+			knownUrls.add(existingUrl);
+			const existingPmid = pubmedPmid(existingUrl);
+			if (existingPmid) knownPmids.add(existingPmid);
+			const existingPmcid = pmcIdFromUrl(existingUrl);
+			if (existingPmcid) knownPmcids.add(existingPmcid);
+		}
 		for (const url of inputUrls) {
-			if (knownUrls.has(url) || (!pubmedPmid(url) && !pmcIdFromUrl(url))) continue;
+			const pmid = pubmedPmid(url);
+			const pmcid = pmcIdFromUrl(url);
+			if (knownUrls.has(url) || (!pmid && !pmcid) || (pmid && knownPmids.has(pmid)) || (pmcid && knownPmcids.has(pmcid))) continue;
 			entries.push({ url, title: "", content: "", error: null });
 			knownUrls.add(url);
+			if (pmid) knownPmids.add(pmid);
+			if (pmcid) knownPmcids.add(pmcid);
 		}
 
 		const pubmedIndexes: { index: number; pmid: string }[] = [];
@@ -317,8 +342,9 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 		if (repairPubMedIndexes.length === 0 && repairPmcItems.length === 0) {
 			// Sağlıklı answer yanıtı veya uzun sayfa: API çağrısı yok; readable kipinde PubMed kapsamı işaretlenir.
 			if (mode === "answer") return undefined;
-			if (pubmedIndexes.length === 0 || pubmedIndexes.every((item) => stringField(entries[item.index], "contentScope") === "abstract")) return undefined;
-			for (const item of pubmedIndexes) entries[item.index] = { ...entries[item.index]!, contentScope: "abstract" };
+			const healthyPubMed = pubmedIndexes.filter((item) => !stringField(entries[item.index], "error"));
+			if (healthyPubMed.length === 0 || healthyPubMed.every((item) => stringField(entries[item.index], "contentScope") === "abstract")) return undefined;
+			for (const item of healthyPubMed) entries[item.index] = { ...entries[item.index]!, contentScope: "abstract" };
 			return { structuredContent: { ...(structured ?? {}), urls: entries } as ToolResultEventResult["structuredContent"] };
 		}
 
@@ -331,7 +357,7 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 			}
 			const requested = pmids.slice(0, MAX_REPAIR_PMIDS);
 			const overLimit = new Set(pmids.slice(MAX_REPAIR_PMIDS));
-			const { records, endpoints, error: batchError } = await fetchRecords(requested, signal);
+			const { records, endpoints, failedPmids } = await fetchRecords(requested, signal);
 
 			for (const index of repairPubMedIndexes) {
 				const entry = entries[index]!;
@@ -339,6 +365,7 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 				const pmid = pubmedPmid(url);
 				const record = pmid ? records.get(pmid) : undefined;
 				if (!record) {
+					const batchError = pmid ? failedPmids.get(pmid) : undefined;
 					const reason = pmid && overLimit.has(pmid)
 						? `PubMed onarım sınırı (${MAX_REPAIR_PMIDS} PMID) aşıldı; PMID ${pmid} getirilmedi.`
 						: batchError
@@ -366,10 +393,11 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 			for (const item of repairPmcItems) {
 				if (!uniquePmcids.includes(item.pmcid)) uniquePmcids.push(item.pmcid);
 			}
+			const overLimitPmc = new Set(uniquePmcids.slice(MAX_REPAIR_PMCIDS));
 			const pmcResults = new Map<string, Awaited<ReturnType<typeof fetchPmcArticle>>>();
 			for (const pmcid of uniquePmcids.slice(0, MAX_REPAIR_PMCIDS)) {
 				if (signal?.aborted) break;
-				pmcResults.set(pmcid, await fetchPmcArticle(pmcid));
+				pmcResults.set(pmcid, await fetchPmcArticle(pmcid, signal));
 			}
 			for (const item of repairPmcItems) {
 				const entry = entries[item.index]!;
@@ -378,7 +406,9 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 				if (!outcome || "error" in outcome) {
 					const reason = outcome && "error" in outcome
 						? outcome.error
-						: `PMC onarım sınırı (${MAX_REPAIR_PMCIDS} PMCID) aşıldı; ${item.pmcid} getirilmedi.`;
+						: overLimitPmc.has(item.pmcid)
+						? `PMC onarım sınırı (${MAX_REPAIR_PMCIDS} PMCID) aşıldı; ${item.pmcid} getirilmedi.`
+						: `PMC tam metin kurtarma iptal edildi (${item.pmcid}).`;
 					const previous = stringField(entry, "error");
 					const cleanedPrev = previous ? stripPiWebFallbackOptions(previous).cleaned : undefined;
 					entries[item.index] = { ...entry, url, title: stringField(entry, "title") ?? "", content: "", error: cleanedPrev ? `${reason} Önceki hata: ${cleanedPrev}` : reason };

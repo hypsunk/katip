@@ -13,13 +13,14 @@ export function pacingDisabled(): boolean {
 }
 
 export function createRequestPacer(): <T>(minGapMs: number, run: () => Promise<T>) => Promise<T> {
-	if (pacingDisabled()) return <T>(_minGapMs: number, run: () => Promise<T>): Promise<T> => run();
 	let queue: Promise<unknown> = Promise.resolve();
 	let lastStartedAt = Number.NEGATIVE_INFINITY;
 	return <T>(minGapMs: number, run: () => Promise<T>): Promise<T> => {
 		const next = queue.then(async () => {
 			if (pacingDisabled()) return run();
-			const wait = lastStartedAt + minGapMs - Date.now();
+			const now = Date.now();
+			const gap = Number.isFinite(minGapMs) && minGapMs > 0 ? minGapMs : 0;
+			const wait = now < lastStartedAt ? gap : lastStartedAt + gap - now;
 			if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
 			lastStartedAt = Date.now();
 			return run();

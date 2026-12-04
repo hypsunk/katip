@@ -47,6 +47,11 @@ function stringValue(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function scalarString(value: unknown): string | undefined {
+	if (typeof value === "number" && Number.isFinite(value)) return String(value);
+	return stringValue(value);
+}
+
 function numberValue(value: unknown): number | undefined {
 	if (typeof value === "number" && Number.isFinite(value)) return value;
 	if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
@@ -60,6 +65,8 @@ function safeLimit(value: number | undefined): number {
 
 function truncate(text: string | undefined, max: number): string | undefined {
 	if (!text) return text;
+	if (!Number.isFinite(max)) return text;
+	if (max <= 0) return "";
 	if (text.length <= max) return text;
 	const cut = text.slice(0, max);
 	const space = cut.lastIndexOf(" ");
@@ -70,24 +77,27 @@ function truncate(text: string | undefined, max: number): string | undefined {
 // only that route may read the code as "no such record". A topic request with an
 // empty body is a broken service answer, so it still fails at `response.json()`.
 async function fetchTrDizinJson(url: URL, allowNoContent = false): Promise<unknown> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-	try {
-		const response = await trDizinPacer(TRDIZIN_MIN_GAP_MS, () => fetch(url, {
-			headers: { accept: "application/json" },
-			signal: combineAdapterSignal(controller.signal),
-		}));
-		if (!response.ok) {
-			throw new TrDizinRequestError(
-				`TR Dizin isteği başarısız: ${response.status} ${response.statusText}. Sorguyu sadeleştirip yeniden deneyin.`,
-				response.status,
-			);
+	return trDizinPacer(TRDIZIN_MIN_GAP_MS, async () => {
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+		try {
+			const response = await fetch(url, {
+				headers: { accept: "application/json" },
+				signal: combineAdapterSignal(controller.signal),
+			});
+			if (!response.ok) {
+				await response.body?.cancel().catch(() => {});
+				throw new TrDizinRequestError(
+					`TR Dizin isteği başarısız: ${response.status} ${response.statusText}. Sorguyu sadeleştirip yeniden deneyin.`,
+					response.status,
+				);
+			}
+			if (allowNoContent && response.status === 204) return undefined;
+			return await response.json();
+		} finally {
+			clearTimeout(timeout);
 		}
-		if (allowNoContent && response.status === 204) return undefined;
-		return await response.json();
-	} finally {
-		clearTimeout(timeout);
-	}
+	});
 }
 
 // The model already knows the `year_from=` / `open_access_only=` convention from
@@ -136,7 +146,7 @@ const TRDIZIN_ORDERS: Record<string, string> = {
 // abstract are separate entries in `abstracts`.
 function trDizinLanguageLabel(code: string | undefined): string | undefined {
 	const labels: Record<string, string> = { TUR: "Türkçe", ENG: "İngilizce", GER: "Almanca", FRE: "Fransızca", ARA: "Arapça", RUS: "Rusça", ITA: "İtalyanca", SPA: "İspanyolca" };
-	return code ? labels[code] ?? code : undefined;
+	return code ? labels[code.toUpperCase()] ?? code : undefined;
 }
 
 function trDizinAbstracts(source: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -147,27 +157,40 @@ function trDizinAbstracts(source: Record<string, unknown>): Array<Record<string,
 // so the readable title comes from the abstract record; orderTitle is only a fallback.
 function trDizinTitle(source: Record<string, unknown>): { title?: string; titleTr?: string } {
 	const abstracts = trDizinAbstracts(source);
-	const byLanguage = (language: string): string | undefined =>
-		abstracts.find((entry) => stringValue(entry.language) === language && stringValue(entry.title))?.title as string | undefined;
+	const byLanguage = (language: string): string | undefined => {
+		const target = language.toUpperCase();
+		const hit = abstracts.find((entry) => stringValue(entry.language)?.toUpperCase() === target && stringValue(entry.title));
+		return hit ? stringValue(hit.title) : undefined;
+	};
 	const recordLanguage = stringValue(source.language);
 	const titleTr = byLanguage("TUR");
-	const main = byLanguage(recordLanguage ?? "") ?? byLanguage("ENG") ?? byLanguage("TUR") ?? stringValue(source.orderTitle);
+	const anyTitle = abstracts.map((entry) => stringValue(entry.title)).find(Boolean);
+	const main = (recordLanguage ? byLanguage(recordLanguage) : undefined) ?? byLanguage("ENG") ?? titleTr ?? anyTitle ?? stringValue(source.orderTitle);
 	return { ...(main ? { title: main } : {}), ...(titleTr && titleTr !== main ? { titleTr } : {}) };
 }
 
 function trDizinAbstract(source: Record<string, unknown>, maxChars = ABSTRACT_CHARS): string | undefined {
-	const language = stringValue(source.language);
+	const language = stringValue(source.language)?.toUpperCase();
 	const abstracts = trDizinAbstracts(source);
-	const match = abstracts.find((entry) => stringValue(entry.language) === language) ?? abstracts[0];
-	return truncate(stringValue(recordValue(match).abstract), maxChars);
+	const match =
+		(language ? abstracts.find((entry) => stringValue(entry.language)?.toUpperCase() === language && stringValue(entry.abstract)) : undefined) ??
+		abstracts.find((entry) => stringValue(entry.abstract));
+	const truncated = truncate(stringValue(recordValue(match).abstract), maxChars);
+	return truncated || undefined;
 }
 
-function trDizinKeywords(source: Record<string, unknown>): string[] {
-	const first = trDizinAbstracts(source)[0];
-	const keywords = recordValue(first).keywords;
+function parseKeywordsField(keywords: unknown): string[] {
 	if (Array.isArray(keywords)) return keywords.map((entry) => stringValue(entry) ?? stringValue(recordValue(entry).keyword) ?? "").filter(Boolean);
 	const text = stringValue(keywords);
 	return text ? text.split(/[;,]/).map((entry) => entry.trim()).filter(Boolean) : [];
+}
+
+function trDizinKeywords(source: Record<string, unknown>): string[] {
+	const language = stringValue(source.language)?.toUpperCase();
+	const abstracts = trDizinAbstracts(source);
+	const preferred = language ? abstracts.find((entry) => stringValue(entry.language)?.toUpperCase() === language && parseKeywordsField(entry.keywords).length > 0) : undefined;
+	const chosen = preferred ?? abstracts.find((entry) => parseKeywordsField(entry.keywords).length > 0);
+	return chosen ? parseKeywordsField(chosen.keywords) : [];
 }
 
 function trDizinAuthors(source: Record<string, unknown>): string[] {
@@ -205,19 +228,19 @@ function trDizinJournal(source: Record<string, unknown>): Record<string, unknown
 		name,
 		...(stringValue(journal.issn) ? { issn: stringValue(journal.issn) } : {}),
 		...(stringValue(journal.eissn) ? { eissn: stringValue(journal.eissn) } : {}),
-		...(stringValue(journal.id) ? { trDizinJournalId: stringValue(journal.id) } : {}),
+		...(scalarString(journal.id) ? { trDizinJournalId: scalarString(journal.id) } : {}),
 	};
 }
 
 function trDizinIssue(source: Record<string, unknown>): Record<string, unknown> | undefined {
 	const issue = recordValue(source.issue);
-	const volume = stringValue(issue.volume);
-	const number = stringValue(issue.number);
+	const volume = scalarString(issue.volume);
+	const number = scalarString(issue.number);
 	if (!volume && !number) return undefined;
 	return {
 		...(volume ? { volume } : {}),
 		...(number ? { number } : {}),
-		...(stringValue(issue.year) ? { year: stringValue(issue.year) } : {}),
+		...(scalarString(issue.year) ? { year: scalarString(issue.year) } : {}),
 		...(stringValue(issue.publishDate) ? { publishDate: stringValue(issue.publishDate) } : {}),
 	};
 }
@@ -228,11 +251,12 @@ function normalizeTrDizinRecord(item: unknown, abstractChars = ABSTRACT_CHARS): 
 	// `id` arrives as a number in the DOI endpoint and as `_id` (string) in search hits.
 	const id = stringValue(source.id) ?? (numberValue(source.id) === undefined ? undefined : String(numberValue(source.id))) ?? stringValue(hit._id);
 	if (!id) return {};
-	const doi = stringValue(source.doi);
+	const rawDoi = stringValue(source.doi);
+	const doi = rawDoi ? (trDizinDoi(rawDoi) ?? rawDoi) : undefined;
 	const pdfId = stringValue(source.pdf);
 	const accessType = stringValue(source.accessType);
-	const pageStart = stringValue(source.startPage);
-	const pageEnd = stringValue(source.endPage);
+	const pageStart = scalarString(source.startPage);
+	const pageEnd = scalarString(source.endPage);
 	const authorAffiliations = trDizinAuthorAffiliations(source);
 	return {
 		trDizinId: id,
@@ -266,11 +290,18 @@ export function isTrDizinScienceDatabaseSource(source: string): source is TrDizi
 // `trdizin_doi:10.17780/ksujes.1661941` and a bare DOI both take the exact-record
 // route; everything else is a topic search.
 export function trDizinDoi(input: string): string | undefined {
-	const clean = input.trim().replace(/^trdizin_doi:/i, "").replace(/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i, "").replace(/^doi:/i, "");
+	const clean = input
+		.trim()
+		.replace(/^trdizin_doi:\s*/i, "")
+		.replace(/^doi:\s*/i, "")
+		.replace(/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i, "")
+		.replace(/^doi:\s*/i, "")
+		.replace(/[.,;]+$/, "");
 	return /^10\.\d{4,9}\/\S+$/.test(clean) ? clean : undefined;
 }
 
 export async function searchTrDizin(params: TrDizinSearchParams): Promise<Record<string, unknown>> {
+	return runWithAdapterSignal(params.signal, async () => {
 	const raw = params.query.trim();
 	if (!raw) throw new Error("TR Dizin araması için boş olmayan bir sorgu veya DOI gerekir.");
 	const limit = safeLimit(params.limit);
@@ -335,6 +366,10 @@ export async function searchTrDizin(params: TrDizinSearchParams): Promise<Record
 	const facetStart = fromYear ?? (toYear !== undefined ? Math.max(1950, toYear - 50) : undefined);
 	const facetEnd = toYear ?? (fromYear !== undefined ? currentMaxYear : undefined);
 	const canExpandFacets = facetStart !== undefined && facetEnd !== undefined && facetEnd >= facetStart && (facetEnd - facetStart) <= 80;
+	const needsClientYearFilter = !canExpandFacets && (fromYear !== undefined || toYear !== undefined);
+	if (needsClientYearFilter) {
+		url.searchParams.set("limit", String(Math.min(MAX_LIMIT, Math.max(limit * 3, 25))));
+	}
 	if (canExpandFacets) {
 		for (let year = facetStart; year <= facetEnd; year += 1) {
 			url.searchParams.append("facet-publication_year", String(year));
@@ -348,9 +383,8 @@ export async function searchTrDizin(params: TrDizinSearchParams): Promise<Record
 	// Not `map(normalizeTrDizinRecord)`: map passes the index as the second argument,
 	// which would become the abstract length cap (0 for the first hit).
 	let results = arrayValue(hits.hits)
-		.map((item) => normalizeTrDizinRecord(item))
+		.map((item) => normalizeTrDizinRecord(item, params.abstractChars))
 		.filter((record) => Object.keys(record).length > 0);
-	const needsClientYearFilter = !canExpandFacets && (fromYear !== undefined || toYear !== undefined);
 	if (needsClientYearFilter) {
 		results = results.filter((record) => {
 			const year = typeof record.year === "number" ? record.year : undefined;
@@ -360,8 +394,9 @@ export async function searchTrDizin(params: TrDizinSearchParams): Promise<Record
 			return true;
 		});
 	}
+	const filteredCount = results.length;
 	results = results.slice(0, limit);
-	const total = needsClientYearFilter ? results.length : (numberValue(recordValue(hits.total).value) ?? results.length);
+	const total = needsClientYearFilter ? filteredCount : (numberValue(recordValue(hits.total).value) ?? results.length);
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: "trdizin",
@@ -379,4 +414,5 @@ export async function searchTrDizin(params: TrDizinSearchParams): Promise<Record
 			note: "TR Dizin yalnızca Türkiye'de yayımlanan dergileri dizinler; yabancı dizinlerde taranmayan Türkçe literatür için birincil kaynaktır.",
 		},
 	};
+	});
 }

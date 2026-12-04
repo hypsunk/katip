@@ -1,7 +1,7 @@
 import { XMLParser } from "fast-xml-parser";
 
 import { normalizeDoi, normalizePmcid, normalizePmid } from "../../../scripts/lib/research/identity.mjs";
-import { combineAdapterSignal } from "./adapter-signal.js";
+import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { withNcbiRateLimit } from "./ncbi-rate-limit.js";
 import { parseRetryAfterMs, ScienceDatabaseRequestError } from "./science-database-http.js";
 
@@ -23,9 +23,13 @@ const MAX_SERVER_RETRY_MS = 10_000;
 const MAX_ATTEMPTS = 2;
 const RETRY_STATUSES = new Set([429, 503]);
 
+const NEVER_ABORTED = new AbortController().signal;
+
 const xmlParser = new XMLParser({
 	ignoreAttributes: false,
 	removeNSPrefix: true,
+	htmlEntities: true,
+	parseTagValue: false,
 });
 
 let timeoutMs = DEFAULT_TIMEOUT_MS;
@@ -80,6 +84,7 @@ function arrayValue(value: unknown): unknown[] {
 function stringValue(value: unknown): string | undefined {
 	if (typeof value === "string" && value.trim()) return value.trim();
 	if (typeof value === "number" && Number.isFinite(value)) return String(value);
+	if (typeof value === "boolean") return String(value);
 	return undefined;
 }
 
@@ -124,9 +129,19 @@ export function buildPmcFullTextLinks(pmcid: string): PmcFullTextLinks {
 	};
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (ms <= 0) return Promise.resolve();
+	if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
 	const pending = Promise.withResolvers<void>();
-	setTimeout(pending.resolve, ms);
+	const onAbort = (): void => {
+		clearTimeout(timer);
+		pending.reject(signal!.reason ?? new DOMException("This operation was aborted", "AbortError"));
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		pending.resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return pending.promise;
 }
 
@@ -143,8 +158,11 @@ function parseQuery(rawQuery: string): {
 	}
 	let format: BiocFormat = "json";
 	let explicitFormat = false;
-	if (/^bioc_xml\s*:/i.test(trimmed)) {
+	if (/^bioc_xml(?:\s*:|\s+)/i.test(trimmed)) {
 		format = "xml";
+		explicitFormat = true;
+	} else if (/^bioc_json(?:\s*:|\s+)/i.test(trimmed)) {
+		format = "json";
 		explicitFormat = true;
 	}
 	let cleaned = trimmed.replace(/^(?:bioc_json|bioc_xml|bioc|fulltext|full-text|pmcoa)(?::|\s+)\s*/i, "");
@@ -170,7 +188,7 @@ function parseQuery(rawQuery: string): {
 		return " ";
 	}).trim();
 
-	const tokens = [...optionIds, ...cleaned.split(/[\s,;]+/)].map((t) => t.trim()).filter(Boolean);
+	const tokens = [...optionIds.flatMap((v) => v.split(/[\s,;]+/)), ...cleaned.split(/[\s,;]+/)].map((t) => t.trim()).filter(Boolean);
 	const ids: RequestedId[] = [];
 	const dois: string[] = [];
 	const seen = new Set<string>();
@@ -216,6 +234,7 @@ type NcbiTextOutcome =
 	| { err: unknown; ok: false; retryAfterMs: number | undefined; retryable: boolean };
 
 async function fetchNcbiText(url: URL, accept: string): Promise<{ body: string; contentType: string; status: number }> {
+	const callerSignal = combineAdapterSignal(NEVER_ABORTED);
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
 		const result = await withNcbiRateLimit<NcbiTextOutcome>(url, async () => {
@@ -241,7 +260,7 @@ async function fetchNcbiText(url: URL, accept: string): Promise<{ body: string; 
 				const body = await response.text();
 				return { body, contentType, ok: true, status: response.status };
 			} catch (error) {
-				return { err: error, ok: false, retryAfterMs: undefined, retryable: true };
+				return { err: error, ok: false, retryAfterMs: undefined, retryable: !callerSignal.aborted };
 			} finally {
 				clearTimeout(timer);
 			}
@@ -249,8 +268,8 @@ async function fetchNcbiText(url: URL, accept: string): Promise<{ body: string; 
 
 		if (result.ok) return { body: result.body, contentType: result.contentType, status: result.status };
 		lastError = result.err;
-		if (!result.retryable || attempt === MAX_ATTEMPTS) break;
-		await sleep(result.retryAfterMs ?? retryDelayMs);
+		if (callerSignal.aborted || !result.retryable || attempt === MAX_ATTEMPTS) break;
+		await sleep(result.retryAfterMs ?? retryDelayMs, callerSignal);
 	}
 	throw lastError;
 }
@@ -389,6 +408,15 @@ function isBiocHtmlOrNotFound(body: string, contentType: string): "not_found" | 
 	return undefined;
 }
 
+function isRefPassage(passage: NormalizedPassage): boolean {
+	return (passage.infons.section_type ?? "").toUpperCase() === "REF"
+		|| (passage.infons.type ?? "").toLowerCase() === "ref";
+}
+
+function formatBiocNameInfon(raw: string): string {
+	return raw.replace(/^surname:([^;]+);given-names:([^;]+)(?:;.*)?$/i, "$2 $1").trim();
+}
+
 function extractAuthors(passages: NormalizedPassage[], docInfons: Record<string, string>): string[] {
 	const seen = new Set<string>();
 	const authors: string[] = [];
@@ -401,30 +429,39 @@ function extractAuthors(passages: NormalizedPassage[], docInfons: Record<string,
 		}
 	};
 	for (const [k, v] of Object.entries(docInfons)) {
-		if (/^name_\d+$/i.test(k) || k === "authors") {
+		if (/^name_\d+$/i.test(k)) {
+			pushAuthor(formatBiocNameInfon(v));
+		} else if (k === "authors") {
 			for (const part of v.split(";")) pushAuthor(part);
 		}
 	}
 	for (const passage of passages) {
+		if (isRefPassage(passage)) continue;
 		for (const [k, v] of Object.entries(passage.infons)) {
-			if (/^name_\d+$/i.test(k)) {
-				const formatted = v.replace(/^surname:([^;]+);given-names:(.+)$/i, "$2 $1").trim();
-				pushAuthor(formatted);
-			}
+			if (/^name_\d+$/i.test(k)) pushAuthor(formatBiocNameInfon(v));
 		}
 	}
 	return authors.slice(0, 12);
 }
 
-function normalizeBiocRecord(doc: NormalizedDocument, abstractChars: number): Record<string, unknown> {
+function normalizeBiocRecord(
+	doc: NormalizedDocument,
+	abstractChars: number,
+	requestedTypes?: ReadonlyMap<string, "pmcid" | "pmid">,
+): Record<string, unknown> {
 	const mergedInfons: Record<string, string> = { ...doc.infons };
 	for (const passage of doc.passages) {
+		if (isRefPassage(passage)) continue;
 		for (const [key, val] of Object.entries(passage.infons)) {
 			if (!(key in mergedInfons) && val) mergedInfons[key] = val;
 		}
 	}
-	const pmcid = normalizePmcIdFlexible(doc.id) ?? normalizePmcIdFlexible(mergedInfons["article-id_pmc"] ?? "");
-	const pmid = normalizePmid(mergedInfons["article-id_pmid"]) ?? (/^\d+$/.test(doc.id) ? doc.id : undefined);
+	const explicitPmcid = normalizePmcIdFlexible(mergedInfons["article-id_pmc"] ?? "") ?? normalizePmcid(doc.id);
+	const explicitPmid = normalizePmid(mergedInfons["article-id_pmid"]);
+	const bareDocDigits = /^\d+$/.test(doc.id) ? doc.id : undefined;
+	const reqType = bareDocDigits ? requestedTypes?.get(bareDocDigits) : undefined;
+	const pmcid = explicitPmcid ?? (bareDocDigits && reqType !== "pmid" && bareDocDigits !== explicitPmid ? `PMC${bareDocDigits}` : undefined);
+	const pmid = explicitPmid ?? (bareDocDigits && reqType === "pmid" ? bareDocDigits : undefined);
 	const doi = normalizeDoi(mergedInfons["article-id_doi"]);
 	const license = mergedInfons.license;
 	const yearRaw = mergedInfons.year ? Number.parseInt(mergedInfons.year, 10) : undefined;
@@ -529,6 +566,7 @@ async function fetchBiocBatch(
 }
 
 export async function searchBioc(params: BiocSearchParams): Promise<Record<string, unknown>> {
+	return runWithAdapterSignal(params.signal, async () => {
 	const limit = safeLimit(params.limit);
 	const abstractChars = safeAbstractChars(params.abstractChars);
 	const parsed = parseQuery(params.query);
@@ -536,6 +574,11 @@ export async function searchBioc(params: BiocSearchParams): Promise<Record<strin
 
 	const { notFoundDois, resolved } = await resolveDoisViaIdConv(parsed.dois, endpoints);
 	const allTargets = [...parsed.ids, ...resolved].slice(0, limit);
+	const requestedTypes = new Map<string, "pmcid" | "pmid">();
+	for (const target of allTargets) {
+		const digits = target.id.replace(/^PMC/i, "");
+		if (!requestedTypes.has(digits)) requestedTypes.set(digits, target.type);
+	}
 	const allDocs: NormalizedDocument[] = [];
 	let usedXmlFallback = false;
 
@@ -546,7 +589,7 @@ export async function searchBioc(params: BiocSearchParams): Promise<Record<strin
 		if (batch.usedXmlFallback) usedXmlFallback = true;
 	}
 
-	const results = allDocs.map((doc) => normalizeBiocRecord(doc, abstractChars));
+	const results = allDocs.map((doc) => normalizeBiocRecord(doc, abstractChars, requestedTypes));
 	const matchedKeys = new Set<string>();
 	for (const row of results) {
 		if (typeof row.pmcid === "string") matchedKeys.add(row.pmcid.toUpperCase());
@@ -573,4 +616,5 @@ export async function searchBioc(params: BiocSearchParams): Promise<Record<strin
 			endpoints,
 		},
 	};
+	});
 }

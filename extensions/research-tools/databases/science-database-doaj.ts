@@ -47,6 +47,21 @@ function numberValue(value: unknown): number | undefined {
 	return undefined;
 }
 
+function httpUrl(value: unknown): string | undefined {
+	const raw = stringValue(value);
+	if (!raw) return undefined;
+	try {
+		const parsed = new URL(raw);
+		return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function escapeLuceneQuoted(value: string): string {
+	return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 function safeLimit(value: number | undefined): number {
 	if (value === undefined || !Number.isFinite(value)) return DEFAULT_LIMIT;
 	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
@@ -69,12 +84,24 @@ async function fetchDoajJson(url: URL): Promise<Record<string, unknown>> {
 			signal: combineAdapterSignal(controller.signal),
 		}));
 		if (!response.ok) {
+			await response.body?.cancel().catch(() => {});
 			throw new DoajRequestError(
 				`DOAJ isteği başarısız: ${response.status} ${response.statusText}. Sorguyu sadeleştirip yeniden deneyin.`,
 				response.status,
 			);
 		}
-		const payload: unknown = await response.json();
+		const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+		const text = await response.text();
+		const trimmed = text.trimStart();
+		if (contentType.includes("html") || trimmed.startsWith("<")) {
+			throw new DoajRequestError("DOAJ JSON yerine HTML yanıtı döndürdü.", response.status);
+		}
+		let payload: unknown;
+		try {
+			payload = JSON.parse(trimmed);
+		} catch {
+			throw new DoajRequestError("DOAJ geçerli JSON döndürmedi.", response.status);
+		}
 		if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
 			throw new DoajRequestError("DOAJ beklenen JSON nesnesini döndürmedi.", response.status);
 		}
@@ -95,7 +122,7 @@ async function fetchDoajJson(url: URL): Promise<Record<string, unknown>> {
 // sınırları DOAJ'ın `bibjson.year:[from TO to]` alan filtresine çevrilir.
 function buildDoajQuery(raw: string): { query: string; doi?: string } {
 	const doi = normalizeDoi(raw);
-	if (doi) return { query: `doi:"${doi}"`, doi };
+	if (doi) return { query: `doi:"${escapeLuceneQuoted(doi)}"`, doi };
 	let yearFrom: string | undefined;
 	let yearTo: string | undefined;
 	const stripped = raw
@@ -111,10 +138,15 @@ function buildDoajQuery(raw: string): { query: string; doi?: string } {
 		})
 		.replace(/\s+/g, " ")
 		.trim();
-	const base = stripped || raw;
-	if (!yearFrom && !yearTo) return { query: base };
+	if (yearFrom && yearTo && Number(yearFrom) > Number(yearTo)) {
+		throw new Error("DOAJ aramasında başlangıç yılı bitiş yılından büyük olamaz.");
+	}
+	if (!stripped && !yearFrom && !yearTo) {
+		throw new Error("DOAJ araması için boş olmayan bir sorgu veya yıl filtresi gerekir.");
+	}
+	if (!yearFrom && !yearTo) return { query: stripped };
 	const yearFilter = `bibjson.year:[${yearFrom ?? "*"} TO ${yearTo ?? "*"}]`;
-	return { query: stripped ? `(${base}) AND ${yearFilter}` : yearFilter };
+	return { query: stripped ? `(${stripped}) AND ${yearFilter}` : yearFilter };
 }
 
 function recordDoi(bibjson: Record<string, unknown>): string | undefined {
@@ -143,7 +175,7 @@ function recordLinks(bibjson: Record<string, unknown>): { url?: string; pdfUrl?:
 	let pdfUrl: string | undefined;
 	for (const entry of arrayValue(bibjson.link)) {
 		const link = recordValue(entry);
-		const linkUrl = stringValue(link.url);
+		const linkUrl = httpUrl(link.url);
 		if (!linkUrl) continue;
 		if (isPdfLink(link)) {
 			pdfUrl ??= linkUrl;
@@ -194,7 +226,7 @@ function normalizeDoajRecord(item: unknown, abstractChars = ABSTRACT_CHARS): Rec
 		...(abstract ? { abstract } : {}),
 		// DOAJ'ın tamamı açık erişimdir, ama kayıt düzeyinde açık bir bayrak yoksa
 		// uydurulmaz; bu yüzden `isOpenAccess` yazılmıyor.
-		...(links.url ? { url: links.url } : id ? { url: `${DOAJ_ARTICLE_BASE}${id}` } : {}),
+		...(links.url ? { url: links.url } : id ? { url: `${DOAJ_ARTICLE_BASE}${encodeURIComponent(id)}` } : {}),
 		...(links.pdfUrl ? { pdfUrl: links.pdfUrl } : {}),
 	};
 }
@@ -205,6 +237,9 @@ export async function searchDoaj(params: { query: string; limit?: number; signal
 	if (!raw) throw new Error("DOAJ araması için boş olmayan bir sorgu veya DOI gerekir.");
 	const limit = safeLimit(params.limit);
 	const { query, doi } = buildDoajQuery(raw);
+	if (query === "." || query === "..") {
+		throw new Error("DOAJ araması için geçerli bir sorgu gerekir.");
+	}
 	const url = new URL(`${DOAJ_SEARCH_URL}${encodeURIComponent(query)}`);
 	url.searchParams.set("page", "1");
 	url.searchParams.set("pageSize", String(limit));
@@ -225,7 +260,7 @@ export async function searchDoaj(params: { query: string; limit?: number; signal
 		mode: doi ? "doi" : "search",
 		query: raw,
 		...(doi ? { doi } : {}),
-		...(total !== undefined ? { totalCount: total } : {}),
+		...(doi ? { totalCount: results.length } : total !== undefined ? { totalCount: total } : {}),
 		returned: results.length,
 		results,
 		...(doi && !results.length

@@ -31,10 +31,34 @@ const OC_DOI_REGEX = /\bdoi:([^\s]+)/i;
 
 const openCitationsPacer = createRequestPacer();
 
-function sleep(ms: number): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setTimeout(resolve, ms);
+function abortError(signal: AbortSignal): Error {
+	return signal.reason instanceof Error ? signal.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortError(signal));
+	if (ms <= 0) return Promise.resolve();
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	const onAbort = () => {
+		clearTimeout(timer);
+		reject(abortError(signal!));
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return promise;
+}
+
+function doiPath(doi: string): string {
+	return doi.split("/").map((segment) => encodeURIComponent(segment)).join("/");
+}
+
+function numberValue(value: unknown): number | undefined {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
+	return undefined;
 }
 
 function recordValue(value: unknown): Record<string, unknown> {
@@ -95,7 +119,7 @@ function parseOpenCitationsQuery(raw: string): ParsedOpenCitationsQuery {
 	const body = (prefixMatch?.[2] ?? trimmed).trim();
 
 	if (prefix === "metadata" || prefix === "meta") {
-		const tokens = body.split(/[\s,]+|__/).map((token) => token.trim()).filter(Boolean);
+		const tokens = body.split(/[\s,]+|__(?=(?:doi:|https?:\/\/|10\.\d{4,9}\/))/i).map((token) => token.trim()).filter(Boolean);
 		const dois: string[] = [];
 		for (const token of tokens) {
 			const doi = normalizeDoi(token);
@@ -190,7 +214,7 @@ function sortByPubDateDesc(rows: Record<string, unknown>[]): Record<string, unkn
 	});
 }
 
-async function fetchOpenCitationsArray(url: URL): Promise<unknown[]> {
+async function fetchOpenCitationsArray(url: URL, signal?: AbortSignal): Promise<unknown[]> {
 	const token = readDatabaseEnv("OPENCITATIONS_TOKEN");
 	const headers: Record<string, string> = { accept: "application/json" };
 	if (token) headers.authorization = token;
@@ -202,7 +226,7 @@ async function fetchOpenCitationsArray(url: URL): Promise<unknown[]> {
 		try {
 			const response = await openCitationsPacer(OPENCITATIONS_MIN_GAP_MS, () => fetch(url, {
 				headers,
-				signal: combineAdapterSignal(controller.signal),
+				signal: combineAdapterSignal(controller.signal, signal),
 			}));
 			if (!response.ok) {
 				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
@@ -249,7 +273,7 @@ async function fetchOpenCitationsArray(url: URL): Promise<unknown[]> {
 		} finally {
 			clearTimeout(timeout);
 		}
-		if (retryMs !== undefined) await sleep(retryMs);
+		if (retryMs !== undefined) await sleep(retryMs, signal);
 	}
 }
 
@@ -263,12 +287,10 @@ export async function searchOpenCitations(params: OpenCitationsSearchParams): Pr
 	const sort = params.sort ?? "relevance";
 
 	if (parsed.mode === "count") {
-		const citUrl = new URL(`${OPENCITATIONS_INDEX_BASE}/citation-count/doi:${encodeURI(parsed.doi)}`);
-		const refUrl = new URL(`${OPENCITATIONS_INDEX_BASE}/reference-count/doi:${encodeURI(parsed.doi)}`);
-		const citRows = await fetchOpenCitationsArray(citUrl);
-		const refRows = await fetchOpenCitationsArray(refUrl);
-		const citRaw = stringValue(recordValue(citRows[0]).count);
-		const refRaw = stringValue(recordValue(refRows[0]).count);
+		const citUrl = new URL(`${OPENCITATIONS_INDEX_BASE}/citation-count/doi:${doiPath(parsed.doi)}`);
+		const refUrl = new URL(`${OPENCITATIONS_INDEX_BASE}/reference-count/doi:${doiPath(parsed.doi)}`);
+		const citRows = await fetchOpenCitationsArray(citUrl, params.signal);
+		const refRows = await fetchOpenCitationsArray(refUrl, params.signal);
 		if (!citRows.length && !refRows.length) {
 			return {
 				schema: "katip.scienceDatabaseSearch.v1",
@@ -284,8 +306,8 @@ export async function searchOpenCitations(params: OpenCitationsSearchParams): Pr
 				provenance: { docs: OPENCITATIONS_DOCS, endpoints: [citUrl.toString(), refUrl.toString()] },
 			};
 		}
-		const citationCount = citRaw !== undefined && Number.isFinite(Number(citRaw)) ? Number(citRaw) : 0;
-		const referenceCount = refRaw !== undefined && Number.isFinite(Number(refRaw)) ? Number(refRaw) : 0;
+		const citationCount = numberValue(recordValue(citRows[0]).count) ?? 0;
+		const referenceCount = numberValue(recordValue(refRows[0]).count) ?? 0;
 		const row = {
 			id: `doi:${parsed.doi}`,
 			doi: parsed.doi,
@@ -310,9 +332,9 @@ export async function searchOpenCitations(params: OpenCitationsSearchParams): Pr
 	}
 
 	if (parsed.mode === "metadata") {
-		const joinedIds = parsed.dois.map((doi) => `doi:${encodeURI(doi)}`).join("__");
+		const joinedIds = parsed.dois.map((doi) => `doi:${doiPath(doi)}`).join("__");
 		const url = new URL(`${OPENCITATIONS_META_BASE}/metadata/${joinedIds}`);
-		const rows = await fetchOpenCitationsArray(url);
+		const rows = await fetchOpenCitationsArray(url, params.signal);
 		let results = rows.map(normalizeMetaRow).filter((row) => Object.keys(row).length > 0);
 		if (sort === "pub_date") results = sortByPubDateDesc(results);
 		const totalCount = results.length;
@@ -332,8 +354,8 @@ export async function searchOpenCitations(params: OpenCitationsSearchParams): Pr
 	}
 
 	const mode: "citations" | "references" = parsed.mode;
-	const url = new URL(`${OPENCITATIONS_INDEX_BASE}/${mode}/doi:${encodeURI(parsed.doi)}`);
-	const rows = await fetchOpenCitationsArray(url);
+	const url = new URL(`${OPENCITATIONS_INDEX_BASE}/${mode}/doi:${doiPath(parsed.doi)}`);
+	const rows = await fetchOpenCitationsArray(url, params.signal);
 	let results = rows.map((item) => normalizeEdgeRow(item, mode)).filter((row) => Object.keys(row).length > 0);
 	if (sort === "pub_date") results = sortByPubDateDesc(results);
 	const totalCount = results.length;

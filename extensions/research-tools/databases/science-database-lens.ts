@@ -35,6 +35,7 @@ const USER_AGENT = "katip-science-database-search/1.0 (https://github.com/hypsun
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 100;
 const DEFAULT_ABSTRACT_CHARS = 1_500;
+const MAX_AUTHORS = 25;
 const DEFAULT_RETRY_DELAY_MS = 1_500;
 const MAX_SERVER_RETRY_MS = 10_000;
 const MAX_ATTEMPTS = 2;
@@ -195,6 +196,9 @@ function parseLensQuery(rawQuery: string): ParsedLensQuery {
 		.replace(/\s+/g, " ")
 		.trim();
 
+	if (yearFrom !== undefined && yearTo !== undefined && yearFrom > yearTo) {
+		throw new Error("Lens.org aramasında başlangıç yılı bitiş yılından büyük olamaz.");
+	}
 	if (!searchText) {
 		throw new Error("Lens.org araması için aranacak bir konu, başlık veya DOI girin.");
 	}
@@ -268,6 +272,7 @@ function extractLensAuthors(rawAuthors: unknown): { authorProfiles: LensAuthorPr
 	const authors: string[] = [];
 	const authorProfiles: LensAuthorProfile[] = [];
 	for (const entry of arrayValue(rawAuthors)) {
+		if (authors.length >= MAX_AUTHORS) break;
 		const rec = recordValue(entry);
 		const displayName = stringValue(rec.display_name)
 			?? ([stringValue(rec.first_name), stringValue(rec.last_name)].filter(Boolean).join(" ").trim() || undefined)
@@ -275,7 +280,6 @@ function extractLensAuthors(rawAuthors: unknown): { authorProfiles: LensAuthorPr
 			?? stringValue(rec.last_name);
 		const name = cleanText(displayName);
 		if (!name) continue;
-		if (!authors.includes(name)) authors.push(name);
 
 		let orcid: string | undefined;
 		for (const idEntry of arrayValue(rec.ids)) {
@@ -298,6 +302,17 @@ function extractLensAuthors(rawAuthors: unknown): { authorProfiles: LensAuthorPr
 			if (affName && !affiliations.includes(affName)) affiliations.push(affName);
 		}
 
+		const existingIdx = authors.indexOf(name);
+		if (existingIdx >= 0) {
+			const prev = authorProfiles[existingIdx]!;
+			if (orcid && !prev.orcid) {
+				prev.orcid = orcid;
+				prev.orcidUrl = `https://orcid.org/${orcid}`;
+			}
+			if (affiliations.length && !prev.affiliations?.length) prev.affiliations = affiliations;
+			continue;
+		}
+		authors.push(name);
 		authorProfiles.push({
 			name,
 			...(orcid ? { orcid, orcidUrl: `https://orcid.org/${orcid}` } : {}),
@@ -388,7 +403,7 @@ function normalizeLensWork(item: unknown, abstractChars: number): Record<string,
 	const { url, pdfUrl } = extractLensUrls(rec, lensId, doiUrl);
 	const isOpenAccess = typeof rec.is_open_access === "boolean"
 		? rec.is_open_access
-		: Boolean(oaColour || stringValue(openAccess.license) || pdfUrl);
+		: Boolean((oaColour !== undefined && oaColour !== "closed") || stringValue(openAccess.license) || pdfUrl);
 	const oaStatus = oaColour ?? (isOpenAccess ? "open" : "closed");
 	const abstract = truncateText(cleanText(stringValue(rec.abstract)), abstractChars);
 
@@ -531,8 +546,13 @@ export async function searchLens(params: LensSearchParams): Promise<Record<strin
 	const results = rawData
 		.map((item) => normalizeLensWork(item, abstractChars))
 		.filter((row): row is Record<string, unknown> => row !== undefined)
+		.filter((row) => parsed.mode !== "doi" || row.doi === parsed.doi)
 		.slice(0, parsed.mode === "doi" ? 1 : limit);
-	const totalCount = fetched.empty ? 0 : (numberValue(fetched.payload.total) ?? results.length);
+	const totalCount = fetched.empty
+		? 0
+		: parsed.mode === "doi"
+			? results.length
+			: (numberValue(fetched.payload.total) ?? results.length);
 
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",

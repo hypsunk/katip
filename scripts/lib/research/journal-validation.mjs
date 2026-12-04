@@ -16,6 +16,7 @@ const JOURNAL_STOPWORDS = new Set([
 ]);
 const JOURNAL_GENERIC_WORDS = new Set(["journal", "dergisi", "dergi", "review", "international", "intl", "j"]);
 const CEASED_STATUS_RE = /\b(?:ceased|discontinued|inactive|closed|defunct|suspended|retired)\b/i;
+const CEASED_TITLE_TAG_RE = /[[(]\s*(?:ceased|discontinued|inactive|closed|defunct|suspended|retired)\b[^\])]*[\])]/i;
 
 const recordValue = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 const arrayValue = (v) => (Array.isArray(v) ? v : []);
@@ -150,7 +151,7 @@ function isAcronymMatch(shortTokens, longTokens) {
 	return targets.every((t) => singleAcronymMatchesTokens(t, longTokens));
 }
 
-const TURKISH_VENUE_HINT_RE = /[ğüşöçıİĞÜŞÖÇ]|\b(?:dergisi|dergi|bilim|bilimler|bilimleri|eğitim|tıp|hukuk|sağlık|hemşirelik|mühendislik|araştırma|araştırmaları|çalışmaları|ve|fakültesi|enstitüsü|üniversitesi)\b/iu;
+const TURKISH_VENUE_HINT_RE = /[ğşıİĞŞ]|\b(?:türk|dergisi|dergi|bilim|bilimler|bilimleri|eğitim|tıp|hukuk|sağlık|hemşirelik|mühendislik|araştırma|araştırmaları|çalışmaları|ve|fakültesi|enstitüsü|üniversitesi)\b/iu;
 const ENGLISH_VENUE_HINT_RE = /\b(?:journal|science|sciences|education|medicine|medical|law|legal|health|nursing|engineering|research|studies|and|review|archives|bulletin|annals|transactions)\b/iu;
 
 function isLikelyBilingualJournalPair(a, b) {
@@ -186,8 +187,8 @@ function computeSingleJournalSimilarity(claimed, candidate) {
 	if (!normA || !normB) return 0;
 	if (normA === normB) return 1;
 
-	const mainA = normalizeJournalString(String(claimed).split(/\s*[:—–-]\s*/u)[0]);
-	const mainB = normalizeJournalString(String(candidate).split(/\s*[:—–-]\s*/u)[0]);
+	const mainA = normalizeJournalString(String(claimed).split(/\s+-\s+|\s*[:—–]\s*/u)[0]);
+	const mainB = normalizeJournalString(String(candidate).split(/\s+-\s+|\s*[:—–]\s*/u)[0]);
 	if (mainA && mainB && mainA === mainB) return 0.92;
 
 	const tokA = tokenizeJournalName(claimed, false);
@@ -342,15 +343,12 @@ function evaluateActivityStatus(openAlexSource, crossrefJournal, currentYear) {
 	const backfileDois = numberValue(crCounts["backfile-dois"]);
 	const lastPublishedYear = extractLastActiveYear(oa, cr);
 
-	const statusStrings = [
-		stringValue(oa.status),
-		stringValue(cr.status),
-		stringValue(oa.display_name),
-		stringValue(cr.title),
-	].filter(Boolean);
+	const statusFields = [stringValue(oa.status), stringValue(cr.status)].filter(Boolean);
+	const titleFields = [stringValue(oa.display_name), stringValue(cr.title)].filter(Boolean);
 	const explicitCeased = oa.is_active === false
 		|| cr.active === false
-		|| statusStrings.some((s) => CEASED_STATUS_RE.test(s));
+		|| statusFields.some((s) => CEASED_STATUS_RE.test(s))
+		|| titleFields.some((s) => CEASED_TITLE_TAG_RE.test(s));
 
 	const hasYearGap = lastPublishedYear !== undefined && (currentYear - lastPublishedYear) >= JOURNAL_INACTIVE_YEAR_GAP;
 	const crDiscontinuedSignal = currentDois === 0 && (backfileDois ?? 0) > 0;
@@ -540,6 +538,7 @@ export async function lookupJournalMetadata(query, options = {}) {
 					...arrayValue(rec.alternate_titles).map(stringValue),
 					...arrayValue(rec.former_titles).map(stringValue),
 				].filter(Boolean);
+				if (titles.length === 0) continue;
 				const cmp = compareJournalNames(claimedTitle, titles);
 				if (cmp.similarity > bestScore) {
 					bestScore = cmp.similarity;
@@ -605,7 +604,7 @@ export async function lookupJournalMetadata(query, options = {}) {
 			severity: "warning",
 			message: `Dergi adı dizinler arasında farklılık gösteriyor (ad değişikliği olasılığı): Crossref "${crTitle}", OpenAlex "${oaTitle}".`,
 		});
-	} else if (explicitFormerTitles.length > 0 && claimedTitle && compareJournalNames(claimedTitle, explicitFormerTitles).matched) {
+	} else if (explicitFormerTitles.length > 0 && claimedTitle && canonicalTitle && compareJournalNames(claimedTitle, explicitFormerTitles).matched) {
 		issues.push({
 			code: "title_changed",
 			severity: "warning",

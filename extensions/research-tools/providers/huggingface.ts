@@ -37,10 +37,26 @@ const BLOCKED_FILE_EXTENSIONS = new Set([
 ]);
 
 function encodeRepoId(repo: string): string {
-	return repo
-		.split("/")
-		.map((part) => encodeURIComponent(part))
-		.join("/");
+	const trimmed = repo.trim();
+	if (!trimmed) throw new Error("Hugging Face depo kimliği boş olamaz.");
+	const parts = trimmed.split("/");
+	if (parts.some((part) => !part || part === "." || part === "..")) {
+		throw new Error(`Geçersiz Hugging Face depo kimliği: ${repo}`);
+	}
+	return parts.map((part) => encodeURIComponent(part)).join("/");
+}
+
+function encodeHubPath(rawPath: string, allowEmpty: boolean): { cleanPath: string; encodedPath: string } {
+	const cleanPath = rawPath.trim().replace(/^\/+|\/+$/g, "");
+	if (!cleanPath) {
+		if (allowEmpty) return { cleanPath: "", encodedPath: "" };
+		throw new Error("Hugging Face dosya yolu boş olamaz.");
+	}
+	const parts = cleanPath.split("/");
+	if (parts.some((part) => !part || part === "." || part === "..")) {
+		throw new Error(`Geçersiz Hugging Face dosya yolu: ${rawPath}`);
+	}
+	return { cleanPath, encodedPath: parts.map((part) => encodeURIComponent(part)).join("/") };
 }
 
 function repoTypeApiSegment(repoType: RepoType): string {
@@ -52,7 +68,8 @@ function repoTypeResolvePrefix(repoType: RepoType): string {
 }
 
 function authToken(): string | undefined {
-	return process.env.HF_TOKEN ?? process.env.HUGGINGFACE_HUB_TOKEN;
+	const token = process.env.HF_TOKEN?.trim() || process.env.HUGGINGFACE_HUB_TOKEN?.trim();
+	return token || undefined;
 }
 
 function authHeaders(): Record<string, string> {
@@ -72,10 +89,11 @@ function formatHfHttpError(prefix: string, status: number, statusText: string, r
 	return new Error(base);
 }
 
-async function fetchWithTimeout(
+async function withHfTimeout<T>(
 	url: string,
-	options: { signal?: AbortSignal; timeoutMs?: number; headers?: Record<string, string> } = {},
-): Promise<Response> {
+	options: { signal?: AbortSignal; timeoutMs?: number; headers?: Record<string, string> },
+	consume: (response: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
 	const timeoutMs = options.timeoutMs ?? hfRequestTimeoutMs;
 	const controller = new AbortController();
 	let timedOut = false;
@@ -90,9 +108,21 @@ async function fetchWithTimeout(
 		controller.abort(new Error(`Hugging Face isteği ${timeoutMs} ms zaman aşımına uğradı.`));
 	}, timeoutMs);
 	(timer as { unref?: () => void }).unref?.();
+	const abortPromise = new Promise<never>((_resolve, reject) => {
+		const fail = () => reject(controller.signal.reason ?? new Error("Aborted"));
+		if (controller.signal.aborted) fail();
+		else controller.signal.addEventListener("abort", fail, { once: true });
+	});
+	abortPromise.catch(() => {});
+	let response: Response | undefined;
 	try {
-		return await fetch(url, { headers: options.headers ?? authHeaders(), signal: controller.signal });
+		response = await Promise.race([
+			fetch(url, { headers: options.headers ?? authHeaders(), signal: controller.signal }),
+			abortPromise,
+		]);
+		return await Promise.race([consume(response, controller.signal), abortPromise]);
 	} catch (error) {
+		await response?.body?.cancel().catch(() => {});
 		if (timedOut) throw new Error(`Hugging Face isteği zaman aşımına uğradı (${timeoutMs} ms).`);
 		if (options.signal?.aborted) throw new Error("Hugging Face isteği iptal edildi.");
 		throw error;
@@ -103,11 +133,62 @@ async function fetchWithTimeout(
 }
 
 async function fetchJson(url: string, signal?: AbortSignal, repoLabel?: string, timeoutMs?: number): Promise<unknown> {
-	const response = await fetchWithTimeout(url, { signal, timeoutMs });
-	if (!response.ok) {
-		throw formatHfHttpError("Hugging Face isteği başarısız", response.status, response.statusText, repoLabel);
+	return withHfTimeout(url, { signal, timeoutMs }, async (response) => {
+		if (!response.ok) {
+			await response.body?.cancel().catch(() => {});
+			throw formatHfHttpError("Hugging Face isteği başarısız", response.status, response.statusText, repoLabel);
+		}
+		const text = await response.text();
+		const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+		if (contentType.includes("html") || text.trimStart().startsWith("<")) {
+			throw new Error(`Hugging Face JSON yerine HTML yanıtı döndürdü (HTTP ${response.status}).`);
+		}
+		try {
+			return JSON.parse(text);
+		} catch {
+			throw new Error("Hugging Face geçerli JSON döndürmedi.");
+		}
+	});
+}
+
+async function readBoundedText(
+	response: Response,
+	maxChars: number,
+	signal: AbortSignal,
+): Promise<{ text: string; truncated: boolean; streamCut: boolean }> {
+	if (!response.body) {
+		const text = await response.text();
+		return { text, truncated: text.length > maxChars, streamCut: false };
 	}
-	return response.json();
+	const reader = response.body.getReader();
+	const onAbort = () => {
+		void reader.cancel().catch(() => {});
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+	const decoder = new TextDecoder("utf-8");
+	const maxBytes = maxChars * 4 + 4096;
+	let text = "";
+	let totalBytes = 0;
+	let streamCut = false;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			totalBytes += value.byteLength;
+			text += decoder.decode(value, { stream: true });
+			if (text.length > maxChars || totalBytes > maxBytes) {
+				streamCut = true;
+				await reader.cancel().catch(() => {});
+				break;
+			}
+		}
+		if (!streamCut) text += decoder.decode();
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+		reader.releaseLock();
+	}
+	return { text, truncated: streamCut || text.length > maxChars, streamCut };
 }
 
 function trimText(value: string, maxChars: number): string {
@@ -226,6 +307,9 @@ async function datasetInfo(dataset: string, signal?: AbortSignal): Promise<unkno
 	const cleanId = dataset.trim();
 	const encoded = encodeRepoId(cleanId);
 	const data = await fetchJson(`${HF_API_BASE}/datasets/${encoded}`, signal, cleanId);
+	if (!data || typeof data !== "object" || Array.isArray(data)) {
+		throw new Error("Hugging Face veri kümesi yanıtı geçerli bir JSON nesnesi değil.");
+	}
 	const record = data as Record<string, unknown>;
 	const cardDatasetInfo = extractDatasetInfo(record.cardData);
 	const serverDatasetInfo = cardDatasetInfo === undefined ? await fetchDatasetsServerFallback(cleanId, signal) : undefined;
@@ -248,6 +332,14 @@ async function datasetInfo(dataset: string, signal?: AbortSignal): Promise<unkno
 	};
 }
 
+function encodeRevision(revision?: string): string {
+	const rawRev = revision?.trim() || "main";
+	if (rawRev === "." || rawRev === "..") {
+		throw new Error(`Geçersiz Hugging Face sürümü (revision): ${revision}`);
+	}
+	return encodeURIComponent(rawRev);
+}
+
 async function repoFiles(params: {
 	repo: string;
 	repoType: RepoType;
@@ -257,10 +349,10 @@ async function repoFiles(params: {
 	limit?: number;
 	signal?: AbortSignal;
 }): Promise<unknown> {
-	const encoded = encodeRepoId(params.repo.trim());
-	const revision = encodeURIComponent(params.revision?.trim() || "main");
-	const cleanPath = params.path?.trim().replace(/^\/+/, "");
-	const pathSuffix = cleanPath ? `/${cleanPath.split("/").map(encodeURIComponent).join("/")}` : "";
+	const encoded = encodeRepoId(params.repo);
+	const revision = encodeRevision(params.revision);
+	const { cleanPath, encodedPath } = encodeHubPath(params.path ?? "", true);
+	const pathSuffix = encodedPath ? `/${encodedPath}` : "";
 	const query = new URLSearchParams({ recursive: params.recursive ? "true" : "false" });
 	const url = `${HF_API_BASE}/${repoTypeApiSegment(params.repoType)}/${encoded}/tree/${revision}${pathSuffix}?${query}`;
 	const data = await fetchJson(url, params.signal, params.repo.trim());
@@ -286,30 +378,36 @@ async function readRepoFile(params: {
 	maxChars?: number;
 	signal?: AbortSignal;
 }): Promise<unknown> {
-	const encoded = encodeRepoId(params.repo.trim());
-	const revision = encodeURIComponent(params.revision?.trim() || "main");
-	const cleanPath = params.path.trim().replace(/^\/+/, "");
+	const encoded = encodeRepoId(params.repo);
+	const revision = encodeRevision(params.revision);
+	const { cleanPath, encodedPath: filePath } = encodeHubPath(params.path, false);
 	assertReadableHubFile(cleanPath);
-	const filePath = cleanPath.split("/").map(encodeURIComponent).join("/");
 	const url = `${HF_BASE}/${repoTypeResolvePrefix(params.repoType)}${encoded}/resolve/${revision}/${filePath}`;
-	const response = await fetchWithTimeout(url, { signal: params.signal });
-	if (!response.ok) {
-		throw formatHfHttpError("Hugging Face dosyası okunamadı", response.status, response.statusText, `${params.repo.trim()}/${cleanPath}`);
-	}
-	const contentType = response.headers.get("content-type") ?? "";
-	const text = await response.text();
 	const maxChars = safeNumber(params.maxChars, DEFAULT_READ_CHARS, MAX_READ_CHARS);
-	return {
-		repo: params.repo,
-		repoType: params.repoType,
-		revision: params.revision || "main",
-		path: cleanPath,
-		contentType,
-		sizeChars: text.length,
-		truncated: text.length > maxChars,
-		content: trimText(text, maxChars),
-		url,
-	};
+	return withHfTimeout(url, { signal: params.signal }, async (response, signal) => {
+		if (!response.ok) {
+			await response.body?.cancel().catch(() => {});
+			throw formatHfHttpError("Hugging Face dosyası okunamadı", response.status, response.statusText, `${params.repo.trim()}/${cleanPath}`);
+		}
+		const contentType = response.headers.get("content-type") ?? "";
+		const { text, truncated, streamCut } = await readBoundedText(response, maxChars, signal);
+		const content = !truncated
+			? text
+			: streamCut
+				? `${text.slice(0, maxChars)}\n\n[kısaltıldı: akış ${maxChars} karakter sınırında durduruldu]`
+				: trimText(text, maxChars);
+		return {
+			repo: params.repo,
+			repoType: params.repoType,
+			revision: params.revision || "main",
+			path: cleanPath,
+			contentType,
+			sizeChars: text.length,
+			truncated,
+			content,
+			url,
+		};
+	});
 }
 
 export function registerHuggingFaceTools(pi: ExtensionAPI): void {

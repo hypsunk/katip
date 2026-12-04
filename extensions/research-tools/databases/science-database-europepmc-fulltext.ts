@@ -1,8 +1,9 @@
-export type EuropePmcFullTextSearchParams = { limit?: number; query: string };
+export type EuropePmcFullTextSearchParams = { limit?: number; query: string; signal?: AbortSignal };
 
 import { XMLParser } from "fast-xml-parser";
 
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, fetchEuropePmcText } from "./science-database-europepmc-http.js";
+import { ScienceDatabaseRequestError } from "./science-database-http.js";
 
 const DEFAULT_LIMIT = 2;
 const MAX_LIMIT = 5;
@@ -15,7 +16,20 @@ const MAX_CAPTIONS_RETURNED = 8;
 const xmlParser = new XMLParser({
 	ignoreAttributes: false,
 	removeNSPrefix: true,
+	htmlEntities: true,
+	parseTagValue: false,
 });
+
+const orderedXmlParser = new XMLParser({
+	ignoreAttributes: false,
+	preserveOrder: true,
+	removeNSPrefix: true,
+	trimValues: false,
+	htmlEntities: true,
+	parseTagValue: false,
+});
+
+const BLOCK_TAGS = new Set(["p", "title", "sec", "tr", "td", "th", "li", "list-item", "caption", "label", "def", "term", "break", "br"]);
 
 type InputId = { inputId: string; type: "pmcid" | "pmid" | "unknown" };
 
@@ -95,8 +109,8 @@ function normalizeInputId(raw: string): InputId | undefined {
 	} catch {
 		// Not a URL; continue with plain ID normalization.
 	}
-	const clean = raw
-		.trim()
+	const explicitPmc = /^pmcid\s*:\s*/i.test(trimmed);
+	const clean = trimmed
 		.replace(/^pmcid\s*:\s*/i, "")
 		.replace(/^pmid\s*:\s*/i, "")
 		.replace(/^https?:\/\/(?:www\.)?ncbi\.nlm\.nih\.gov\/pmc\/articles\//i, "")
@@ -104,16 +118,20 @@ function normalizeInputId(raw: string): InputId | undefined {
 		.replace(/^https?:\/\/europepmc\.org\/articles\//i, "")
 		.replace(/[/?#].*$/, "");
 	if (/^PMC\d+$/i.test(clean)) return { inputId: clean.toUpperCase(), type: "pmcid" };
-	if (/^\d+$/.test(clean)) return { inputId: clean, type: "pmid" };
-	return { inputId: raw.trim(), type: "unknown" };
+	if (/^\d+$/.test(clean)) {
+		return explicitPmc ? { inputId: `PMC${clean}`, type: "pmcid" } : { inputId: clean, type: "pmid" };
+	}
+	return { inputId: trimmed, type: "unknown" };
 }
 
 function parseInputIds(query: string, limit: number): InputId[] {
 	const raw = stripPrefix(query);
 	const options = queryOptions(raw);
+	const splitOpt = (val: string | undefined, prefix: string): string[] =>
+		(val ? val.split(/[\s,;]+/).map((t) => t.trim()).filter(Boolean).map((t) => (/^\d+$/.test(t) ? `${prefix}${t}` : t)) : []);
 	const tokens = [
-		options.pmcid,
-		options.pmid,
+		...splitOpt(options.pmcid, "pmcid:"),
+		...splitOpt(options.pmid, "pmid:"),
 		...removeOptions(raw).split(/[\s,;]+/),
 	].filter((value): value is string => Boolean(value));
 	const ids: InputId[] = [];
@@ -141,15 +159,17 @@ function articleUrl(source: string | undefined, id: string | undefined, pmcid: s
 	return undefined;
 }
 
-async function availabilityFor(input: InputId): Promise<{ endpoint: string; record: Record<string, unknown> }> {
+async function availabilityFor(input: InputId, signal?: AbortSignal): Promise<{ endpoint: string; record: Record<string, unknown> }> {
 	const url = new URL(`${EUROPE_PMC_REST_BASE}/search`);
 	url.searchParams.set("query", input.type === "pmid" ? `EXT_ID:${input.inputId} AND SRC:MED` : `PMCID:${input.inputId}`);
 	url.searchParams.set("format", "json");
 	url.searchParams.set("resultType", "core");
 	url.searchParams.set("pageSize", "1");
-	const payload = await fetchEuropePmcJson(url);
+	const payload = await fetchEuropePmcJson(url, signal);
 	const hit = recordValue(arrayValue(recordValue(payload.resultList).result)[0]);
-	const pmid = stringValue(hit.pmid) ?? stringValue(hit.id);
+	const source = stringValue(hit.source);
+	const id = stringValue(hit.id);
+	const pmid = stringValue(hit.pmid) ?? (source?.toUpperCase() === "MED" && id && /^\d+$/.test(id) ? id : undefined);
 	const pmcid = stringValue(hit.pmcid)?.toUpperCase();
 	const exact = input.type === "pmid" ? pmid === input.inputId : pmcid === input.inputId;
 	if (!exact) {
@@ -165,8 +185,6 @@ async function availabilityFor(input: InputId): Promise<{ endpoint: string; reco
 			},
 		};
 	}
-	const source = stringValue(hit.source);
-	const id = stringValue(hit.id);
 	return {
 		endpoint: url.toString(),
 		record: {
@@ -270,53 +288,104 @@ function classifySection(title: string | undefined, secType: string | undefined)
 }
 
 function decodeXmlEntities(text: string): string {
-	return text
-		.replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
+	return text.replace(/&#x([0-9a-f]+);|&#(\d+);|&(nbsp|quot|apos|lt|gt|amp);/gi, (m, hex?: string, dec?: string, named?: string) => {
+		if (hex) {
 			const cp = Number.parseInt(hex, 16);
-			return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
-		})
-		.replace(/&#(\d+);/g, (_m, dec: string) => {
+			return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : m;
+		}
+		if (dec) {
 			const cp = Number.parseInt(dec, 10);
-			return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
-		})
-		.replace(/&nbsp;/gi, " ")
-		.replace(/&quot;/gi, "\"")
-		.replace(/&apos;/gi, "'")
-		.replace(/&lt;/gi, "<")
-		.replace(/&gt;/gi, ">")
-		.replace(/&amp;/gi, "&");
+			return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : m;
+		}
+		switch (named?.toLowerCase()) {
+			case "nbsp": return " ";
+			case "quot": return "\"";
+			case "apos": return "'";
+			case "lt": return "<";
+			case "gt": return ">";
+			case "amp": return "&";
+			default: return m;
+		}
+	});
+}
+
+function removeXmlTagBlocks(fragment: string, tagName: string): string {
+	const tokenRe = new RegExp(`<!--([\\s\\S]*?)-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}\\b([^>]*?)(\\/?)>`, "gi");
+	let out = "";
+	let last = 0;
+	let depth = 0;
+	for (const m of fragment.matchAll(tokenRe)) {
+		const idx = m.index ?? 0;
+		const full = m[0];
+		if (full.startsWith("<!--") || full.startsWith("<![CDATA[")) continue;
+		const isClose = m[2] === "/";
+		const isSelfClosing = m[4] === "/";
+		if (isSelfClosing) {
+			if (depth === 0) {
+				out += `${fragment.slice(last, idx)} `;
+				last = idx + full.length;
+			}
+			continue;
+		}
+		if (!isClose) {
+			if (depth === 0) out += fragment.slice(last, idx);
+			depth += 1;
+		} else if (depth > 0) {
+			depth -= 1;
+			if (depth === 0) {
+				out += " ";
+				last = idx + full.length;
+			}
+		}
+	}
+	if (depth === 0) out += fragment.slice(last);
+	return out;
 }
 
 function stripJatsMarkup(fragment: string, excludedTags: readonly string[] = []): string {
 	let cleaned = fragment;
-	for (const tag of excludedTags) {
-		cleaned = cleaned.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, "gi"), " ");
-	}
-	return decodeXmlEntities(
+	for (const tag of excludedTags) cleaned = removeXmlTagBlocks(cleaned, tag);
+	const cdata: string[] = [];
+	cleaned = cleaned
+		.replace(/<!--[\s\S]*?-->/g, " ")
+		.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, body: string) => {
+			const token = `\uE000CDATA${cdata.length}\uE001`;
+			cdata.push(body);
+			return token;
+		});
+	const stripped = decodeXmlEntities(
 		cleaned
-			.replace(/<\/(?:p|title|sec|tr|li|caption|label|def|term)>/gi, " ")
-			.replace(/<[^>]+>/g, "")
-			.replace(/\s+/g, " ")
-			.trim(),
+			.replace(/<\/(?:p|title|sec|tr|td|th|li|list-item|caption|label|def|term)>/gi, " ")
+			.replace(/<(?:br|break)\b[^>]*\/?>/gi, " ")
+			.replace(/<[^>]+>/g, ""),
 	);
+	return stripped
+		.replace(/\uE000CDATA(\d+)\uE001/g, (_m, idx: string) => cdata[Number(idx)] ?? "")
+		.replace(/\s+/g, " ")
+		.trim();
 }
 
 function extractTopLevelXmlBlocks(xml: string, tagName: string): string[] {
 	const blocks: string[] = [];
-	const tokenRe = new RegExp(`<(\\/?)${tagName}\\b([^>]*?)(\\/?)>`, "gi");
+	const tokenRe = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}\\b([^>]*?)(\\/?)>`, "gi");
 	let depth = 0;
 	let start = -1;
 	for (const m of xml.matchAll(tokenRe)) {
+		const full = m[0];
+		if (full.startsWith("<!--") || full.startsWith("<![CDATA[")) continue;
 		const isClose = m[1] === "/";
 		const isSelfClosing = m[3] === "/";
-		if (isSelfClosing) continue;
+		if (isSelfClosing) {
+			if (depth === 0) blocks.push("");
+			continue;
+		}
 		if (!isClose) {
 			if (depth === 0) start = m.index ?? 0;
 			depth += 1;
 		} else if (depth > 0) {
 			depth -= 1;
 			if (depth === 0 && start >= 0) {
-				blocks.push(xml.slice(start, (m.index ?? 0) + m[0].length));
+				blocks.push(xml.slice(start, (m.index ?? 0) + full.length));
 				start = -1;
 			}
 		}
@@ -324,55 +393,109 @@ function extractTopLevelXmlBlocks(xml: string, tagName: string): string[] {
 	return blocks;
 }
 
+function orderedNodeText(value: unknown): string {
+	if (typeof value === "string" || typeof value === "number") return String(value);
+	if (Array.isArray(value)) return value.map((item) => orderedNodeText(item)).join("");
+	let out = "";
+	for (const [key, children] of Object.entries(recordValue(value))) {
+		if (key === ":@" || key.startsWith("?")) continue;
+		const inner = orderedNodeText(children);
+		out += BLOCK_TAGS.has(key.toLowerCase()) ? ` ${inner} ` : inner;
+	}
+	return out;
+}
+
+function collectOrderedCaptions(orderedRoot: unknown, tag: "fig" | "table-wrap"): Array<{ caption?: string; id?: string; label?: string }> {
+	const out: Array<{ caption?: string; id?: string; label?: string }> = [];
+	const walk = (nodes: unknown): void => {
+		for (const item of arrayValue(nodes)) {
+			const rec = recordValue(item);
+			for (const [key, children] of Object.entries(rec)) {
+				if (key === ":@" || key.startsWith("?")) continue;
+				if (key === tag) {
+					if (out.length < MAX_CAPTIONS_RETURNED) {
+						const attrs = recordValue(rec[":@"]);
+						const childList = arrayValue(children);
+						const labelNode = childList.find((c) => Object.prototype.hasOwnProperty.call(recordValue(c), "label"));
+						const capNode = childList.find((c) => Object.prototype.hasOwnProperty.call(recordValue(c), "caption"));
+						out.push({
+							id: stringValue(attrs["@_id"]),
+							label: labelNode ? truncateText(orderedNodeText(recordValue(labelNode).label), 80) : undefined,
+							caption: capNode ? truncateText(orderedNodeText(recordValue(capNode).caption), 600) : undefined,
+						});
+					}
+				}
+				walk(children);
+			}
+		}
+	};
+	walk(orderedRoot);
+	return out;
+}
+
 function parseJats(xml: string): Record<string, unknown> {
-	const parsed = recordValue(xmlParser.parse(xml));
+	const trimmed = xml.trimStart();
+	if (/^<!doctype\s+html\b|^<html[\s>]/i.test(trimmed)) {
+		throw new ScienceDatabaseRequestError("Europe PMC fullTextXML yerine HTML sayfası döndürdü.", 200);
+	}
+	const parsed = recordValue(xmlParser.parse(trimmed));
 	const article = recordValue(parsed.article);
+	if (!Object.keys(article).length) {
+		throw new ScienceDatabaseRequestError("Europe PMC fullTextXML beklenen article yapısını içermiyor.", 200);
+	}
+	const orderedDoc = orderedXmlParser.parse(trimmed);
 	const body = recordValue(findFirst(article, "body"));
-	const bodyXml = extractTopLevelXmlBlocks(xml, "body")[0] ?? "";
+	const bodyXml = extractTopLevelXmlBlocks(trimmed, "body")[0] ?? "";
 	const rawSecBlocks = bodyXml ? extractTopLevelXmlBlocks(bodyXml, "sec") : [];
 	const sectionNodes = arrayValue(body.sec);
-	const sections = sectionNodes.map((section, index) => {
-		const record = recordValue(section);
-		const rawBlock = rawSecBlocks[index];
-		const rawTitleMatch = rawBlock ? /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(rawBlock) : null;
-		const title = truncateText(rawTitleMatch ? stripJatsMarkup(rawTitleMatch[1]!) : nodeText(record.title), 240);
-		const text = rawBlock
-			? stripJatsMarkup(rawBlock, ["fig", "table-wrap", "ref-list"])
-			: nodeText(record, new Set(["fig", "table-wrap", "ref-list"]));
-		return {
-			index,
-			title,
-			secType: stringValue(record["@_sec-type"]),
-			imrad: classifySection(title, stringValue(record["@_sec-type"])),
-			charCount: text.length,
-			textSnippet: truncateText(text, SECTION_TEXT_SNIPPET_CHARS),
-		};
-	});
-	const figureCaptions = collectNodes(article, "fig").slice(0, MAX_CAPTIONS_RETURNED).map((node) => {
-		const record = recordValue(node);
-		return {
-			id: stringValue(record["@_id"]),
-			label: truncateText(nodeText(record.label), 80),
-			caption: truncateText(nodeText(record.caption), 600),
-		};
-	});
-	const tableCaptions = collectNodes(article, "table-wrap").slice(0, MAX_CAPTIONS_RETURNED).map((node) => {
-		const record = recordValue(node);
-		return {
-			id: stringValue(record["@_id"]),
-			label: truncateText(nodeText(record.label), 80),
-			caption: truncateText(nodeText(record.caption), 600),
-		};
-	});
-	const rawAbstractBlock = extractTopLevelXmlBlocks(xml, "abstract")[0];
-	const abstractCandidates = arrayValue(findFirst(article, "abstract"));
+	const sections = sectionNodes.length
+		? sectionNodes.map((section, index) => {
+			const record = recordValue(section);
+			const hasRaw = index < rawSecBlocks.length;
+			const rawBlock = hasRaw ? rawSecBlocks[index]! : undefined;
+			const directTitle = rawBlock
+				? /^<(?:[a-z_][\w.-]*:)?sec\b[^>]*>(?:\s*<(?:[a-z_][\w.-]*:)?label\b[^>]*>[\s\S]*?<\/(?:[a-z_][\w.-]*:)?label>)*\s*<(?:[a-z_][\w.-]*:)?title\b[^>]*>([\s\S]*?)<\/(?:[a-z_][\w.-]*:)?title>/i.exec(rawBlock)?.[1]
+				: undefined;
+			const title = truncateText(
+				directTitle !== undefined ? stripJatsMarkup(directTitle) : rawBlock === "" ? undefined : nodeText(record.title),
+				240,
+			);
+			const text = rawBlock !== undefined
+				? (rawBlock ? stripJatsMarkup(rawBlock, ["fig", "table-wrap", "ref-list"]) : "")
+				: nodeText(record, new Set(["fig", "table-wrap", "ref-list"]));
+			return {
+				index,
+				title,
+				secType: stringValue(record["@_sec-type"]),
+				imrad: classifySection(title, stringValue(record["@_sec-type"])),
+				charCount: text.length,
+				textSnippet: text ? truncateText(text, SECTION_TEXT_SNIPPET_CHARS) : undefined,
+			};
+		})
+		: (() => {
+			const bodyText = bodyXml ? stripJatsMarkup(bodyXml, ["fig", "table-wrap", "ref-list"]) : nodeText(body, new Set(["fig", "table-wrap", "ref-list"]));
+			if (!bodyText) return [];
+			return [{
+				index: 0,
+				title: undefined,
+				secType: undefined,
+				imrad: "other",
+				charCount: bodyText.length,
+				textSnippet: truncateText(bodyText, SECTION_TEXT_SNIPPET_CHARS),
+			}];
+		})();
+	const figureCaptions = collectOrderedCaptions(orderedDoc, "fig");
+	const tableCaptions = collectOrderedCaptions(orderedDoc, "table-wrap");
+	const frontXml = extractTopLevelXmlBlocks(trimmed, "front")[0] ?? "";
+	const rawAbstractBlock = frontXml ? extractTopLevelXmlBlocks(frontXml, "abstract")[0] : undefined;
+	const abstractCandidates = arrayValue(findFirst(article.front, "abstract"));
 	const abstract = truncateText(
 		rawAbstractBlock ? stripJatsMarkup(rawAbstractBlock) : nodeText(abstractCandidates[0]),
 		ABSTRACT_SNIPPET_CHARS,
 	);
-	const rawTitleMatch = /<article-title\b[^>]*>([\s\S]*?)<\/article-title>/i.exec(xml);
+	const rawTitleMatch = frontXml ? /<(?:[a-z_][\w.-]*:)?article-title\b[^>]*>([\s\S]*?)<\/(?:[a-z_][\w.-]*:)?article-title>/i.exec(frontXml) : null;
 	return {
-		title: truncateText(rawTitleMatch ? stripJatsMarkup(rawTitleMatch[1]!) : nodeText(findFirst(article, "article-title")), 500),
+		title: truncateText(rawTitleMatch ? stripJatsMarkup(rawTitleMatch[1]!) : nodeText(findFirst(article.front, "article-title")), 500),
 		abstract,
 		sectionCount: sections.length,
 		sectionInventory: sections.map((section) => ({
@@ -390,7 +513,7 @@ function parseJats(xml: string): Record<string, unknown> {
 	};
 }
 
-async function fetchArticle(input: InputId, deadlineMs: number): Promise<{ endpoints: string[]; result: Record<string, unknown> }> {
+async function fetchArticle(input: InputId, deadlineMs: number, signal?: AbortSignal): Promise<{ endpoints: string[]; result: Record<string, unknown> }> {
 	if (input.type === "unknown") {
 		return {
 			endpoints: [],
@@ -404,7 +527,7 @@ async function fetchArticle(input: InputId, deadlineMs: number): Promise<{ endpo
 			},
 		};
 	}
-	const availability = await availabilityFor(input);
+	const availability = await availabilityFor(input, signal);
 	const result = { ...availability.record };
 	const pmcid = stringValue(result.pmcid);
 	if (!result.found) return { endpoints: [availability.endpoint], result };
@@ -442,7 +565,7 @@ async function fetchArticle(input: InputId, deadlineMs: number): Promise<{ endpo
 		};
 	}
 	const xmlUrl = new URL(`${EUROPE_PMC_REST_BASE}/${encodeURIComponent(pmcid)}/fullTextXML`);
-	const fetched = await fetchEuropePmcText(xmlUrl);
+	const fetched = await fetchEuropePmcText(xmlUrl, signal);
 	if (fetched.status !== 200 || !fetched.text) {
 		return {
 			endpoints: [availability.endpoint, xmlUrl.toString()],
@@ -461,7 +584,7 @@ async function fetchArticle(input: InputId, deadlineMs: number): Promise<{ endpo
 			...result,
 			fullTextAvailable: true,
 			fullTextStatus: "retrieved",
-			rawXmlBytes: fetched.text.length,
+			rawXmlBytes: Buffer.byteLength(fetched.text, "utf8"),
 			title: stringValue(parsed.title) ?? result.title,
 			abstract: stringValue(parsed.abstract) ?? result.abstract,
 			sectionCount: parsed.sectionCount,
@@ -485,7 +608,7 @@ export async function searchEuropePmcFullText(params: EuropePmcFullTextSearchPar
 	const fetched: Array<{ endpoints: string[]; result: Record<string, unknown> }> = [];
 	const deadlineMs = Date.now() + DEADLINE_MS;
 	for (const input of inputs) {
-		fetched.push(await fetchArticle(input, deadlineMs));
+		fetched.push(await fetchArticle(input, deadlineMs, params.signal));
 	}
 	const results = fetched.map((item) => item.result);
 	const endpoints = fetched.flatMap((item) => item.endpoints);

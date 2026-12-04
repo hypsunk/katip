@@ -1,6 +1,6 @@
 // `katip_kaynak_tara` — `/scrape` deterministik çok dilli kaynak ve DOI/erişim
 // verisi toplayıcısı. Alaka puanı, sentez veya `citations`/`merge` yoktur.
-import { unlinkSync } from "node:fs";
+import { lstatSync, unlinkSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -14,7 +14,7 @@ import {
 	upsertRecordsToLibrary, verifySourcesGate, writeScrapeBundle,
 	type ScrapeProvenanceRow, type ScrapeRecord, type ScrapeScopeRow,
 } from "../../../scripts/lib/research/index.mjs";
-import { asObj, cleanStr as rawCleanStr } from "../../../scripts/lib/research/inventory-biblio.mjs";
+import { asObj, cleanStr as rawCleanStr, linkPreprintRelation } from "../../../scripts/lib/research/inventory-biblio.mjs";
 import { scienceDatabaseSearch, type ScienceDatabaseSearchParams, type ScienceDatabaseSource } from "../databases/science-databases.js";
 import { SciDbBlockedError } from "../databases/science-database-scidb.js";
 import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
@@ -40,11 +40,11 @@ const NON_BATCHED_DOI_CHANNELS = ["trdizin", "dergipark", "doaj", "core", "biorx
 const DOI_STRICT_MATCH_CHANNELS = new Set(["crossref", "pubmed", "europepmc", "dergipark", "doaj", "biorxiv", "medrxiv", "trdizin", "scidb", "iascholar"]);
 const EXTENDED_DISCOVERY_SET = new Set<string>(SCRAPE_EXTENDED_DISCOVERY_CHANNELS);
 const VALID_EXPORT_FORMATS = new Set<ScrapeExportFormat>(["bib", "json", "csv"]);
-const STYLE_LABEL_MAP: Record<string, string> = { apa: "APA 7", isnad: "İSNAD 2", ieee: "IEEE", vancouver: "Vancouver" };
+const STYLE_LABEL_MAP: Record<string, string> = { apa: "APA 7", isnad: "İSNAD 2", ieee: "IEEE", vancouver: "Vancouver", numeric: "Sayısal" };
 
 export type ScrapeSearchFn = (params: ScienceDatabaseSearchParams) => Promise<Record<string, unknown>>;
 export type ScrapeExportFormat = "bib" | "json" | "csv";
-export type ScrapeCitationStyle = "apa" | "isnad" | "ieee" | "vancouver";
+export type ScrapeCitationStyle = "apa" | "isnad" | "ieee" | "vancouver" | "numeric";
 
 export interface BatchScrapeInput {
 	workspace: string; slug: string; topic?: string;
@@ -174,11 +174,11 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	const skippedByEnv: Array<{ channel: string; reason: string }> = [];
 	const discoveryChannels: string[] = (channelPlan ? [...channelPlan.activeChannels] : resolvedChannels.valid).filter((ch) => {
 		if (resolvedChannels.explicit) return true;
-		if (ch === "lens" && !readResearchEnvValue("LENS_API_KEY", workspaceRoot)) {
+		if (ch === "lens" && !readResearchEnvValue("LENS_API_KEY", workspaceRoot)?.trim()) {
 			skippedByEnv.push({ channel: ch, reason: "çağrı yapılmadı: LENS_API_KEY tanımlı değil" });
 			return false;
 		}
-		if (ch === "dimensions" && !readResearchEnvValue("DIMENSIONS_API_KEY", workspaceRoot)) {
+		if (ch === "dimensions" && !readResearchEnvValue("DIMENSIONS_API_KEY", workspaceRoot)?.trim()) {
 			skippedByEnv.push({ channel: ch, reason: "çağrı yapılmadı: DIMENSIONS_API_KEY tanımlı değil" });
 			return false;
 		}
@@ -194,7 +194,8 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		{ lang: "EN", text: enDirect, label: "doğrudan EN" },
 		...(enSyn ? [{ lang: "EN", text: enSyn, label: "eş anlamlı EN" }] : []),
 	];
-	const seenQueryNorm = new Set<string>();
+	const seenByLang = new Map<string, Set<string>>();
+	const trByExact = new Map<string, DiscoveryVariant>();
 	const activeVariants: DiscoveryVariant[] = [];
 	const provenanceRows: ScrapeProvenanceRow[] = [];
 	if (resolvedChannels.unknown.length > 0) {
@@ -216,13 +217,24 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		});
 	}
 	for (const v of rawVariants) {
-		const norm = foldTurkish(v.text).replace(/\s+/gu, " ").trim();
-		if (seenQueryNorm.has(norm)) {
+		const folded = foldTurkish(v.text).replace(/\s+/gu, " ").trim();
+		const exact = v.text.normalize("NFC").replace(/İ/gu, "i").toLowerCase().replace(/\u0307/gu, "").replace(/\s+/gu, " ").trim();
+		const langSeen = seenByLang.get(v.lang) ?? new Set<string>();
+		seenByLang.set(v.lang, langSeen);
+		if (langSeen.has(folded)) {
 			provenanceRows.push({ stage: "keşif", source: "tüm keşif kanalları", language: v.lang, query: v.text, status: "n/a", returned: null, reason: "çağrı yapılmadı: varyant aynı" });
 			continue;
 		}
-		seenQueryNorm.add(norm);
-		activeVariants.push(v);
+		langSeen.add(folded);
+		const matchingTr = v.lang === "EN" ? trByExact.get(exact) : undefined;
+		if (matchingTr) {
+			matchingTr.enText ??= v.text;
+			provenanceRows.push({ stage: "keşif", source: "tüm keşif kanalları", language: v.lang, query: v.text, status: "n/a", returned: null, reason: "çağrı yapılmadı: varyant aynı" });
+			continue;
+		}
+		const entry: DiscoveryVariant = { ...v };
+		if (v.lang === "TR" && !trByExact.has(exact)) trByExact.set(exact, entry);
+		activeVariants.push(entry);
 	}
 
 	// Adım 1: Dil-akıllı yönlendirme + eşzamanlılık havuzu + sayfalama ile keşif.
@@ -301,17 +313,24 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		const hydrated = await runBatchedDoiHydration({ dois: batchDois, workspaceRoot, batchHydrators: deps.batchHydrators, signal: deps.signal, progress: deps.progress });
 		for (const row of hydrated.provenanceRows) provenanceRows.push(row);
 		for (const [doiLower, entries] of hydrated.recordsByDoi.entries()) {
-			const targets = records.filter((r) => r.doi?.toLowerCase() === doiLower);
+			const targets = [...records, ...extraEnrichedRecords].filter((r) => r.doi?.toLowerCase() === doiLower);
 			for (const entry of entries) {
 				const enriched = extractScrapeRecord(entry.raw, entry.source);
 				if (enriched.preprintOfDoi) enqueueDoi(enriched.preprintOfDoi);
 				if (enriched.publishedVersionDoi) enqueueDoi(enriched.publishedVersionDoi);
-				if (targets.length > 0) for (const t of targets) mergeScrapeInto(t, enriched);
-				else extraEnrichedRecords.push(enriched);
+				if (enriched.doi && enriched.doi.toLowerCase() !== doiLower) {
+					for (const t of targets) linkPreprintRelation(t, enriched);
+					extraEnrichedRecords.push(enriched);
+					enqueueDoi(enriched.doi);
+				} else if (targets.length > 0) {
+					for (const t of targets) mergeScrapeInto(t, enriched);
+				} else {
+					extraEnrichedRecords.push(enriched);
+				}
 			}
 		}
 		for (const [doiLower, arxivId] of hydrated.arxivIdsByDoi.entries()) {
-			for (const t of records.filter((r) => r.doi?.toLowerCase() === doiLower)) t.arxivId ??= arxivId;
+			for (const t of [...records, ...extraEnrichedRecords].filter((r) => r.doi?.toLowerCase() === doiLower)) t.arxivId ??= arxivId;
 		}
 	};
 
@@ -320,15 +339,15 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	let doiCursor = 0;
 	let doiDone = 0;
 
-	const runDoiWorkers = async (): Promise<void> => {
+	const runDoiWorkers = async (maxQueueIdx = Number.POSITIVE_INFINITY): Promise<void> => {
 		const worker = async (): Promise<void> => {
 			while (true) {
 				if (deps.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 				const qIdx = doiCursor;
-				if (qIdx >= doiQueue.length) return;
+				if (qIdx >= Math.min(maxQueueIdx, doiQueue.length)) return;
 				doiCursor += 1;
 				const doi = doiQueue[qIdx]!;
-				const targets = records.filter((r) => r.doi?.toLowerCase() === doi.toLowerCase());
+				const targets = [...records, ...extraEnrichedRecords].filter((r) => r.doi?.toLowerCase() === doi.toLowerCase());
 				deps.progress?.setStage("doi_matrix", { status: "running", completed: doiDone, total: doiQueue.length });
 				deps.progress?.update({
 					phase: useBatchedMatrix ? "DOI matrisi yürütülüyor" : "DOI matrisi yürütülüyor",
@@ -343,13 +362,13 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 						if (source === "scidb" && scidbCircuitOpen) return { kind: "row", row: { stage: "DOI takibi", source: "scidb", language: "—", query: doi, status: "blocked", returned: null, reason: `devre kesici: üst üste ${SCIDB_BREAKER_THRESHOLD} altyapı/çerez engeli sonrası atlandı` } };
 						const pairKey = `${source}::${doi.toLowerCase()}`;
 						if (seenPair.has(pairKey)) return { kind: "skip" };
-						seenPair.add(pairKey);
-						if (source === "arxiv" && targets.some((t) => t.arxivId && attemptedArxivIds.has(t.arxivId))) return { kind: "row", row: { stage: "DOI takibi", source: "arxiv", language: "—", query: doi, status: "n/a", returned: null, reason: "bilinen arXiv kimliği zaten getirildi" } };
+						if (source === "arxiv" && targets.some((t) => t.arxivId && attemptedArxivIds.has(t.arxivId))) { seenPair.add(pairKey); return { kind: "row", row: { stage: "DOI takibi", source: "arxiv", language: "—", query: doi, status: "n/a", returned: null, reason: "bilinen arXiv kimliği zaten getirildi" } }; }
 						if (useBatchedMatrix) {
 							if (source === "arxiv" && !targets.some((t) => Boolean(t.arxivId)) && !/^10\.48550\/arxiv\./iu.test(doi)) return { kind: "skip" };
 							if ((source === "biorxiv" || source === "medrxiv") && !doi.toLowerCase().startsWith("10.1101/")) return { kind: "skip" };
 							if ((source === "dergipark" || source === "trdizin") && targets.length > 0 && !targets.some((t) => isTurkishLanguage(t.language) || t.sources.some((s) => ["trdizin", "dergipark", "yoktez", "harman"].includes(s)))) return { kind: "skip" };
 						}
+						seenPair.add(pairKey);
 						if (source === "unpaywall" && (!unpaywallEmail || unpaywallCircuitOpen)) {
 							if (unpaywallMissingLogged) return { kind: "skip" };
 							unpaywallMissingLogged = true;
@@ -428,8 +447,9 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 				doiDone += 1;
 			}
 		};
-		if (doiCursor < doiQueue.length) {
-			await Promise.all(Array.from({ length: Math.min(DOI_MATRIX_CONCURRENCY, doiQueue.length - doiCursor) }, () => worker()));
+		const initialUpper = Math.min(maxQueueIdx, doiQueue.length);
+		if (doiCursor < initialUpper) {
+			await Promise.all(Array.from({ length: Math.min(DOI_MATRIX_CONCURRENCY, initialUpper - doiCursor) }, () => worker()));
 		}
 	};
 
@@ -440,8 +460,9 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 			batchedUpTo = doiQueue.length;
 			await applyBatchedHydration(nextBatch);
 		}
-		if (doiCursor < doiQueue.length) {
-			await runDoiWorkers();
+		const workerLimit = useBatchedMatrix && pass === 0 ? batchedUpTo : Number.POSITIVE_INFINITY;
+		if (doiCursor < Math.min(workerLimit, doiQueue.length)) {
+			await runDoiWorkers(workerLimit);
 		}
 		if (batchedUpTo >= doiQueue.length && doiCursor >= doiQueue.length) break;
 	}
@@ -485,23 +506,22 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		integrityWarnings = gate.warnings;
 	}
 
+	const resolveChannelStatus = (b: ScrapeChannelBucket, partialAsError: boolean): ScrapeScopeRow["status"] =>
+		b.okCount === 0 && b.blockedCount > 0 ? "blocked"
+		: b.okCount === 0 ? "error"
+		: b.returned > 0 ? "ok"
+		: b.blockedCount > 0 ? "blocked"
+		: b.errorCount > 0 ? (partialAsError ? "error" : "partial_error")
+		: "empty";
+
 	const scopeRows: ScrapeScopeRow[] = discoveryChannels.map((channel) => {
 		const b = scopeByChannel.get(channel)!;
-		const status: ScrapeScopeRow["status"] =
-			b.okCount === 0 && b.blockedCount > 0 ? "blocked"
-			: b.okCount === 0 ? "error"
-			: b.returned > 0 ? "ok"
-			: b.blockedCount > 0 ? "blocked"
-			: b.errorCount > 0 ? "partial_error"
-			: "empty";
-		const queryText = b.queries.join(" / ");
-		return { label: CHANNEL_LABELS[channel] ?? channel, query: queryText, status, returned: b.okCount === 0 ? null : b.returned };
+		return { label: CHANNEL_LABELS[channel] ?? channel, query: b.queries.join(" / "), status: resolveChannelStatus(b, false), returned: b.okCount === 0 ? null : b.returned };
 	});
 
 	const channelStats = discoveryChannels.map((channel) => {
 		const b = scopeByChannel.get(channel)!;
-		const status = b.okCount === 0 && b.blockedCount > 0 ? "blocked" : b.okCount === 0 ? "error" : b.returned > 0 ? "ok" : b.errorCount > 0 ? "error" : "empty";
-		return { channel, status, returned: b.okCount === 0 ? null : b.returned, ...(b.errReason ? { detail: b.errReason } : {}) };
+		return { channel, status: resolveChannelStatus(b, true), returned: b.okCount === 0 ? null : b.returned, ...(b.errReason ? { detail: b.errReason } : {}) };
 	});
 
 	const writeBib = exportFormats.includes("bib");
@@ -545,7 +565,10 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 			...(writeCsv ? { csv: serializeScrapeCsv(records, { bom: true }) } : {}),
 		});
 	} catch (error) {
-		try { unlinkSync(allocated.reportPath.absolute); } catch {}
+		try {
+			const st = lstatSync(allocated.reportPath.absolute);
+			if (st.isFile() && st.size === 0) unlinkSync(allocated.reportPath.absolute);
+		} catch {}
 		throw error;
 	}
 
@@ -583,9 +606,12 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	const jsonUri = writeJson ? pathToFileURL(allocated.jsonPath.absolute).href : undefined;
 	const csvUri = writeCsv ? pathToFileURL(allocated.csvPath.absolute).href : undefined;
 
+	const hasIntegrityHits = Boolean(integritySummary && (integritySummary.retracted > 0 || integritySummary.concern > 0 || integritySummary.corrected > 0));
 	const integrityLine = integritySummary
 		? (integritySummary.retractionWatchLoaded === false
-			? `- Çevrimdışı bütünlük: taranamadı (yerel Retraction Watch önbelleği yok; ${integritySummary.total} kaynak doğrulanmadı)`
+			? (hasIntegrityHits
+				? `- Çevrimdışı bütünlük: ${integritySummary.retracted} geri çekilmiş, ${integritySummary.concern} endişe, ${integritySummary.corrected} düzeltme (yerel Retraction Watch önbelleği yok; yalnız üstveri tarandı)`
+				: `- Çevrimdışı bütünlük: taranamadı (yerel Retraction Watch önbelleği yok; ${integritySummary.total} kaynak doğrulanmadı)`)
 			: `- Çevrimdışı bütünlük: ${integritySummary.retracted} geri çekilmiş, ${integritySummary.concern} endişe, ${integritySummary.corrected} düzeltme`)
 		: null;
 
@@ -665,7 +691,7 @@ export function registerBatchScrapeTool(pi: ExtensionAPI): void {
 			if (typeof input.citationStyle === "string") input.citationStyle = input.citationStyle.trim().toLowerCase();
 			if ("channels" in input) { const list = coerceStringArray(input.channels); if (list) input.channels = list; else delete input.channels; }
 			if ("exportFormats" in input) {
-				if (Array.isArray(input.exportFormats) && input.exportFormats.length === 0) input.exportFormats = [];
+				if ((Array.isArray(input.exportFormats) && input.exportFormats.length === 0) || (typeof input.exportFormats === "string" && input.exportFormats.trim() === "[]")) input.exportFormats = [];
 				else { const list = coerceStringArray(input.exportFormats)?.map((s) => s.toLowerCase()); if (list) input.exportFormats = list; else delete input.exportFormats; }
 			}
 			return input as never;
@@ -686,7 +712,7 @@ export function registerBatchScrapeTool(pi: ExtensionAPI): void {
 				channels: Type.Optional(Type.Array(Type.String(), { description: "İsteğe bağlı keşif kanalı alt kümesi." })),
 				domainHint: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("general"), Type.Literal("biomed"), Type.Literal("cs"), Type.Literal("education"), Type.Literal("social"), Type.Literal("engineering")], { description: "İsteğe bağlı konu alanı yönlendirmesi." })),
 				exportFormats: Type.Optional(Type.Array(Type.Union([Type.Literal("bib"), Type.Literal("json"), Type.Literal("csv")]), { description: "Üretilecek dışa aktarım biçimleri (varsayılan: bib, json, csv)." })),
-				citationStyle: Type.Optional(Type.Union([Type.Literal("apa"), Type.Literal("isnad"), Type.Literal("ieee"), Type.Literal("vancouver")], { description: "Kaynakça stili: apa, isnad, ieee veya vancouver." })),
+				citationStyle: Type.Optional(Type.Union([Type.Literal("apa"), Type.Literal("isnad"), Type.Literal("ieee"), Type.Literal("vancouver"), Type.Literal("numeric")], { description: "Kaynakça stili: apa, isnad, ieee, vancouver veya numeric." })),
 				locale: Type.Optional(Type.Union([Type.Literal("tr-TR"), Type.Literal("en-US")], { description: "Kaynakça dili: tr-TR veya en-US." })),
 				saveToLibrary: Type.Optional(Type.Boolean({ description: "Tekilleştirilen kayıtları outputs/.library/references.json içine kaydeder (varsayılan: true)." })),
 				verifyIntegrity: Type.Optional(Type.Boolean({ description: "Yerel Retraction Watch önbelleğiyle çevrimdışı bütünlük denetimi çalıştırır." })),

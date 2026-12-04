@@ -387,7 +387,7 @@ async function fetchEuropePmcCitedBy(
 		.map(recordValue)
 		.filter((hit) => Boolean(stringValue(hit.source) && stringValue(hit.id)));
 	const exactDoiHits = validHits.filter((hit) => normalizeDoi(hit.doi) === doi);
-	const candidates = exactDoiHits.length ? exactDoiHits : validHits;
+	const candidates = exactDoiHits;
 	const chosen = candidates.find((hit) => stringValue(hit.source)?.toUpperCase() === "MED")
 		?? candidates.find((hit) => stringValue(hit.source)?.toUpperCase() === "PMC")
 		?? candidates[0];
@@ -419,16 +419,28 @@ async function runSourceAdapter(
 	if (custom) {
 		payload = recordValue(await custom(doi, options));
 	} else if (source === "opencitations") {
-		payload = recordValue(await searchOpenCitations({ query: `citations:${doi}`, limit: options.limit, sort: options.sort }));
+		payload = recordValue(await searchOpenCitations({ query: `citations:${doi}`, limit: options.limit, signal: options.signal, sort: options.sort }));
 	} else if (source === "semanticscholar") {
-		payload = recordValue(await citationContexts({ query: `DOI:${doi}`, limit: options.limit }));
+		try {
+			payload = recordValue(await citationContexts({ query: `DOI:${doi}`, limit: options.limit, signal: options.signal }));
+		} catch (error) {
+			if (error instanceof Error && /\(HTTP 404\)/.test(error.message)) return { endpoints: [], rows: [] };
+			throw error;
+		}
 	} else if (source === "openalex") {
 		const exactQuery = options.sort === "pub_date"
 			? `openalex_citations:https://doi.org/${doi} sort=pub_date`
 			: `openalex_citations:https://doi.org/${doi}`;
-		const res = await searchExactOpenAlex(exactQuery, options.limit, options.sort, options.signal);
-		if (!res) throw new Error("OpenAlex ileri atıf sorgusu çözümlenemedi.");
-		payload = recordValue(res);
+		try {
+			const res = await searchExactOpenAlex(exactQuery, options.limit, options.sort, options.signal);
+			if (!res) throw new Error("OpenAlex ileri atıf sorgusu çözümlenemedi.");
+			payload = recordValue(res);
+		} catch (error) {
+			if (error instanceof Error && /^OpenAlex üzerinde .* için çalışma bulunamadı\.$/.test(error.message)) {
+				return { endpoints: [], rows: [] };
+			}
+			throw error;
+		}
 	} else {
 		payload = await fetchEuropePmcCitedBy(doi, options);
 	}
@@ -532,6 +544,7 @@ function rowToCluster(row: NormalizedCitingRow): CitedByRecord {
 function mergeCitingRows(rows: NormalizedCitingRow[]): { duplicates: number; records: CitedByRecord[] } {
 	const clusters: Array<CitedByRecord | undefined> = [];
 	const keyToCluster = new Map<string, number>();
+	const ambiguousTitleKeys = new Set<string>();
 
 	for (const row of rows) {
 		const keys = identityKeysFor(row);
@@ -539,17 +552,25 @@ function mergeCitingRows(rows: NormalizedCitingRow[]): { duplicates: number; rec
 
 		const matchingIndices: number[] = [];
 		for (const key of keys) {
+			if (key.startsWith("title:") && ambiguousTitleKeys.has(key)) continue;
 			const idx = keyToCluster.get(key);
 			if (idx === undefined || matchingIndices.includes(idx)) continue;
 			const candidate = clusters[idx];
 			if (candidate && identifiersCompatible(candidate, row)) matchingIndices.push(idx);
+			else if (candidate && key.startsWith("title:")) {
+				ambiguousTitleKeys.add(key);
+				keyToCluster.delete(key);
+			}
 		}
 
 		const incoming = rowToCluster(row);
 		if (!matchingIndices.length) {
 			const newIdx = clusters.length;
 			clusters.push(incoming);
-			for (const key of keys) keyToCluster.set(key, newIdx);
+			for (const key of keys) {
+				if (key.startsWith("title:") && ambiguousTitleKeys.has(key)) continue;
+				keyToCluster.set(key, newIdx);
+			}
 			continue;
 		}
 
@@ -567,7 +588,10 @@ function mergeCitingRows(rows: NormalizedCitingRow[]): { duplicates: number; rec
 			}
 		}
 
-		for (const key of [...identityKeysFor(primary), ...keys]) keyToCluster.set(key, primaryIdx);
+		for (const key of [...identityKeysFor(primary), ...keys]) {
+			if (key.startsWith("title:") && ambiguousTitleKeys.has(key)) continue;
+			keyToCluster.set(key, primaryIdx);
+		}
 	}
 
 	const records = clusters

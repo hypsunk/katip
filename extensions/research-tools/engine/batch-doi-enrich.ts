@@ -50,6 +50,17 @@ export function checkAborted(signal?: AbortSignal): void {
 	if (signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 }
 
+export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+	checkAborted(signal);
+	if (ms <= 0) return Promise.resolve();
+	return new Promise((resolve, reject) => {
+		const onAbort = () => { clearTimeout(timer); reject(new Error("İşlem kullanıcı tarafından iptal edildi.")); };
+		const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+		(timer as { unref?: () => void }).unref?.();
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
 /** Ortam değişkenini süreç ortamı > çalışma alanı `.env` > `~/.katip/.env` sırasıyla okur. */
 export function readResearchEnvValue(key: string, workspaceRoot?: string): string | undefined {
 	if (workspaceRoot) {
@@ -178,8 +189,7 @@ async function fetchJsonWithRetry(url: URL, init: RequestInit = {}, signal?: Abo
 			if (!status || !RETRYABLE_HTTP.has(status) || attempt >= maxAttempts) break;
 			const retryAfter = error instanceof ScienceDatabaseRequestError ? error.retryAfterMs : undefined;
 			const waitMs = typeof retryAfter === "number" ? Math.min(8_000, Math.max(0, retryAfter)) : Math.min(8_000, 600 * (2 ** (attempt - 1)));
-			await new Promise((r) => setTimeout(r, waitMs));
-			checkAborted(signal);
+			await sleepWithSignal(waitMs, signal);
 		}
 	}
 	throw lastError;
@@ -236,7 +246,7 @@ export async function hydrateOpenAlexBatch(
 	for (let i = 0; i < chunks.length; i += 1) {
 		const chunk = chunks[i]!;
 		checkAborted(ctx.signal);
-		if (i > 0) await new Promise((r) => setTimeout(r, 150));
+		if (i > 0) await sleepWithSignal(150, ctx.signal);
 		const url = new URL("https://api.openalex.org/works");
 		url.search = new URLSearchParams({
 			filter: `doi:${chunk.map((d) => `https://doi.org/${d}`).join("|")}`,
@@ -256,7 +266,8 @@ export async function hydrateOpenAlexBatch(
 			if (apiKey) url.searchParams.set("api_key", apiKey);
 			if (mailto) url.searchParams.set("mailto", mailto);
 			mapWork(asObj(await fetchJsonWithRetry(url, {}, ctx.signal)));
-		} catch {
+		} catch (error) {
+			if (ctx.signal?.aborted) throw error;
 			// Özel karakterli tekil DOI başarısızlığı diğerlerini etkilemez.
 		}
 	}
@@ -274,7 +285,10 @@ function normalizeAuthorsList(value: unknown): string[] {
 			return trimmed.split(";").map(cleanNull).filter((s): s is string => Boolean(s));
 		}
 		// "Soyad, A." veya "Soyad, Ad" biçimindeki tek yazarı virgülden ikiye bölme.
-		if (/^[^,]+,\s*(?:[\p{L}]\.?\s*){1,3}$/u.test(trimmed)) return [trimmed];
+		if (
+			/^[^,]+,\s*(?:[\p{L}]\.?\s*){1,3}$/u.test(trimmed)
+			|| /^[\p{L}'’\-]+,\s*[\p{L}'’\-]+(?:\s+[\p{L}'’\-]+\.?){0,2}$/u.test(trimmed)
+		) return [trimmed];
 		return trimmed.split(",").map(cleanNull).filter((s): s is string => Boolean(s));
 	}
 	if (!Array.isArray(value)) return [];
@@ -346,7 +360,7 @@ export function extractScrapeRecord(raw: unknown, source: string, queryVariant?:
 	// Kanonik semantik (`linkPreprintRelation` ile aynı):
 	// ön baskı kaydında `publishedVersionDoi` yayınlanmış DOI'yi, yayın kaydında `preprintOfDoi` ön baskı DOI'sini taşır.
 	const preprintOfDoi = normalizeDoi(row.preprintOfDoi ?? row.preprintDoi ?? row.preprint_doi);
-	const publishedVersionDoi = normalizeDoi(row.publishedVersionDoi ?? row.published_doi);
+	const publishedVersionDoi = normalizeDoi(row.publishedVersionDoi ?? row.publishedDoi ?? row.published_doi ?? row.published);
 	const record: ScrapeRecord & { isRetracted?: boolean; issn?: string | null; integrity?: string | null } = {
 		title: cleanNull(row.title) ?? "(Başlıksız kayıt)", authors: normalizeAuthorsList(row.authors),
 		year: normalizeYearValue(row.year ?? row.publicationYear ?? row.publicationDate ?? row.publishedDate ?? row.published_date ?? row.date),

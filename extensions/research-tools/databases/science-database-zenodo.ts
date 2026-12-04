@@ -33,9 +33,24 @@ const MAX_RETRY_MS = 5_000;
 
 const zenodoPacer = createRequestPacer();
 
-function sleep(ms: number): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setTimeout(resolve, ms);
+function abortError(signal: AbortSignal): Error {
+	if (signal.reason instanceof Error) return signal.reason;
+	return Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortError(signal));
+	if (ms <= 0) return Promise.resolve();
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	const onAbort = () => {
+		clearTimeout(timer);
+		reject(abortError(signal!));
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return promise;
 }
 
@@ -49,6 +64,15 @@ function arrayValue(value: unknown): unknown[] {
 
 function stringValue(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function httpUrl(value: unknown): string | undefined {
+	const raw = stringValue(value);
+	return raw && /^https?:\/\//i.test(raw) ? raw : undefined;
+}
+
+function escapeLuceneQuoted(value: string): string {
+	return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
 function numberValue(value: unknown): number | undefined {
@@ -130,6 +154,9 @@ function parseZenodoQuery(raw: string): {
 		else yearTo = year;
 		return " ";
 	});
+	if (yearFrom && yearTo && Number(yearFrom) > Number(yearTo)) {
+		throw new Error(`Zenodo geçersiz yıl aralığı: year_from (${yearFrom}) year_to (${yearTo}) değerinden büyük olamaz.`);
+	}
 	return {
 		query: query.replace(/\s+/g, " ").trim(),
 		...(resourceType ? { resourceType } : {}),
@@ -168,10 +195,10 @@ function normalizeZenodoRecord(item: unknown, abstractChars: number): Record<str
 	const publicationDate = stringValue(meta.publication_date) ?? stringValue(rec.created);
 	const year = yearFromDate(publicationDate);
 	const abstract = truncate(cleanHtml(stringValue(meta.description)), abstractChars);
-	const url = stringValue(links.self_html)
-		?? stringValue(links.html)
-		?? stringValue(rec.doi_url)
-		?? (id ? `https://zenodo.org/records/${id}` : undefined);
+	const url = httpUrl(links.self_html)
+		?? httpUrl(links.html)
+		?? httpUrl(rec.doi_url)
+		?? (id ? `https://zenodo.org/records/${encodeURIComponent(id)}` : undefined);
 
 	const fileUrls: string[] = [];
 	const pdfUrls: string[] = [];
@@ -219,7 +246,12 @@ function normalizeZenodoRecord(item: unknown, abstractChars: number): Record<str
 	};
 }
 
-async function fetchZenodoJson(url: URL, allowNotFound: boolean): Promise<{ status: number; payload?: Record<string, unknown> }> {
+async function fetchZenodoJson(
+	url: URL,
+	allowNotFound: boolean,
+	signal?: AbortSignal,
+): Promise<{ status: number; payload?: Record<string, unknown> }> {
+	if (signal?.aborted) throw abortError(signal);
 	const token = readDatabaseEnv("ZENODO_TOKEN");
 	const headers: Record<string, string> = {
 		accept: "application/json",
@@ -228,13 +260,14 @@ async function fetchZenodoJson(url: URL, allowNotFound: boolean): Promise<{ stat
 	if (token) headers.authorization = `Bearer ${token}`;
 
 	for (let attempt = 0; ; attempt += 1) {
+		if (signal?.aborted) throw abortError(signal);
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 		let retryMs: number | undefined;
 		try {
 			const response = await zenodoPacer(ZENODO_MIN_GAP_MS, () => fetch(url, {
 				headers,
-				signal: combineAdapterSignal(controller.signal),
+				signal: combineAdapterSignal(controller.signal, signal),
 			}));
 			if (allowNotFound && response.status === 404) {
 				await response.body?.cancel();
@@ -282,7 +315,7 @@ async function fetchZenodoJson(url: URL, allowNotFound: boolean): Promise<{ stat
 		} finally {
 			clearTimeout(timeout);
 		}
-		if (retryMs !== undefined) await sleep(retryMs);
+		if (retryMs !== undefined) await sleep(retryMs, signal);
 	}
 }
 
@@ -300,7 +333,7 @@ export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<s
 	const recordId = zenodoRecordId(raw);
 	if (recordId) {
 		const url = new URL(`${ZENODO_RECORDS_URL}/${encodeURIComponent(recordId)}`);
-		const fetched = await fetchZenodoJson(url, true);
+		const fetched = await fetchZenodoJson(url, true, params.signal);
 		if (fetched.status === 404) {
 			return {
 				schema: "katip.scienceDatabaseSearch.v1",
@@ -333,9 +366,9 @@ export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<s
 	const doi = normalizeDoi(raw);
 	if (doi) {
 		const url = new URL(ZENODO_RECORDS_URL);
-		url.searchParams.set("q", `doi:"${doi}"`);
+		url.searchParams.set("q", `doi:"${escapeLuceneQuoted(doi)}"`);
 		url.searchParams.set("size", String(Math.min(limit, 10)));
-		const fetched = await fetchZenodoJson(url, false);
+		const fetched = await fetchZenodoJson(url, false, params.signal);
 		const hits = recordValue(fetched.payload?.hits);
 		const results = arrayValue(hits.hits)
 			.map((item) => normalizeZenodoRecord(item, abstractChars))
@@ -364,10 +397,12 @@ export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<s
 	const hasToken = Boolean(readDatabaseEnv("ZENODO_TOKEN"));
 	const pageSize = Math.min(limit, hasToken ? MAX_AUTH_PAGE_SIZE : MAX_ANON_PAGE_SIZE);
 	const maxPages = Math.min(4, Math.ceil(limit / pageSize));
-	const dateFilter = parsed.yearFrom || parsed.yearTo
-		? ` publication_date:[${parsed.yearFrom ?? "1900"}-01-01 TO ${parsed.yearTo ?? "2100"}-12-31]`
+	const hasDateFilter = Boolean(parsed.yearFrom || parsed.yearTo);
+	const baseQuery = hasDateFilter && /\bOR\b/i.test(parsed.query) ? `(${parsed.query})` : parsed.query;
+	const dateFilter = hasDateFilter
+		? ` AND publication_date:[${parsed.yearFrom ?? "1900"}-01-01 TO ${parsed.yearTo ?? "2100"}-12-31]`
 		: "";
-	const upstreamQuery = `${parsed.query}${dateFilter}`;
+	const upstreamQuery = `${baseQuery}${dateFilter}`;
 	const upstreamSort = sort === "pub_date" ? "newest" : "bestmatch";
 
 	const endpoints: string[] = [];
@@ -382,7 +417,7 @@ export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<s
 		url.searchParams.set("page", String(page));
 		if (parsed.resourceType) url.searchParams.set("type", parsed.resourceType);
 
-		const fetched = await fetchZenodoJson(url, false);
+		const fetched = await fetchZenodoJson(url, false, params.signal);
 		endpoints.push(url.toString());
 		const hits = recordValue(fetched.payload?.hits);
 		totalCount ??= numberValue(hits.total) ?? numberValue(recordValue(hits.total).value);

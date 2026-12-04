@@ -146,6 +146,12 @@ function clampLimit(value: number | undefined): number {
 function normalizeYearBounds(rawFrom: number | undefined, rawTo: number | undefined): { yearFrom?: number; yearTo?: number } {
 	const yearFrom = typeof rawFrom === "number" && Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : undefined;
 	const yearTo = typeof rawTo === "number" && Number.isFinite(rawTo) ? Math.trunc(rawTo) : undefined;
+	if (yearFrom !== undefined && (yearFrom < 1500 || yearFrom > 2100)) {
+		throw new Error(`Geçersiz yıl sınırı: yearFrom (${yearFrom}) 1500 ile 2100 arasında olmalıdır.`);
+	}
+	if (yearTo !== undefined && (yearTo < 1500 || yearTo > 2100)) {
+		throw new Error(`Geçersiz yıl sınırı: yearTo (${yearTo}) 1500 ile 2100 arasında olmalıdır.`);
+	}
 	if (yearFrom !== undefined && yearTo !== undefined && yearFrom > yearTo) {
 		throw new Error(`Geçersiz yıl aralığı: yearFrom (${yearFrom}) yearTo (${yearTo}) değerinden büyük olamaz.`);
 	}
@@ -170,10 +176,13 @@ function formatQueryForChannel(
 	}
 	const dateCfg = DATE_BOUND_FORMATS[channel];
 	if (dateCfg && (yearFrom !== undefined || yearTo !== undefined)) {
-		const fromYear = yearFrom ?? dateCfg.defaultFrom;
+		const fromYear = yearFrom ?? Math.min(dateCfg.defaultFrom, yearTo!);
 		const toYear = yearTo ?? Math.max(fromYear, new Date().getUTCFullYear() + 1);
 		const s = dateCfg.sep;
-		return `${query} date_from=${fromYear}${s}01${s}01 date_to=${toYear}${s}12${s}31`;
+		const parts = [query];
+		if (!/\bdate_from=/iu.test(query)) parts.push(`date_from=${fromYear}${s}01${s}01`);
+		if (!/\bdate_to=/iu.test(query)) parts.push(`date_to=${toYear}${s}12${s}31`);
+		return parts.join(" ");
 	}
 	return query;
 }
@@ -360,7 +369,7 @@ function normalizeChannelResponse(
 	const provenance = result.provenance && typeof result.provenance === "object" ? (result.provenance as Record<string, unknown>) : {};
 	const effectiveSource = typeof result.source === "string" && result.source ? result.source : channel;
 	const effectiveIndex = provenance.resolvedVia === "europepmc" ? "europepmc" : effectiveSource;
-	const totalCount = typeof result.totalCount === "number" ? result.totalCount : undefined;
+	const totalCount = typeof result.totalCount === "number" && Number.isFinite(result.totalCount) ? result.totalCount : undefined;
 
 	if (result.blocked === true || result.status === "blocked") {
 		const blockReason = cleanText(result.note) || cleanText(result.reason) || cleanText(result.message) || "bot koruması / erişim engeli";
@@ -369,7 +378,7 @@ function normalizeChannelResponse(
 	}
 
 	const rawRows = Array.isArray(result.results) ? result.results : [];
-	const rawReturned = typeof result.returned === "number" ? result.returned : rawRows.length;
+	const rawReturned = typeof result.returned === "number" && Number.isFinite(result.returned) ? result.returned : rawRows.length;
 	const mapped = rawRows.map((item) => extractCanonicalRow(item, channel, effectiveIndex));
 	const filtered = filterRowsByYear(channel, mapped, ctx.yearFrom, ctx.yearTo);
 	const filteredOut = mapped.length - filtered.length;
@@ -657,7 +666,7 @@ export async function runBatchDiscovery(
 	deps.progress?.update({ phase: "Kayıtlar tekilleştiriliyor", detail: `${rawRows.length} ham kayıt alaka sırasına göre birleştiriliyor`, completed: activeCalls, total: activeCalls }, { force: true });
 
 	const deduped = dedupeCanonicalRecords(rawRows);
-	const ranked = rankDiscoveryRecords(deduped.records, { topic: topic || englishQuery, englishQuery, extraEnglishQueries, turkishDirect, turkishSynonym });
+	const ranked = rankDiscoveryRecords(deduped.records, { topic: topic || undefined, englishQuery, extraEnglishQueries, turkishDirect, turkishSynonym });
 	const rankedRecords = ranked.ranked.map((record, index) => ({ ...record, recordId: `R${index + 1}` }));
 	const channelStats = summarizeChannelStats(requestedChannels, settled, skippedReasons);
 	const inventory: ResearchInventory = {

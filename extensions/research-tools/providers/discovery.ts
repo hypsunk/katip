@@ -99,7 +99,9 @@ export function registerDiscoveryCommands(pi: ExtensionAPI): void {
 	pi.registerCommand("araclar", {
 		description: "Araştırma araçlarını kaynakları ve parametre özetleriyle gösterir.",
 		handler: async (args, ctx) => {
-			const filter = typeof args === "string" ? args.trim().toLocaleLowerCase("tr-TR") : "";
+			const rawFilter = typeof args === "string" ? args.trim() : "";
+			const filter = rawFilter.toLocaleLowerCase("tr-TR");
+			const asciiFilter = rawFilter.toLowerCase();
 			const allTools = pi
 				.getAllTools()
 				.filter(isPublicTool)
@@ -108,7 +110,11 @@ export function registerDiscoveryCommands(pi: ExtensionAPI): void {
 			const tools = filter
 				? allTools.filter((entry) => {
 					const desc = (PACKAGE_TOOL_DESCRIPTIONS[entry.name] ?? entry.description ?? "").toLocaleLowerCase("tr-TR");
-					return entry.name.toLocaleLowerCase("tr-TR").includes(filter) || desc.includes(filter);
+					return (
+						entry.name.toLowerCase().includes(asciiFilter) ||
+						entry.name.toLocaleLowerCase("tr-TR").includes(filter) ||
+						desc.includes(filter)
+					);
 				})
 				: allTools;
 			if (tools.length === 0) {

@@ -20,6 +20,7 @@ const RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
 const MAX_ADVERSE_EVENTS = 15;
 
 const clinicalTrialsPacer = createRequestPacer();
+const NEVER_ABORTED = new AbortController().signal;
 
 let timeoutMs = REQUEST_TIMEOUT_MS;
 let retryDelayMs = DEFAULT_RETRY_DELAY_MS;
@@ -43,14 +44,14 @@ type ParsedClinicalTrialsQuery =
 	| { mode: "nct"; nctId: string }
 	| {
 		cond?: string;
+		dateFrom?: string;
+		dateTo?: string;
 		hasResults?: boolean;
 		intr?: string;
 		mode: "search";
 		pageToken?: string;
 		status?: string;
 		term: string;
-		yearFrom?: number;
-		yearTo?: number;
 	};
 
 function recordValue(value: unknown): Record<string, unknown> {
@@ -90,10 +91,59 @@ function truncateText(value: string | undefined, maxChars: number): string | und
 	return clean.length > maxChars ? `${clean.slice(0, maxChars).trimEnd()}...` : clean;
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (ms <= 0) return Promise.resolve();
+	if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
 	const pending = Promise.withResolvers<void>();
-	setTimeout(pending.resolve, ms);
+	const onAbort = (): void => {
+		clearTimeout(timer);
+		pending.reject(signal!.reason ?? new DOMException("This operation was aborted", "AbortError"));
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		pending.resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return pending.promise;
+}
+
+function isValidCalendarDate(y: number, m: number, d: number): boolean {
+	if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+	const dt = new Date(Date.UTC(y, m - 1, d));
+	return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function monthEndDay(y: number, m: number): string {
+	return String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, "0");
+}
+
+function normalizeDateBound(raw: string, boundary: "from" | "to"): string | undefined {
+	const full = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+	if (full) {
+		const [y, m, d] = [Number(full[1]), Number(full[2]), Number(full[3])];
+		return isValidCalendarDate(y, m, d) ? `${full[1]}-${full[2]}-${full[3]}` : undefined;
+	}
+	const ym = raw.match(/^(\d{4})-(\d{2})$/);
+	if (ym) {
+		const [y, m] = [Number(ym[1]), Number(ym[2])];
+		if (m < 1 || m > 12) return undefined;
+		return `${ym[1]}-${ym[2]}-${boundary === "from" ? "01" : monthEndDay(y, m)}`;
+	}
+	const y = raw.match(/^(\d{4})$/);
+	if (y?.[1]) return `${y[1]}-${boundary === "from" ? "01-01" : "12-31"}`;
+	return undefined;
+}
+
+function startDateMatchesRange(startDate: string | undefined, dateFrom?: string, dateTo?: string): boolean {
+	if (!startDate || (!dateFrom && !dateTo)) return true;
+	const clean = startDate.trim();
+	const ym = clean.match(/^(\d{4})-(\d{2})$/);
+	const low = /^\d{4}$/.test(clean) ? `${clean}-01-01` : ym ? `${clean}-01` : /^\d{4}-\d{2}-\d{2}$/.test(clean) ? clean : undefined;
+	const high = /^\d{4}$/.test(clean) ? `${clean}-12-31` : ym ? `${clean}-${monthEndDay(Number(ym[1]), Number(ym[2]))}` : low;
+	if (!low || !high) return true;
+	if (dateFrom && high < dateFrom) return false;
+	if (dateTo && low > dateTo) return false;
+	return true;
 }
 
 function parseNctId(raw: string): string | undefined {
@@ -118,8 +168,8 @@ function parseClinicalTrialsQuery(rawQuery: string): ParsedClinicalTrialsQuery {
 	let status: string | undefined;
 	let hasResults: boolean | undefined;
 	let pageToken: string | undefined;
-	let yearFrom: number | undefined;
-	let yearTo: number | undefined;
+	let dateFrom: string | undefined;
+	let dateTo: string | undefined;
 
 	const term = trimmed
 		.replace(/(?:^|\s)(cond|intr|status|has_results|page_token|pageToken|year_from|year_to|date_from|date_to|abstracts)=(?:"([^"]+)"|([^\s]+))/gi, (_match, rawKey: string, quoted?: string, unquoted?: string) => {
@@ -135,21 +185,23 @@ function parseClinicalTrialsQuery(rawQuery: string): ParsedClinicalTrialsQuery {
 			} else if (key === "page_token" || key === "pagetoken") {
 				pageToken = val;
 			} else if (key === "year_from" || key === "date_from") {
-				const m = val.match(/^(\d{4})/);
-				if (m?.[1]) yearFrom = Number.parseInt(m[1], 10);
+				const bound = normalizeDateBound(val, "from");
+				if (!bound) throw new Error(`Geçersiz ${key} değeri: "${val}". YYYY, YYYY-MM veya geçerli YYYY-MM-DD beklenir.`);
+				dateFrom = bound;
 			} else if (key === "year_to" || key === "date_to") {
-				const m = val.match(/^(\d{4})/);
-				if (m?.[1]) yearTo = Number.parseInt(m[1], 10);
+				const bound = normalizeDateBound(val, "to");
+				if (!bound) throw new Error(`Geçersiz ${key} değeri: "${val}". YYYY, YYYY-MM veya geçerli YYYY-MM-DD beklenir.`);
+				dateTo = bound;
 			}
 			return " ";
 		})
 		.replace(/\s+/g, " ")
 		.trim();
 
-	if (!term && !cond && !intr && !status && hasResults === undefined) {
+	if (!term && !cond && !intr && !status && hasResults === undefined && !dateFrom && !dateTo) {
 		throw new Error("ClinicalTrials.gov araması için arama terimi veya filtre gerekir.");
 	}
-	return { cond, hasResults, intr, mode: "search", pageToken, status, term, yearFrom, yearTo };
+	return { cond, dateFrom, dateTo, hasResults, intr, mode: "search", pageToken, status, term };
 }
 
 function normalizeOutcomes(raw: unknown): Array<Record<string, unknown>> {
@@ -334,13 +386,16 @@ async function fetchClinicalTrialsJson(
 	url: URL,
 	options: { allowNotFound?: boolean } = {},
 ): Promise<Record<string, unknown> | undefined> {
-	return clinicalTrialsPacer(MIN_GAP_MS, async () => {
-		let lastError: unknown;
-		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+	const callerSignal = combineAdapterSignal(NEVER_ABORTED);
+	let lastError: unknown;
+	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+		if (callerSignal.aborted) throw callerSignal.reason ?? new DOMException("This operation was aborted", "AbortError");
+		const outcome = await clinicalTrialsPacer(MIN_GAP_MS, async (): Promise<
+			| { ok: true; value: Record<string, unknown> | undefined }
+			| { error: unknown; ok: false; retryable: boolean; waitMs: number }
+		> => {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), timeoutMs);
-			let retryable = false;
-			let waitMs = retryDelayMs;
 			try {
 				const response = await fetch(url, {
 					headers: { accept: "application/json", "user-agent": USER_AGENT },
@@ -348,55 +403,57 @@ async function fetchClinicalTrialsJson(
 				});
 				if (options.allowNotFound && response.status === 404) {
 					await response.body?.cancel();
-					return undefined;
+					return { ok: true, value: undefined };
 				}
 				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
 				if (!response.ok) {
 					await response.body?.cancel();
-					lastError = new ScienceDatabaseRequestError(
-						`ClinicalTrials.gov isteği başarısız: ${response.status} ${response.statusText}`,
-						response.status,
-						retryAfterMs,
-					);
-					waitMs = retryAfterMs ?? retryDelayMs;
-					retryable = RETRY_STATUSES.has(response.status) && waitMs <= MAX_SERVER_RETRY_MS;
-				} else {
-					const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-					const text = await response.text();
-					const trimmed = text.trimStart();
-					if (contentType.includes("text/html") || trimmed.startsWith("<")) {
-						throw new ScienceDatabaseRequestError("ClinicalTrials.gov JSON yerine HTML yanıtı döndürdü.", response.status);
-					}
-					if (!trimmed) {
-						throw new ScienceDatabaseRequestError("ClinicalTrials.gov boş yanıt döndürdü.", response.status);
-					}
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(trimmed);
-					} catch {
-						throw new ScienceDatabaseRequestError("ClinicalTrials.gov yanıtı geçerli JSON değil.", response.status);
-					}
-					if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-						throw new ScienceDatabaseRequestError("ClinicalTrials.gov beklenmeyen JSON kök yapısı döndürdü.", response.status);
-					}
-					return parsed as Record<string, unknown>;
+					const waitMs = retryAfterMs ?? retryDelayMs;
+					return {
+						ok: false,
+						error: new ScienceDatabaseRequestError(
+							`ClinicalTrials.gov isteği başarısız: ${response.status} ${response.statusText}`,
+							response.status,
+							retryAfterMs,
+						),
+						waitMs,
+						retryable: RETRY_STATUSES.has(response.status) && waitMs <= MAX_SERVER_RETRY_MS,
+					};
 				}
+				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+				const text = await response.text();
+				const trimmed = text.trimStart();
+				if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+					throw new ScienceDatabaseRequestError("ClinicalTrials.gov JSON yerine HTML yanıtı döndürdü.", response.status);
+				}
+				if (!trimmed) {
+					throw new ScienceDatabaseRequestError("ClinicalTrials.gov boş yanıt döndürdü.", response.status);
+				}
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(trimmed);
+				} catch {
+					throw new ScienceDatabaseRequestError("ClinicalTrials.gov yanıtı geçerli JSON değil.", response.status);
+				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError("ClinicalTrials.gov beklenmeyen JSON kök yapısı döndürdü.", response.status);
+				}
+				return { ok: true, value: parsed as Record<string, unknown> };
 			} catch (error) {
 				if (error instanceof ScienceDatabaseRequestError) {
-					lastError = error;
-					retryable = false;
-				} else {
-					lastError = error;
-					retryable = true;
+					return { ok: false, error, retryable: false, waitMs: retryDelayMs };
 				}
+				return { ok: false, error, retryable: !callerSignal.aborted, waitMs: retryDelayMs };
 			} finally {
 				clearTimeout(timer);
 			}
-			if (!retryable || attempt === MAX_ATTEMPTS) break;
-			await sleep(waitMs);
-		}
-		throw lastError;
-	});
+		});
+		if (outcome.ok) return outcome.value;
+		lastError = outcome.error;
+		if (callerSignal.aborted || !outcome.retryable || attempt === MAX_ATTEMPTS) break;
+		await sleep(outcome.waitMs, callerSignal);
+	}
+	throw lastError;
 }
 
 export async function searchClinicalTrials(params: ClinicalTrialsSearchParams): Promise<Record<string, unknown>> {
@@ -457,9 +514,9 @@ export async function searchClinicalTrials(params: ClinicalTrialsSearchParams): 
 		if (parsed.hasResults !== undefined) {
 			advClauses.push(`AREA[HasResults]${parsed.hasResults ? "true" : "false"}`);
 		}
-		if (parsed.yearFrom !== undefined || parsed.yearTo !== undefined) {
-			const start = parsed.yearFrom !== undefined ? `${parsed.yearFrom}-01-01` : "MIN";
-			const end = parsed.yearTo !== undefined ? `${parsed.yearTo}-12-31` : "MAX";
+		if (parsed.dateFrom !== undefined || parsed.dateTo !== undefined) {
+			const start = parsed.dateFrom ?? "MIN";
+			const end = parsed.dateTo ?? "MAX";
 			advClauses.push(`AREA[StartDate]RANGE[${start},${end}]`);
 		}
 		if (advClauses.length) {
@@ -478,9 +535,8 @@ export async function searchClinicalTrials(params: ClinicalTrialsSearchParams): 
 		const studies = arrayValue(payload?.studies);
 		for (const study of studies) {
 			const normalized = normalizeClinicalTrialStudy(study, abstractChars);
-			const studyYear = typeof normalized.year === "number" ? normalized.year : undefined;
-			if (parsed.yearFrom !== undefined && studyYear !== undefined && studyYear < parsed.yearFrom) continue;
-			if (parsed.yearTo !== undefined && studyYear !== undefined && studyYear > parsed.yearTo) continue;
+			const studyStart = typeof normalized.startDate === "string" ? normalized.startDate : undefined;
+			if (!startDateMatchesRange(studyStart, parsed.dateFrom, parsed.dateTo)) continue;
 			results.push(normalized);
 			if (results.length >= limit) break;
 		}

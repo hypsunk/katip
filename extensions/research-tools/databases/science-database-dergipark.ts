@@ -1,6 +1,6 @@
 import { XMLParser } from "fast-xml-parser";
 
-import { combineAdapterSignal } from "./adapter-signal.js";
+import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer, pacingDisabled } from "./request-pacer.js";
 import { parseRetryAfterMs } from "./science-database-http.js";
@@ -82,7 +82,7 @@ const oaiPacer = createRequestPacer();
 
 // A challenge page carries no citation_* metadata, so a silent parse would report
 // "DOI not found" for a page that does exist.
-const CHALLENGE_MARKERS = [/challenges\.cloudflare\.com/i, /\bturnstile\b/i, /cf-chl/i, /just a moment/i, /checking your browser/i];
+const CHALLENGE_MARKERS = [/challenges\.cloudflare\.com/i, /\bcf-turnstile\b/i, /cf-chl/i, /<title>\s*just a moment/i, /checking your browser/i];
 
 export class DergiParkRequestError extends Error {
 	constructor(message: string, readonly status: number, readonly retryAfterMs?: number) {
@@ -90,16 +90,16 @@ export class DergiParkRequestError extends Error {
 	}
 }
 
+const NAMED_ENTITIES: Record<string, string> = { nbsp: " ", quot: "\"", apos: "'", lt: "<", gt: ">", amp: "&" };
+
 function decodeEntities(text: string): string {
-	return text
-		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-		.replace(/&#(\d+);/g, (_match, dec: string) => String.fromCodePoint(Number(dec)))
-		.replace(/&nbsp;/gi, " ")
-		.replace(/&quot;/gi, "\"")
-		.replace(/&#39;|&apos;/gi, "'")
-		.replace(/&lt;/gi, "<")
-		.replace(/&gt;/gi, ">")
-		.replace(/&amp;/gi, "&");
+	return text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|(nbsp|quot|apos|lt|gt|amp));/gi, (match, hex?: string, dec?: string, named?: string) => {
+		if (hex || dec) {
+			const code = hex ? Number.parseInt(hex, 16) : Number(dec);
+			return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+		}
+		return NAMED_ENTITIES[named!.toLowerCase()] ?? match;
+	});
 }
 
 function recordValue(value: unknown): Record<string, unknown> {
@@ -116,6 +116,8 @@ function stringValue(value: unknown): string | undefined {
 
 function truncate(text: string | undefined, max: number): string | undefined {
 	if (!text) return text;
+	if (!Number.isFinite(max)) return text;
+	if (max <= 0) return "";
 	if (text.length <= max) return text;
 	const cut = text.slice(0, max);
 	const space = cut.lastIndexOf(" ");
@@ -130,15 +132,17 @@ function safeLimit(value: number | undefined): number {
 // Google Scholar style citation_* tags are the only machine-readable metadata the
 // article page exposes; every Turkish journal on DergiPark emits them.
 function metaValues(html: string, name: string): string[] {
+	const target = name.toLowerCase();
 	const values: string[] = [];
-	const pattern = new RegExp(`<meta[^>]+name=["']${name}["'][^>]*content=["']([^"']*)["']`, "gi");
-	const reversed = new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]*name=["']${name}["']`, "gi");
-	for (const match of html.matchAll(pattern)) values.push(decodeEntities(match[1] ?? "").trim());
-	for (const match of html.matchAll(reversed)) {
-		const value = decodeEntities(match[1] ?? "").trim();
-		if (!values.includes(value)) values.push(value);
+	for (const match of html.matchAll(/<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>/gi)) {
+		const tag = match[0];
+		const nameMatch = /\sname=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+		if ((nameMatch?.[1] ?? nameMatch?.[2])?.toLowerCase() !== target) continue;
+		const contentMatch = /\scontent=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+		const value = decodeEntities(contentMatch?.[1] ?? contentMatch?.[2] ?? "").trim();
+		if (value && !values.includes(value)) values.push(value);
 	}
-	return values.filter(Boolean);
+	return values;
 }
 
 function metaValue(html: string, name: string): string | undefined {
@@ -156,6 +160,7 @@ function absoluteUrl(href: string | undefined, base: string): string | undefined
 
 function isChallengePage(body: string, url: string): boolean {
 	if (/\/verification\b/i.test(url)) return true;
+	if (/<meta\b[^>]*\sname=["']citation_title["']/i.test(body)) return false;
 	return CHALLENGE_MARKERS.some((marker) => marker.test(body));
 }
 
@@ -180,11 +185,16 @@ type FetchJsonOptions = {
 	minGapMs?: number;
 	pacer?: ReturnType<typeof createRequestPacer>;
 	retryOn429?: boolean;
+	signal?: AbortSignal;
 };
 
-function sleep(ms: number): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setTimeout(resolve, ms);
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+	if (ms <= 0) return Promise.resolve();
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	const onAbort = () => { clearTimeout(timer); reject(signal!.reason instanceof Error ? signal!.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" })); };
+	const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return promise;
 }
 
@@ -231,13 +241,13 @@ async function fetchJson(url: URL, options: FetchJsonOptions = {}): Promise<Reco
 			}
 		});
 		if (payload !== undefined) return payload;
-		if (retryMs !== undefined && retryMs > 0) await sleep(retryMs);
+		if (retryMs !== undefined && retryMs > 0) await sleep(retryMs, options.signal);
 	}
 }
 
 // ---- OAI-PMH (official channel) -------------------------------------------
 
-const oaiXmlParser = new XMLParser({ attributeNamePrefix: "@_", ignoreAttributes: false, removeNSPrefix: true });
+const oaiXmlParser = new XMLParser({ attributeNamePrefix: "@_", ignoreAttributes: false, parseTagValue: false, removeNSPrefix: true });
 
 // MODS is XML with attributes carrying the meaning (`type="doi"`, `type="volume"`),
 // and a leaf is either a plain string, a number, or an object whose text sits in
@@ -254,6 +264,12 @@ function oaiText(value: unknown): string | undefined {
 // only yields an array when the element appears twice, so a one-title record would
 // otherwise lose its title and its host journal. `arrayValue` returns [] for an
 // object, which is why this wraps it instead of reusing that helper.
+function oaiTexts(value: unknown): string[] {
+	if (Array.isArray(value)) return value.flatMap(oaiTexts);
+	const single = oaiText(value);
+	return single ? [single] : [];
+}
+
 function oaiEntries(value: unknown): Array<Record<string, unknown>> {
 	if (Array.isArray(value)) return value.map(recordValue);
 	return value && typeof value === "object" ? [recordValue(value)] : [];
@@ -271,7 +287,7 @@ export function dergiParkOaiIdentifier(input: string): string | undefined {
 	if (explicit) return `oai:dergipark.org.tr:article/${explicit[1]}`;
 	const prefixed = /^(?:article|dergipark_article):(\d+)$/i.exec(clean);
 	if (prefixed) return `oai:dergipark.org.tr:article/${prefixed[1]}`;
-	const url = /^https?:\/\/dergipark\.org\.tr\/(?:[a-z]{2}\/)?pub\/[^/]+\/article\/(\d+)/i.exec(clean);
+	const url = /^https?:\/\/dergipark\.org\.tr\/(?:[a-z]{2}\/)?pub\/[^/]+\/(?:article|issue\/\d+)\/(\d+)/i.exec(clean);
 	if (url) return `oai:dergipark.org.tr:article/${url[1]}`;
 	return undefined;
 }
@@ -295,29 +311,32 @@ export function parseDergiParkOaiRecord(record: Record<string, unknown>, abstrac
 	const doi = identifierOf("doi")?.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "");
 	// Two `uri` identifiers exist (the article page and an izlik.org short link);
 	// the article page is the one on dergipark.org.tr.
-	const pageUrl = identifiers.map(oaiText).find((value) => value && /^https?:\/\/dergipark\.org\.tr\//i.test(value));
-	const abstract = oaiEntries(mods.abstract).map(oaiText).find(Boolean) ?? oaiText(mods.abstract);
-	const language = oaiText(recordValue(recordValue(mods.language).languageTerm)["#text"]) ?? oaiText(mods.language);
+	const pageUrl = [...oaiTexts(mods.identifier)].find((value) => /^https?:\/\/dergipark\.org\.tr\//i.test(value));
+	const abstract = oaiTexts(mods.abstract)[0];
+	const language = oaiEntries(mods.language).flatMap((entry) => oaiTexts(entry.languageTerm))[0] ?? oaiTexts(mods.language)[0];
 	const origin = recordValue(mods.originInfo);
-	const issued = oaiText(recordValue(origin.dateIssued)["#text"]) ?? oaiText(origin.dateIssued);
-	const subjects = oaiEntries(mods.subject).map((entry) => oaiText(entry.topic)).filter((value): value is string => Boolean(value));
+	const issued = oaiTexts(origin.dateIssued)[0];
+	const subjects = oaiEntries(mods.subject).flatMap((entry) => oaiTexts(entry.topic));
 	// The keyword line arrives as one comma-joined subject; the rest are topics.
 	const keywords = subjects.flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
 	const authors = oaiEntries(mods.name).flatMap((entry) => {
 		if (oaiAttr(entry, "type") !== "personal") return [];
 		const parts = oaiEntries(entry.namePart);
 		const byType = (type: string): string => parts.filter((piece) => oaiAttr(piece, "type") === type).map(oaiText).filter(Boolean).join(" ");
-		const name = [byType("given"), byType("family")].filter(Boolean).join(" ") || parts.map(oaiText).filter(Boolean).join(" ");
+		const name = [byType("given"), byType("family")].filter(Boolean).join(" ") || oaiTexts(entry.namePart).join(" ");
 		return name ? [name] : [];
 	});
 	const title = oaiEntries(mods.titleInfo).map((entry) => oaiText(entry.title)).find(Boolean);
+	const hostJournal = oaiEntries(host?.titleInfo).map((entry) => oaiText(entry.title)).find(Boolean);
 	const datestamp = oaiText(header.datestamp);
-	const setSpec = oaiText(header.setSpec);
+	const setSpec = oaiTexts(header.setSpec)[0];
+	const genre = oaiTexts(mods.genre)[0];
+	const truncatedAbstract = abstract ? truncate(abstract, abstractChars) : undefined;
 	return {
 		...(oaiText(header.identifier) ? { oaiIdentifier: oaiText(header.identifier) } : {}),
 		...(title ? { title } : {}),
 		...(authors.length ? { authors } : {}),
-		...(oaiText(host?.titleInfo && recordValue(host!.titleInfo).title) ? { journal: oaiText(recordValue(host!.titleInfo).title) } : {}),
+		...(hostJournal ? { journal: hostJournal } : {}),
 		...(detail("volume") ? { volume: detail("volume") } : {}),
 		...(detail("issue") ? { issue: detail("issue") } : {}),
 		...(start ? { pages: end ? `${start}-${end}` : start } : {}),
@@ -325,10 +344,10 @@ export function parseDergiParkOaiRecord(record: Record<string, unknown>, abstrac
 		...(issued ? { publicationDate: issued } : {}),
 		...(issued?.match(/^\d{4}/) ? { year: Number(issued.slice(0, 4)) } : {}),
 		...(language ? { language: LANGUAGE_LABELS[language.toLowerCase()] ?? language } : {}),
-		...(oaiText(recordValue(mods.genre)["#text"]) ?? oaiText(mods.genre) ? { articleType: oaiText(recordValue(mods.genre)["#text"]) ?? oaiText(mods.genre) } : {}),
+		...(genre ? { articleType: genre } : {}),
 		...(doi ? { doi, doiUrl: `https://doi.org/${doi}` } : {}),
 		...(keywords.length ? { keywords: [...new Set(keywords)].slice(0, 10) } : {}),
-		...(abstract ? { abstract: truncate(abstract, abstractChars) } : {}),
+		...(truncatedAbstract ? { abstract: truncatedAbstract } : {}),
 		// `datestamp` is when DergiPark last wrote the record, which is the closest
 		// thing this index has to "when it was added".
 		...(datestamp ? { recordUpdatedAt: datestamp } : {}),
@@ -337,12 +356,12 @@ export function parseDergiParkOaiRecord(record: Record<string, unknown>, abstrac
 	};
 }
 
-export function parseDergiParkOaiResponse(xml: string): Record<string, unknown> {
+export function parseDergiParkOaiResponse(xml: string, abstractChars = ABSTRACT_CHARS): Record<string, unknown> {
 	const parsed = oaiXmlParser.parse(xml) as Record<string, unknown>;
-	return parseDergiParkOaiRecord(recordValue(recordValue(recordValue(parsed["OAI-PMH"]).GetRecord).record));
+	return parseDergiParkOaiRecord(recordValue(recordValue(recordValue(parsed["OAI-PMH"]).GetRecord).record), abstractChars);
 }
 
-async function fetchOaiRecord(identifier: string): Promise<Record<string, unknown> | undefined> {
+async function fetchOaiRecord(identifier: string, abstractChars = ABSTRACT_CHARS, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
 	const url = new URL(DERGIPARK_OAI);
 	url.search = new URLSearchParams({ identifier, metadataPrefix: OAI_METADATA_PREFIX, verb: "GetRecord" }).toString();
 	type OaiResponse = { status: number; body: string };
@@ -360,18 +379,23 @@ async function fetchOaiRecord(identifier: string): Promise<Record<string, unknow
 		}
 	});
 	let { status, body } = await request();
+	if (isChallengePage(body, url.toString())) {
+		throw new DergiParkRequestError("DergiPark OAI isteği Cloudflare Turnstile doğrulamasıyla engellendi.", 403);
+	}
 	// Throttling shows up as an empty answer, not as an error status.
-	if (status < 400 && !/<record>/.test(body)) {
-		// The retry wait is part of the throttle policy, so a test run that already
-		// disabled pacing does not sit through it either.
-		await new Promise((resolve) => setTimeout(resolve, pacingDisabled() ? 0 : OAI_EMPTY_RETRY_MS));
+	const hasRecordOrError = (xml: string): boolean => /<(?:[a-z0-9_-]+:)?(?:record|error)(?:\s[^>]*)?>/i.test(xml);
+	if (status < 400 && !hasRecordOrError(body)) {
+		await sleep(pacingDisabled() ? 0 : OAI_EMPTY_RETRY_MS, signal);
 		({ status, body } = await request());
 	}
-	if (/code="idDoesNotExist"/.test(body)) return undefined;
-	const errorCode = /<error[^>]*code="([^"]+)"/.exec(body)?.[1];
+	const errorCode = /<(?:[a-z0-9_-]+:)?error\b[^>]*\bcode=["']([^"']+)["']/i.exec(body)?.[1];
+	if (errorCode === "idDoesNotExist") return undefined;
 	if (errorCode) throw new DergiParkRequestError(`DergiPark OAI isteği reddedildi (${errorCode}).`, status);
 	if (status >= 400) throw new DergiParkRequestError(`DergiPark OAI isteği başarısız: HTTP ${status}.`, status);
-	const result = parseDergiParkOaiResponse(body);
+	const parsedRoot = oaiXmlParser.parse(body) as Record<string, unknown>;
+	const rawRecord = recordValue(recordValue(recordValue(parsedRoot["OAI-PMH"]).GetRecord).record);
+	if (oaiAttr(recordValue(rawRecord.header), "status")?.toLowerCase() === "deleted") return undefined;
+	const result = parseDergiParkOaiRecord(rawRecord, abstractChars);
 	// An empty body after the retry is reported as "not found" only when the server
 	// said so; otherwise the caller learns the channel is degraded, not that the
 	// article is missing.
@@ -389,11 +413,18 @@ export function isDergiParkScienceDatabaseSource(source: string): source is Derg
 }
 
 export function dergiParkDoi(input: string): string | undefined {
-	const clean = input.trim().replace(/^dergipark:/i, "").replace(/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i, "").replace(/^doi:/i, "");
+	const clean = input
+		.trim()
+		.replace(/^dergipark:\s*/i, "")
+		.replace(/^doi:\s*/i, "")
+		.replace(/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i, "")
+		.replace(/^doi:\s*/i, "")
+		.replace(/[.,;]+$/, "");
 	return /^10\.\d{4,9}\/\S+$/.test(clean) ? clean : undefined;
 }
 
-export function parseDergiParkArticle(html: string, pageUrl: string, doi: string): Record<string, unknown> {
+export function parseDergiParkArticle(html: string, pageUrl: string, doi: string, abstractChars = ABSTRACT_CHARS): Record<string, unknown> {
+	const resolvedDoi = stringValue(doi) ?? dergiParkDoi(metaValue(html, "citation_doi") ?? "") ?? "";
 	const title = metaValue(html, "citation_title");
 	const authors = metaValues(html, "citation_author").slice(0, 10);
 	const orcids = metaValues(html, "citation_author_orcid").slice(0, 10);
@@ -410,8 +441,9 @@ export function parseDergiParkArticle(html: string, pageUrl: string, doi: string
 	const references = metaValues(html, "citation_reference").slice(0, MAX_REFERENCES);
 	const date = metaValue(html, "citation_publication_date");
 	const yearMatch = date?.match(/\d{4}/);
+	const truncatedAbstract = abstract ? truncate(abstract, abstractChars) : undefined;
 	return {
-		doi,
+		doi: resolvedDoi,
 		...(title ? { title } : {}),
 		...(authors.length ? { authors } : {}),
 		...(orcids.length ? { authorOrcids: orcids } : {}),
@@ -427,10 +459,10 @@ export function parseDergiParkArticle(html: string, pageUrl: string, doi: string
 		...(metaValue(html, "citation_article_type") ? { articleType: metaValue(html, "citation_article_type") } : {}),
 		...(metaValue(html, "citation_language") ? { language: metaValue(html, "citation_language") } : {}),
 		...(keywords.length ? { keywords: [...new Set(keywords)].slice(0, 8) } : {}),
-		...(abstract ? { abstract: truncate(abstract, ABSTRACT_CHARS) } : {}),
+		...(truncatedAbstract ? { abstract: truncatedAbstract } : {}),
 		...(references.length ? { references, referenceCount: references.length } : {}),
 		...(pdfUrl ? { pdfUrl, isOpenAccess: true } : {}),
-		doiUrl: `https://doi.org/${doi}`,
+		doiUrl: `https://doi.org/${resolvedDoi}`,
 		url: pageUrl,
 	};
 }
@@ -453,16 +485,17 @@ function parseDergiParkQuery(raw: string): { query: string; yearFrom?: string; y
 // payload small. Rebuilding it is the only way to show a Turkish abstract without
 // fetching every article page.
 function abstractFromInvertedIndex(value: unknown, maxChars = ABSTRACT_CHARS): string | undefined {
+	if (maxChars <= 0) return undefined;
 	const index = recordValue(value);
-	const positions: string[] = [];
+	const pairs = new Map<number, string>();
 	for (const [word, slots] of Object.entries(index)) {
 		for (const slot of arrayValue(slots)) {
-			const position = typeof slot === "number" ? slot : Number(slot);
-			if (Number.isInteger(position) && position >= 0) positions[position] = word;
+			const position = typeof slot === "number" ? slot : typeof slot === "string" && /^\d+$/.test(slot.trim()) ? Number(slot) : -1;
+			if (Number.isInteger(position) && position >= 0 && position <= 50_000) pairs.set(position, word);
 		}
 	}
-	const text = positions.filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
-	return text ? truncate(text, maxChars) : undefined;
+	const text = [...pairs.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]).join(" ").replace(/\s+/g, " ").trim();
+	return text ? truncate(text, maxChars) || undefined : undefined;
 }
 
 const OPENALEX_SORT: Record<string, string> = {
@@ -492,7 +525,7 @@ export function parseOpenAlexWork(work: Record<string, unknown>, abstractChars =
 		...(stringValue(work.id)?.split("/").pop() ? { openalexId: stringValue(work.id)!.split("/").pop() } : {}),
 		...(stringValue(work.title) ? { title: stringValue(work.title) } : {}),
 		...(doi ? { doi, doiUrl: `https://doi.org/${doi}` } : {}),
-		...(work.publication_year === undefined ? {} : { year: work.publication_year }),
+		...(typeof work.publication_year === "number" && Number.isFinite(work.publication_year) ? { year: work.publication_year } : {}),
 		...(stringValue(work.publication_date) ? { publicationDate: stringValue(work.publication_date) } : {}),
 		...(stringValue(biblio.volume) ? { volume: stringValue(biblio.volume) } : {}),
 		...(stringValue(biblio.issue) ? { issue: stringValue(biblio.issue) } : {}),
@@ -522,13 +555,19 @@ export function parseOpenAlexWork(work: Record<string, unknown>, abstractChars =
 
 // Fills in what only the article page carries: the real journal, the free PDF
 // link, the reference list and, when OpenAlex had none, the abstract.
-async function hydrateDergiParkRecord(record: Record<string, unknown>, abstractChars: number): Promise<Record<string, unknown>> {
+async function hydrateDergiParkRecord(record: Record<string, unknown>, abstractChars: number, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const url = stringValue(record.url);
 	if (!url || !/^https?:\/\/dergipark\.org\.tr\//i.test(url)) return record;
-	const page = await fetchDergiParkPage(url);
+	let page: { body: string; status: number; url: string };
+	try {
+		page = await fetchDergiParkPage(url);
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		return record;
+	}
 	if (page.status >= 400) return record;
 	if (isChallengePage(page.body, page.url)) return record;
-	const parsed = parseDergiParkArticle(page.body, page.url, stringValue(record.doi) ?? "");
+	const parsed = parseDergiParkArticle(page.body, page.url, stringValue(record.doi) ?? "", abstractChars);
 	// OpenAlex files every DergiPark article under the platform, and many older
 	// articles carry no DOI in either index, so the venue and the identifier are
 	// read back from the publisher's own page whenever the row is missing them.
@@ -551,12 +590,13 @@ async function hydrateDergiParkRecord(record: Record<string, unknown>, abstractC
 
 // Crossref still holds the record when DergiPark has no page for a DOI, so the
 // source reports the citation instead of claiming the DOI does not exist.
-async function crossrefFallback(doi: string): Promise<Record<string, unknown> | undefined> {
+async function crossrefFallback(doi: string, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
 	const url = new URL(`${CROSSREF_WORKS}/${doi.split("/").map((segment) => encodeURIComponent(segment)).join("/")}`);
 	let payload: Record<string, unknown>;
 	try {
-		payload = await fetchJson(url);
-	} catch {
+		payload = await fetchJson(url, { signal });
+	} catch (error) {
+		if (signal?.aborted) throw error;
 		return undefined;
 	}
 	const message = recordValue(payload.message);
@@ -577,7 +617,7 @@ async function crossrefFallback(doi: string): Promise<Record<string, unknown> | 
 	};
 }
 
-async function dergiParkDoiRecords(dois: string[], abstractChars: number): Promise<{
+async function dergiParkDoiRecords(dois: string[], abstractChars: number, signal?: AbortSignal): Promise<{
 	notFound: string[];
 	results: Record<string, unknown>[];
 	endpoints: string[];
@@ -598,12 +638,12 @@ async function dergiParkDoiRecords(dois: string[], abstractChars: number): Promi
 		if (page.status >= 400 && page.status !== 404) {
 			throw new DergiParkRequestError(`DergiPark isteği başarısız: HTTP ${page.status} (${page.url}).`, page.status);
 		}
-		const record = page.status === 404 ? {} : parseDergiParkArticle(page.body, page.url, doi);
+		const record = page.status === 404 ? {} : parseDergiParkArticle(page.body, page.url, doi, abstractChars);
 		if (record.title) {
-			results.push({ ...record, ...(record.abstract ? { abstract: truncate(String(record.abstract), abstractChars) } : {}) });
+			results.push(record);
 			continue;
 		}
-		const fallback = await crossrefFallback(doi);
+		const fallback = await crossrefFallback(doi, signal);
 		if (fallback) results.push(fallback);
 		else notFound.push(doi);
 	}
@@ -611,6 +651,7 @@ async function dergiParkDoiRecords(dois: string[], abstractChars: number): Promi
 }
 
 export async function searchDergiPark(params: DergiParkSearchParams): Promise<Record<string, unknown>> {
+	return runWithAdapterSignal(params.signal, async () => {
 	const raw = params.query.trim();
 	if (!raw) throw new Error("DergiPark kaynağı için bir konu, başlık veya DOI gerekir.");
 	const limit = safeLimit(params.limit);
@@ -627,7 +668,7 @@ export async function searchDergiPark(params: DergiParkSearchParams): Promise<Re
 			const url = new URL(DERGIPARK_OAI);
 			url.search = new URLSearchParams({ identifier, metadataPrefix: OAI_METADATA_PREFIX, verb: "GetRecord" }).toString();
 			endpoints.push(url.toString());
-			const record = await fetchOaiRecord(identifier);
+			const record = await fetchOaiRecord(identifier, abstractChars, params.signal);
 			if (!record) notFound.push(identifier);
 			else results.push(record);
 		}
@@ -652,7 +693,7 @@ export async function searchDergiPark(params: DergiParkSearchParams): Promise<Re
 	const dois = raw.split(/[\s,]+/).map(dergiParkDoi).filter((doi): doi is string => Boolean(doi));
 	if (dois.length) {
 		const wanted = dois.slice(0, limit);
-		const { results, notFound, endpoints } = await dergiParkDoiRecords(wanted, abstractChars);
+		const { results, notFound, endpoints } = await dergiParkDoiRecords(wanted, abstractChars, params.signal);
 		return {
 			schema: "katip.scienceDatabaseSearch.v1",
 			source: "dergipark",
@@ -701,6 +742,7 @@ export async function searchDergiPark(params: DergiParkSearchParams): Promise<Re
 		minGapMs: DERGIPARK_OPENALEX_MIN_GAP_MS,
 		pacer: openAlexPacer,
 		retryOn429: true,
+		signal: params.signal,
 	});
 	const meta = recordValue(payload.meta);
 	const rows = arrayValue(payload.results).map((work) => parseOpenAlexWork(recordValue(work), abstractChars));
@@ -708,7 +750,7 @@ export async function searchDergiPark(params: DergiParkSearchParams): Promise<Re
 	const offset = Math.max(0, Math.floor(params.offset ?? 0) || 0);
 	const hydrated: Record<string, unknown>[] = [];
 	for (const [index, row] of rows.entries()) {
-		hydrated.push(index >= offset && index < offset + HYDRATE_MAX ? await hydrateDergiParkRecord(row, abstractChars) : row);
+		hydrated.push(index >= offset && index < offset + HYDRATE_MAX ? await hydrateDergiParkRecord(row, abstractChars, params.signal) : row);
 	}
 	const total = typeof meta.count === "number" ? meta.count : hydrated.length;
 	return {
@@ -731,4 +773,5 @@ export async function searchDergiPark(params: DergiParkSearchParams): Promise<Re
 			note: "Konu keşfi OpenAlex'in DergiPark kaynağıyla (S4306401840) yapıldı: DergiPark'ın kendi araması robots.txt ile kapalı ve Cloudflare Turnstile istiyor. İlk sonuçların künyesi DergiPark makale sayfasından (kaynakça, anahtar sözcükler, açık PDF) zenginleştirildi.",
 		},
 	};
+	});
 }

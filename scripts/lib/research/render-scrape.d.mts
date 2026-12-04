@@ -82,7 +82,7 @@ export declare function writeScrapeBundle(
 	},
 ): void;
 
-export declare function formatApa7Citation(record: ScrapeRecord, index: number, options?: { locale?: string }): string;
+export declare function formatApa7Citation(record: ScrapeRecord, index: number, options?: { locale?: string; abbreviateAuthors?: boolean }): string;
 
 export declare function sanitizeHomePath(text: string): string;
 

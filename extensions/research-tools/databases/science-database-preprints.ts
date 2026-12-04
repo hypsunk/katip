@@ -1,5 +1,9 @@
-import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson } from "./science-database-europepmc-http.js";
-import { requestSignal } from "./science-database-http.js";
+import { createRequestPacer } from "./request-pacer.js";
+import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
+import { requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
+
+const preprintPacer = createRequestPacer();
+const PREPRINT_MIN_GAP_MS = 200;
 
 type PreprintServer = "biorxiv" | "medrxiv";
 
@@ -118,17 +122,32 @@ function preprintEndpoint(path: string): URL {
 }
 
 async function fetchJson(url: URL, signal?: AbortSignal): Promise<unknown> {
-	const response = await fetch(url, {
-		headers: {
-			accept: "application/json",
-			"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
-		},
-		signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
+	return preprintPacer(PREPRINT_MIN_GAP_MS, async () => {
+		const response = await fetch(url, {
+			headers: {
+				accept: "application/json",
+				"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
+			},
+			signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
+		});
+		if (!response.ok) {
+			void response.body?.cancel?.().catch(() => {});
+			throw new ScienceDatabaseRequestError(
+				`Ön baskı veri tabanı isteği başarısız: ${response.status} ${response.statusText}`,
+				response.status,
+			);
+		}
+		const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+		const trimmed = (await response.text()).trimStart();
+		if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+			throw new ScienceDatabaseRequestError("Ön baskı veri tabanı JSON yerine HTML yanıtı döndürdü.", response.status);
+		}
+		try {
+			return JSON.parse(trimmed);
+		} catch {
+			throw new ScienceDatabaseRequestError("Ön baskı veri tabanı yanıtı geçerli JSON değil.", response.status);
+		}
 	});
-	if (!response.ok) {
-		throw new Error(`Ön baskı veri tabanı isteği başarısız: ${response.status} ${response.statusText}`);
-	}
-	return response.json();
 }
 
 function normalizePreprintDoi(query: string): string | undefined {
@@ -137,7 +156,10 @@ function normalizePreprintDoi(query: string): string | undefined {
 }
 
 function isDate(value: string | undefined): value is string {
-	return value !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(value);
+	if (value === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+	const [y, m, d] = value.split("-").map(Number);
+	const dt = new Date(Date.UTC(y!, m! - 1, d!));
+	return dt.getUTCFullYear() === y && dt.getUTCMonth() === m! - 1 && dt.getUTCDate() === d;
 }
 
 function recentDateRange(days: number): { end: string; start: string } {
@@ -178,7 +200,7 @@ function parseDateWindow(query: string): { dateFrom?: string; dateTo?: string } 
 		return { dateFrom: explicitFrom, dateTo: explicitTo };
 	}
 	const range = /(\d{4}-\d{2}-\d{2})\s*(?:\.\.|\/|:)\s*(\d{4}-\d{2}-\d{2})/.exec(query);
-	if (range) return { dateFrom: range[1], dateTo: range[2] };
+	if (range && isDate(range[1]) && isDate(range[2])) return { dateFrom: range[1], dateTo: range[2] };
 	return {};
 }
 
@@ -224,7 +246,14 @@ function parseQueryOptions(query: string): QueryOptions {
 }
 
 function resolveWindow(options: QueryOptions): { dateFrom: string; dateTo: string; recentCount?: number } {
-	if (options.dateFrom && options.dateTo) return { dateFrom: options.dateFrom, dateTo: options.dateTo };
+	const input = options.dateInput;
+	if (input && (input.malformedRange || ((input.from !== undefined || input.to !== undefined) && (!options.dateFrom || !options.dateTo)))) {
+		throw new Error(TOPIC_DATE_PAIR_MESSAGE);
+	}
+	if (options.dateFrom && options.dateTo) {
+		if (options.dateFrom > options.dateTo) throw new Error(TOPIC_DATE_ORDER_MESSAGE);
+		return { dateFrom: options.dateFrom, dateTo: options.dateTo };
+	}
 	if (options.recentDays !== undefined) {
 		const range = recentDateRange(options.recentDays);
 		return { dateFrom: range.start, dateTo: range.end };
@@ -252,7 +281,10 @@ function categorySuffix(category: string | undefined): string {
 }
 
 function preprintUrl(server: PreprintServer, doi: string | undefined, options: QueryOptions): URL {
-	if (doi) return preprintEndpoint(`/details/${server}/${doi}/na/json`);
+	if (doi) {
+		const encodedDoi = doi.split("/").map(encodeURIComponent).join("/");
+		return preprintEndpoint(`/details/${server}/${encodedDoi}/na/json`);
+	}
 	const range = resolveWindow(options);
 	return preprintEndpoint(`/details/${server}/${range.dateFrom}/${range.dateTo}/${options.cursor}/json${categorySuffix(options.category)}`);
 }
@@ -286,17 +318,30 @@ function topicDateBounds(options: QueryOptions): { from: string; to: string } | 
 // ve varlık kaçışları burada düz metne çevrilir.
 function plainText(value: string | undefined): string | undefined {
 	if (!value) return value;
-	const text = value
-		.replace(/<[^>]*>/g, " ")
-		.replace(/&nbsp;/gi, " ")
-		.replace(/&lt;/gi, "<")
-		.replace(/&gt;/gi, ">")
-		.replace(/&quot;/gi, "\"")
-		.replace(/&(?:apos|#39);/gi, "'")
-		.replace(/&amp;/gi, "&")
-		.replace(/\s+/g, " ")
-		.trim();
+	const text = stripXmlTagsPreservingInequalities(value);
 	return text || undefined;
+}
+
+function balanceTopicParens(raw: string): string {
+	let depth = 0;
+	let out = "";
+	for (const ch of raw) {
+		if (ch === "(") {
+			depth += 1;
+			out += ch;
+		} else if (ch === ")") {
+			if (depth > 0) {
+				depth -= 1;
+				out += ch;
+			} else {
+				out += " ";
+			}
+		} else {
+			out += ch;
+		}
+	}
+	if (depth > 0) out += ")".repeat(depth);
+	return out.replace(/\s+/g, " ").trim();
 }
 
 // İndeks satırı yalnız indekste gerçekten bulunan alanları taşır: sürüm,
@@ -343,7 +388,8 @@ async function searchEuropePmcTopic(params: SearchParams, server: PreprintServer
 		throw new Error(`Europe PMC ön baskı aramasında cursor + limit ${EUROPE_PMC_PAGE_LIMIT} değerini aşamaz.`);
 	}
 	const resultType = options.includeAbstract ? "core" : "lite";
-	const indexQuery = `SRC:PPR AND PUBLISHER:${PREPRINT_PUBLISHERS[server]} AND (${options.searchText ?? ""})${bounds ? ` AND FIRST_PDATE:[${bounds.from} TO ${bounds.to}]` : ""}`;
+	const safeSearchText = balanceTopicParens(options.searchText ?? "");
+	const indexQuery = `SRC:PPR AND PUBLISHER:${PREPRINT_PUBLISHERS[server]} AND (${safeSearchText})${bounds ? ` AND FIRST_PDATE:[${bounds.from} TO ${bounds.to}]` : ""}`;
 	const url = new URL(`${EUROPE_PMC_REST_BASE}/search`);
 	url.search = new URLSearchParams({
 		query: indexQuery,
@@ -396,7 +442,7 @@ function normalizePreprintRecord(item: unknown, server: PreprintServer): Record<
 		license: stringValue(record.license),
 		category: stringValue(record.category),
 		abstract: stringValue(record.abstract),
-		funding: arrayValue(record.funding),
+		funding: arrayValue(record.funding ?? record.funder),
 		jatsXmlPath: stringValue(record["jats xml path"]),
 		published: stringValue(record.published),
 		server: stringValue(record.server) ?? server,
@@ -455,7 +501,7 @@ async function fetchPreprintCollection(server: PreprintServer, doi: string | und
 }
 
 function normalizeRorId(query: string, options: QueryOptions): string {
-	const source = (options.funderRorId ?? options.searchText ?? query).trim();
+	const source = (options.funderRorId ?? options.searchText ?? query).trim().replace(/\/+$/, "");
 	const raw = (source.split("/").pop() ?? source).toLowerCase();
 	const clean = raw.replace(/^funder:\s*/i, "").replace(/^ror:\s*/i, "");
 	if (!/^[0-9a-z]{9}$/.test(clean)) {
@@ -522,10 +568,18 @@ async function searchPublishedPreprints(params: SearchParams, server: PreprintSe
 	};
 }
 
+function normalizeThroughMonth(through: string): string {
+	const trimmed = through.trim();
+	if (/^\d{4}$/.test(trimmed)) return `${trimmed}-12`;
+	const ym = trimmed.match(/^(\d{4})-(\d{1,2})(?:-\d{1,2})?$/);
+	if (ym?.[1] && ym[2]) return `${ym[1]}-${ym[2].padStart(2, "0")}`;
+	return trimmed.slice(0, 7);
+}
+
 function keepStatsRow(row: Record<string, unknown>, through: string | undefined): boolean {
 	if (!through) return true;
 	const month = stringValue(row.month);
-	if (month) return month.slice(0, 7) <= through.slice(0, 7);
+	if (month) return month.slice(0, 7) <= normalizeThroughMonth(through);
 	const year = numberValue(row.year);
 	const throughYear = Number(through.slice(0, 4));
 	return year === undefined || !Number.isFinite(throughYear) || year <= throughYear;
@@ -587,19 +641,28 @@ export async function searchPreprints(params: SearchParams, server: PreprintServ
 	if (/^(usage-stats|usage statistics|stats:usage)\b/i.test(query)) {
 		return preprintStats(server, query, options, "usage-statistics", params.signal);
 	}
-	if (/^(published|pubs)\b/i.test(query) || options.publisher) {
+	if (/^(?:published|pubs)(?::|$)/i.test(query) || (/^(?:published|pubs)\s+/i.test(query) && !options.searchText) || options.publisher) {
 		return searchPublishedPreprints(params, server, query, options);
 	}
-	if (/^(funder|ror)\b/i.test(query) || options.funderRorId) {
+	if (
+		/^(?:funder|ror):/i.test(query)
+		|| (/^(?:funder|ror)\s+/i.test(query) && /^(?:https?:\/\/ror\.org\/)?[0-9a-z]{9}\/?$/i.test(options.searchText ?? ""))
+		|| options.funderRorId
+	) {
 		return searchFunderPreprints(params, server, query, options);
 	}
 
 	const limit = safeLimit(params.limit);
-	const doi = normalizePreprintDoi(query);
+	const doi = normalizePreprintDoi(query) ?? (options.searchText ? normalizePreprintDoi(options.searchText) : undefined);
 	// Normal konu sorgusu artık tarih sınırı olmadan Europe PMC ön baskı
 	// indeksinde yürür; kategori/recent_count özel native kipleri yerinde kalır.
 	if (!doi && options.searchText && options.category === undefined && options.recentCount === undefined) {
-		return searchEuropePmcTopic(params, server, query, options);
+		const rawTopicText = query
+			.replace(/\b(?:date_from|date_to|year_from|year_to|from|to|category|cursor|recent_days|recent_count|interval|through|publisher|funder|ror|abstracts)=("[^"]+"|'[^']+'|[^\s;]+)/gi, "")
+			.replace(/\d{4}-\d{2}-\d{2}\s*(?:\.\.|\/|:)\s*\d{4}-\d{2}-\d{2}/g, "")
+			.replace(/\s+/g, " ")
+			.trim();
+		return searchEuropePmcTopic(params, server, query, { ...options, searchText: rawTopicText || options.searchText });
 	}
 	const fetched = await fetchPreprintCollection(server, doi, options, params.signal);
 	const normalized = fetched.collection.flatMap((item) => {

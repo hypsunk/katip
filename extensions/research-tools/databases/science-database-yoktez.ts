@@ -1,5 +1,6 @@
-import { combineAdapterSignal } from "./adapter-signal.js";
+import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
+import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 
 // YÖK Ulusal Tez Merkezi holds Turkish theses, which no international index
 // covers. It has no API: a search is a form POST that sets server-side state and
@@ -97,28 +98,21 @@ async function fetchYokTezPage(jar: CookieJar, url: string, body?: string): Prom
 	});
 }
 
-function decodeEntities(text: string): string {
-	return text
-		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-		.replace(/&#(\d+);/g, (_match, dec: string) => String.fromCodePoint(Number(dec)))
-		.replace(/&nbsp;/gi, " ")
-		.replace(/&quot;/gi, "\"")
-		.replace(/&#39;|&apos;/gi, "'")
-		.replace(/&lt;/gi, "<")
-		.replace(/&gt;/gi, ">")
-		.replace(/&amp;/gi, "&");
-}
+const YOKTEZ_WAF_MARKERS = [/challenges\.cloudflare\.com/i, /\bcf-turnstile\b/i, /cf-chl/i, /<title>\s*just a moment/i, /checking your browser/i];
 
 // Detail fragments arrive as JSON whose values still carry HTML tags and the
-// table's own "|" separators.
+// table's own "|" separators. stripXmlTagsPreservingInequalities decodes named
+// and numeric entities in a single pass without double-decoding `&amp;#60;`.
 function cleanFragment(value: unknown): string | undefined {
 	if (typeof value !== "string") return undefined;
-	const text = decodeEntities(value.replace(/<[^>]*>/g, " ").replace(/[|]+/g, " ")).replace(/\s+/g, " ").trim();
+	const text = stripXmlTagsPreservingInequalities(value).replace(/[|]+/g, " ").replace(/\s+/g, " ").trim();
 	return text || undefined;
 }
 
 function truncate(text: string | undefined, max: number): string | undefined {
 	if (!text) return text;
+	if (!Number.isFinite(max)) return text;
+	if (max <= 0) return "";
 	if (text.length <= max) return text;
 	const cut = text.slice(0, max);
 	const space = cut.lastIndexOf(" ");
@@ -126,7 +120,12 @@ function truncate(text: string | undefined, max: number): string | undefined {
 }
 
 function htmlText(html: string): string {
-	return decodeEntities(html.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+	return stripXmlTagsPreservingInequalities(html).replace(/\s+/g, " ").trim();
+}
+
+function safeLimit(value: number | undefined): number {
+	if (!Number.isFinite(value) || value === undefined) return DEFAULT_LIMIT;
+	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
 }
 
 export type YokTezCard = {
@@ -216,17 +215,23 @@ function stripTrailingCommas(json: string): string {
 export function parseCards(html: string): YokTezCard[] {
 	const meta = parseReferenceData(html);
 	const cards: YokTezCard[] = [];
-	const segments = html.split(/<div class="result-card"/).slice(1);
+	const segments = html.split(/<div\b(?=[^>]*\bclass=["'][^"']*\bresult-card\b[^"']*["'])/i).slice(1);
 	for (const segment of segments) {
-		const index = segment.match(/data-index="(\d+)"/)?.[1];
-		const kayitNo = segment.match(/data-kayitno="([^"]+)"/)?.[1];
-		const tezNoKey = segment.match(/data-tezno="([^"]+)"/)?.[1];
+		const index = segment.match(/\bdata-index=["'](\d+)["']/i)?.[1];
+		const kayitNo = segment.match(/\bdata-kayitno=["']([^"']+)["']/i)?.[1];
+		const tezNoKey = segment.match(/\bdata-tezno=["']([^"']+)["']/i)?.[1];
 		if (!index || !kayitNo || !tezNoKey) continue;
-		const tezNo = segment.match(/Tez No:<\/strong>\s*([0-9]+)/)?.[1];
-		const title = htmlText(segment.match(/class="card-title"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? "");
-		const titleTr = htmlText(segment.match(/class="card-info"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? "");
+		const tezNo = segment.match(/Tez No:<\/strong>\s*([0-9]+)/i)?.[1];
+		const title = htmlText(segment.match(/\bclass=["'][^"']*\bcard-title\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? "");
+		let titleTr = "";
+		for (const infoMatch of segment.matchAll(/\bclass=["'][^"']*\bcard-info\b[^"']*["']([^>]*)>([\s\S]*?)<\/div>/gi)) {
+			const rawInner = infoMatch[2] ?? "";
+			if (/<strong>/i.test(rawInner)) continue;
+			const candidate = htmlText(rawInner);
+			if (candidate && !/^Tez\s+No\s*:/i.test(candidate)) { titleTr = candidate; break; }
+		}
 		const entry = meta[index] ?? {};
-		const year = cleanFragment(entry.year);
+		const rawYear = typeof entry.year === "number" && Number.isFinite(entry.year) ? entry.year : Number(cleanFragment(entry.year));
 		cards.push({
 			kayitNo,
 			tezNoKey,
@@ -234,7 +239,7 @@ export function parseCards(html: string): YokTezCard[] {
 			...(title ? { title } : {}),
 			...(titleTr && titleTr !== title ? { titleTr } : {}),
 			...(cleanFragment(entry.author) ? { author: cleanFragment(entry.author) } : {}),
-			...(year && Number.isFinite(Number(year)) ? { year: Number(year) } : {}),
+			...(Number.isFinite(rawYear) && rawYear > 0 ? { year: rawYear } : {}),
 			...(cleanFragment(entry.type) ? { type: cleanFragment(entry.type) } : {}),
 			...(cleanFragment(entry.subject) ? { subject: cleanFragment(entry.subject) } : {}),
 			...(cleanFragment(entry.lang) ? { language: cleanFragment(entry.lang) } : {}),
@@ -245,7 +250,7 @@ export function parseCards(html: string): YokTezCard[] {
 }
 
 export function parseTotal(html: string): number | undefined {
-	const match = html.match(/Arama sonucunda\s+([\d.]+)\s+kayıt bulundu/i);
+	const match = html.match(/Arama sonucunda\s+([\d.]+)\s+kay[ıI]t bulundu/i);
 	return match?.[1] ? Number(match[1].replace(/\./g, "")) : undefined;
 }
 
@@ -259,7 +264,7 @@ export function parseDetail(body: string): Record<string, unknown> {
 		const trAbstract = cleanFragment(parsed.trOzet);
 		const enAbstract = cleanFragment(parsed.enOzet);
 		return {
-			...(advisor ? { advisor: advisor.replace(/^Danışman:\s*/i, "") } : {}),
+			...(advisor ? { advisor: advisor.replace(/^Dan[ıI]şman:\s*/i, "") } : {}),
 			...(place ? { institutionDetail: place } : {}),
 			...(trAbstract ? { abstractTr: truncate(trAbstract, ABSTRACT_CHARS) } : {}),
 			...(enAbstract ? { abstractEn: truncate(enAbstract, ABSTRACT_CHARS) } : {}),
@@ -287,11 +292,11 @@ const SCORE_SUBJECT = 1;
 const MIN_PREFIX = 4;
 
 export function rankYokTezCards(cards: YokTezCard[], query: string): YokTezCard[] {
-	const terms = query.toLocaleLowerCase("tr").split(/\s+/).map((term) => term.replace(/[^\p{L}\p{N}]/gu, "")).filter((term) => term.length > 1);
+	const terms = query.normalize("NFC").toLocaleLowerCase("tr").split(/\s+/).map((term) => term.replace(/[^\p{L}\p{N}]/gu, "")).filter((term) => term.length > 1);
 	if (!terms.length) return cards;
 	const score = (text: string | undefined, weight: number): number => {
 		if (!text) return 0;
-		const words = text.toLocaleLowerCase("tr").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+		const words = text.normalize("NFC").toLocaleLowerCase("tr").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 		let total = 0;
 		for (const term of terms) {
 			const hit = words.some((word) => word.startsWith(term) || (term.length >= MIN_PREFIX && term.startsWith(word) && word.length >= MIN_PREFIX));
@@ -334,10 +339,10 @@ function parseYokTezQuery(raw: string): { query: string; yearFrom?: number; year
 // "somon yağı" misses "somon balığı yağı". Splitting across the three form
 // fields (`keyword`, `keyword1`, `keyword2` with AND) matches all terms anywhere.
 export function splitYokTezKeywords(query: string): [string, string, string] {
-	const rawTokens = query.trim().split(/\s+/).filter(Boolean);
+	const rawTokens = query.trim().split(/\s+/).map((token) => token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter(Boolean);
 	if (rawTokens.length <= 1) return [rawTokens[0] ?? "", "", ""];
-	const content = rawTokens.filter((token) => !YOKTEZ_STOPWORDS.has(token.toLocaleLowerCase("tr")));
-	const tokens = content.length >= 2 ? content : rawTokens;
+	const content = rawTokens.filter((token) => !YOKTEZ_STOPWORDS.has(token.normalize("NFC").toLocaleLowerCase("tr")));
+	const tokens = content.length >= 1 ? content : rawTokens;
 	if (tokens.length <= 3) return [tokens[0] ?? "", tokens[1] ?? "", tokens[2] ?? ""];
 	const top3Indices = tokens
 		.map((token, index) => ({ index, len: token.length }))
@@ -349,12 +354,13 @@ export function splitYokTezKeywords(query: string): [string, string, string] {
 }
 
 export async function searchYokTez(params: YokTezSearchParams): Promise<Record<string, unknown>> {
+	return runWithAdapterSignal(params.signal, async () => {
 	const raw = params.query.trim();
 	if (!raw) throw new Error("YÖK Tez araması için boş olmayan bir konu, başlık veya yazar adı gerekir.");
 	const parsed = parseYokTezQuery(raw);
 	const query = parsed.query;
 	if (!query) throw new Error("YÖK Tez için aranacak bir konu, başlık veya yazar adı girin.");
-	const limit = Math.max(1, Math.min(Math.floor(params.limit ?? DEFAULT_LIMIT) || DEFAULT_LIMIT, MAX_LIMIT));
+	const limit = safeLimit(params.limit);
 	const jar = new CookieJar();
 	const endpoints: string[] = [];
 	const form = await fetchYokTezPage(jar, YOKTEZ_SEARCH_FORM);
@@ -385,12 +391,24 @@ export async function searchYokTez(params: YokTezSearchParams): Promise<Record<s
 	// yeniden istemek sunucuya aynı 2000 kartı bir kez daha ürettiriyordu (ölçüldü:
 	// iki kez ~13-16 s ve iki kez 5 MB). Yönlendirme gelmezse sayfa ayrıca istenir.
 	let resultsBody = submitted.body;
-	if (!/(?:<div class="result-card"|Arama sonucunda|Geçersiz sorgulama|Hata Oluştu)/.test(resultsBody)) {
+	if (YOKTEZ_WAF_MARKERS.some((marker) => marker.test(resultsBody))) {
+		throw new YokTezBlockedError("YÖK Tez yanıtı bot/WAF doğrulama sayfası döndürdü. Birkaç dakika sonra yeniden deneyin.");
+	}
+	if (!/(?:result-card|Arama sonucunda|Kay[ıI]t bulunamad[ıI]|Geçers[iİ]z sorgulama|Hata Oluştu)/i.test(resultsBody)) {
 		const results = await fetchYokTezPage(jar, YOKTEZ_RESULTS);
 		endpoints.push(YOKTEZ_RESULTS);
+		if (results.status === 418) {
+			throw new YokTezBlockedError("YÖK Tez sonuç sayfasını bot korumasıyla reddetti (HTTP 418). Birkaç dakika sonra yeniden deneyin.");
+		}
+		if (results.status >= 400) {
+			throw new YokTezBlockedError(`YÖK Tez sonuç sayfası alınamadı: HTTP ${results.status}.`);
+		}
 		resultsBody = results.body;
+		if (YOKTEZ_WAF_MARKERS.some((marker) => marker.test(resultsBody))) {
+			throw new YokTezBlockedError("YÖK Tez sonuç sayfası bot/WAF doğrulama sayfası döndürdü. Birkaç dakika sonra yeniden deneyin.");
+		}
 	}
-	if (/Geçersiz sorgulama/i.test(resultsBody)) {
+	if (/Geçers[iİ]z sorgulama/i.test(resultsBody)) {
 		throw new Error("YÖK Tez bu sorguyu geçersiz saydı. Tek bir konu sözcüğü veya kısa bir başlıkla yeniden deneyin.");
 	}
 	if (/Hata Oluştu/i.test(resultsBody)) {
@@ -421,7 +439,11 @@ export async function searchYokTez(params: YokTezSearchParams): Promise<Record<s
 			detailUrl.searchParams.set("kayitNo", card.kayitNo);
 			detailUrl.searchParams.set("tezNo", card.tezNoKey);
 			endpoints.push(detailUrl.toString());
-			detail = parseDetail((await fetchYokTezPage(jar, detailUrl.toString())).body);
+			try {
+				detail = parseDetail((await fetchYokTezPage(jar, detailUrl.toString())).body);
+			} catch (error) {
+				if (params.signal?.aborted) throw error;
+			}
 		}
 		rows.push({
 			...card,
@@ -451,4 +473,5 @@ export async function searchYokTez(params: YokTezSearchParams): Promise<Record<s
 			note: "YÖK Ulusal Tez Merkezi'nin herkese açık arama formu kullanıldı; tezlerin tam metni çoğu zaman kurum içinden veya yazar izniyle erişilebilir. Site tez başına kalıcı bir adres vermediği için kayıtlar `tezNo` ile bulunur.",
 		},
 	};
+	});
 }

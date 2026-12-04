@@ -88,19 +88,33 @@ function safeOffset(value: number | undefined): number {
 
 function safeAbstractChars(value: number | undefined): number {
 	if (value === undefined || !Number.isFinite(value)) return DEFAULT_ABSTRACT_CHARS;
-	return Math.max(1, Math.min(Math.floor(value), 20_000));
+	return Math.max(0, Math.min(Math.floor(value), 20_000));
 }
 
 function truncateText(value: string | undefined, maxChars: number): string | undefined {
-	if (!value) return undefined;
+	if (!value || maxChars <= 0) return undefined;
 	const clean = value.replace(/\s+/g, " ").trim();
 	if (!clean) return undefined;
 	return clean.length > maxChars ? `${clean.slice(0, maxChars).trimEnd()}...` : clean;
 }
 
-function sleep(ms: number): Promise<void> {
+function abortError(signal: AbortSignal): Error {
+	return signal.reason instanceof Error ? signal.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortError(signal));
+	if (ms <= 0) return Promise.resolve();
 	const pending = Promise.withResolvers<void>();
-	setTimeout(pending.resolve, ms);
+	const onAbort = () => {
+		clearTimeout(timer);
+		pending.reject(abortError(signal!));
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		pending.resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return pending.promise;
 }
 
@@ -132,6 +146,9 @@ function parseOpenAireQuery(rawQuery: string): ParsedOpenAireQuery {
 		.replace(/\s+/g, " ")
 		.trim();
 
+	if (yearFrom && yearTo && Number(yearFrom) > Number(yearTo)) {
+		throw new Error("OpenAIRE aramasında başlangıç yılı bitiş yılından büyük olamaz.");
+	}
 	if (!cleaned && !type && !yearFrom && !yearTo) {
 		throw new Error("OpenAIRE araması için geçerli bir arama terimi veya filtre gerekir.");
 	}
@@ -301,74 +318,75 @@ function normalizeOpenAireRecord(raw: unknown, abstractChars: number): Record<st
 	};
 }
 
-async function fetchOpenAireJson(url: URL): Promise<Record<string, unknown>> {
+async function fetchOpenAireJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const token = readDatabaseEnv("OPENAIRE_API_TOKEN");
 	const minGapMs = token ? MIN_GAP_AUTH_MS : MIN_GAP_ANON_MS;
 
-	return openAirePacer(minGapMs, async () => {
-		let lastError: unknown;
-		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-			const controller = new AbortController();
-			const timer = setTimeout(() => controller.abort(), timeoutMs);
-			let retryable = false;
-			let waitMs = retryDelayMs;
-			try {
-				const headers: Record<string, string> = {
-					accept: "application/json",
-					"user-agent": USER_AGENT,
-					...(token ? { authorization: `Bearer ${token}` } : {}),
-				};
-				const response = await fetch(url, { headers, signal: combineAdapterSignal(controller.signal) });
-				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-				if (!response.ok) {
-					await response.body?.cancel();
-					const tokenHint = (response.status === 401 || response.status === 403 || response.status === 429) && !token
-						? " OPENAIRE_API_TOKEN ayarlamak hız sınırını yükseltebilir."
-						: "";
-					lastError = new ScienceDatabaseRequestError(
-						`OpenAIRE Graph isteği başarısız: ${response.status} ${response.statusText}.${tokenHint}`,
-						response.status,
-						retryAfterMs,
-					);
-					waitMs = retryAfterMs ?? retryDelayMs;
-					retryable = response.status === 429 && waitMs <= MAX_SERVER_RETRY_MS;
-				} else {
-					const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-					const text = await response.text();
-					const trimmed = text.trimStart();
-					if (contentType.includes("text/html") || trimmed.startsWith("<")) {
-						throw new ScienceDatabaseRequestError("OpenAIRE Graph JSON yerine HTML yanıtı döndürdü.", response.status);
-					}
-					if (!trimmed) {
-						throw new ScienceDatabaseRequestError("OpenAIRE Graph boş yanıt döndürdü.", response.status);
-					}
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(trimmed);
-					} catch {
-						throw new ScienceDatabaseRequestError("OpenAIRE Graph yanıtı geçerli JSON değil.", response.status);
-					}
-					if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-						throw new ScienceDatabaseRequestError("OpenAIRE Graph beklenmeyen JSON kök yapısı döndürdü.", response.status);
-					}
-					return parsed as Record<string, unknown>;
+	let lastError: unknown;
+	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+		const controller = new AbortController();
+		const effectiveSignal = combineAdapterSignal(controller.signal, signal);
+		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		let retryable = false;
+		let waitMs = retryDelayMs;
+		try {
+			const headers: Record<string, string> = {
+				accept: "application/json",
+				"user-agent": USER_AGENT,
+				...(token ? { authorization: `Bearer ${token}` } : {}),
+			};
+			const response = await openAirePacer(minGapMs, () => fetch(url, { headers, signal: effectiveSignal }));
+			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+			if (!response.ok) {
+				await response.body?.cancel().catch(() => {});
+				const tokenHint = (response.status === 401 || response.status === 403 || response.status === 429) && !token
+					? " OPENAIRE_API_TOKEN ayarlamak hız sınırını yükseltebilir."
+					: "";
+				lastError = new ScienceDatabaseRequestError(
+					`OpenAIRE Graph isteği başarısız: ${response.status} ${response.statusText}.${tokenHint}`,
+					response.status,
+					retryAfterMs,
+				);
+				waitMs = retryAfterMs ?? retryDelayMs;
+				retryable = response.status === 429 && waitMs <= MAX_SERVER_RETRY_MS;
+			} else {
+				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+				const text = await response.text();
+				const trimmed = text.trimStart();
+				if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+					throw new ScienceDatabaseRequestError("OpenAIRE Graph JSON yerine HTML yanıtı döndürdü.", response.status);
 				}
-			} catch (error) {
-				if (error instanceof ScienceDatabaseRequestError) {
-					lastError = error;
-					retryable = false;
-				} else {
-					lastError = error;
-					retryable = true;
+				if (!trimmed) {
+					throw new ScienceDatabaseRequestError("OpenAIRE Graph boş yanıt döndürdü.", response.status);
 				}
-			} finally {
-				clearTimeout(timer);
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(trimmed);
+				} catch {
+					throw new ScienceDatabaseRequestError("OpenAIRE Graph yanıtı geçerli JSON değil.", response.status);
+				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError("OpenAIRE Graph beklenmeyen JSON kök yapısı döndürdü.", response.status);
+				}
+				return parsed as Record<string, unknown>;
 			}
-			if (!retryable || attempt === MAX_ATTEMPTS) break;
-			await sleep(waitMs);
+		} catch (error) {
+			const isAborted = effectiveSignal.aborted
+				|| (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"));
+			if (error instanceof ScienceDatabaseRequestError || isAborted) {
+				lastError = error;
+				retryable = false;
+			} else {
+				lastError = error;
+				retryable = true;
+			}
+		} finally {
+			clearTimeout(timer);
 		}
-		throw lastError;
-	});
+		if (effectiveSignal.aborted || !retryable || attempt === MAX_ATTEMPTS) break;
+		await sleep(waitMs, signal);
+	}
+	throw lastError;
 }
 
 export async function searchOpenAire(params: OpenAireSearchParams): Promise<Record<string, unknown>> {
@@ -376,7 +394,8 @@ export async function searchOpenAire(params: OpenAireSearchParams): Promise<Reco
 	const pageSize = safeLimit(params.limit);
 	const offset = safeOffset(params.offset);
 	const page = Math.floor(offset / pageSize) + 1;
-	if (page * pageSize > MAX_OFFSET_RESULTS) {
+	const sliceStart = parsed.mode === "doi" ? 0 : offset % pageSize;
+	if (offset + pageSize > MAX_OFFSET_RESULTS) {
 		throw new Error(`OpenAIRE Graph sayfalama sınırı: en fazla ${MAX_OFFSET_RESULTS} sonuca kadar ilerlenebilir.`);
 	}
 	const abstractChars = safeAbstractChars(params.abstractChars);
@@ -392,21 +411,30 @@ export async function searchOpenAire(params: OpenAireSearchParams): Promise<Reco
 		if (parsed.yearTo) url.searchParams.set("toPublicationYear", parsed.yearTo);
 		if (sort === "pub_date") url.searchParams.set("sortBy", "publicationDate DESC");
 	}
-	url.searchParams.set("page", String(page));
+	url.searchParams.set("page", String(parsed.mode === "doi" ? 1 : page));
 	url.searchParams.set("pageSize", String(pageSize));
 
-	const payload = await fetchOpenAireJson(url);
+	const endpoints = [url.toString()];
+	const payload = await fetchOpenAireJson(url, params.signal);
 	const header = recordValue(payload.header);
-	const rawResults = arrayValue(payload.results);
-	let results = rawResults.map((item) => normalizeOpenAireRecord(item, abstractChars));
+	const firstBatch = arrayValue(payload.results);
+	const combinedRaw = [...firstBatch];
+	if (sliceStart > 0 && firstBatch.length === pageSize && (page + 1) * pageSize <= MAX_OFFSET_RESULTS) {
+		const nextUrl = new URL(url.toString());
+		nextUrl.searchParams.set("page", String(page + 1));
+		endpoints.push(nextUrl.toString());
+		const nextPayload = await fetchOpenAireJson(nextUrl, params.signal);
+		combinedRaw.push(...arrayValue(nextPayload.results));
+	}
+	let results = combinedRaw.slice(sliceStart, sliceStart + pageSize).map((item) => normalizeOpenAireRecord(item, abstractChars));
 
 	let notFound: string[] | undefined;
 	if (parsed.mode === "doi") {
-		results = results.filter((row) => typeof row.doi !== "string" || row.doi === parsed.doi);
+		results = results.filter((row) => row.doi === parsed.doi);
 		if (!results.length) notFound = [parsed.doi];
 	}
 
-	const totalCount = numberValue(header.numFound) ?? results.length;
+	const totalCount = parsed.mode === "doi" ? results.length : (numberValue(header.numFound) ?? results.length);
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: "openaire",
@@ -419,7 +447,7 @@ export async function searchOpenAire(params: OpenAireSearchParams): Promise<Reco
 		...(notFound ? { not_found: notFound } : {}),
 		provenance: {
 			docs: OPENAIRE_DOCS,
-			endpoints: [url.toString()],
+			endpoints,
 		},
 	};
 }

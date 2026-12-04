@@ -422,7 +422,7 @@ function normalizeExpandedResultItem(item: unknown): Record<string, unknown> | u
 
 function quoteSolrTerm(value: string): string {
 	const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-	return /\s/.test(escaped) ? `"${escaped}"` : escaped;
+	return /[\s"\\:+!(){}[\]^~*?/-]/.test(value) ? `"${escaped}"` : escaped;
 }
 
 function buildOrcidExpandedQuery(raw: string): string {
@@ -435,7 +435,7 @@ function buildOrcidExpandedQuery(raw: string): string {
 	};
 
 	const remainder = raw
-		.replace(/(?:^|\s)(family|given|affiliation|keyword):(?:"([^"]+)"|([^\s]+))/gi, (_match, rawField: string, quoted: string | undefined, bare: string | undefined) => {
+		.replace(/(?:^|\s)(family|given|affiliation|keyword):(?:"([^"]*)"|([^\s]+))/gi, (_match, rawField: string, quoted: string | undefined, bare: string | undefined) => {
 			const solrField = fieldMap[rawField.toLowerCase()];
 			const value = (quoted ?? bare ?? "").trim();
 			if (solrField && value) {
@@ -506,11 +506,16 @@ async function fetchOrcidJson(
 						response.status,
 					);
 				}
+				let parsed: unknown;
 				try {
-					return { kind: "ok" as const, payload: recordValue(JSON.parse(text)) };
+					parsed = JSON.parse(text);
 				} catch {
 					throw new ScienceDatabaseRequestError("ORCID geçerli JSON döndürmedi.", response.status);
 				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError("ORCID beklenmeyen JSON kök yapısı döndürdü.", response.status);
+				}
+				return { kind: "ok" as const, payload: parsed as Record<string, unknown> };
 			} catch (error) {
 				if (options.signal?.aborted) throw error;
 				if (error instanceof ScienceDatabaseRequestError) throw error;

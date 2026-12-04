@@ -248,11 +248,14 @@ export async function dispatchExtendedScienceDatabaseSource(
 
 export const MAX_SCIENCE_DATABASE_INLINE_BYTES = 14 * 1024;
 const INLINE_TRIM_TEXT_CHARS = 240;
-const INLINE_TRIM_KEYS = new Set(["abstract", "abstractText", "preprintAbstract", "summary", "description", "snippet", "textSnippet"]);
+const INLINE_TRIM_KEYS = new Set(["abstract", "abstractTr", "abstractEn", "abstractText", "preprintAbstract", "summary", "description", "snippet", "textSnippet"]);
 const INLINE_OMIT_KEYS = new Set(["abstract_inverted_index", "counts_by_year", "countsByYear", "funding", "jatsXmlPath"]);
 const INLINE_ARRAY_CAPS: Record<string, number> = {
 	authors: 6,
+	authorProfiles: 6,
+	authorAffiliations: 6,
 	keywords: 5,
+	references: 6,
 	referenced_works: 8,
 	referencedWorks: 8,
 	reference_ids: 8,
@@ -341,10 +344,10 @@ export function formatScienceDatabaseToolText(result: Record<string, unknown>, c
 		if (Buffer.byteLength(bounded, "utf8") <= MAX_SCIENCE_DATABASE_INLINE_BYTES) return bounded;
 	}
 
-	const summary = JSON.stringify({
+	const buildSummary = (queryVal: unknown): string => JSON.stringify({
 		schema: result.schema,
 		source: result.source,
-		query: result.query,
+		query: queryVal,
 		mode: result.mode,
 		returned: result.returned,
 		totalCount: result.totalCount,
@@ -352,5 +355,20 @@ export function formatScienceDatabaseToolText(result: Record<string, unknown>, c
 		...(fullResultPath ? { fullResultPath } : {}),
 		inlineNote,
 	});
-	return summary.length <= MAX_SCIENCE_DATABASE_INLINE_BYTES ? summary : `${summary.slice(0, MAX_SCIENCE_DATABASE_INLINE_BYTES - 1)}…`;
+	const summary = buildSummary(result.query);
+	if (Buffer.byteLength(summary, "utf8") <= MAX_SCIENCE_DATABASE_INLINE_BYTES) return summary;
+	const rawQuery = typeof result.query === "string" ? result.query : "";
+	let lo = 0;
+	let hi = rawQuery.length;
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		const safeMid = mid > 0 && rawQuery.charCodeAt(mid - 1) >= 0xd800 && rawQuery.charCodeAt(mid - 1) <= 0xdbff ? mid - 1 : mid;
+		const probe = buildSummary(`${rawQuery.slice(0, safeMid)}…`);
+		if (Buffer.byteLength(probe, "utf8") <= MAX_SCIENCE_DATABASE_INLINE_BYTES) lo = mid;
+		else hi = mid - 1;
+	}
+	const end = lo > 0 && rawQuery.charCodeAt(lo - 1) >= 0xd800 && rawQuery.charCodeAt(lo - 1) <= 0xdbff ? lo - 1 : lo;
+	const fitted = buildSummary(rawQuery ? `${rawQuery.slice(0, end)}…` : undefined);
+	if (Buffer.byteLength(fitted, "utf8") <= MAX_SCIENCE_DATABASE_INLINE_BYTES) return fitted;
+	return JSON.stringify({ source: result.source, returned: result.returned, inlineTruncated: true, ...(fullResultPath ? { fullResultPath } : {}) });
 }

@@ -132,7 +132,7 @@ export async function resolveArxivDoi(
 			`Semantic Scholar bu DOI için geçersiz bir arXiv alanı döndürdü ("${arxivId}"); arXiv sürümü yokluğu kanıtlanmadı.`,
 		);
 	}
-	const fetched = await fetchArxiv(arxivId);
+	const fetched = await fetchArxiv(arxivId.replace(/V(\d+)$/, "v$1"));
 	return withArxivResolution(fetched, query, { doi, arxivId, method: "semanticscholar" }, url.toString());
 }
 
@@ -160,14 +160,16 @@ export async function resolveArxivDoisBatch(
 ): Promise<Map<string, ArxivBatchLookupEntry>> {
 	const results = new Map<string, ArxivBatchLookupEntry>();
 	const remoteDois: string[] = [];
+	const seenRemote = new Set<string>();
 	for (const rawDoi of dois) {
 		const doi = normalizeDoi(rawDoi);
-		if (!doi || results.has(doi)) continue;
+		if (!doi || results.has(doi) || seenRemote.has(doi)) continue;
 		const ownDoi = ARXIV_DOI_PATTERN.exec(doi)?.[1];
 		if (ownDoi && ARXIV_ID_PATTERN.test(ownDoi)) {
 			results.set(doi, { status: "found", arxivId: ownDoi, method: "arxiv-doi" });
 			continue;
 		}
+		seenRemote.add(doi);
 		remoteDois.push(doi);
 	}
 
@@ -194,11 +196,24 @@ export async function resolveArxivDoisBatch(
 				options.signal,
 				retryOptions,
 			);
-			const items = Array.isArray(payload) ? payload : [];
+			if (!Array.isArray(payload) || payload.length !== chunk.length) {
+				throw new Error(
+					`Semantic Scholar /paper/batch beklenmeyen yanıt biçimi döndürdü (beklenen ${chunk.length} öğeli dizi).`,
+				);
+			}
 			for (let idx = 0; idx < chunk.length; idx += 1) {
 				const doi = chunk[idx]!;
-				const item = recordValue(items[idx]);
+				const item = recordValue(payload[idx]);
 				const externalIds = recordValue(item.externalIds);
+				const resolvedDoi = normalizeDoi(stringValue(externalIds.DOI));
+				if (resolvedDoi && resolvedDoi !== doi) {
+					results.set(doi, {
+						status: "error",
+						method: "semanticscholar-batch",
+						error: `Semantic Scholar DOI eşlemesi istenen DOI ile çelişiyor (istenen ${doi}, dönen ${resolvedDoi}).`,
+					});
+					continue;
+				}
 				const arxivId = stringValue(externalIds.ArXiv);
 				if (arxivId && ARXIV_ID_PATTERN.test(arxivId)) {
 					results.set(doi, { status: "found", arxivId, method: "semanticscholar-batch" });

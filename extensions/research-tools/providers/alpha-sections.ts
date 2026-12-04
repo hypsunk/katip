@@ -79,24 +79,42 @@ function pickObjectSections(content: unknown, requested: string[]): SectionMap {
 	return selected;
 }
 
+function markdownHeadingLevel(line: string): number {
+	const match = line.match(/^\s*(#{1,6})\s+\S/);
+	return match?.[1] ? match[1].length : 0;
+}
+
+function isClosingSectionHeading(line: string, activeLevel: number, activeSection: string, maybeSection: string | undefined): boolean {
+	if (maybeSection && maybeSection !== activeSection) return true;
+	const level = markdownHeadingLevel(line);
+	if (level > 0) return activeLevel === 0 || level <= activeLevel;
+	if (/^\s*[0-9]{1,2}\.?\s+[A-Z][A-Za-z\s\-/]{1,60}:?\s*$/.test(line)) return true;
+	const trimmed = line.trim();
+	if (/^[A-Z][A-Z\s\-/]{2,40}:?$/.test(trimmed) && trimmed.split(/\s+/).length <= 5) return true;
+	return false;
+}
+
 function pickTextSections(content: string, requested: string[]): SectionMap {
 	const selected: SectionMap = {};
 	if (!requested.length) return selected;
 
 	const lines = content.split(/\r?\n/);
 	let activeSection: string | undefined;
+	let activeLevel = 0;
 	const buffers = new Map<string, string[]>();
 
 	for (const line of lines) {
 		const maybeSection = canonicalizeSection(line);
 		if (maybeSection && requested.includes(maybeSection)) {
 			activeSection = maybeSection;
+			activeLevel = markdownHeadingLevel(line);
 			if (!buffers.has(maybeSection)) buffers.set(maybeSection, []);
 			continue;
 		}
 
-		if (activeSection && isLikelySectionHeading(line)) {
+		if (activeSection && isClosingSectionHeading(line, activeLevel, activeSection, maybeSection)) {
 			activeSection = undefined;
+			activeLevel = 0;
 		}
 
 		if (activeSection) {
@@ -110,10 +128,6 @@ function pickTextSections(content: string, requested: string[]): SectionMap {
 	}
 
 	return selected;
-}
-
-function isLikelySectionHeading(line: string): boolean {
-	return /^\s*(?:#{1,6}\s*)?(?:[0-9]+(?:\.[0-9]+)*\s+)?[A-Za-z][A-Za-z\s\-/]{2,80}:?\s*$/.test(line);
 }
 
 export type ExtractPaperSectionsResult = {

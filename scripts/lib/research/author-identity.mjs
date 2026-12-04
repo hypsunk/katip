@@ -131,12 +131,17 @@ export function parseAuthorName(name) {
 	// PubMed / Europe PMC biçimi: "Gupta A", "Lugo JP", "Yuenyongviwat V", "Yılmaz Ö"
 	const lastNoDots = lastRaw.replace(/\./gu, "");
 	const firstNoDots = firstRaw.replace(/\./gu, "");
+	const looksLikeUpperSurname =
+		lastNoDots.length === 3 &&
+		!lastRaw.includes(".") &&
+		(/[ĞŞÇ]/u.test(lastNoDots) || /^[^AEIİOÖUÜ][AEIİOÖUÜ][^AEIİOÖUÜ]$/u.test(lastNoDots) || /^[^AEIİOÖUÜ][AEIİOÖUÜ]{2}$/u.test(lastNoDots));
 	const lastIsTrailingInitials =
 		rawTokens.length === 2 &&
 		firstNoDots.length >= 2 &&
 		!firstRaw.endsWith(".") &&
 		/^[\p{Lu}]{1,3}$/u.test(lastNoDots) &&
-		!/^\p{Lu}$/u.test(firstNoDots);
+		!/^\p{Lu}$/u.test(firstNoDots) &&
+		!looksLikeUpperSurname;
 
 	if (lastIsTrailingInitials) {
 		const family = foldTurkish(firstRaw).replace(/[^\p{L}\p{N}]/gu, "");
@@ -310,6 +315,25 @@ export function pickBestCanonicalName(candidates) {
  * Önce geçerli ORCID eşleşmesine bakar (ikisi de ORCID taşıyorsa kesin karar verir);
  * aksi halde `foldTurkish` tabanlı soyad + ad/baş harf uyumluluğunu kontrol eder.
  */
+function parseAuthorCandidates(name) {
+	const primary = parseAuthorName(name);
+	if (!primary) return [];
+	const out = [primary];
+	if (primary.isOrg || primary.isCommaFormat) return out;
+	const base = stripParenthetical(cleanStr(name) ?? "");
+	const parts = base.split(/\s+/u).filter(Boolean);
+	if (parts.length !== 2) return out;
+	const [firstRaw, lastRaw] = parts;
+	if (firstRaw.endsWith(".") || lastRaw.includes(".") || firstRaw.length < 2 || !/^[\p{Lu}]{2,3}$/u.test(lastRaw)) return out;
+	if (primary.fullGivenCount > 0 && /[ĞŞÇ]/u.test(lastRaw)) return out;
+	const altFamily = primary.fullGivenCount > 0 ? foldTurkish(firstRaw).replace(/[^\p{L}\p{N}]/gu, "") : foldTurkish(lastRaw).replace(/[^\p{L}\p{N}]/gu, "");
+	const altGiven = primary.fullGivenCount > 0 ? splitGivenTokens(lastRaw) : splitGivenTokens(firstRaw);
+	if (altFamily && altFamily !== primary.family) {
+		out.push({ raw: primary.raw, family: altFamily, givenTokens: altGiven, isOrg: false, isCommaFormat: false, fullGivenCount: altGiven.filter((t) => t.length >= 2).length, isAlt: true });
+	}
+	return out;
+}
+
 export function authorsMatch(a, b, options = {}) {
 	const profA = normalizeProfileCandidate(a);
 	const profB = normalizeProfileCandidate(b);
@@ -320,12 +344,15 @@ export function authorsMatch(a, b, options = {}) {
 	const namesA = [profA.canonicalName, ...profA.aliases];
 	const namesB = [profB.canonicalName, ...profB.aliases];
 	for (const nameA of namesA) {
-		const parsedA = parseAuthorName(nameA);
-		if (!parsedA) continue;
-		for (const nameB of namesB) {
-			const parsedB = parseAuthorName(nameB);
-			if (parsedNamesMatch(parsedA, parsedB, Boolean(options.allowSurnameOnly))) {
-				return true;
+		const candsA = parseAuthorCandidates(nameA);
+		for (const parsedA of candsA) {
+			for (const nameB of namesB) {
+				for (const parsedB of parseAuthorCandidates(nameB)) {
+					if ((parsedA.isAlt && parsedB.fullGivenCount === 0) || (parsedB.isAlt && parsedA.fullGivenCount === 0)) continue;
+					if (parsedA.isAlt && parsedA.fullGivenCount === 0 && parsedB.givenTokens.length < parsedA.givenTokens.length) continue;
+					if (parsedB.isAlt && parsedB.fullGivenCount === 0 && parsedA.givenTokens.length < parsedB.givenTokens.length) continue;
+					if (parsedNamesMatch(parsedA, parsedB, Boolean(options.allowSurnameOnly))) return true;
+				}
 			}
 		}
 	}

@@ -66,8 +66,10 @@ const SCIENCE_DATABASE_SOURCE_IDS = [
 	...EXTENDED_SCIENCE_DATABASE_SOURCE_IDS,
 ] as const;
 
+const NON_MERGEABLE_CORE_SOURCES = new Set<string>(["citations", "integrity", "unpaywall", "scidb", "merge"]);
+
 const MERGE_SUPPORTED_SOURCE_IDS: readonly string[] = [
-	...CORE_SCIENCE_DATABASE_SOURCE_IDS,
+	...CORE_SCIENCE_DATABASE_SOURCE_IDS.filter((id) => !NON_MERGEABLE_CORE_SOURCES.has(id)),
 	...EXTENDED_MERGEABLE_SOURCE_IDS,
 ];
 
@@ -142,7 +144,9 @@ function firstString(value: unknown): string | undefined {
 
 function dateParts(value: unknown): string | undefined {
 	const parts = arrayValue(recordValue(value)["date-parts"])[0];
-	return Array.isArray(parts) ? parts.map((part) => String(part).padStart(2, "0")).join("-") : undefined;
+	if (!Array.isArray(parts) || !parts.length || parts[0] === undefined || parts[0] === null) return undefined;
+	const valid = parts.filter((part) => part !== undefined && part !== null && (typeof part === "number" ? Number.isFinite(part) : String(part).trim() !== ""));
+	return valid.length ? valid.map((part, idx) => (idx === 0 ? String(part) : String(part).padStart(2, "0"))).join("-") : undefined;
 }
 
 function crossrefAuthors(value: unknown): string[] {
@@ -230,7 +234,8 @@ async function fetchCrossrefPayload(url: URL, mailto: string | undefined, signal
 async function searchCrossref(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
 	const rawQuery = cleanQuery(params.query);
 	const parsed = parseDateYearFlags(rawQuery);
-	const query = parsed.query || rawQuery;
+	if (!parsed.query) throw new Error("Crossref araması için tarih/yıl bayrakları dışında boş olmayan bir sorgu veya DOI gerekir.");
+	const query = parsed.query;
 	const mailto = resolveCrossrefMailto();
 	const directDoi = extractCrossrefDoi(query);
 	if (directDoi) {
@@ -313,17 +318,19 @@ async function searchEuropePmc(params: ScienceDatabaseSearchParams): Promise<Rec
 	if (isEuropePmcFullTextQuery(rawQuery)) return searchEuropePmcFullText({ limit, query: rawQuery });
 	const abstractsMatch = /(?:^|\s)abstracts=(true|1|yes|false|0|no)(?=\s|$)/i.exec(rawQuery);
 	const includeAbstract = abstractsMatch ? /^(true|1|yes)$/i.test(abstractsMatch[1]!) : false;
-	const withoutAbstracts = rawQuery.replace(/(?:^|\s)abstracts=(?:true|1|yes|false|0|no)(?=\s|$)/gi, " ").replace(/\s+/g, " ").trim() || rawQuery;
+	const withoutAbstracts = rawQuery.replace(/(?:^|\s)abstracts=(?:true|1|yes|false|0|no)(?=\s|$)/gi, " ").replace(/\s+/g, " ").trim();
 	const parsed = parseDateYearFlags(withoutAbstracts);
-	let query = parsed.query || withoutAbstracts;
+	if (!parsed.query) throw new Error("Europe PMC araması için bayraklar dışında boş olmayan bir sorgu gerekir.");
+	let query = parsed.query;
 	if (parsed.fromYear || parsed.toYear) {
+		const maxOpenYear = Math.max(new Date().getUTCFullYear() + 1, parsed.fromYear ? Number(parsed.fromYear) : 0);
 		if (parsed.hasFullDate) {
 			const fromIso = parsed.fromDate ? (/^\d{4}$/.test(parsed.fromDate) ? `${parsed.fromDate}-01-01` : parsed.fromDate) : "1900-01-01";
-			const toIso = parsed.toDate ? (/^\d{4}$/.test(parsed.toDate) ? `${parsed.toDate}-12-31` : parsed.toDate) : `${new Date().getUTCFullYear()}-12-31`;
+			const toIso = parsed.toDate ? (/^\d{4}$/.test(parsed.toDate) ? `${parsed.toDate}-12-31` : parsed.toDate) : `${maxOpenYear}-12-31`;
 			query = `${query} FIRST_PDATE:[${fromIso} TO ${toIso}]`;
 		} else {
 			const fromY = parsed.fromYear ?? "1900";
-			const toY = parsed.toYear ?? String(new Date().getUTCFullYear());
+			const toY = parsed.toYear ?? String(maxOpenYear);
 			query = `${query} PUB_YEAR:[${fromY} TO ${toY}]`;
 		}
 	}
@@ -466,13 +473,14 @@ function semanticScholarRecord(item: unknown): Record<string, unknown>[] {
 
 async function searchSemanticScholar(params: ScienceDatabaseSearchParams): Promise<Record<string, unknown>> {
 	const { query, year } = parseSemanticScholarQuery(cleanQuery(params.query));
+	if (!query) throw new Error("Semantic Scholar araması için bayraklar dışında boş olmayan bir sorgu gerekir.");
 	const limit = safeLimit(params.limit);
 	const sort = params.sort === "relevance" ? "relevance" : params.sort === "pub_date" ? "publicationDate:desc" : "citationCount:desc";
 	const endpoints = [semanticScholarSearchUrl(query, limit, sort, year)];
 	// 429 burada yutulmaz: kullanıcının ilgililik tercihi sessizce atıf
 	// sıralamasına çevrilmez, hata withIndexFallback'e ulaşır.
 	const payload = recordValue(await fetchSemanticScholar(endpoints[0]!, params.signal));
-	const results = arrayValue(payload.data).slice(0, limit).flatMap(semanticScholarRecord);
+	const results = arrayValue(payload.data).flatMap(semanticScholarRecord).slice(0, limit);
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: "semanticscholar",
@@ -613,12 +621,12 @@ async function mergeSearch(params: ScienceDatabaseSearchParams): Promise<Record<
 		.map((entry) => entry.trim().toLowerCase())
 		.filter(Boolean);
 	const unique = [...new Set(wanted)].slice(0, MERGE_MAX_SOURCES);
+	if (unique.includes("merge")) throw new Error("Birleştirme kaynağı kendi içinde kullanılamaz.");
 	const supported = unique.filter((entry) => MERGE_SUPPORTED_SOURCE_IDS.includes(entry));
 	const unsupported = unique.filter((entry) => !supported.includes(entry));
 	if (!supported.length) {
-		throw new Error(`Birleştirme için en az bir geçerli kaynak gerekir. Geçerli kaynaklar: ${MERGE_SUPPORTED_SOURCE_IDS.filter((id) => id !== "merge").join(", ")}.`);
+		throw new Error(`Birleştirme için en az bir geçerli kaynak gerekir. Geçerli kaynaklar: ${MERGE_SUPPORTED_SOURCE_IDS.join(", ")}.`);
 	}
-	if (supported.includes("merge")) throw new Error("Birleştirme kaynağı kendi içinde kullanılamaz.");
 
 	// Each index answers independently; one failure must not hide the others.
 	// Merge ranks the records itself, so a pool sized by the current page would be
@@ -636,6 +644,10 @@ async function mergeSearch(params: ScienceDatabaseSearchParams): Promise<Record<
 		const source = supported[index]!;
 		if (entry.status === "fulfilled") {
 			const result = entry.value.result;
+			if (result.status === "blocked" || result.blocked === true) {
+				failures.push({ source, error: String(result.blockedReason ?? result.note ?? "blocked") });
+				return;
+			}
 			const effective = typeof result.source === "string" && result.source ? result.source : source;
 			successes.push({ ...result, source: effective, requestedSource: source });
 			if (effective !== source) fallbacks.push({ requested: source, effective });
@@ -700,11 +712,11 @@ async function dispatchScienceDatabaseSource(params: ScienceDatabaseSearchParams
 	}
 	if (params.source === "unpaywall") return searchUnpaywall({ limit: params.limit, query: params.query, signal: params.signal });
 	if (isSciDbScienceDatabaseSource(params.source)) return searchSciDb({ limit: params.limit, query: params.query, signal: params.signal, allowInteractiveBrowser: params.allowInteractiveBrowser });
-	if (isTrDizinScienceDatabaseSource(params.source)) return searchTrDizin({ limit: params.limit, query: params.query, sort: params.sort, signal: params.signal });
+	if (isTrDizinScienceDatabaseSource(params.source)) return searchTrDizin({ abstractChars: params.abstractChars, limit: params.limit, query: params.query, sort: params.sort, signal: params.signal });
 	if (isYokTezScienceDatabaseSource(params.source)) return searchYokTez({ limit: params.limit, offset: params.offset, query: params.query, signal: params.signal });
 	if (isDergiParkScienceDatabaseSource(params.source)) return searchDergiPark({ abstractChars: params.abstractChars, limit: params.limit, offset: params.offset, query: params.query, sort: params.sort, signal: params.signal });
 	if (params.source === "citations") return citationContexts({ limit: params.limit, query: params.query });
-	if (params.source === "integrity") return checkIntegrity({ limit: params.limit, query: params.query });
+	if (params.source === "integrity") return checkIntegrity({ limit: params.limit, query: params.query, signal: params.signal });
 	if (params.source === "merge") return mergeSearch(params);
 	if (isExtendedScienceDatabaseSource(params.source)) return (await dispatchExtendedScienceDatabaseSource(params))!;
 	const openAlex = () => searchOpenAlex({ limit: params.limit, query: params.query, signal: params.signal, source: "openalex", sort: params.sort });

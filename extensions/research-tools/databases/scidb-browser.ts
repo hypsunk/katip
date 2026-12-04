@@ -11,18 +11,20 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
+import { getKatipStateDir } from "../../../dist/config/paths.js";
 import { readDatabaseEnv } from "./database-env.js";
 
 export type ScidbBrowserPage = { body: string; status: number; url: string };
 
 export class ScidbBrowserError extends Error {
 	readonly networkBlocked: boolean;
-	constructor(message: string, options?: { networkBlocked?: boolean }) {
+	readonly disconnected: boolean;
+	constructor(message: string, options?: { networkBlocked?: boolean; disconnected?: boolean }) {
 		super(message);
 		this.networkBlocked = options?.networkBlocked === true;
+		this.disconnected = options?.disconnected === true;
 	}
 }
 
@@ -133,7 +135,7 @@ export function sanitizeChromeProfilePreferences(profileDir: string): void {
 
 export function resolveChromePath(env: NodeJS.ProcessEnv = process.env, exists = existsSync): string | undefined {
 	for (const key of ["KATIP_CHROME_PATH", "PUPPETEER_EXECUTABLE_PATH"]) {
-		const configured = env[key]?.trim();
+		const configured = (env === process.env ? readDatabaseEnv(key) : env[key])?.trim();
 		if (configured && exists(configured)) return configured;
 	}
 	const candidates = CHROME_CANDIDATES[process.platform] ?? [];
@@ -148,12 +150,12 @@ export function resolveChromePath(env: NodeJS.ProcessEnv = process.env, exists =
 }
 
 function browserStateDir(): string {
-	const home = process.env.KATIP_HOME?.trim() || join(homedir(), ".katip");
-	return join(home, ".state", "scidb-browser");
+	return join(getKatipStateDir(), "scidb-browser");
 }
 
 export type CdpSocket = {
 	close: () => void;
+	isClosed?: () => boolean;
 	send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
 };
 
@@ -187,27 +189,60 @@ function connect(webSocketDebuggerUrl: string): Promise<CdpSocket> {
 	const socket = new WebSocket(webSocketDebuggerUrl);
 	const pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
 	let nextId = 0;
-	const timer = setTimeout(() => reject(new ScidbBrowserError("Tarayıcı bağlantısı zaman aşımına uğradı.")), 10_000);
+	let opened = false;
+	let closed = false;
+	let closeReason = "Tarayıcı hata ayıklama bağlantısı kapandı.";
+	const isSocketClosed = (): boolean => closed || (typeof socket.readyState === "number" && socket.readyState >= 2);
+	const failPending = (message: string): void => {
+		if (!closed) closeReason = message;
+		closed = true;
+		const err = new ScidbBrowserError(message, { disconnected: true });
+		for (const entry of pending.values()) entry.reject(err);
+		pending.clear();
+	};
+	const closeSocket = (): void => {
+		failPending("Tarayıcı hata ayıklama bağlantısı kapatıldı.");
+		try { socket.close(); } catch {}
+	};
+	const timer = setTimeout(() => {
+		closeSocket();
+		reject(new ScidbBrowserError("Tarayıcı bağlantısı zaman aşımına uğradı.", { disconnected: true }));
+	}, 10_000);
+	timer.unref?.();
 	socket.onopen = () => {
+		opened = true;
 		clearTimeout(timer);
 		resolve({
-			close: () => socket.close(),
+			close: closeSocket,
+			isClosed: isSocketClosed,
 			send: (method: string, params: Record<string, unknown> = {}) => {
-				const { promise, resolve: sendResolve, reject: sendReject } = Promise.withResolvers<Record<string, unknown>>();
-				nextId += 1;
-				const id = nextId;
+				if (isSocketClosed()) return Promise.reject(new ScidbBrowserError(closeReason, { disconnected: true }));
+				const { promise: p, resolve: sendResolve, reject: sendReject } = Promise.withResolvers<Record<string, unknown>>();
+				const id = ++nextId;
 				pending.set(id, { resolve: sendResolve, reject: sendReject });
-				socket.send(JSON.stringify({ id, method, params }));
-				return promise;
+				try {
+					socket.send(JSON.stringify({ id, method, params }));
+				} catch (error) {
+					pending.delete(id);
+					sendReject(new ScidbBrowserError(error instanceof Error ? error.message : String(error), { disconnected: true }));
+				}
+				return p;
 			},
 		});
 	};
 	socket.onerror = () => {
 		clearTimeout(timer);
-		reject(new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı açılamadı."));
+		if (!opened) reject(new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı açılamadı.", { disconnected: true }));
+		failPending("Tarayıcı hata ayıklama bağlantısında hata oluştu.");
+	};
+	socket.onclose = () => {
+		clearTimeout(timer);
+		if (!opened) reject(new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı kapandı.", { disconnected: true }));
+		failPending("Tarayıcı hata ayıklama bağlantısı kapandı.");
 	};
 	socket.onmessage = (event: MessageEvent) => {
-		const data = JSON.parse(String(event.data)) as { error?: { message?: string }; id?: number; result?: Record<string, unknown> };
+		let data: { error?: { message?: string }; id?: number; result?: Record<string, unknown> };
+		try { data = JSON.parse(String(event.data)) as typeof data; } catch { return; }
 		if (typeof data.id !== "number") return;
 		const entry = pending.get(data.id);
 		if (!entry) return;
@@ -222,7 +257,7 @@ type Session = { child?: ChildProcess; port: number; profile: string };
 
 let session: Promise<Session> | undefined;
 let activeSession: Session | undefined;
-let ready = false;
+let readyHost: string | undefined;
 let activeCalls = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let exitHooksInstalled = false;
@@ -252,14 +287,14 @@ function installExitHooks(): void {
 	if (exitHooksInstalled) return;
 	exitHooksInstalled = true;
 	process.once("beforeExit", () => {
-		void closeScidbBrowser();
+		if (activeCalls === 0) void closeScidbBrowser();
 	});
 	process.once("exit", () => {
 		clearIdleTimer();
 		const current = activeSession;
 		activeSession = undefined;
 		session = undefined;
-		ready = false;
+		readyHost = undefined;
 		if (current?.child) {
 			killProcessTreeSync(current.child);
 			sanitizeChromeProfilePreferences(current.profile);
@@ -270,7 +305,10 @@ function installExitHooks(): void {
 async function readBrowserWsUrl(port: number): Promise<string | undefined> {
 	try {
 		const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
-		if (!response.ok) return undefined;
+		if (!response.ok) {
+			await response.body?.cancel().catch(() => {});
+			return undefined;
+		}
 		const info = (await response.json()) as { webSocketDebuggerUrl?: unknown };
 		return typeof info.webSocketDebuggerUrl === "string" ? info.webSocketDebuggerUrl : undefined;
 	} catch {
@@ -309,7 +347,7 @@ export async function closeScidbBrowser(): Promise<void> {
 	const snapshot = activeSession;
 	session = undefined;
 	activeSession = undefined;
-	ready = false;
+	readyHost = undefined;
 
 	let target = snapshot;
 	if (!target && pending) {
@@ -364,6 +402,7 @@ async function freePort(): Promise<number> {
 async function portAlive(port: number): Promise<boolean> {
 	try {
 		const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
+		await response.body?.cancel().catch(() => {});
 		return response.ok;
 	} catch {
 		return false;
@@ -441,15 +480,43 @@ async function evaluate<T>(socket: CdpSocket, expression: string): Promise<T> {
 	return result.result?.value as T;
 }
 
-async function currentPage(socket: CdpSocket): Promise<string> {
+type PageSnapshot = { title: string; href: string; readyState: string; size: number };
+
+const DISCONNECT_ERROR_RE =
+	/bağlantı(?:sı|sında)\s+(?:kapandı|kapatıldı|açılamadı|hata|zaman aşımı)|socket\s+(?:closed|hang up)|websocket\s+is\s+(?:not\s+open|closed)/i;
+
+function isDisconnectError(error: unknown, socket: CdpSocket): boolean {
+	if (socket.isClosed?.()) return true;
+	if (error instanceof ScidbBrowserError && error.disconnected) return true;
+	return DISCONNECT_ERROR_RE.test(error instanceof Error ? error.message : String(error));
+}
+
+async function currentPage(socket: CdpSocket): Promise<PageSnapshot> {
 	try {
-		// innerText forces layout on every poll and upsets the challenge script, so the
-		// page is judged by title, URL and a single record marker instead.
 		const expression =
-			"String(document.title) + '|' + String(location.href) + '|' + String(document.readyState) + '|' + String(document.documentElement.outerHTML.length)";
-		return (await evaluate<string>(socket, expression)) ?? "";
-	} catch {
-		return "";
+			"({ title: String(document.title), href: String(location.href), readyState: String(document.readyState), size: Number(document.documentElement.outerHTML.length) })";
+		const raw = await evaluate<PageSnapshot | string | undefined>(socket, expression);
+		if (raw && typeof raw === "object") {
+			return {
+				title: typeof raw.title === "string" ? raw.title : "",
+				href: typeof raw.href === "string" ? raw.href : "",
+				readyState: typeof raw.readyState === "string" ? raw.readyState : "",
+				size: typeof raw.size === "number" && Number.isFinite(raw.size) ? raw.size : 0,
+			};
+		}
+		if (typeof raw === "string") {
+			const parts = raw.split("|");
+			const size = Number(parts.pop() ?? "0");
+			const readyState = parts.pop() ?? "";
+			const href = parts.pop() ?? "";
+			return { title: parts.join("|"), href, readyState, size: Number.isFinite(size) ? size : 0 };
+		}
+		return { title: "", href: "", readyState: "", size: 0 };
+	} catch (error) {
+		if (isDisconnectError(error, socket)) {
+			throw error instanceof ScidbBrowserError ? error : new ScidbBrowserError(error instanceof Error ? error.message : String(error), { disconnected: true });
+		}
+		return { title: "", href: "", readyState: "", size: 0 };
 	}
 }
 
@@ -501,6 +568,7 @@ export type WaitForChallengeOptions = {
 	networkErrorBudgetMs?: number;
 	errorPageReloadDelayMs?: number;
 	maxErrorPageReloads?: number;
+	signal?: AbortSignal;
 };
 
 // The bot check resolves itself after a few seconds; nothing is spoofed, the
@@ -522,6 +590,16 @@ export async function waitForChallenge(
 	const networkErrorBudgetMs = options.networkErrorBudgetMs ?? SCIDB_NETWORK_ERROR_BUDGET_MS;
 	const errorPageReloadDelayMs = options.errorPageReloadDelayMs ?? ERROR_PAGE_RELOAD_DELAY_MS;
 	const maxErrorPageReloads = options.maxErrorPageReloads ?? MAX_ERROR_PAGE_RELOADS;
+	const waitSignal = options.signal;
+	const sleepAbortable = async (ms: number): Promise<void> => {
+		if (waitSignal?.aborted || socket.isClosed?.()) throw new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı kapatıldı.", { disconnected: true });
+		if (options.sleepMs || !waitSignal) { await sleepMs(ms); return; }
+		await new Promise<void>((resolve, reject) => {
+			const onAbort = () => { clearTimeout(t); reject(new ScidbBrowserError("Tarayıcı isteği zaman aşımına uğradı.", { disconnected: true })); };
+			const t = setTimeout(() => { waitSignal.removeEventListener("abort", onAbort); resolve(); }, ms);
+			waitSignal.addEventListener("abort", onAbort, { once: true });
+		});
+	};
 
 	const startedAt = now();
 	const navigation = await socket.send("Page.navigate", { url });
@@ -534,7 +612,7 @@ export async function waitForChallenge(
 	if (failure && scidbNavigationRetryable(failure)) {
 		networkErrorStartedAt = startedAt;
 		debug(`ilk yükleme ${failure}; F5 benzeri tek yenileme`);
-		await sleepMs(Math.min(errorPageReloadDelayMs, networkErrorBudgetMs));
+		await sleepAbortable(Math.min(errorPageReloadDelayMs, networkErrorBudgetMs));
 		const reload = await socket.send("Page.reload", { ignoreCache: false });
 		errorPageReloads = 1;
 		const reloadFailure = scidbNavigationFailure(typeof reload.errorText === "string" ? reload.errorText : undefined);
@@ -554,13 +632,14 @@ export async function waitForChallenge(
 	let ticks = 0;
 	let lastLength = -1;
 	while (now() < deadline) {
+		if (waitSignal?.aborted || socket.isClosed?.()) throw new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı kapatıldı.", { disconnected: true });
 		const effectiveDeadline =
 			networkErrorStartedAt !== undefined ? Math.min(deadline, networkErrorStartedAt + networkErrorBudgetMs) : deadline;
 		const remaining = effectiveDeadline - now();
-		if (remaining > 0) await sleepMs(Math.min(pollMs, remaining));
+		if (remaining > 0) await sleepAbortable(Math.min(pollMs, remaining));
 		const page = await currentPage(socket);
-		if (ticks++ % 10 === 0) debug(`bekliyor: ${JSON.stringify(page.slice(0, 90))}`);
-		const [title = "", href = "", , size = "0"] = page.split("|");
+		if (ticks++ % 10 === 0) debug(`bekliyor: ${JSON.stringify(`${page.title}|${page.href}`.slice(0, 90))}`);
+		const { title, href, size: length } = page;
 		const onErrorPage = href.startsWith("chrome-error://");
 		if (onErrorPage) {
 			networkErrorStartedAt ??= hostResponded ? now() : startedAt;
@@ -598,7 +677,6 @@ export async function waitForChallenge(
 		}
 		// The record page keeps a PDF viewport open, so readyState never settles; the
 		// page is ready once it is past the small challenge document and stops growing.
-		const length = Number(size);
 		const settled = !onErrorPage && href.includes(expectHost) && length > 4000 && length === lastLength && !CHALLENGE.test(title);
 		lastLength = length;
 		if (settled) return;
@@ -606,7 +684,7 @@ export async function waitForChallenge(
 	throw new ScidbBrowserError(`Tarayıcı doğrulaması zamanında tamamlanmadı.${initialFailure ? ` İlk yükleme: ${initialFailure}.` : ""}`);
 }
 
-async function ensureSession(): Promise<Session> {
+async function ensureSession(retryCount = 0): Promise<Session> {
 	if (!session) {
 		session = launch().catch((error: unknown) => {
 			session = undefined;
@@ -615,10 +693,10 @@ async function ensureSession(): Promise<Session> {
 	}
 	const current = await session;
 	if (!(await portAlive(current.port))) {
-		// The browser was closed between calls; start a fresh one.
 		session = undefined;
-		ready = false;
-		return ensureSession();
+		readyHost = undefined;
+		if (retryCount >= 1) throw new ScidbBrowserError("Tarayıcı oturumu başlatıldıktan hemen sonra kapandı.");
+		return ensureSession(retryCount + 1);
 	}
 	return current;
 }
@@ -626,16 +704,24 @@ async function ensureSession(): Promise<Session> {
 // One page target serves every read, so calls are serialized instead of racing.
 let queue: Promise<unknown> = Promise.resolve();
 
-async function readPage(url: string): Promise<ScidbBrowserPage> {
+async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBrowserPage> {
+	if (callSignal?.aborted) throw new ScidbBrowserError("Tarayıcı isteği zaman aşımına uğradı.");
 	const started = Date.now();
+	const targetHost = new URL(url).host;
 	const { port } = await ensureSession();
 	debug(`oturum hazır (${Date.now() - started}ms), port ${port}`);
-	const socket = await openSocket(port, new URL(url).host);
+	const socket = await openSocket(port, targetHost);
+	const onAbort = () => socket.close();
+	if (callSignal?.aborted) {
+		socket.close();
+		throw new ScidbBrowserError("Tarayıcı isteği zaman aşımına uğradı.");
+	}
+	callSignal?.addEventListener("abort", onAbort, { once: true });
 	try {
-		if (!ready) {
-			await waitForChallenge(socket, new URL(url).host, url);
+		if (readyHost !== targetHost) {
+			await waitForChallenge(socket, targetHost, url, { signal: callSignal });
 			debug(`doğrulama geçildi (${Date.now() - started}ms)`);
-			ready = true;
+			readyHost = targetHost;
 		}
 		const expression = `(async () => {
 			try {
@@ -645,17 +731,29 @@ async function readPage(url: string): Promise<ScidbBrowserPage> {
 				return { body: String(error), status: 0, url: ${JSON.stringify(url)} };
 			}
 		})()`;
-		let page = await evaluate<ScidbBrowserPage>(socket, expression);
-		if (page.status === 403 || CHALLENGE.test(page.body.slice(0, 400))) {
-			ready = false;
-			await socket.send("Page.reload", { ignoreCache: false });
-			await waitForChallenge(socket, new URL(url).host, url);
-			ready = true;
-			page = await evaluate<ScidbBrowserPage>(socket, expression);
+		let page = await evaluate<ScidbBrowserPage | undefined>(socket, expression);
+		if (!page || typeof page.status !== "number") {
+			readyHost = undefined;
+			throw new ScidbBrowserError("Tarayıcı sayfa yanıtı alınamadı.");
 		}
-		if (page.status === 0) throw new ScidbBrowserError(`Tarayıcı isteği başarısız: ${page.body.slice(0, 120)}`);
+		if (page.status === 403 || CHALLENGE.test(page.body.slice(0, 400))) {
+			readyHost = undefined;
+			await socket.send("Page.reload", { ignoreCache: false });
+			await waitForChallenge(socket, targetHost, url, { signal: callSignal });
+			readyHost = targetHost;
+			page = await evaluate<ScidbBrowserPage | undefined>(socket, expression);
+			if (!page || typeof page.status !== "number") {
+				readyHost = undefined;
+				throw new ScidbBrowserError("Tarayıcı sayfa yanıtı alınamadı.");
+			}
+		}
+		if (page.status === 0) {
+			readyHost = undefined;
+			throw new ScidbBrowserError(`Tarayıcı isteği başarısız: ${page.body.slice(0, 120)}`);
+		}
 		return page;
 	} finally {
+		callSignal?.removeEventListener("abort", onAbort);
 		socket.close();
 	}
 }
@@ -663,9 +761,14 @@ async function readPage(url: string): Promise<ScidbBrowserPage> {
 export async function fetchScidbViaBrowser(url: string): Promise<ScidbBrowserPage> {
 	activeCalls += 1;
 	clearIdleTimer();
+	const callAbort = new AbortController();
 	const timeout = Promise.withResolvers<never>();
-	const timer = setTimeout(() => timeout.reject(new ScidbBrowserError("Tarayıcı isteği zaman aşımına uğradı.")), CALL_TIMEOUT_MS);
-	const task = queue.then(() => readPage(url));
+	const timer = setTimeout(() => {
+		callAbort.abort();
+		timeout.reject(new ScidbBrowserError("Tarayıcı isteği zaman aşımına uğradı."));
+	}, CALL_TIMEOUT_MS);
+	timer.unref?.();
+	const task = queue.then(() => readPage(url, callAbort.signal));
 	queue = task.catch(() => undefined);
 	let closeImmediately = false;
 	try {

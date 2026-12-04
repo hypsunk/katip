@@ -1,3 +1,4 @@
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import {
 	fetchSemanticScholar,
@@ -6,9 +7,12 @@ import {
 	SEMANTIC_SCHOLAR_KEY_URL,
 } from "./science-database-http.js";
 
+const NEVER_ABORTED = new AbortController().signal;
+
 export type CitationContextParams = {
 	query: string;
 	limit?: number;
+	signal?: AbortSignal;
 };
 
 const SEMANTIC_SCHOLAR_DOCS = "https://api.semanticscholar.org/api-docs/graph";
@@ -27,9 +31,9 @@ const MAX_LIMIT = 100;
 const CITATION_CONTEXT_CHARS = 400;
 const ACCEPTED_ID_FORMS = "DOI:10.xxxx/yyy, ARXIV:2309.08600, CorpusId:123, PMID:12345678 veya 40 karakterlik Semantic Scholar paperId";
 
-const DOI_PATTERN = /^10\.\d{4,9}\/[^\s?#]+$/;
+const DOI_PATTERN = /^10\.\d{4,9}\/\S+$/;
 const ARXIV_NEW_PATTERN = /^\d{4}\.\d{4,5}(?:v\d+)?$/i;
-const ARXIV_OLD_PATTERN = /^[a-z][a-z-]*(?:\.[A-Z]{2})?\/\d{7}(?:v\d+)?$/;
+const ARXIV_OLD_PATTERN = /^[a-z][a-z-]*(?:\.[a-z-]+)?\/\d{7}(?:v\d+)?$/i;
 const NUMERIC_ID_PATTERN = /^\d+$/;
 const PAPER_ID_PATTERN = /^[0-9a-f]{40}$/i;
 
@@ -73,7 +77,10 @@ function semanticScholarPaperId(raw: string): string {
 	if (prefixed) {
 		const prefix = prefixed[1].toLowerCase();
 		const value = prefixed[2].trim();
-		if (prefix === "doi" && DOI_PATTERN.test(value)) return `DOI:${value}`;
+		if (prefix === "doi" && DOI_PATTERN.test(value)) {
+			const encoded = value.replace(/\?/g, "%3F").replace(/#/g, "%23");
+			return `DOI:${encoded}`;
+		}
 		if (prefix === "arxiv" && (ARXIV_NEW_PATTERN.test(value) || ARXIV_OLD_PATTERN.test(value))) return `ARXIV:${value.toLowerCase()}`;
 		if (prefix === "corpusid" && NUMERIC_ID_PATTERN.test(value)) return `CorpusId:${value}`;
 		if (prefix === "pmid" && NUMERIC_ID_PATTERN.test(value)) return `PMID:${value}`;
@@ -85,9 +92,11 @@ function semanticScholarPaperId(raw: string): string {
 // Atıf isteği ortak Semantic Scholar taşımasını kullanır: kota/retry/Retry-After
 // davranışı tek yerde. Burada yalnız 404, "atıf kaydı yok" anlamına eşlenir;
 // 403/429/5xx ortak hata sınıfıyla yukarı çıkar.
-async function fetchCitations(url: URL): Promise<unknown> {
+async function fetchCitations(url: URL, signal?: AbortSignal): Promise<unknown> {
+	const effective = combineAdapterSignal(NEVER_ABORTED, signal);
+	const activeSignal = effective === NEVER_ABORTED ? undefined : effective;
 	try {
-		return await fetchSemanticScholar(url);
+		return await fetchSemanticScholar(url, activeSignal);
 	} catch (error) {
 		if (error instanceof ScienceDatabaseRequestError && error.status === 404) {
 			throw new Error("Semantic Scholar bu makale kimliği için atıf kaydı bulamadı (HTTP 404). Kimliği ve makalenin Semantic Scholar'da bulunduğunu kontrol edin.");
@@ -108,12 +117,14 @@ function citationRow(value: unknown): Record<string, unknown> {
 	const externalIds = recordValue(citing.externalIds);
 	const citingDoi = stringValue(externalIds.DOI);
 	const citingArxivId = stringValue(externalIds.ArXiv);
+	const pmid = stringValue(externalIds.PubMed);
 	const year = numberValue(citing.year);
 	const venue = stringValue(citing.venue);
 	const citationCount = numberValue(citing.citationCount);
 	return {
 		...(citingDoi ? { citingDoi } : {}),
 		...(citingArxivId ? { citingArxivId } : {}),
+		...(pmid ? { pmid } : {}),
 		citingPaperId: stringValue(citing.paperId) ?? "",
 		title: stringValue(citing.title) ?? "",
 		...(year !== undefined ? { year } : {}),
@@ -129,7 +140,9 @@ function countIntents(rows: Array<Record<string, unknown>>): { background: numbe
 	const byIntent = { background: 0, method: 0, result: 0 };
 	for (const row of rows) {
 		for (const intent of strings(row.intents)) {
-			if (intent === "background" || intent === "method" || intent === "result") byIntent[intent] += 1;
+			const lower = intent.toLowerCase();
+			if (lower === "background" || lower === "result") byIntent[lower] += 1;
+			else if (lower === "method" || lower === "methodology") byIntent.method += 1;
 		}
 	}
 	return byIntent;
@@ -164,7 +177,7 @@ export async function citationContexts(params: CitationContextParams): Promise<R
 	url.searchParams.set("fields", CITATION_FIELDS);
 	url.searchParams.set("limit", String(limit));
 
-	const payload = recordValue(await fetchCitations(url));
+	const payload = recordValue(await fetchCitations(url, params.signal));
 	const rows = arrayValue(payload.data).map(citationRow);
 	const notes: string[] = [];
 	const nextCursor = numberValue(payload.next) ?? stringValue(payload.next);
@@ -179,6 +192,7 @@ export async function citationContexts(params: CitationContextParams): Promise<R
 		query: params.query,
 		totalCount: rows.length,
 		returned: rows.length,
+		...(nextCursor !== undefined ? { hasMore: true } : {}),
 		...(notes.length > 0 ? { note: notes.join(" ") } : {}),
 		counts: {
 			total: rows.length,

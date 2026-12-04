@@ -115,7 +115,7 @@ function escapeBibtexUrl(value) {
 }
 
 function escapeBibtexDoi(value) {
-	const clean = cleanSingleLine(value);
+	const clean = cleanSingleLine(value).replace(/\\/gu, "%5C");
 	if (hasBalancedBraces(clean)) {
 		return clean.replace(/\{/gu, "\\{").replace(/\}/gu, "\\}");
 	}
@@ -182,23 +182,24 @@ export function allocateCitationKey(record, usedKeys = new Set()) {
 	throw new Error(`Benzersiz atıf anahtarı üretilemedi: ${base}`);
 }
 
-const CORPORATE_AUTHOR_RE = /\b(?:organization|organisation|association|institute|university|ministry|consortium|committee|commission|council|foundation|department|society|agency|board|center|centre|group|team|collaboration|world health|bakanlığı|bakanligi|enstitüsü|enstitusu|üniversitesi|universitesi|kurulu|kurumu|derneği|dernegi|vakfı|vakfi)\b/iu;
+const CORPORATE_AUTHOR_RE = /(?<![\p{L}\p{N}_])(?:organization|organisation|association|institute|university|ministry|consortium|committee|commission|council|foundation|department|society|agency|board|center|centre|group|team|collaboration|world health|network|project|authority|bank|bureau|academy|bakanligi|enstitusu|universitesi|kurulu|kurumu|dernegi|vakfi|grubu|komisyonu|merkezi|baskanligi|mudurlugu|teskilati|orgutu|birligi|meclisi|tubitak|yok|tuik|who|unesco|oecd|unicef|ieee|acm)(?![\p{L}\p{N}_])/iu;
 
 function formatBibtexAuthor(raw) {
 	const clean = cleanSingleLine(raw);
 	if (!clean) return "";
 	const escaped = escapeBibtex(clean);
-	if (CORPORATE_AUTHOR_RE.test(clean)) return `{${escaped}}`;
+	if (CORPORATE_AUTHOR_RE.test(foldTurkish(clean)) || /\s+and\s+/iu.test(clean)) return `{${escaped}}`;
 	return escaped;
 }
 
 function inferBibtexType(record) {
-	const type = cleanSingleLine(record?.type).toLowerCase();
-	const venue = cleanSingleLine(record?.venue).toLowerCase();
+	const type = foldTurkish(cleanSingleLine(record?.type));
+	const venue = foldTurkish(cleanSingleLine(record?.venue));
 
 	if (type && /(phd|doktora|doctoral|dissertation)/u.test(type)) return "phdthesis";
-	if (type && /(master|yüksek lisans|yuksek lisans|tıpta uzmanlık|tipta uzmanlik|mastersthesis)/u.test(type)) return "mastersthesis";
-	if (type && /(thesis|tez)/u.test(type)) return "phdthesis";
+	if (type && /(master|yuksek lisans|tipta uzmanlik|mastersthesis)/u.test(type)) return "mastersthesis";
+	if (type && /(?<![\p{L}\p{N}_])(?:thesis|tezi?)(?![\p{L}\p{N}_])/u.test(type)) return "phdthesis";
+	if (type && /(case[\s-]*report|book[\s-]*review|review[\s-]*book)/u.test(type)) return "article";
 	if (type && /(book[\s-]*chapter|chapter|incollection|book-section)/u.test(type)) return "incollection";
 	if (type && /(book|monograph|edited-book)/u.test(type)) return "book";
 	if (type && /(tech[\s-]*report|technical[\s-]*report|report|working[\s-]*paper)/u.test(type)) return "techreport";
@@ -213,13 +214,13 @@ function inferBibtexType(record) {
 	) {
 		return "misc";
 	}
-	if (type && /(article|journal|review|editorial|letter|case[\s-]*report|makale|derleme)/u.test(type)) {
+	if (type && /(article|journal|review|editorial|letter|makale|derleme)/u.test(type)) {
 		return "article";
 	}
 	if (venue && /(proceedings|conference|symposium|workshop|kongre|sempozyum|konferans)/u.test(venue)) {
 		return "inproceedings";
 	}
-	if (venue && /(yök\s*tez|yoktez)/u.test(venue)) {
+	if (venue && /(yok\s*tez|yoktez)/u.test(venue)) {
 		return "phdthesis";
 	}
 	if (venue && /(biorxiv|medrxiv|arxiv|osf|psyarxiv|socarxiv|chemrxiv|eartharxiv|zenodo|clinicaltrials|datacite)/u.test(venue)) {
@@ -229,7 +230,7 @@ function inferBibtexType(record) {
 }
 
 function primaryUrlOf(record) {
-	return cleanSingleLine(record?.url ?? record?.publisherUrl ?? record?.doiUrl);
+	return cleanSingleLine(record?.url) || cleanSingleLine(record?.publisherUrl) || cleanSingleLine(record?.doiUrl);
 }
 
 /**
@@ -335,10 +336,16 @@ export function serializeScrapeCslJson(records) {
 		const id = allocateCitationKey(rec, usedKeys);
 		const item = recordToCslItem(rec, id);
 		if (!item.URL) {
-			const url = primaryUrlOf(rec);
-			const isDuplicateDoiUrl = Boolean(item.DOI && url && /^https?:\/\/(?:dx\.)?doi\.org\//iu.test(url));
-			if (url && !isDuplicateDoiUrl) item.URL = url;
+			const candidates = [cleanSingleLine(rec?.url), cleanSingleLine(rec?.publisherUrl), cleanSingleLine(rec?.doiUrl)].filter(Boolean);
+			const chosen = item.DOI
+				? candidates.find((u) => !/^https?:\/\/(?:dx\.)?doi\.org\//iu.test(u))
+				: candidates[0];
+			if (chosen) item.URL = chosen;
 		}
+		const language = cleanSingleLine(rec?.language);
+		if (language && !item.language) item.language = language;
+		const issn = cleanSingleLine(rec?.issn ?? rec?.ISSN);
+		if (issn && !item.ISSN) item.ISSN = issn;
 		const abstractText = cleanSingleLine(rec?.abstract);
 		if (abstractText) item.abstract = abstractText;
 
@@ -349,6 +356,8 @@ export function serializeScrapeCslJson(records) {
 			...(cleanSingleLine(rec?.arxivId) ? { arxivId: cleanSingleLine(rec.arxivId) } : {}),
 			...(cleanSingleLine(rec?.oaStatus) ? { oaStatus: cleanSingleLine(rec.oaStatus) } : {}),
 			...(cleanSingleLine(rec?.license) ? { license: cleanSingleLine(rec.license) } : {}),
+			...(cleanSingleLine(rec?.version) ? { version: cleanSingleLine(rec.version) } : {}),
+			...(cleanSingleLine(rec?.doiResolution) ? { doiResolution: cleanSingleLine(rec.doiResolution) } : {}),
 			...(Array.isArray(rec?.sources) && rec.sources.length > 0 ? { sources: rec.sources } : {}),
 			...(cleanSingleLine(rec?.preprintOfDoi) ? { preprintOfDoi: cleanSingleLine(rec.preprintOfDoi) } : {}),
 			...(cleanSingleLine(rec?.publishedVersionDoi) ? { publishedVersionDoi: cleanSingleLine(rec.publishedVersionDoi) } : {}),
@@ -363,7 +372,7 @@ export function serializeScrapeCslJson(records) {
 	return `${JSON.stringify(items, null, 2)}\n`;
 }
 
-const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/u;
+const CSV_FORMULA_PREFIX_RE = /^(?:[\t\r\n]|[ \u00A0]*[=+\-@])/u;
 
 function escapeCsvField(value) {
 	if (value === null || value === undefined) return "";

@@ -40,6 +40,7 @@ import {
 	readResearchEnvValue,
 	readResponseTextLimited,
 	resolvePmcFullTextLinks,
+	sleepWithSignal,
 	type PmcFullTextLinks,
 } from "./batch-doi-enrich.js";
 
@@ -66,6 +67,7 @@ export interface DiscoveryVariant {
 	lang: string;
 	text: string;
 	label: string;
+	enText?: string;
 }
 
 export type BatchHydratorSource = "openalex" | "semanticscholar" | "pubmed" | "europepmc" | "crossref" | "datacite";
@@ -123,10 +125,14 @@ export function routeVariantsForChannel(
 ): { run: DiscoveryVariant[]; skipped: DiscoveryVariant[] } {
 	const key = channel.toLowerCase();
 	if (EN_ONLY_SET.has(key) && !MULTILINGUAL_SET.has(key)) {
-		const enOnly = activeVariants.filter((v) => v.lang.toUpperCase() === "EN");
-		if (enOnly.length > 0) {
-			return { run: enOnly, skipped: activeVariants.filter((v) => v.lang.toUpperCase() !== "EN") };
+		const run: DiscoveryVariant[] = [];
+		const skipped: DiscoveryVariant[] = [];
+		for (const v of activeVariants) {
+			if (v.lang.toUpperCase() === "EN") run.push(v);
+			else if (v.enText) run.push({ ...v, lang: "EN", text: v.enText });
+			else skipped.push(v);
 		}
+		if (run.length > 0) return { run, skipped };
 	}
 	return { run: [...activeVariants], skipped: [] };
 }
@@ -345,7 +351,9 @@ async function hydrateCrossrefBatch(
 	for (const d of dois) {
 		if (d.includes(",")) {
 			checkAborted(ctx.signal);
-			await fetchCrossrefSingleFallback(d, mailto, requested, out, ctx.signal).catch(() => undefined);
+			await fetchCrossrefSingleFallback(d, mailto, requested, out, ctx.signal).catch((err) => {
+				if (ctx.signal?.aborted) throw err;
+			});
 		} else {
 			batchDois.push(d);
 		}
@@ -374,15 +382,16 @@ async function hydrateCrossrefBatch(
 				const waitMs = err instanceof ScienceDatabaseRequestError && typeof err.retryAfterMs === "number"
 					? Math.min(8_000, Math.max(0, err.retryAfterMs))
 					: Math.min(8_000, 800 * (2 ** (attempt - 1)));
-				await new Promise((r) => setTimeout(r, waitMs));
-				checkAborted(ctx.signal);
+				await sleepWithSignal(waitMs, ctx.signal);
 			}
 		}
 		if (lastError) {
 			if (lastError instanceof ScienceDatabaseRequestError && lastError.status === 400) {
 				for (const d of chunk) {
 					checkAborted(ctx.signal);
-					await fetchCrossrefSingleFallback(d, mailto, requested, out, ctx.signal).catch(() => undefined);
+					await fetchCrossrefSingleFallback(d, mailto, requested, out, ctx.signal).catch((err) => {
+						if (ctx.signal?.aborted) throw err;
+					});
 				}
 				continue;
 			}
@@ -490,7 +499,9 @@ export async function resolveMissingDoisParallel(options: ResolveMissingDoisOpti
 	progress?.update({ phase: "Eksik DOI'ler çözümleniyor", completed: 0, total, detail: `${total} kayıt 3 işçiyle kontrol ediliyor` }, { force: true });
 	let cursor = 0;
 	let completed = 0;
-	const workerCount = Math.max(1, Math.min(options.concurrency ?? 3, total));
+	const rawConcurrency = options.concurrency;
+	const safeConcurrency = typeof rawConcurrency === "number" && Number.isFinite(rawConcurrency) ? Math.floor(rawConcurrency) : 3;
+	const workerCount = Math.max(1, Math.min(safeConcurrency, total));
 
 	const worker = async (): Promise<void> => {
 		while (true) {
@@ -508,7 +519,8 @@ export async function resolveMissingDoisParallel(options: ResolveMissingDoisOpti
 				try {
 					const res = await searchFn({ source: "arxiv", query: rec.arxivId, limit: 1, signal });
 					const hits = asArray(res.results);
-					const resolvedDoi = normalizeDoi(asObj(hits[0]).doi);
+					const firstHit = asObj(hits[0]);
+					const resolvedDoi = normalizeDoi(firstHit.doi ?? firstHit.publishedDoi ?? firstHit.published_doi);
 					if (hits.length > 0) {
 						mergeInto(rec, extractRecord(hits[0], "arxiv"));
 						attachPmcFullTextLinks(rec);

@@ -111,9 +111,23 @@ function safeAbstractChars(value: number | undefined): number {
 	return Math.max(0, Math.min(Math.floor(value), 20_000));
 }
 
-function sleep(ms: number): Promise<void> {
+function abortError(signal: AbortSignal): Error {
+	return signal.reason instanceof Error ? signal.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortError(signal));
+	if (ms <= 0) return Promise.resolve();
 	const pending = Promise.withResolvers<void>();
-	setTimeout(pending.resolve, ms);
+	const onAbort = () => {
+		clearTimeout(timer);
+		pending.reject(abortError(signal!));
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		pending.resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return pending.promise;
 }
 
@@ -182,11 +196,11 @@ function extractEricDoi(doc: Record<string, unknown>): string | undefined {
 export function parseEricId(input: string): string | undefined {
 	const trimmed = input.trim();
 	if (!trimmed) return undefined;
-	const direct = trimmed.match(/^(?:(?:eric(?:_id)?|id)\s*:\s*)?((?:ED|EJ)\d{6})$/i);
+	const direct = trimmed.match(/^(?:(?:eric(?:_id)?|id)\s*:\s*)?((?:ED|EJ)\d{6,8})$/i);
 	if (direct?.[1]) return direct[1].toUpperCase();
-	const webUrl = trimmed.match(/^https?:\/\/(?:www\.)?eric\.ed\.gov\/?\?(?:[^#]*&)?id=((?:ED|EJ)\d{6})(?:[&#].*)?$/i);
+	const webUrl = trimmed.match(/^https?:\/\/(?:www\.)?eric\.ed\.gov\/?\?(?:[^#]*&)?id=((?:ED|EJ)\d{6,8})(?:[&#].*)?$/i);
 	if (webUrl?.[1]) return webUrl[1].toUpperCase();
-	const pdfUrl = trimmed.match(/^https?:\/\/files\.eric\.ed\.gov\/fulltext\/((?:ED|EJ)\d{6})\.pdf(?:[?#].*)?$/i);
+	const pdfUrl = trimmed.match(/^https?:\/\/files\.eric\.ed\.gov\/fulltext\/((?:ED|EJ)\d{6,8})\.pdf(?:[?#].*)?$/i);
 	if (pdfUrl?.[1]) return pdfUrl[1].toUpperCase();
 	return undefined;
 }
@@ -222,6 +236,9 @@ function parseEricQuery(rawQuery: string): ParsedEricQuery {
 		.replace(/\s+/g, " ")
 		.trim();
 
+	if (yearFrom && yearTo && Number(yearFrom) > Number(yearTo)) {
+		throw new Error("ERIC aramasında başlangıç yılı bitiş yılından büyük olamaz.");
+	}
 	if (!searchText) {
 		throw new Error("ERIC araması için aranacak bir konu, başlık veya anahtar sözcük girin.");
 	}
@@ -280,58 +297,57 @@ function normalizeEricDoc(rawDoc: unknown, abstractChars: number): Record<string
 	};
 }
 
-async function fetchEricJson(url: URL): Promise<Record<string, unknown>> {
-	return ericPacer(ERIC_MIN_GAP_MS, async () => {
-		let lastError: unknown;
-		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-			const controller = new AbortController();
-			const timer = setTimeout(() => controller.abort(), timeoutMs);
-			let retryable = false;
-			let waitMs = retryDelayMs;
-			try {
-				const response = await fetch(url, {
-					headers: { accept: "application/json", "user-agent": USER_AGENT },
-					signal: combineAdapterSignal(controller.signal),
-				});
-				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-				if (!response.ok) {
-					await response.body?.cancel();
-					lastError = new ScienceDatabaseRequestError(
-						`ERIC isteği başarısız: ${response.status} ${response.statusText}`.trim(),
-						response.status,
-						retryAfterMs,
-					);
-					waitMs = retryAfterMs ?? retryDelayMs;
-					retryable = RETRY_STATUSES.has(response.status) && attempt < MAX_ATTEMPTS && waitMs <= MAX_SERVER_RETRY_MS;
-				} else {
-					const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-					const text = await response.text();
-					const trimmed = text.trimStart();
-					if (contentType.includes("html") || trimmed.startsWith("<")) {
-						throw new ScienceDatabaseRequestError("ERIC JSON yerine HTML yanıtı döndürdü.", response.status);
-					}
-					if (!trimmed) {
-						throw new ScienceDatabaseRequestError("ERIC boş yanıt döndürdü.", response.status);
-					}
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(trimmed);
-					} catch {
-						throw new ScienceDatabaseRequestError("ERIC yanıtı geçerli JSON değil.", response.status);
-					}
-					if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-						throw new ScienceDatabaseRequestError("ERIC beklenmeyen JSON kök yapısı döndürdü.", response.status);
-					}
-					return parsed as Record<string, unknown>;
+async function fetchEricJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
+	let lastError: unknown;
+	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+		const controller = new AbortController();
+		const effectiveSignal = combineAdapterSignal(controller.signal, signal);
+		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		let retryable = false;
+		let waitMs = retryDelayMs;
+		try {
+			const response = await ericPacer(ERIC_MIN_GAP_MS, () => fetch(url, {
+				headers: { accept: "application/json", "user-agent": USER_AGENT },
+				signal: effectiveSignal,
+			}));
+			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+			if (!response.ok) {
+				await response.body?.cancel().catch(() => {});
+				lastError = new ScienceDatabaseRequestError(
+					`ERIC isteği başarısız: ${response.status} ${response.statusText}`.trim(),
+					response.status,
+					retryAfterMs,
+				);
+				waitMs = retryAfterMs ?? retryDelayMs;
+				retryable = !signal?.aborted && RETRY_STATUSES.has(response.status) && attempt < MAX_ATTEMPTS && waitMs <= MAX_SERVER_RETRY_MS;
+			} else {
+				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+				const text = await response.text();
+				const trimmed = text.trimStart();
+				if (contentType.includes("html") || trimmed.startsWith("<")) {
+					throw new ScienceDatabaseRequestError("ERIC JSON yerine HTML yanıtı döndürdü.", response.status);
 				}
-			} finally {
-				clearTimeout(timer);
+				if (!trimmed) {
+					throw new ScienceDatabaseRequestError("ERIC boş yanıt döndürdü.", response.status);
+				}
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(trimmed);
+				} catch {
+					throw new ScienceDatabaseRequestError("ERIC yanıtı geçerli JSON değil.", response.status);
+				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError("ERIC beklenmeyen JSON kök yapısı döndürdü.", response.status);
+				}
+				return parsed as Record<string, unknown>;
 			}
-			if (!retryable) break;
-			await sleep(waitMs);
+		} finally {
+			clearTimeout(timer);
 		}
-		throw lastError;
-	});
+		if (!retryable) break;
+		await sleep(waitMs, signal);
+	}
+	throw lastError;
 }
 
 export function isEricScienceDatabaseSource(source: string): source is EricScienceDatabaseSource {
@@ -353,17 +369,18 @@ export async function searchEric(params: EricSearchParams): Promise<Record<strin
 		url.searchParams.set("rows", "1");
 		url.searchParams.set("start", "0");
 	} else {
-		const parts = [parsed.searchText];
+		const filters: string[] = [];
 		if (parsed.peerReviewed !== undefined) {
-			parts.push(`peerreviewed:${parsed.peerReviewed ? "T" : "F"}`);
+			filters.push(`peerreviewed:${parsed.peerReviewed ? "T" : "F"}`);
 		}
 		if (parsed.fulltextOnly !== undefined) {
-			parts.push(`e_fulltextauth:${parsed.fulltextOnly ? "1" : "0"}`);
+			filters.push(`e_fulltextauth:${parsed.fulltextOnly ? "1" : "0"}`);
 		}
 		if (parsed.yearFrom || parsed.yearTo) {
-			parts.push(`publicationdateyear:[${parsed.yearFrom ?? "*"} TO ${parsed.yearTo ?? "*"}]`);
+			filters.push(`publicationdateyear:[${parsed.yearFrom ?? "*"} TO ${parsed.yearTo ?? "*"}]`);
 		}
-		url.searchParams.set("search", parts.join(" AND "));
+		const base = filters.length && /\bOR\b/i.test(parsed.searchText) ? `(${parsed.searchText})` : parsed.searchText;
+		url.searchParams.set("search", [base, ...filters].join(" AND "));
 		url.searchParams.set("rows", String(limit));
 		url.searchParams.set("start", String(offset));
 		if (sort === "pub_date") {
@@ -371,7 +388,7 @@ export async function searchEric(params: EricSearchParams): Promise<Record<strin
 		}
 	}
 
-	const payload = await fetchEricJson(url);
+	const payload = await fetchEricJson(url, params.signal);
 	const responseObj = recordValue(payload.response);
 	if (!Array.isArray(responseObj.docs)) {
 		throw new ScienceDatabaseRequestError("ERIC yanıtı beklenen response.docs yapısını içermiyor.", 200);

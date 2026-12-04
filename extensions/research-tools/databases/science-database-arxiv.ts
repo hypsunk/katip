@@ -1,18 +1,23 @@
 import { XMLParser } from "fast-xml-parser";
 
+import { combineAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 
 type SearchParams = {
 	query: string;
+	signal?: AbortSignal;
 };
 
 const ARXIV_QUERY_URL = "https://export.arxiv.org/api/query";
 const MAX_ARXIV_EXACT_RESULTS = 100;
 const REQUEST_TIMEOUT_MS = 25_000;
+const NEVER_ABORTED = new AbortController().signal;
 
 const xmlParser = new XMLParser({
 	ignoreAttributes: false,
 	removeNSPrefix: true,
+	htmlEntities: true,
+	parseTagValue: false,
 });
 
 function recordValue(value: unknown): Record<string, unknown> {
@@ -20,7 +25,16 @@ function recordValue(value: unknown): Record<string, unknown> {
 }
 
 function stringValue(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+	if (typeof value === "string" && value.trim()) return value.trim();
+	if (typeof value === "number" && Number.isFinite(value)) return String(value);
+	if (typeof value === "boolean") return String(value);
+	return undefined;
+}
+
+function xmlTextValue(value: unknown): string | undefined {
+	const direct = stringValue(value);
+	if (direct !== undefined) return direct;
+	return stringValue(recordValue(value)["#text"]);
 }
 
 function cleanQuery(query: string): string {
@@ -49,7 +63,8 @@ export class ArxivUnavailableError extends Error {
 	}
 }
 
-async function fetchText(url: URL, accept: string): Promise<string> {
+async function fetchText(url: URL, accept: string, signal?: AbortSignal): Promise<string> {
+	const callerSignal = combineAdapterSignal(NEVER_ABORTED, signal);
 	for (let attempt = 0; ; attempt += 1) {
 		const result = await arxivPacer(ARXIV_MIN_GAP_MS, async () => {
 			const controller = new AbortController();
@@ -57,10 +72,14 @@ async function fetchText(url: URL, accept: string): Promise<string> {
 			try {
 				const response = await fetch(url, {
 					headers: { accept },
-					signal: controller.signal,
+					signal: combineAdapterSignal(controller.signal, signal),
 				});
-				if (response.status === 429 && attempt === 0) return undefined;
+				if (response.status === 429 && attempt === 0 && !callerSignal.aborted) {
+					void response.body?.cancel?.().catch(() => {});
+					return undefined;
+				}
 				if (!response.ok) {
+					void response.body?.cancel?.().catch(() => {});
 					throw new Error(`${url.hostname} isteği başarısız: ${response.status} ${response.statusText}`);
 				}
 				return await response.text();
@@ -83,7 +102,7 @@ function arxivArray(value: unknown): unknown[] {
 
 function arxivAuthors(value: unknown): string[] {
 	return arxivArray(value)
-		.map((author) => stringValue(recordValue(author).name))
+		.map((author) => xmlTextValue(recordValue(author).name))
 		.filter((name): name is string => Boolean(name))
 		.slice(0, 8);
 }
@@ -109,15 +128,17 @@ function stripGetPapersCommand(query: string): string {
 
 function normalizeArxivId(raw: string): string | undefined {
 	let clean = raw.trim();
-	clean = clean.replace(/^https?:\/\/(?:export\.)?arxiv\.org\/(?:abs|pdf)\//i, "");
+	clean = clean.replace(/^https?:\/\/(?:www\.|export\.)?arxiv\.org\/(?:abs|pdf|html)\//i, "");
+	clean = clean.replace(/[?#].*$/, "").replace(/\/+$/, "");
 	clean = clean.replace(/^arxiv:/i, "");
 	clean = clean.replace(/\.pdf$/i, "");
+	clean = clean.replace(/V(\d+)$/, "v$1");
 	return clean || undefined;
 }
 
 function splitArxivVersion(id: string | undefined): { arxivId?: string; version?: number } {
 	if (!id) return {};
-	const match = id.match(/^(.*?)(?:v(\d+))?$/);
+	const match = id.match(/^(.*?)(?:v(\d+))?$/i);
 	return {
 		arxivId: match?.[1] || id,
 		version: match?.[2] ? Number(match[2]) : undefined,
@@ -125,26 +146,26 @@ function splitArxivVersion(id: string | undefined): { arxivId?: string; version?
 }
 
 function parseArxivEntry(entry: Record<string, unknown>): Record<string, unknown> | undefined {
-	const idUrl = stringValue(entry.id);
+	const idUrl = xmlTextValue(entry.id);
 	if (!idUrl) return undefined;
 	const idVersioned = idUrl.split("/abs/").pop() ?? idUrl.split("/").pop();
 	const split = splitArxivVersion(idVersioned);
-	const doi = stringValue(entry.doi);
+	const doi = xmlTextValue(entry.doi);
 	const pdfLink = arxivLinks(entry.link).find((link) => stringValue(link["@_title"]) === "pdf" || stringValue(link["@_type"]) === "application/pdf");
 	return {
 		arxiv_id: split.arxivId,
 		version: split.version,
 		id_versioned: idVersioned,
-		title: stringValue(entry.title)?.replace(/\s+/g, " "),
-		abstract: stringValue(entry.summary)?.replace(/\s+/g, " "),
+		title: xmlTextValue(entry.title)?.replace(/\s+/g, " "),
+		abstract: xmlTextValue(entry.summary)?.replace(/\s+/g, " "),
 		authors: arxivAuthors(entry.author),
-		published: stringValue(entry.published),
-		updated: stringValue(entry.updated),
+		published: xmlTextValue(entry.published),
+		updated: xmlTextValue(entry.updated),
 		primary_category: stringValue(recordValue(entry.primary_category)["@_term"]),
 		categories: arxivArray(entry.category).map((category) => stringValue(recordValue(category)["@_term"])).filter(Boolean),
 		doi,
-		journal_ref: stringValue(entry.journal_ref),
-		comment: stringValue(entry.comment),
+		journal_ref: xmlTextValue(entry.journal_ref),
+		comment: xmlTextValue(entry.comment),
 		abs_url: idUrl,
 		pdf_url: stringValue(pdfLink?.["@_href"]),
 		...(doiUrl(doi) ? { doi_url: doiUrl(doi) } : {}),
@@ -153,8 +174,8 @@ function parseArxivEntry(entry: Record<string, unknown>): Record<string, unknown
 
 function arxivFeedEntries(feed: Record<string, unknown>): Record<string, unknown>[] {
 	const entries = arxivArray(feed.entry).map(recordValue);
-	if (entries.length === 1 && stringValue(entries[0]?.id)?.includes("/api/errors")) {
-		throw new Error(`arXiv API hatası: ${stringValue(entries[0]?.summary) ?? stringValue(entries[0]?.title) ?? "bilinmeyen hata"}`);
+	if (entries.length === 1 && xmlTextValue(entries[0]?.id)?.includes("/api/errors")) {
+		throw new Error(`arXiv API hatası: ${xmlTextValue(entries[0]?.summary) ?? xmlTextValue(entries[0]?.title) ?? "bilinmeyen hata"}`);
 	}
 	return entries;
 }
@@ -172,10 +193,10 @@ export function arxivTopicText(query: string): string {
 		.trim();
 }
 
-async function getArxivPapers(query: string): Promise<Record<string, unknown>> {
+async function getArxivPapers(query: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	const parsed = parseToolKeyValueQuery(stripGetPapersCommand(query));
 	const requested = (parsed.flags.ids ?? parsed.text).split(/[,\s]+/).map((id) => id.trim()).filter(Boolean).slice(0, MAX_ARXIV_EXACT_RESULTS);
-	const arxivIdPattern = /^(\d{4}\.\d{4,5}|[a-z][a-z-]*(\.[A-Za-z-]+)?\/\d{7})(v\d+)?$/;
+	const arxivIdPattern = /^(\d{4}\.\d{4,5}|[a-z][a-z-]*(\.[A-Za-z-]+)?\/\d{7})(v\d+)?$/i;
 	const ids: string[] = [];
 	const notFound: string[] = [];
 	for (const raw of requested) {
@@ -189,33 +210,35 @@ async function getArxivPapers(query: string): Promise<Record<string, unknown>> {
 			arxivTopicText(parsed.text || stripGetPapersCommand(query)),
 		);
 	}
+	const callerSignal = combineAdapterSignal(NEVER_ABORTED, signal);
 	const rows: Record<string, unknown>[] = [];
 	const duplicates: Array<Record<string, unknown>> = [];
 	const url = new URL(ARXIV_QUERY_URL);
 	url.search = new URLSearchParams({ id_list: ids.join(","), max_results: String(ids.length) }).toString();
 	let xml: string;
 	try {
-		xml = await fetchText(url, "application/atom+xml, application/xml;q=0.9, text/xml;q=0.8");
+		xml = await fetchText(url, "application/atom+xml, application/xml;q=0.9, text/xml;q=0.8", signal);
 	} catch (error) {
+		if (callerSignal.aborted) throw error;
 		const reason = error instanceof Error && error.name === "AbortError" ? `${REQUEST_TIMEOUT_MS / 1000} saniye içinde yanıt alınamadı` : error instanceof Error ? error.message : String(error);
 		if (error instanceof Error && (error.name === "AbortError" || /isteği başarısız: (?:429|5\d\d)\b/.test(error.message))) {
 			throw new ArxivUnavailableError(reason, ids);
 		}
 		throw error;
 	}
-	const feed = recordValue(xmlParser.parse(xml).feed);
+	const feed = recordValue(recordValue(xmlParser.parse(xml)).feed);
 	const byId = new Map<string, Record<string, unknown>>();
 	for (const row of arxivFeedEntries(feed).map(parseArxivEntry).filter((item): item is Record<string, unknown> => Boolean(item))) {
 		if (row.arxiv_id) {
-			const bare = String(row.arxiv_id);
+			const bare = String(row.arxiv_id).toLowerCase();
 			const latest = byId.get(bare);
 			if (!latest || Number(row.version) >= Number(latest.version)) byId.set(bare, row);
 		}
-		if (row.id_versioned) byId.set(String(row.id_versioned), row);
+		if (row.id_versioned) byId.set(String(row.id_versioned).toLowerCase(), row);
 	}
 	const seen = new Map<Record<string, unknown>, string>();
 	for (const id of ids) {
-		const row = byId.get(id);
+		const row = byId.get(id.toLowerCase());
 		if (!row) notFound.push(id);
 		else if (seen.has(row)) duplicates.push({ requested: id, resolved_as: seen.get(row) });
 		else {
@@ -245,5 +268,5 @@ export async function searchArxiv(params: SearchParams): Promise<Record<string, 
 	if (/^arxiv_search\b/i.test(query)) {
 		throw new Error("arXiv konu araması kaldırıldı. semanticscholar veya openalex kaynağında arayın, ardından arXiv kimliklerini burada sorgulayın.");
 	}
-	return getArxivPapers(query);
+	return getArxivPapers(query, params.signal);
 }

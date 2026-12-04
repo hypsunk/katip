@@ -223,11 +223,22 @@ export function writeScrapeBundle(allocated, contents) {
 		throw new ResearchError("E_SCRAPE_BUNDLE_INVALID", "scrape paketi en az bir dosya içermeli.");
 	}
 
+	const removeEmptyReservation = (targetPath) => {
+		if (typeof targetPath !== "string" || !targetPath) return;
+		try {
+			const stat = lstatSync(targetPath);
+			if (stat.isFile() && stat.size === 0) removeFileQuietly(targetPath);
+		} catch {
+			// hedef hiç oluşmamış olabilir
+		}
+	};
+
 	// Dolu bir hedefin üzerine yazmak yasak: yalnızca boş rezervasyon dosyaları kabul edilir.
 	for (const entry of entries) {
 		if (!existsSync(entry.path)) continue;
 		const stat = lstatSync(entry.path);
 		if (!stat.isFile() || stat.size > 0) {
+			removeEmptyReservation(allocated.reportPath?.absolute);
 			throw new ResearchError("E_SCRAPE_BUNDLE_EXISTS", `scrape paketi hedefi dolu: ${entry.path}`);
 		}
 	}
@@ -255,13 +266,10 @@ export function writeScrapeBundle(allocated, contents) {
 	} catch (error) {
 		for (const path of renamed) removeFileQuietly(path);
 		for (const entry of entries) {
-			if (renamed.includes(entry.path)) continue;
-			try {
-				const stat = lstatSync(entry.path);
-				if (stat.isFile() && stat.size === 0) removeFileQuietly(entry.path);
-			} catch {
-				// hedef hiç oluşmamış olabilir
-			}
+			if (!renamed.includes(entry.path)) removeEmptyReservation(entry.path);
+		}
+		if (allocated.reportPath?.absolute && !renamed.includes(allocated.reportPath.absolute)) {
+			removeEmptyReservation(allocated.reportPath.absolute);
 		}
 		throw error;
 	} finally {
@@ -273,25 +281,26 @@ function cleanInlineText(value) {
 	return String(value ?? "").replace(/\r?\n/gu, " ").replace(/\s+/gu, " ").trim();
 }
 
-function formatSingleApaAuthor(raw) {
+function formatSingleApaAuthor(raw, locale = "tr-TR") {
 	const parsed = parseCslAuthorName(raw);
 	if (!parsed) return cleanInlineText(raw);
 	if (parsed.literal) return parsed.literal;
 	const initials = (parsed.given ?? "")
 		.split(/[\s.-]+/u)
 		.filter(Boolean)
-		.map((part) => `${part[0].toLocaleUpperCase("tr-TR")}.`)
+		.map((part) => `${part[0].toLocaleUpperCase(locale)}.`)
 		.join(" ");
 	return initials ? `${parsed.family}, ${initials}` : parsed.family;
 }
 
 function formatAuthorsApa(authors, locale = "tr-TR", options = {}) {
-	if (!Array.isArray(authors) || authors.length === 0) return "Yazar yok";
+	const noAuthor = String(locale).toLowerCase().startsWith("en") ? "No author" : "Yazar yok";
+	if (!Array.isArray(authors) || authors.length === 0) return noAuthor;
 	const abbreviate = options?.abbreviateAuthors === true;
 	const formatted = authors
-		.map((a) => (abbreviate ? formatSingleApaAuthor(a) : cleanInlineText(a)))
+		.map((a) => (abbreviate ? formatSingleApaAuthor(a, locale) : cleanInlineText(a)))
 		.filter(Boolean);
-	if (formatted.length === 0) return "Yazar yok";
+	if (formatted.length === 0) return noAuthor;
 	if (formatted.length === 1) return formatted[0];
 	const conj = abbreviate && String(locale).toLowerCase().startsWith("tr") ? " ve " : ", & ";
 	if (formatted.length <= 20) {
@@ -306,10 +315,11 @@ function formatAuthorsApa(authors, locale = "tr-TR", options = {}) {
  */
 export function formatApa7Citation(record, index, options = {}) {
 	const locale = options?.locale ?? "tr-TR";
+	const isEn = String(locale).toLowerCase().startsWith("en");
 	const authorsText = formatAuthorsApa(record.authors, locale, options);
 	const authorPart = authorsText.endsWith(".") ? authorsText : `${authorsText}.`;
-	const yearPart = record.year ? `(${record.year}).` : "(t.y.).";
-	const cleanTitle = cleanInlineText(record.title) || "(Başlıksız kayıt)";
+	const yearPart = record.year ? `(${record.year}).` : (isEn ? "(n.d.)." : "(t.y.).");
+	const cleanTitle = cleanInlineText(record.title) || (isEn ? "(Untitled record)" : "(Başlıksız kayıt)");
 	const titlePart = /[.!?]$/u.test(cleanTitle) ? cleanTitle : `${cleanTitle}.`;
 
 	const venueParts = [];
@@ -317,12 +327,14 @@ export function formatApa7Citation(record, index, options = {}) {
 	if (record.volume) {
 		const issuePart = record.issue ? `(${cleanInlineText(record.issue)})` : "";
 		venueParts.push(`${cleanInlineText(record.volume)}${issuePart}`);
+	} else if (record.issue) {
+		venueParts.push(`(${cleanInlineText(record.issue)})`);
 	}
 	if (record.pages) venueParts.push(cleanInlineText(record.pages));
 	const venueJoined = venueParts.join(", ");
 	const venueSection = venueJoined.length > 0 ? (/[.!?]$/u.test(venueJoined) ? venueJoined : `${venueJoined}.`) : null;
 
-	const link = record.doiUrl ?? record.url ?? "URL sağlanmadı";
+	const link = cleanInlineText(record.doiUrl) || cleanInlineText(record.url) || (isEn ? "URL not provided" : "URL sağlanmadı");
 	return `[${index}] ${[authorPart, yearPart, titlePart, venueSection, link].filter(Boolean).join(" ")}`;
 }
 
@@ -363,7 +375,7 @@ export function sanitizeHomePath(text) {
 	out = out
 		.replace(/[A-Za-z]:\\Users\\[^\\\s`"')]+(?=[\\]|$)/gu, "~")
 		.replace(/[A-Za-z]:\/Users\/[^/\s`"')]+(?=[/]|$)/gu, "~")
-		.replace(/\/(?:Users|home)\/[^/\s`"')]+(?=[/]|$)/gu, "~")
+		.replace(/(?<![A-Za-z0-9._:-])\/(?:Users|home)\/[^/\s`"')]+(?=[/]|$)/gu, "~")
 		.replace(/~\\([^\s`"')]+)/gu, (_m, rest) => `~/${String(rest).replace(/\\/gu, "/")}`);
 	return out;
 }
@@ -399,19 +411,24 @@ export function renderScrapeOutputs({
 		csvRelativePath ? `CSV: \`${csvRelativePath}\`` : null,
 	].filter(Boolean);
 	const sanitizedWindowNotes = windowNotes ? sanitizeHomePath(windowNotes) : "";
+	const safeTopic = cleanInlineText(topic);
+	const recordList = Array.isArray(records) ? records : [];
+	const formatIntegrityLine = (summary) => {
+		const counts = `${summary.retracted} geri çekilmiş, ${summary.concern} endişe, ${summary.corrected} düzeltme`;
+		if (summary.retractionWatchLoaded !== false) return counts;
+		return summary.retracted > 0 || summary.concern > 0 || summary.corrected > 0
+			? `${counts} (Retraction Watch önbelleği yok; yalnız üstveri tarandı)`
+			: "Retraction Watch önbelleği yok (taranamadı)";
+	};
 	const lines = [
-		`# Kaynak Taraması: ${topic}`,
+		`# Kaynak Taraması: ${safeTopic}`,
 		"",
 		`- **Tarih:** ${reportDate}`,
 		`- **Komut:** /scrape`,
 		`- **Çalıştırılan sorgular:** TR: \`${queries.turkishDirect}\`${queries.turkishSynonym ? ` / \`${queries.turkishSynonym}\`` : ""} · EN: \`${queries.englishDirect}\`${queries.englishSynonym ? ` / \`${queries.englishSynonym}\`` : ""}`,
 		`- **Kapsam penceresi:** ${sanitizedWindowNotes || "Keşif çağrısı başına limit: 20, offset: 0 (tek sayfa)"}`,
 		...(exportMeta.length > 0 ? [`- **Dışa aktarılan dosyalar:** ${exportMeta.join(" · ")}`] : []),
-		...(integritySummary
-			? [
-				`- **Bütünlük denetimi:** ${integritySummary.retractionWatchLoaded === false ? "Retraction Watch önbelleği yok (taranamadı)" : `${integritySummary.retracted} geri çekilmiş, ${integritySummary.concern} endişe, ${integritySummary.corrected} düzeltme`}`,
-			]
-			: []),
+		...(integritySummary ? [`- **Bütünlük denetimi:** ${formatIntegrityLine(integritySummary)}`] : []),
 		...(Array.isArray(integrityWarnings) && integrityWarnings.length > 0
 			? integrityWarnings.map((w) => `- **Bütünlük uyarısı:** ${cleanInlineText(sanitizeHomePath(w))}`)
 			: []),
@@ -466,7 +483,7 @@ export function renderScrapeOutputs({
 		records.forEach((rec, idx) => {
 			const num = idx + 1;
 			lines.push(`**[${num}]** ${cleanInlineText(rec.title || "(Başlıksız kayıt)")}`);
-			lines.push(`- Makale/yayıncı sayfası: ${fieldOrDefault(rec.publisherUrl ?? rec.url)}`);
+			lines.push(`- Makale/yayıncı sayfası: ${fieldOrDefault(cleanInlineText(rec.publisherUrl) || cleanInlineText(rec.url))}`);
 			lines.push(`- DOI resolver: ${fieldOrDefault(rec.doiUrl)}`);
 			lines.push(`- Tam metin HTML: ${rec.fullTextUrls?.length ? rec.fullTextUrls.join(" · ") : "sağlanmadı"}`);
 			lines.push(`- PDF: ${rec.pdfUrls?.length ? rec.pdfUrls.join(" · ") : "PDF bağlantısı bulunamadı"}`);
@@ -524,19 +541,17 @@ export function renderScrapeOutputs({
 		);
 	}
 
+	const resolvedDoiCount = doiStats?.resolved ?? recordList.filter((r) => Boolean(r?.doi)).length;
+	const unresolvedDoiCount = doiStats?.unresolved ?? (recordList.length - resolvedDoiCount);
 	const provLines = [
-		`# Kaynak Kökeni: ${topic}`,
+		`# Kaynak Kökeni: ${safeTopic}`,
 		"",
 		`- **Tarih:** ${reportDate}`,
 		`- **Komut:** /scrape`,
 		`- **Kapsam penceresi:** ${sanitizedWindowNotes || "Keşif çağrısı başına limit: 20, offset: 0"}`,
-		`- **Bulunan tekil kayıt:** ${records.length}`,
-		`- **DOI durumu:** çözülen/mevcut ${doiStats?.resolved ?? 0}, çözülemeyen ${doiStats?.unresolved ?? 0}`,
-		...(integritySummary
-			? [
-				`- **Bütünlük denetimi:** ${integritySummary.retractionWatchLoaded === false ? "Retraction Watch önbelleği yok (taranamadı)" : `${integritySummary.retracted} geri çekilmiş, ${integritySummary.concern} endişe, ${integritySummary.corrected} düzeltme`}`,
-			]
-			: []),
+		`- **Bulunan tekil kayıt:** ${recordList.length}`,
+		`- **DOI durumu:** çözülen/mevcut ${resolvedDoiCount}, çözülemeyen ${unresolvedDoiCount}`,
+		...(integritySummary ? [`- **Bütünlük denetimi:** ${formatIntegrityLine(integritySummary)}`] : []),
 		...(Array.isArray(integrityWarnings) && integrityWarnings.length > 0
 			? integrityWarnings.map((w) => `- **Uyarı:** ${cleanInlineText(sanitizeHomePath(w))}`)
 			: []),
@@ -551,7 +566,7 @@ export function renderScrapeOutputs({
 	];
 	for (const row of provenanceRows ?? []) {
 		provLines.push(
-			`| ${escapeCell(row.stage)} | ${escapeCell(row.source)} | ${escapeCell(row.effectiveSource ?? row.source)} | ${escapeCell(row.language)} | ${escapeCell(row.query)} | ${escapeCell(row.status)} | ${row.returned ?? "—"} | ${escapeCell(row.linked ?? "—")} | ${escapeCell(row.reason)} |`,
+			`| ${escapeCell(row.stage)} | ${escapeCell(row.source)} | ${escapeCell(row.effectiveSource ?? row.source)} | ${escapeCell(row.language)} | ${escapeCell(row.query)} | ${escapeCell(row.status)} | ${row.returned ?? "—"} | ${escapeCell(row.linked ?? "—")} | ${escapeCell(sanitizeHomePath(String(row.reason ?? "")))} |`,
 		);
 	}
 	provLines.push("");

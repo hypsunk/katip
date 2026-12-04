@@ -1,6 +1,5 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { createRequestPacer } from "./request-pacer.js";
-import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 
 // ChemRxiv — Cambridge Open Engage Public API v1.
@@ -114,27 +113,24 @@ function safeAbstractChars(value: number | undefined): number {
 	return Math.max(0, Math.floor(value));
 }
 
+const NAMED_ENTITIES: Record<string, string> = { nbsp: " ", lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
+
 function decodeHtmlEntities(text: string): string {
-	return text
-		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => {
-			const code = Number.parseInt(hex, 16);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
-		})
-		.replace(/&#(\d+);/g, (_match, dec: string) => {
-			const code = Number(dec);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
-		})
-		.replace(/&nbsp;/gi, " ")
-		.replace(/&lt;/gi, "<")
-		.replace(/&gt;/gi, ">")
-		.replace(/&quot;/gi, "\"")
-		.replace(/&(?:apos|#39);/gi, "'")
-		.replace(/&amp;/gi, "&");
+	return text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|(nbsp|lt|gt|quot|apos|amp));/gi, (match, hex?: string, dec?: string, named?: string) => {
+		if (named) return NAMED_ENTITIES[named.toLowerCase()] ?? match;
+		const code = hex ? Number.parseInt(hex, 16) : Number(dec);
+		return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+	});
 }
 
 function cleanText(raw: string | undefined): string | undefined {
 	if (!raw) return undefined;
-	const stripped = decodeHtmlEntities(stripXmlTagsPreservingInequalities(raw)).replace(/\s+/g, " ").trim();
+	const untagged = raw
+		.replace(/<(\/?)jats:/gi, "<$1")
+		.replace(/<!--[\s\S]*?-->/g, " ")
+		.replace(/<\/?(?:h[1-6]|p|div|sec|title|br|li|tr)(?:\s[^<>]*)?\/?>/gi, " ")
+		.replace(/<\/?[a-zA-Z!?][a-zA-Z0-9:_-]*(?:\s[^<>]*)?\/?>/g, "");
+	const stripped = decodeHtmlEntities(untagged).replace(/\s+/g, " ").trim();
 	return stripped || undefined;
 }
 
@@ -355,8 +351,9 @@ async function fetchChemRxivJson(
 		}
 		if (!response.ok) {
 			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-			const errText = response.status === 403 || response.status === 503 ? await response.text().catch(() => "") : "";
-			if (!errText) await response.body?.cancel();
+			const shouldReadBody = response.status === 403 || response.status === 503;
+			const errText = shouldReadBody ? await response.text().catch(() => "") : "";
+			if (!shouldReadBody) await response.body?.cancel().catch(() => {});
 			if (isCloudflareChallenge(response.status, response.headers, errText)) {
 				return { status: response.status, blocked: true, blockedReason: `HTTP ${response.status} Cloudflare bot doğrulaması` };
 			}

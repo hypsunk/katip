@@ -1,10 +1,15 @@
 import { readDatabaseEnv } from "./database-env.js";
-import { requestSignal } from "./science-database-http.js";
+import { createRequestPacer } from "./request-pacer.js";
+import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 
 const MAX_EXACT_RECORDS = 50;
 const REQUEST_TIMEOUT_MS = 25_000;
+const EXACT_MIN_GAP_MS = 120;
+const MAX_RETRY_WAIT_MS = 5_000;
 const OPENALEX_BASE = "https://api.openalex.org";
 const OPEN_ABSTRACT_LICENSES = new Set(["cc-by", "cc-by-sa", "cc0", "public-domain"]);
+const ISSN_RE = /^(?:issn:)?(\d{4}-\d{3}[\dXx])$/i;
+const exactPacer = createRequestPacer();
 
 function recordValue(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -32,8 +37,8 @@ function booleanValue(value: string | undefined): boolean | undefined {
 }
 
 function safeExactLimit(value: number | undefined, fallback = 50): number {
-	if (!Number.isFinite(value) || value === undefined) return fallback;
-	return Math.max(1, Math.min(Math.floor(value), MAX_EXACT_RECORDS));
+	const raw = value === undefined || !Number.isFinite(value) ? fallback : value;
+	return Math.max(1, Math.min(Math.floor(raw), MAX_EXACT_RECORDS));
 }
 
 function openAlexDocs(): string[] {
@@ -98,27 +103,45 @@ function scrubOpenAlexText(text: string, url: URL): string {
 	return scrubbed;
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+	if (ms <= 0) return Promise.resolve();
+	return new Promise((resolve, reject) => {
+		const onAbort = () => { clearTimeout(timer); reject(signal!.reason ?? new DOMException("This operation was aborted", "AbortError")); };
+		const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
 async function fetchJson(url: URL, signal?: AbortSignal): Promise<{ credentialStatus: string; endpoint: string; payload: unknown; usingApiKey: boolean }> {
+	if (signal?.aborted) throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
 	const auth = addAuth(url);
 	const endpoint = scrubOpenAlexEndpoint(url);
-	const response = await fetch(url, {
-		headers: {
-			accept: "application/json",
-			"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
-		},
-		signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
-	});
-	if (!response.ok) {
+	for (let attempt = 0; ; attempt += 1) {
+		const response = await exactPacer(EXACT_MIN_GAP_MS, () => fetch(url, {
+			headers: { accept: "application/json", "user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)" },
+			signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
+		}));
+		if (response.ok) {
+			const ct = response.headers.get("content-type")?.toLowerCase() ?? "";
+			const trimmed = (await response.text()).trimStart();
+			if (ct.includes("text/html") || trimmed.startsWith("<")) throw new ScienceDatabaseRequestError("OpenAlex JSON yerine HTML yanıtı döndürdü.", response.status);
+			try { return { ...auth, endpoint, payload: JSON.parse(trimmed) }; } catch { throw new ScienceDatabaseRequestError("OpenAlex yanıtı geçerli JSON değil.", response.status); }
+		}
+		const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+		if (attempt === 0 && !signal?.aborted && response.status === 429 && retryAfterMs !== undefined && retryAfterMs <= MAX_RETRY_WAIT_MS) {
+			void response.body?.cancel?.().catch(() => {});
+			await sleepAbortable(retryAfterMs, signal);
+			continue;
+		}
 		const snippet = scrubOpenAlexText((await response.text()).slice(0, 4096), url).slice(0, 240);
 		throw openAlexRequestFailure(response.status, response.statusText, snippet, auth.usingApiKey, url);
 	}
-	return { ...auth, endpoint, payload: await response.json() };
 }
 
 function shortOpenAlexId(value: unknown): string | undefined {
-	const raw = stringValue(value);
-	if (!raw) return undefined;
-	return raw.split("/").pop() || raw;
+	const raw = stringValue(value)?.replace(/\/+$/, "");
+	return raw ? raw.split("/").pop() || raw : undefined;
 }
 
 function doiValue(value: unknown): string | undefined {
@@ -128,18 +151,18 @@ function doiValue(value: unknown): string | undefined {
 }
 
 function externalId(value: unknown): string | undefined {
-	const raw = stringValue(value);
-	if (!raw) return undefined;
-	return raw.split("/").pop() || raw;
+	const raw = stringValue(value)?.replace(/\/+$/, "");
+	return raw ? raw.split("/").pop() || raw : undefined;
 }
 
 function reconstructAbstract(index: unknown): string | undefined {
 	const inverted = recordValue(index);
 	const positions: Array<{ position: number; word: string }> = [];
 	for (const [word, rawPositions] of Object.entries(inverted)) {
+		if (!word) continue;
 		for (const position of arrayValue(rawPositions)) {
 			const numeric = numberValue(position);
-			if (numeric !== undefined) positions.push({ position: numeric, word });
+			if (numeric !== undefined && Number.isInteger(numeric) && numeric >= 0) positions.push({ position: numeric, word });
 		}
 	}
 	if (!positions.length) return undefined;
@@ -147,11 +170,17 @@ function reconstructAbstract(index: unknown): string | undefined {
 }
 
 function workLicense(work: Record<string, unknown>): string | undefined {
+	let first: string | undefined;
 	for (const locationKey of ["primary_location", "best_oa_location"]) {
 		const raw = stringValue(recordValue(work[locationKey]).license);
-		if (raw) return raw.split("/").pop()?.toLowerCase() || raw.toLowerCase();
+		if (!raw) continue;
+		const cc = raw.match(/creativecommons\.org\/(?:licenses|publicdomain)\/([a-z-]+)(?:\/|$)/i)?.[1]?.toLowerCase();
+		const trimmed = raw.replace(/\/+$/, "");
+		const code = cc ? (cc === "zero" ? "cc0" : cc === "mark" ? "public-domain" : cc.startsWith("cc-") ? cc : `cc-${cc}`) : (trimmed.split("/").pop() || trimmed).toLowerCase();
+		if (OPEN_ABSTRACT_LICENSES.has(code)) return code;
+		first ??= code;
 	}
-	return undefined;
+	return first;
 }
 
 function normalizeAuthorship(value: unknown): Record<string, unknown> {
@@ -353,23 +382,39 @@ function parseKeyValueQuery(query: string): { flags: Record<string, string>; tex
 
 function normalizeWorkId(value: string): string {
 	const clean = value.trim();
-	const openAlexUrl = clean.match(/^https?:\/\/openalex\.org\/(W\d+)$/i);
+	const openAlexUrl = clean.match(/^https?:\/\/openalex\.org\/(W\d+)\/?$/i);
 	if (openAlexUrl?.[1]) return openAlexUrl[1].toUpperCase();
-	const doiUrl = clean.match(/^https?:\/\/(?:dx\.)?doi\.org\/(10\..+)$/i);
+	const doiUrl = clean.match(/^https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/\S+)$/i);
 	if (doiUrl?.[1]) return `doi:${doiUrl[1]}`;
-	if (/^doi:\s*10\./i.test(clean)) return `doi:${clean.replace(/^doi:\s*/i, "")}`;
-	if (/^10\..+\/.+/.test(clean)) return `doi:${clean}`;
+	const doiPref = clean.match(/^doi:\s*(10\.\d{4,9}\/\S+)$/i);
+	if (doiPref?.[1]) return `doi:${doiPref[1]}`;
+	if (/^10\.\d{4,9}\/\S+$/.test(clean)) return `doi:${clean}`;
 	if (/^W\d+$/i.test(clean)) return clean.toUpperCase();
 	return clean;
 }
 
 function normalizeEntityId(value: string, prefix: "A" | "S"): string {
 	const clean = value.trim();
-	const openAlexUrl = clean.match(new RegExp(`^https?://openalex\\.org/(${prefix}\\d+)$`, "i"));
+	const openAlexUrl = clean.match(new RegExp(`^https?://openalex\\.org/(${prefix}\\d+)/?$`, "i"));
 	if (openAlexUrl?.[1]) return openAlexUrl[1].toUpperCase();
 	if (new RegExp(`^${prefix}\\d+$`, "i").test(clean)) return clean.toUpperCase();
-	if (prefix === "S" && /^(?:issn:)?\d{4}-\d{3}[\dXx]$/.test(clean)) return clean.replace(/^issn:/i, "").toUpperCase();
+	if (prefix === "S") {
+		const issn = clean.match(ISSN_RE);
+		if (issn?.[1]) return `issn:${issn[1].toUpperCase()}`;
+	}
 	return clean;
+}
+
+function parseYearFlag(raw: string, name: string): number {
+	if (!/^\d{4}$/.test(raw.trim())) throw new Error(`Geçersiz ${name} değeri: "${raw}". 4 haneli yıl (YYYY) beklenir.`);
+	return Number.parseInt(raw.trim(), 10);
+}
+
+function isIsoDate(raw: string): boolean {
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
+	const [y, m, d] = raw.split("-").map(Number);
+	const dt = new Date(Date.UTC(y!, m! - 1, d!));
+	return dt.getUTCFullYear() === y && dt.getUTCMonth() === m! - 1 && dt.getUTCDate() === d;
 }
 
 function exactCommand(query: string): { name: string; rest: string } | undefined {
@@ -428,6 +473,11 @@ async function resolveDoiWork(doiWorkId: string, signal?: AbortSignal): Promise<
 	workId: string;
 }> {
 	const doi = doiWorkId.replace(/^doi:/i, "");
+	if (/[,|]/.test(doi)) {
+		const result = await fetchJson(endpointPath(`/works/${encodeURIComponent(`https://doi.org/${doi}`)}`), signal);
+		const work = recordValue(result.payload);
+		return { claimants: doiClaimants([work]), credentialStatus: result.credentialStatus, endpoints: [result.endpoint], payload: work, workId: shortOpenAlexId(work.id) ?? doiWorkId };
+	}
 	const url = endpointPath("/works");
 	url.searchParams.set("filter", `doi:${doi}`);
 	url.searchParams.set("sort", "cited_by_count:desc");
@@ -493,12 +543,25 @@ async function exactWorkSearch(
 	const url = endpointPath("/works");
 	if (parsed.text) url.searchParams.set("search", parsed.text);
 	const filters: string[] = [];
-	if (parsed.flags.year_from && parsed.flags.year_to) filters.push(`publication_year:${parsed.flags.year_from}-${parsed.flags.year_to}`);
-	else if (parsed.flags.year_from) filters.push(`publication_year:>${Number(parsed.flags.year_from) - 1}`);
-	else if (parsed.flags.year_to) filters.push(`publication_year:<${Number(parsed.flags.year_to) + 1}`);
-	if (parsed.flags.work_type) filters.push(`type:${parsed.flags.work_type}`);
+	const hasDateFrom = Boolean(parsed.flags.date_from);
+	const hasDateTo = Boolean(parsed.flags.date_to);
+	if (hasDateFrom) filters.push(isIsoDate(parsed.flags.date_from!) ? `from_publication_date:${parsed.flags.date_from}` : `publication_year:>${parseYearFlag(parsed.flags.date_from!, "date_from") - 1}`);
+	if (hasDateTo) filters.push(isIsoDate(parsed.flags.date_to!) ? `to_publication_date:${parsed.flags.date_to}` : `publication_year:<${parseYearFlag(parsed.flags.date_to!, "date_to") + 1}`);
+	if (!hasDateFrom && !hasDateTo && parsed.flags.year_from && parsed.flags.year_to) {
+		filters.push(`publication_year:${parseYearFlag(parsed.flags.year_from, "year_from")}-${parseYearFlag(parsed.flags.year_to, "year_to")}`);
+	} else {
+		if (!hasDateFrom && parsed.flags.year_from) filters.push(`publication_year:>${parseYearFlag(parsed.flags.year_from, "year_from") - 1}`);
+		if (!hasDateTo && parsed.flags.year_to) filters.push(`publication_year:<${parseYearFlag(parsed.flags.year_to, "year_to") + 1}`);
+	}
+	if (parsed.flags.work_type) {
+		if (!/^[a-z0-9_-]+(?:\|[a-z0-9_-]+)*$/i.test(parsed.flags.work_type)) throw new Error(`Geçersiz work_type süzgeci: "${parsed.flags.work_type}".`);
+		filters.push(`type:${parsed.flags.work_type}`);
+	}
 	if (booleanValue(parsed.flags.open_access_only) === true) filters.push("open_access.is_oa:true");
-	if (parsed.flags.venue) filters.push(`primary_location.source.id:${normalizeEntityId(parsed.flags.venue, "S")}`);
+	if (parsed.flags.venue) {
+		const issn = parsed.flags.venue.trim().match(ISSN_RE);
+		filters.push(issn?.[1] ? `primary_location.source.issn:${issn[1].toUpperCase()}` : `primary_location.source.id:${normalizeEntityId(parsed.flags.venue, "S")}`);
+	}
 	if (!parsed.text && !filters.length) throw new Error("openalex_search_works için sorgu, yayın yeri, yıl, tür veya açık erişim süzgeci gerekir.");
 	if (filters.length) url.searchParams.set("filter", filters.join(","));
 	const requestedSort = parsed.flags.sort ?? defaultSort ?? "relevance";
@@ -533,7 +596,6 @@ async function exactGetWork(query: string, workId: string, signal?: AbortSignal)
 	const resolved = await fetchWorkById(workId, signal);
 	const record = {
 		...exactOpenAlexWork(resolved.payload, true),
-		abstract: reconstructAbstract(resolved.payload.abstract_inverted_index),
 		referenced_works: arrayValue(resolved.payload.referenced_works).map(shortOpenAlexId).filter(Boolean),
 		counts_by_year: arrayValue(resolved.payload.counts_by_year).slice(0, 12),
 	};

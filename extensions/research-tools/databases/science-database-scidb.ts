@@ -1,4 +1,12 @@
 import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
+import { readDatabaseEnv } from "./database-env.js";
+import {
+	readBoundedUtf8Text,
+	safeDecodeURIComponent,
+	safeFromCodePoint,
+	validateFallbackUrl,
+	validateUrlHostnameSync,
+} from "./fetch-content-helpers.js";
 import { createRequestPacer } from "./request-pacer.js";
 import {
 	fetchScidbViaBrowser,
@@ -111,15 +119,13 @@ export function isSciDbScienceDatabaseSource(source: string): boolean {
 }
 
 function scidbBase(): string {
-	const raw = process.env[SCIDB_BASE_ENV]?.trim() || SCIDB_DEFAULT_BASE;
+	const raw = readDatabaseEnv(SCIDB_BASE_ENV) || SCIDB_DEFAULT_BASE;
 	const base = raw.replace(/\/+$/, "");
-	try {
-		const url = new URL(base);
-		if (url.protocol !== "https:") throw new Error("not https");
-		return url.toString().replace(/\/+$/, "");
-	} catch {
-		throw new Error(`${SCIDB_BASE_ENV} geçerli bir https adresi olmalı (örneğin ${SCIDB_DEFAULT_BASE}).`);
+	const check = validateUrlHostnameSync(base, { requireHttps: true });
+	if (!check.ok) {
+		throw new Error(`${SCIDB_BASE_ENV} geçerli ve herkese açık bir https adresi olmalı (örneğin ${SCIDB_DEFAULT_BASE}).`);
 	}
+	return check.url.toString().replace(/\/+$/, "");
 }
 
 // The mirror that last answered is tried first, so a working host is not paid for
@@ -141,7 +147,7 @@ export function resetSciDbTransportForTests(): void {
 // A changed ANNAS_ARCHIVE_MIRROR invalidates the remembered host: the setting is
 // the user's decision, the preference is only a shortcut.
 function mirrorSetting(): string {
-	const setting = process.env[SCIDB_BASE_ENV]?.trim() ?? "";
+	const setting = readDatabaseEnv(SCIDB_BASE_ENV) ?? "";
 	if (preferredSetting !== setting) {
 		preferredSetting = setting;
 		preferredMirror = undefined;
@@ -226,25 +232,36 @@ function preHttpNetworkFailure(error: unknown): { code: string; label: string } 
 
 // DDoS-Guard issues cookies bound to the requesting browser fingerprint, so the
 // User-Agent that fetched the cookie must be the one that sends it back.
+function clearPreferredMirror(mirror: string): void {
+	if (preferredMirror === mirror) preferredMirror = undefined;
+	invalidateSciDbMirrorCache(mirror);
+}
+
 function scidbUserAgent(): string {
-	return process.env[SCIDB_UA_ENV]?.trim() || USER_AGENT;
+	return readDatabaseEnv(SCIDB_UA_ENV) || USER_AGENT;
 }
 
 function scidbCookie(): string | undefined {
-	const raw = process.env[SCIDB_COOKIE_ENV]?.trim();
+	const raw = readDatabaseEnv(SCIDB_COOKIE_ENV);
 	if (!raw) return undefined;
-	return raw
+	const cleaned = raw
+		.replace(/[\r\n]+/g, " ")
+		.replace(/[\x00-\x1f\x7f]+/g, "")
+		.trim()
 		.replace(/^cookie:\s*/i, "")
 		.trim()
 		.replace(/^"(.*)"$/s, "$1")
-		.replace(/\r?\n/g, " ")
-		.trim() || undefined;
+		.replace(/^'(.*)'$/s, "$1")
+		.trim()
+		.replace(/^cookie:\s*/i, "")
+		.trim();
+	return cleaned || undefined;
 }
 
 // The error message alone cannot tell "cookie never reached this process" from
 // "cookie reached it and was rejected", which are the two opposite fixes.
 function cookieDiagnosis(): string {
-	const raw = process.env[SCIDB_COOKIE_ENV];
+	const raw = process.env[SCIDB_COOKIE_ENV] ?? readDatabaseEnv(SCIDB_COOKIE_ENV);
 	const cookie = scidbCookie();
 	if (raw === undefined) {
 		return `Teşhis: bu KATIP sürecinde ANNAS_ARCHIVE_COOKIE tanımlı değil. .env dosyasını düzenledikten sonra KATIP'i yeniden başlatın; .env yalnızca KATIP'in başlatıldığı çalışma dizininden ve yalnızca açılışta okunur.`;
@@ -256,7 +273,7 @@ function cookieDiagnosis(): string {
 		const index = entry.indexOf("=");
 		return index > 0 ? [entry.slice(0, index).trim()] : [];
 	}))];
-	const userAgent = process.env[SCIDB_UA_ENV]?.trim() ? "ayarlı" : "ayarlı değil (yerleşik Chrome UA)";
+	const userAgent = readDatabaseEnv(SCIDB_UA_ENV) ? "ayarlı" : "ayarlı değil (yerleşik Chrome UA)";
 	return `Teşhis: çerez okundu (${cookie.length} karakter; çerezler: ${names.join(", ") || "(ad yok)"}); ANNAS_ARCHIVE_USER_AGENT ${userAgent}. DDoS-Guard bu değeri reddetti: çerez bayat olabilir, kabukta tanımlı eski bir ANNAS_ARCHIVE_COOKIE .env dosyasındakini geçersiz kılıyor olabilir veya çerez başka bir tarayıcıdan alınmıştır. Kontrol: node scripts/scidb-cookie.mjs`;
 }
 
@@ -267,16 +284,16 @@ function cookieHint(): string {
 	].join("\n") + `\n${cookieDiagnosis()}`;
 }
 
+const NAMED_ENTITIES: Record<string, string> = { nbsp: " ", quot: "\"", apos: "'", lt: "<", gt: ">", amp: "&" };
+
 function decodeEntities(text: string): string {
-	return text
-		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-		.replace(/&#(\d+);/g, (_match, dec: string) => String.fromCodePoint(Number(dec)))
-		.replace(/&nbsp;/gi, " ")
-		.replace(/&quot;/gi, "\"")
-		.replace(/&apos;/gi, "'")
-		.replace(/&lt;/gi, "<")
-		.replace(/&gt;/gi, ">")
-		.replace(/&amp;/gi, "&");
+	return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity: string) => {
+		const lower = entity.toLowerCase();
+		if (Object.hasOwn(NAMED_ENTITIES, lower)) return NAMED_ENTITIES[lower]!;
+		if (lower.startsWith("#x")) return safeFromCodePoint(Number.parseInt(lower.slice(2), 16), match);
+		if (lower.startsWith("#")) return safeFromCodePoint(Number.parseInt(lower.slice(1), 10), match);
+		return match;
+	});
 }
 
 function textOf(html: string | undefined): string | undefined {
@@ -312,6 +329,8 @@ function isBotChallenge(status: number, body: string): boolean {
 // the same URL plus check=1. A static Cookie header therefore redirects forever:
 // the jar absorbs each Set-Cookie and resends it on the next hop.
 const MAX_REDIRECTS = 6;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_SCIDB_HTML_BYTES = 8 * 1024 * 1024;
 
 // DDoS-Guard binds the __ddg8_ value it hands out to one session: replaying the
 // value rotated during an earlier call is what turns the next call into a 403.
@@ -352,24 +371,41 @@ function absorbSetCookies(headers: Headers, jar: CookieJar, host: string): void 
 		const name = pair.slice(0, index).trim();
 		const cookieValue = pair.slice(index + 1).trim();
 		if (name && cookieValue) cookies.set(name, cookieValue);
+		else if (name) cookies.delete(name);
 	}
 }
 
-function cookieHeaderValue(jar: CookieJar, host: string): string | undefined {
-	const cookies = jar.get(host);
+function cookieHeaderValue(jar: CookieJar, origin: string): string | undefined {
+	const cookies = jar.get(origin);
 	if (!cookies?.size) return undefined;
 	return [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
 }
 
-async function requestChain(url: string, jar: CookieJar): Promise<{ body: string; status: number; url: string }> {
+async function assertSafeSciDbUrl(targetUrl: string): Promise<URL> {
+	const syncCheck = validateUrlHostnameSync(targetUrl, { requireHttps: true });
+	if (!syncCheck.ok) {
+		throw new SciDbBlockedError(`SciDB güvenli olmayan yönlendirme/adres engellendi (${syncCheck.reason}).`);
+	}
+	if (!process.env.NODE_TEST_CONTEXT && process.env.PI_OFFLINE !== "1") {
+		const dnsCheck = await validateFallbackUrl(targetUrl);
+		if (!dnsCheck.ok) {
+			throw new SciDbBlockedError(`SciDB SSRF yönlendirme engeli (${dnsCheck.reason}).`);
+		}
+	}
+	return syncCheck.url;
+}
+
+async function requestChain(url: string, jar: CookieJar, signal?: AbortSignal): Promise<{ body: string; status: number; url: string }> {
+	if (signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
 	const controller = new AbortController();
 	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+	(timeout as { unref?: () => void }).unref?.();
 	try {
 		let current = url;
 		for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-			const origin = new URL(current).origin;
-			const host = new URL(current).host;
-			const cookie = cookieHeaderValue(jar, host);
+			const parsed = await assertSafeSciDbUrl(current);
+			const origin = parsed.origin;
+			const cookie = cookieHeaderValue(jar, origin);
 			const response = await fetch(current, {
 				headers: {
 					accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -380,15 +416,24 @@ async function requestChain(url: string, jar: CookieJar): Promise<{ body: string
 					"user-agent": scidbUserAgent(),
 				},
 				redirect: "manual",
-				signal: combineAdapterSignal(controller.signal),
+				signal: combineAdapterSignal(controller.signal, signal),
 			});
-			absorbSetCookies(response.headers, jar, host);
-			const location = response.headers.get("location");
-			if (response.status >= 300 && response.status < 400 && location) {
-				current = new URL(location, current).toString();
+			absorbSetCookies(response.headers, jar, origin);
+			const location = response.headers.get("location")?.trim();
+			if (REDIRECT_STATUSES.has(response.status) && location) {
+				await response.body?.cancel().catch(() => {});
+				let nextUrl: string;
+				try {
+					nextUrl = new URL(location, current).toString();
+				} catch {
+					throw new SciDbBlockedError("SciDB geçersiz yönlendirme adresi döndürdü.");
+				}
+				await assertSafeSciDbUrl(nextUrl);
+				current = nextUrl;
 				continue;
 			}
-			return { body: await response.text(), status: response.status, url: current };
+			const body = (await readBoundedUtf8Text(response, MAX_SCIDB_HTML_BYTES, { truncate: true })) ?? "";
+			return { body, status: response.status, url: current };
 		}
 		throw new SciDbBlockedError(
 			`SciDB, DDoS-Guard doğrulamasında yönlendirme döngüsüne girdi (${MAX_REDIRECTS} yönlendirme). ${cookieHint()}`,
@@ -415,11 +460,12 @@ function pageEndpoints(attempts: string[], finalUrl: string): string[] {
 }
 
 async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; allowInteractiveBrowser?: boolean } = {}): Promise<SciDbPage> {
+	return runWithAdapterSignal(options.signal, async () => {
 	if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
 	const probedWinner = await resolvePreferredSciDbMirror({ signal: options.signal, userAgent: scidbUserAgent() });
 	if (probedWinner) rememberMirror(probedWinner);
 	const seed = scidbCookie();
-	const seedHost = new URL(scidbBase()).host;
+	const seedOrigin = new URL(scidbBase()).origin;
 	const attempts: string[] = [];
 	const failures: Array<{ host: string; code: string; label: string }> = [];
 	const candidates = mirrorCandidates();
@@ -431,23 +477,36 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 		attempts.push(url);
 		let result: { body: string; status: number; url: string };
 		try {
-			result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedHost)));
+			result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedOrigin), options.signal));
 		} catch (error) {
 			const failure = preHttpNetworkFailure(error);
 			if (!failure) throw error;
-			invalidateSciDbMirrorCache(mirror);
+			clearPreferredMirror(mirror);
 			failures.push({ host: mirrorHost, ...failure });
 			continue;
 		}
 		if (isIspBlockPage(result.status, result.body)) {
-			invalidateSciDbMirrorCache(mirror);
+			clearPreferredMirror(mirror);
 			failures.push({ host: mirrorHost, code: `HTTP_${result.status}`, label: "ISS/erişim engeli" });
 			continue;
 		}
-		rememberMirror(mirror);
 		if (seed && isBotChallenge(result.status, result.body)) {
-			result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedHost)));
+			try {
+				result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedOrigin), options.signal));
+			} catch (error) {
+				const failure = preHttpNetworkFailure(error);
+				if (!failure) throw error;
+				clearPreferredMirror(mirror);
+				failures.push({ host: mirrorHost, ...failure });
+				continue;
+			}
+			if (isIspBlockPage(result.status, result.body)) {
+				clearPreferredMirror(mirror);
+				failures.push({ host: mirrorHost, code: `HTTP_${result.status}`, label: "ISS/erişim engeli" });
+				continue;
+			}
 		}
+		rememberMirror(mirror);
 		if (!isBotChallenge(result.status, result.body)) {
 			if (result.status >= 400) {
 				throw new Error(`SciDB isteği başarısız: HTTP ${result.status} (${result.url}).`);
@@ -478,7 +537,7 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 			} catch (error) {
 				browserFailure = error instanceof Error ? error.message : String(error);
 				if (isScidbBrowserNetworkError(error)) {
-					invalidateSciDbMirrorCache(mirror);
+					clearPreferredMirror(mirror);
 					failures.push({ host: mirrorHost, code: "BROWSER_NET", label: browserFailure.slice(0, 80) });
 					continue;
 				}
@@ -493,9 +552,10 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 	const detail = failures.map((failure) => `${failure.host} (${failure.code}: ${failure.label})`).join("; ");
 	let networkBrowserFailure: string | undefined;
 	let browserNetworkBlocked = false;
-	const browserAllowed = browserFallbackEnabled();
+	const browserAllowed = options.allowInteractiveBrowser !== false && browserFallbackEnabled();
 	if (browserAllowed) {
 		for (const candidateUrl of attempts.length > 0 ? attempts : [`${candidates[0] ?? SCIDB_DEFAULT_BASE}${path}`]) {
+			if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
 			try {
 				const page = await fetchViaBrowser(candidateUrl);
 				if (!isBotChallenge(page.status, page.body) && !isIspBlockPage(page.status, page.body) && page.status < 400) {
@@ -526,6 +586,7 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 	throw new SciDbBlockedError(
 		`${networkBrowserFailure ? `Otomatik tarayıcı yedeği de başarısız: ${networkBrowserFailure}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).`,
 	);
+	});
 }
 
 // "https://doi.org/10.1038/nature14539", "/scidb/10.1038/nature14539/", and
@@ -535,9 +596,10 @@ export function scidbDoi(input: string): string | undefined {
 	clean = clean.replace(/^https?:\/\/[^/]+/i, "");
 	clean = clean.replace(/^\/+/, "");
 	clean = clean.replace(/^scidb\//i, "");
-	clean = clean.replace(/^doi:/i, "");
-	clean = clean.replace(/\?.*$/, "").replace(/\/+$/, "");
-	if (!/^10\.\d{4,9}\//.test(clean)) return undefined;
+	clean = clean.replace(/^doi:\s*/i, "");
+	clean = clean.replace(/[?#].*$/, "").replace(/\/+$/, "");
+	clean = safeDecodeURIComponent(clean).replace(/\/+$/, "").trim();
+	if (!/^10\.\d{4,9}\/\S+$/.test(clean)) return undefined;
 	return clean;
 }
 
@@ -555,7 +617,7 @@ function recordSection(html: string): string {
 }
 
 const META_LABELS: Array<[keyof ParsedRecord, RegExp]> = [
-	["recordUrl", /^Record in Anna’s Archive$/i],
+	["recordUrl", /^Record in Anna['’]s Archive$/i],
 	["downloadUrl", /^Download$/i],
 	["sciHubUrl", /^Sci-Hub$/i],
 ];
@@ -621,7 +683,7 @@ function pdfFileUrl(html: string): string | undefined {
 	const src = html.match(/<iframe\b[^>]*\bsrc="([^"]*)"/i)?.[1];
 	if (!src) return undefined;
 	const file = decodeEntities(src).match(/[?&]file=([^&]+)/)?.[1];
-	return file ? decodeURIComponent(file) : undefined;
+	return file ? safeDecodeURIComponent(file) : undefined;
 }
 
 export function parseSciDbRecordHtml(html: string, pageUrl: string): ParsedRecord {
@@ -636,8 +698,9 @@ export function parseSciDbRecordHtml(html: string, pageUrl: string): ParsedRecor
 	// Relative links belong to the mirror that served this page, not to the
 	// configured default: the page may have come from a failover mirror.
 	const absolute = (href: string | undefined): string | undefined =>
-		href === undefined ? undefined : href.startsWith("/") ? `${origin}${href}` : href;
+		href === undefined ? undefined : href.startsWith("//") ? `https:${href}` : href.startsWith("/") ? `${origin}${href}` : href;
 	const meta = parseRecordMetaLine(metaLine);
+	const pdfUrl = pdfFileUrl(html);
 	return {
 		...(doi ? { doi } : {}),
 		...(title ? { title } : {}),
@@ -645,8 +708,8 @@ export function parseSciDbRecordHtml(html: string, pageUrl: string): ParsedRecor
 		...parseBibliographicLine(bibliographic),
 		...(authorLine ? { authors: parseAuthorLine(authorLine) } : {}),
 		...Object.fromEntries(Object.entries(links).map(([key, href]) => [key, absolute(href)])),
-		...(pdfFileUrl(html) ? { pdfUrl: pdfFileUrl(html) } : {}),
-		recordUrl: absolute(links.recordUrl) ?? `${origin}/scidb/${scidbDoiPath(doi ?? "")}/`,
+		...(pdfUrl ? { pdfUrl } : {}),
+		recordUrl: absolute(links.recordUrl) ?? (doi ? `${origin}/scidb/${scidbDoiPath(doi)}/` : pageUrl),
 		sciDbUrl: pageUrl,
 	};
 }
@@ -757,7 +820,7 @@ export async function searchSciDb(params: SciDbSearchParams): Promise<Record<str
 	const page = await fetchSciDbPage(path, { signal: params.signal, allowInteractiveBrowser: params.allowInteractiveBrowser });
 	// A DOI SciDB does not hold is redirected to a journal search for that DOI,
 	// so the results still answer the question.
-	const redirectedToSearch = /\/search\b/i.test(new URL(page.url).pathname);
+	const redirectedToSearch = /^\/search(?:\/|$)/i.test(new URL(page.url).pathname);
 	if (doi && !redirectedToSearch) {
 		const record = parseSciDbRecordHtml(page.html, page.url);
 		if (!record.title) {

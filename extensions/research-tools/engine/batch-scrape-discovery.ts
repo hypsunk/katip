@@ -17,7 +17,8 @@ import type { DiscoveryVariant } from "./batch-scrape-matrix.js";
 export const SCRAPE_DISCOVERY_CONCURRENCY = 6;
 export const SCRAPE_DISCOVERY_PAGE_SIZE = 20;
 
-const YEAR_FLAG_SET = new Set<string>(YEAR_FLAG_CHANNELS);
+const EXTENDED_YEAR_FLAG_CHANNELS = ["chemrxiv", "eartharxiv", "psyarxiv", "socarxiv", "lens", "dimensions"] as const;
+const YEAR_FLAG_SET = new Set<string>([...YEAR_FLAG_CHANNELS, ...EXTENDED_YEAR_FLAG_CHANNELS]);
 export const PUB_DATE_SORT_SUPPORTED_CHANNELS = new Set<string>([
 	"semanticscholar", "openalex", "crossref", "pubmed", "core", "trdizin", "dergipark",
 	"openaire", "datacite", "harman", "osf", "zenodo", "clinicaltrials", "dblp", "eric",
@@ -68,7 +69,8 @@ export function formatScrapeQuery(channel: string, base: string, yearFrom?: numb
 		&& !/\bdate_to=/iu.test(query)
 	) {
 		const isPubmed = channel === "pubmed";
-		const fromY = yearFrom ?? (isPubmed ? 1900 : 2000);
+		const defaultFrom = isPubmed ? 1900 : 2000;
+		const fromY = yearFrom ?? (yearTo !== undefined ? Math.min(defaultFrom, yearTo) : defaultFrom);
 		const toY = yearTo ?? Math.max(fromY, new Date().getUTCFullYear() + 1);
 		const sep = isPubmed ? "/" : "-";
 		query = `${query} date_from=${fromY}${sep}01${sep}01 date_to=${toY}${sep}12${sep}31`;
@@ -98,7 +100,8 @@ export function filterScrapeRecordsByYear(
 
 async function runPool<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
 	if (items.length === 0) return;
-	const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+	const safeConcurrency = typeof concurrency === "number" && Number.isFinite(concurrency) ? concurrency : SCRAPE_DISCOVERY_CONCURRENCY;
+	const limit = Math.max(1, Math.min(Math.floor(safeConcurrency), items.length));
 	let cursor = 0;
 	await Promise.all(
 		Array.from({ length: limit }, async () => {
@@ -120,11 +123,12 @@ async function invokeWithTimeout(
 	if (parentSignal?.aborted) {
 		throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	}
-	const channelSignal = composeChannelSignal(parentSignal, timeoutMs);
+	const effectiveTimeoutMs = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : DEFAULT_CHANNEL_TIMEOUT_MS;
+	const channelSignal = composeChannelSignal(parentSignal, effectiveTimeoutMs);
 	const abortErr = () =>
 		parentSignal?.aborted
 			? new Error("İşlem kullanıcı tarafından iptal edildi.")
-			: new Error(`${params.source} kanalı zaman aşımına uğradı (${Math.round(timeoutMs / 1000)} sn).`);
+			: new Error(`${params.source} kanalı zaman aşımına uğradı (${Math.round(effectiveTimeoutMs / 1000)} sn).`);
 	if (channelSignal.aborted) throw abortErr();
 	return await new Promise<Record<string, unknown>>((resolve, reject) => {
 		let settled = false;
@@ -165,7 +169,9 @@ export async function runScrapeDiscoveryJobs(input: {
 	} = input;
 	const timeoutMs = input.timeoutMs ?? DEFAULT_CHANNEL_TIMEOUT_MS;
 	const concurrency = input.concurrency ?? SCRAPE_DISCOVERY_CONCURRENCY;
-	const reservedQueries = new Set<string>();
+	const reservedQueries = new Set<string>(
+		plannedJobs.map(({ channel, variant }) => JSON.stringify([channel, formatScrapeQuery(channel, variant.text, yearFrom, yearTo)])),
+	);
 	const discoveryTotal = plannedJobs.length;
 	let discoveryDone = 0;
 

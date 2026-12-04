@@ -37,6 +37,17 @@ function stringValue(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function httpUrl(value: unknown): string | undefined {
+	const raw = stringValue(value);
+	if (!raw) return undefined;
+	try {
+		const parsed = new URL(raw);
+		return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function numberValue(value: unknown): number | undefined {
 	if (typeof value === "number" && Number.isFinite(value)) return value;
 	if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
@@ -76,8 +87,8 @@ function unpaywallAuthor(value: unknown): string | undefined {
 function unpaywallRecord(payload: Record<string, unknown>, doi: string): Record<string, unknown> {
 	const bestOa = recordValue(payload.best_oa_location);
 	const doiUrl = `https://doi.org/${doi}`;
-	const pdfUrl = stringValue(bestOa.url_for_pdf);
-	const landingUrl = stringValue(bestOa.url_for_landing_page) ?? stringValue(bestOa.url);
+	const pdfUrl = httpUrl(bestOa.url_for_pdf);
+	const landingUrl = httpUrl(bestOa.url_for_landing_page) ?? httpUrl(bestOa.url);
 	const isOpenAccess = payload.is_oa === true;
 	const authors = arrayValue(payload.z_authors)
 		.map(unpaywallAuthor)
@@ -113,14 +124,28 @@ async function fetchUnpaywallRecord(url: URL, externalSignal?: AbortSignal): Pro
 		headers: { accept: "application/json" },
 		signal: requestSignal(externalSignal),
 	}));
-	if (response.status === 404) return { status: 404, payload: undefined };
+	if (response.status === 404) {
+		await response.body?.cancel().catch(() => {});
+		return { status: 404, payload: undefined };
+	}
 	if (!response.ok) {
+		await response.body?.cancel().catch(() => {});
 		throw new UnpaywallRequestError(
 			`Unpaywall isteği başarısız: ${response.status} ${response.statusText}. DOI'yi ve ağ erişimini kontrol edip yeniden deneyin.`,
 			response.status,
 		);
 	}
-	return { status: response.status, payload: await response.json() };
+	const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+	const text = await response.text();
+	const trimmed = text.trimStart();
+	if (contentType.includes("html") || trimmed.startsWith("<")) {
+		throw new UnpaywallRequestError("Unpaywall JSON yerine HTML yanıtı döndürdü.", response.status);
+	}
+	try {
+		return { status: response.status, payload: JSON.parse(trimmed) };
+	} catch {
+		throw new UnpaywallRequestError("Unpaywall geçerli JSON döndürmedi.", response.status);
+	}
 }
 
 export async function searchUnpaywall(params: UnpaywallSearchParams): Promise<Record<string, unknown>> {

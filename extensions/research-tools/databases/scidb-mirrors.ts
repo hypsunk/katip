@@ -1,8 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
 
+import { getKatipStateDir } from "../../../dist/config/paths.js";
+import { writeFileAtomicSync } from "../../../scripts/lib/research/workspace.mjs";
 import { readDatabaseEnv } from "./database-env.js";
+import { readBoundedUtf8Text, validateUrlHostnameSync } from "./fetch-content-helpers.js";
 
 export const SCIDB_OFFICIAL_MIRRORS = [
 	"https://annas-archive.gl",
@@ -47,24 +49,17 @@ interface MirrorCacheRecord {
 }
 
 let memoryCache: MirrorCacheRecord | null = null;
-let inflightProbe: Promise<string | null> | null = null;
+const inflightProbes = new Map<string, Promise<string | null>>();
 
 function mirrorCachePath(): string {
-	const rawHome = process.env.KATIP_HOME?.trim();
-	const katipDir = rawHome ? resolve(rawHome, ".katip") : join(homedir(), ".katip");
-	return join(katipDir, ".state", "scidb-mirror.json");
+	return join(getKatipStateDir(), "scidb-mirror.json");
 }
 
 function normalizeMirrorUrl(raw: string): string | null {
 	const trimmed = raw.trim().replace(/\/+$/, "");
 	if (!trimmed) return null;
-	try {
-		const parsed = new URL(trimmed);
-		if (parsed.protocol !== "https:") return null;
-		return parsed.origin;
-	} catch {
-		return null;
-	}
+	const check = validateUrlHostnameSync(trimmed, { requireHttps: true });
+	return check.ok ? check.url.origin : null;
 }
 
 export function parseCustomSciDbMirrors(raw?: string): string[] {
@@ -105,8 +100,18 @@ export function isAuthenticSciDbProbeResponse(status: number, body: string, loca
 	if (status === 403 && CHALLENGE_MARKERS.some((re) => re.test(body))) return true;
 	if (status >= 300 && status < 400) {
 		if (!location) return false;
-		if (location.startsWith("/")) return true;
-		return /annas-archive\.|ddos-guard/i.test(location);
+		const loc = location.trim();
+		if (loc.startsWith("//")) return false;
+		if (loc.startsWith("/")) {
+			return /^\/(?:$|scidb(?:\/|\?|$)|search(?:\/|\?|$)|\?)/i.test(loc);
+		}
+		try {
+			const parsed = new URL(loc);
+			if (parsed.protocol !== "https:") return false;
+			return /(?:^|\.)annas-archive\.[a-z]+$|(?:^|\.)ddos-guard\.(?:net|org|com)$/i.test(parsed.hostname);
+		} catch {
+			return false;
+		}
 	}
 	if (status >= 200 && status < 300) {
 		return AUTHENTIC_MARKERS.some((re) => re.test(body)) || CHALLENGE_MARKERS.some((re) => re.test(body));
@@ -114,7 +119,7 @@ export function isAuthenticSciDbProbeResponse(status: number, body: string, loca
 	return false;
 }
 
-function readDiskMirrorCache(poolKey: string, now: number): string | null {
+function readDiskMirrorCache(poolKey: string, now: number): { mirror: string; checkedAt: number } | null {
 	try {
 		const path = mirrorCachePath();
 		if (!existsSync(path)) return null;
@@ -122,10 +127,12 @@ function readDiskMirrorCache(poolKey: string, now: number): string | null {
 		if (
 			typeof parsed.mirror === "string" &&
 			typeof parsed.checkedAt === "number" &&
+			Number.isFinite(parsed.checkedAt) &&
+			parsed.checkedAt <= now &&
 			parsed.poolKey === poolKey &&
 			now - parsed.checkedAt < SCIDB_MIRROR_CACHE_TTL_MS
 		) {
-			return parsed.mirror;
+			return { mirror: parsed.mirror, checkedAt: parsed.checkedAt };
 		}
 	} catch {}
 	return null;
@@ -135,7 +142,7 @@ function writeDiskMirrorCache(record: MirrorCacheRecord): void {
 	try {
 		const path = mirrorCachePath();
 		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+		writeFileAtomicSync(path, `${JSON.stringify(record, null, 2)}\n`);
 	} catch {}
 }
 
@@ -155,7 +162,7 @@ export function invalidateSciDbMirrorCache(mirror?: string): void {
 
 export function resetSciDbMirrorProbeForTests(): void {
 	memoryCache = null;
-	inflightProbe = null;
+	inflightProbes.clear();
 }
 
 export async function probeSciDbMirrors(options: {
@@ -202,7 +209,7 @@ export async function probeSciDbMirrors(options: {
 					"user-agent": ua,
 				},
 			});
-			const body = (await res.text().catch(() => "")).slice(0, 16_384);
+			const body = (await readBoundedUtf8Text(res, 16_384, { truncate: true }).catch(() => "")) ?? "";
 			const location = res.headers?.get?.("location") ?? null;
 			const ok = isAuthenticSciDbProbeResponse(res.status, body, location);
 			const reason = ok
@@ -225,27 +232,33 @@ export async function probeSciDbMirrors(options: {
 		}
 	};
 
+	let done = false;
 	try {
 		await new Promise<void>((resolveDone) => {
 			let remaining = mirrors.length;
 			for (let i = 0; i < mirrors.length; i += 1) {
 				const mirror = mirrors[i]!;
 				void probeOne(mirror, i).then((result) => {
-					results.push(result);
+					if (!done) results.push(result);
 					remaining -= 1;
 					if (result.ok && !winner) {
 						winner = result.mirror;
+						done = true;
 						for (let j = 0; j < controllers.length; j += 1) {
 							if (j !== i) controllers[j]!.abort();
 						}
 						resolveDone();
 						return;
 					}
-					if (remaining === 0) resolveDone();
+					if (remaining === 0 && !done) {
+						done = true;
+						resolveDone();
+					}
 				});
 			}
 		});
 	} finally {
+		done = true;
 		options.signal?.removeEventListener("abort", onParentAbort);
 	}
 
@@ -259,7 +272,7 @@ export async function probeSciDbMirrors(options: {
 		writeDiskMirrorCache(record);
 	}
 
-	return { winner, results };
+	return { winner, results: [...results] };
 }
 
 export async function resolvePreferredSciDbMirror(options: {
@@ -267,34 +280,54 @@ export async function resolvePreferredSciDbMirror(options: {
 	userAgent?: string;
 	forceProbe?: boolean;
 } = {}): Promise<string | null> {
-	if (process.env[SCIDB_BASE_ENV]?.trim()) return null;
+	if (readDatabaseEnv(SCIDB_BASE_ENV)) return null;
 	if (!options.forceProbe && !scidbMirrorProbeEnabled()) return null;
+	if (options.signal?.aborted) return null;
 
 	const pool = getSciDbMirrorPool();
 	const poolKey = pool.join("|");
 	const now = Date.now();
 
 	if (!options.forceProbe) {
-		if (memoryCache && memoryCache.poolKey === poolKey && now - memoryCache.checkedAt < SCIDB_MIRROR_CACHE_TTL_MS) {
+		if (memoryCache && memoryCache.poolKey === poolKey && memoryCache.checkedAt <= now && now - memoryCache.checkedAt < SCIDB_MIRROR_CACHE_TTL_MS) {
 			return memoryCache.mirror;
 		}
 		const fromDisk = readDiskMirrorCache(poolKey, now);
-		if (fromDisk && pool.includes(fromDisk)) {
-			memoryCache = { mirror: fromDisk, checkedAt: now, poolKey };
-			return fromDisk;
+		if (fromDisk && pool.includes(fromDisk.mirror)) {
+			memoryCache = { mirror: fromDisk.mirror, checkedAt: fromDisk.checkedAt, poolKey };
+			return fromDisk.mirror;
 		}
 	}
 
-	if (!inflightProbe) {
-		inflightProbe = probeSciDbMirrors({
+	let shared = options.forceProbe ? undefined : inflightProbes.get(poolKey);
+	if (!shared) {
+		shared = probeSciDbMirrors({
 			mirrors: pool,
-			signal: options.signal,
 			userAgent: options.userAgent,
 		})
 			.then((res) => res.winner)
 			.finally(() => {
-				inflightProbe = null;
+				if (inflightProbes.get(poolKey) === shared) inflightProbes.delete(poolKey);
 			});
+		inflightProbes.set(poolKey, shared);
 	}
-	return await inflightProbe;
+	if (!options.signal) return await shared;
+	return await new Promise<string | null>((resolvePromise) => {
+		if (options.signal!.aborted) {
+			resolvePromise(null);
+			return;
+		}
+		const onAbort = () => resolvePromise(null);
+		options.signal!.addEventListener("abort", onAbort, { once: true });
+		void shared!.then(
+			(value) => {
+				options.signal!.removeEventListener("abort", onAbort);
+				resolvePromise(value);
+			},
+			() => {
+				options.signal!.removeEventListener("abort", onAbort);
+				resolvePromise(null);
+			},
+		);
+	});
 }

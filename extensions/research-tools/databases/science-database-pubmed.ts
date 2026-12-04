@@ -1,5 +1,5 @@
 import { readDatabaseEnv } from "./database-env.js";
-import { parseRetryAfterMs, requestSignal } from "./science-database-http.js";
+import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 import { copyrightFromPubmedXml, parseFullTextXml, parsePubmedArticles } from "./science-database-pubmed-parsers.js";
 import { withNcbiRateLimit } from "./ncbi-rate-limit.js";
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, fetchEuropePmcText } from "./science-database-europepmc-http.js";
@@ -154,17 +154,29 @@ async function send<T>(url: URL, accept: string, read: (response: Response) => P
 		const completed = await sleepAbortable(result.waitMs, signal);
 		if (!completed) break;
 	}
-	throw new Error("PubMed isteği iptal edildi.");
+	throw new DOMException("PubMed isteği iptal edildi.", "AbortError");
 }
 
 function assertOk(response: Response): void {
-	if (!response.ok) throw new Error(`PubMed isteği başarısız: ${response.status} ${response.statusText}`);
+	if (!response.ok) {
+		void response.body?.cancel?.().catch(() => {});
+		throw new ScienceDatabaseRequestError(`PubMed isteği başarısız: ${response.status} ${response.statusText}`, response.status);
+	}
 }
 
 async function fetchJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	return send(url, "application/json", async (response) => {
 		assertOk(response);
-		return recordValue(await response.json());
+		const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+		const trimmed = (await response.text()).trimStart();
+		if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+			throw new ScienceDatabaseRequestError("PubMed JSON yerine HTML yanıtı döndürdü.", response.status);
+		}
+		try {
+			return recordValue(JSON.parse(trimmed));
+		} catch {
+			throw new ScienceDatabaseRequestError("PubMed yanıtı geçerli JSON değil.", response.status);
+		}
 	}, signal);
 }
 
@@ -229,13 +241,13 @@ function normalizePmcid(value: string): string {
 
 function parseMode(query: string): string {
 	const clean = query.trim();
-	if (/^(?:convert|ids?)(?::|\s+)/i.test(clean)) return "id-conversion";
-	if (/^(?:metadata|article|get|pmid)(?::|\s+)/i.test(clean)) return "metadata";
+	if (/^(?:convert|ids?):/i.test(clean) || (/^(?:convert|ids?)\s+/i.test(clean) && /(?:^|\s)(?:ids|id_type|idtype)=|^(?:convert|ids?)\s+(?:\d+|PMC\d+|10\.\d{4,9}\/)/i.test(clean))) return "id-conversion";
+	if (/^(?:metadata|article|get|pmid):/i.test(clean) || (/^(?:metadata|article|get|pmid)\s+/i.test(clean) && /(?:^|\s)(?:pmids|ids)=|^(?:metadata|article|get|pmid)\s+(?:pmid:\s*)?\d+/i.test(clean))) return "metadata";
 	if (/^\d+(?:[\s,;]+\d+)*$/.test(clean)) return "metadata";
-	if (/^(?:related|links?)(?::|\s+)/i.test(clean)) return "related";
-	if (/^(?:fulltext|full-text|pmc)(?::|\s+)/i.test(clean) || /^PMC\d+$/i.test(clean)) return "fulltext";
-	if (/^(?:copyright|license)(?::|\s+)/i.test(clean)) return "copyright";
-	if (/^(?:citation|citmatch)(?::|\s+)/i.test(clean)) return "citation-lookup";
+	if (/^(?:related|links?):/i.test(clean) || (/^(?:related|links?)\s+/i.test(clean) && /(?:^|\s)(?:pmids|ids|link_type|linkname)=|^(?:related|links?)\s+\d+/i.test(clean))) return "related";
+	if (/^(?:fulltext|full-text|pmc):/i.test(clean) || /^PMC\d+$/i.test(clean) || (/^(?:fulltext|full-text|pmc)\s+/i.test(clean) && /(?:^|\s)(?:pmcids|ids)=|^(?:fulltext|full-text|pmc)\s+(?:pmcid:\s*)?(?:PMC)?\d+/i.test(clean))) return "fulltext";
+	if (/^(?:copyright|license):/i.test(clean) || (/^(?:copyright|license)\s+/i.test(clean) && /(?:^|\s)(?:pmids|ids)=|^(?:copyright|license)\s+(?:pmid:\s*)?\d+/i.test(clean))) return "copyright";
+	if (/^(?:citation|citmatch):/i.test(clean) || (/^(?:citation|citmatch)\s+/i.test(clean) && /(?:^|\s)(?:journal|year|volume|first_page|page|author|key)=/i.test(clean))) return "citation-lookup";
 	return "search";
 }
 
@@ -285,6 +297,10 @@ async function searchArticles(params: PubMedSearchParams, rawQuery?: string): Pr
 	}).toString();
 	const search = await fetchJson(searchUrl, params.signal);
 	const esearch = recordValue(search.esearchresult);
+	const searchError = stringValue(search.error) ?? stringValue(esearch.ERROR);
+	if (searchError) {
+		throw new ScienceDatabaseRequestError(`PubMed esearch hatası: ${searchError}`, 400);
+	}
 	const ids = listValue(esearch.idlist)
 		.map((id) => stringValue(id))
 		.filter((id): id is string => Boolean(id));
@@ -315,7 +331,7 @@ async function searchArticles(params: PubMedSearchParams, rawQuery?: string): Pr
 	const result = recordValue(summary.result);
 	const results = ids.flatMap((id) => {
 		const doc = recordValue(result[id]);
-		if (!Object.keys(doc).length) return [];
+		if (!Object.keys(doc).length || stringValue(doc.error)) return [];
 		const doi = articleId(doc, "doi");
 		return [prune({
 			pmid: id,
@@ -373,7 +389,12 @@ async function convertArticleIds(params: PubMedSearchParams): Promise<Record<str
 	const options = queryOptions(params.query);
 	const ids = parseIdList(params.query, ["convert", "id", "ids"], ["ids"]);
 	if (!ids.length) throw new Error("PubMed kimlik dönüştürmesi için kimlikler gerekir; örneğin convert:35486828 id_type=pmid.");
-	const idType = (options.id_type ?? options.idtype ?? "pmid").toLowerCase();
+	const inferredIdType = ids.every((id) => /^PMC\d+$/i.test(id))
+		? "pmcid"
+		: ids.every((id) => /^10\.\d{4,9}\/\S+$/.test(id))
+			? "doi"
+			: "pmid";
+	const idType = (options.id_type ?? options.idtype ?? inferredIdType).toLowerCase();
 	const url = new URL(PMC_IDCONV_URL);
 	url.search = new URLSearchParams({
 		ids: ids.slice(0, MAX_LIMIT).join(","),
@@ -382,6 +403,9 @@ async function convertArticleIds(params: PubMedSearchParams): Promise<Record<str
 		...pmcIdentityParams(),
 	}).toString();
 	const payload = await fetchJson(url, params.signal);
+	if (stringValue(payload.status)?.toLowerCase() === "error") {
+		throw new ScienceDatabaseRequestError(`PMC ID Converter hatası: ${stringValue(payload.message) ?? "bilinmeyen hata"}`, 400);
+	}
 	const records = listValue(payload.records).map((item) => {
 		const record = recordValue(item);
 		return prune({
@@ -466,8 +490,9 @@ async function fullTextArticles(params: PubMedSearchParams): Promise<Record<stri
 		availabilityUrl.searchParams.set("resultType", "core");
 		availabilityUrl.searchParams.set("pageSize", "1");
 		endpoints.push(availabilityUrl.toString());
-		const availability = await fetchEuropePmcJson(availabilityUrl);
+		const availability = await fetchEuropePmcJson(availabilityUrl, params.signal);
 		const hit = recordValue(listValue(recordValue(availability.resultList).result)[0]);
+		const hitPmid = stringValue(hit.pmid) ?? (stringValue(hit.source)?.toUpperCase() === "MED" && /^\d+$/.test(stringValue(hit.id) ?? "") ? stringValue(hit.id) : undefined);
 		const resolvedPmcid = stringValue(hit.pmcid)?.toUpperCase();
 		if (resolvedPmcid !== pmcid) {
 			results.push({
@@ -484,7 +509,7 @@ async function fullTextArticles(params: PubMedSearchParams): Promise<Record<stri
 			results.push(prune({
 				inputId: raw,
 				pmcid,
-				pmid: stringValue(hit.pmid) ?? stringValue(hit.id),
+				pmid: hitPmid,
 				doi: stringValue(hit.doi),
 				title: stringValue(hit.title),
 				found: true,
@@ -494,14 +519,14 @@ async function fullTextArticles(params: PubMedSearchParams): Promise<Record<stri
 			}));
 			continue;
 		}
-		const fullTextUrl = new URL(`${EUROPE_PMC_REST_BASE}/${pmcid}/fullTextXML`);
+		const fullTextUrl = new URL(`${EUROPE_PMC_REST_BASE}/${encodeURIComponent(pmcid)}/fullTextXML`);
 		endpoints.push(fullTextUrl.toString());
-		const fetched = await fetchEuropePmcText(fullTextUrl);
+		const fetched = await fetchEuropePmcText(fullTextUrl, params.signal);
 		if (!fetched.text) {
 			results.push(prune({
 				inputId: raw,
 				pmcid,
-				pmid: stringValue(hit.pmid) ?? stringValue(hit.id),
+				pmid: hitPmid,
 				doi: stringValue(hit.doi),
 				title: stringValue(hit.title),
 				found: true,
@@ -564,16 +589,18 @@ async function copyrightStatus(params: PubMedSearchParams): Promise<Record<strin
 		let pmcLicense: Record<string, unknown> | undefined;
 		let pmcCopyright: Record<string, unknown> | undefined;
 		if (pmcid) {
-			const fullTextUrl = new URL(`${EUROPE_PMC_REST_BASE}/${pmcid.toUpperCase()}/fullTextXML`);
+			if (params.signal?.aborted) throw new DOMException("PubMed isteği iptal edildi.", "AbortError");
+			const fullTextUrl = new URL(`${EUROPE_PMC_REST_BASE}/${encodeURIComponent(pmcid.toUpperCase())}/fullTextXML`);
 			endpoints.push(fullTextUrl.toString());
-			const fetched = await fetchEuropePmcText(fullTextUrl);
+			const fetched = await fetchEuropePmcText(fullTextUrl, params.signal);
 			if (fetched.text) {
 				const full = parseFullTextXml(fetched.text, pmcid.toUpperCase(), { pmid, doi });
 				pmcLicense = recordValue(full.license);
 				pmcCopyright = recordValue(full.copyright);
 			}
 		}
-		const source = Object.keys(pmcLicense ?? {}).length ? "pmc" : stringValue(pubmed.copyright) ? "pubmed" : "not_available";
+		const hasPmcRights = Boolean(stringValue(pmcLicense?.type) || stringValue(pmcLicense?.url) || stringValue(pmcCopyright?.statement));
+		const source = hasPmcRights ? "pmc" : stringValue(pubmed.copyright) ? "pubmed" : "not_available";
 		const isOpenAccess = Boolean(recordValue(pmcLicense).isOpenAccess);
 		results.push(prune({
 			pmid,
@@ -649,22 +676,32 @@ async function citationLookup(params: PubMedSearchParams): Promise<Record<string
 	if (!citations.length) {
 		throw new Error("PubMed atıf sorgusu için citation journal=Nature year=2020 volume=580 first_page=123 author=Smith gibi alanlar gerekir.");
 	}
+	const batch = citations.slice(0, MAX_LIMIT);
 	const url = new URL(`${NCBI_EUTILS_BASE}/ecitmatch.cgi`);
 	url.search = new URLSearchParams({
 		db: "pubmed",
 		retmode: "text",
-		bdata: citations.slice(0, MAX_LIMIT).map(citationLine).join("\n"),
+		bdata: batch.map(citationLine).join("\n"),
 		...ncbiIdentityParams(),
 	}).toString();
 	const text = await fetchText(url, "text/plain,*/*", params.signal);
 	const lines = text.trim().split(/\r?\n/).filter(Boolean);
-	const results = citations.map((citation, index) => {
-		const parts = (lines[index] ?? "").split("|");
-		const pmid = parts[6]?.trim() || undefined;
+	const byKey = new Map<string, string[]>();
+	for (const line of lines) {
+		const parts = line.split("|");
+		const key = parts[5]?.trim();
+		if (key && !byKey.has(key)) byKey.set(key, parts);
+	}
+	const results = batch.map((citation, index) => {
+		const parts = (citation.key ? byKey.get(citation.key) : undefined) ?? (lines[index] ?? "").split("|");
+		const rawToken = parts[6]?.trim() || undefined;
+		const pmid = rawToken && /^\d+$/.test(rawToken) ? rawToken : undefined;
+		const status = pmid ? "found" : rawToken?.toUpperCase().startsWith("AMBIGUOUS") ? "ambiguous" : "not_found";
 		return prune({
 			...citation,
 			pmid,
-			status: pmid ? "found" : "not_found",
+			status,
+			...(!pmid && rawToken ? { detail: rawToken } : {}),
 			pubmedUrl: pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : undefined,
 		});
 	});

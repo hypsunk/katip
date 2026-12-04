@@ -81,6 +81,11 @@ function stringValue(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function httpUrl(value: unknown): string | undefined {
+	const raw = stringValue(value);
+	return raw && /^https?:\/\//i.test(raw) ? raw : undefined;
+}
+
 function numberValue(value: unknown): number | undefined {
 	if (typeof value === "number" && Number.isFinite(value)) return value;
 	if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
@@ -184,6 +189,9 @@ function parseOsfQuery(raw: string): {
 		else yearTo = year;
 		return " ";
 	});
+	if (yearFrom && yearTo && Number(yearFrom) > Number(yearTo)) {
+		throw new Error(`OSF Preprints geçersiz yıl aralığı: year_from (${yearFrom}) year_to (${yearTo}) değerinden büyük olamaz.`);
+	}
 	return {
 		query: query.replace(/\s+/g, " ").trim(),
 		providers: [...providers],
@@ -268,7 +276,7 @@ function normalizeOsfPreprint(
 	const publicationDate = stringValue(attrs.date_published);
 	const year = yearFromIso(publicationDate);
 	const abstract = truncate(cleanText(stringValue(attrs.description)), abstractChars);
-	const url = stringValue(links.html) ?? (id ? `https://osf.io/${id}/` : undefined);
+	const url = httpUrl(links.html) ?? (id ? `https://osf.io/${encodeURIComponent(id)}/` : undefined);
 	const { authors, authorProfiles } = extractOsfAuthors(rec, includedByKey);
 	const tags = arrayValue(attrs.tags).map(stringValue).filter((v): v is string => v !== undefined);
 	const reviewsState = stringValue(attrs.reviews_state);

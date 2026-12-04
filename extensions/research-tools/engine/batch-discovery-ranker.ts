@@ -81,8 +81,9 @@ function stemEnglish(word: string): string {
 
 function createQueryToken(raw: string, primary: boolean, isTurkishSource: boolean): QueryToken | null {
 	const folded = foldTurkish(raw).trim();
-	if (folded.length < 2 || /^\d{4}$/u.test(folded) || STOPWORDS.has(folded)) return null;
-	const isAcronym = raw.length >= 2 && (/[A-Z]{2,}/u.test(raw) || /^[A-Z][A-Z0-9-]+$/u.test(raw) || /^[a-z][A-Z]/u.test(raw));
+	if (folded.length < 2 || /^\d{4}$/u.test(folded)) return null;
+	const isAcronym = raw.length >= 2 && (/\p{Lu}{2,}/u.test(raw) || /^\p{Lu}[\p{Lu}0-9-]+$/u.test(raw) || /^\p{Ll}\p{Lu}/u.test(raw));
+	if (STOPWORDS.has(folded) && !(isAcronym && /[ÇĞİÖŞÜ]/u.test(raw))) return null;
 	const isCompound = raw.includes("-");
 	const isSpecial = isAcronym || isCompound;
 	const enStem = isSpecial ? folded : stemEnglish(folded);
@@ -116,8 +117,15 @@ function tokenizeQueryText(text: string | null | undefined, primary: boolean, is
 function compileQueryProfile(ctx: PreRankQueryContext): CompiledQuery {
 	const tokenMap = new Map<string, QueryToken>();
 	const bigramMap = new Map<string, { a: QueryToken; b: QueryToken }>();
+	const topicIsTurkish =
+		typeof ctx.topic === "string" &&
+		(/[çğıöşüÇĞİÖŞÜ]/u.test(ctx.topic) ||
+			(typeof ctx.turkishDirect === "string" &&
+				ctx.turkishDirect.trim().length > 0 &&
+				foldTurkish(ctx.topic).trim() === foldTurkish(ctx.turkishDirect).trim() &&
+				(!ctx.englishQuery || foldTurkish(ctx.topic).trim() !== foldTurkish(ctx.englishQuery).trim())));
 	const inputs: Array<[string | null | undefined, boolean, boolean]> = [
-		[ctx.topic, true, true], [ctx.turkishDirect, true, true], [ctx.englishQuery, true, false], [ctx.turkishSynonym, false, true],
+		[ctx.topic, true, topicIsTurkish], [ctx.turkishDirect, true, true], [ctx.englishQuery, true, false], [ctx.turkishSynonym, false, true],
 		...(ctx.extraEnglishQueries ?? []).map((q): [string, boolean, boolean] => [q, false, false]),
 	];
 	for (const [text, primary, tr] of inputs) {
@@ -181,7 +189,8 @@ const roundScore = (v: number): number => Math.round(v * 10_000) / 10_000;
 
 function evaluateRecord(record: CanonicalRecordLike, profile: CompiledQuery): { score: number; demoted: boolean; indexCount: number; citations: number } {
 	const indexCount = record.effectiveIndexes?.length ?? record.sources?.length ?? 0;
-	const citations = Math.max(0, record.citationCount ?? 0);
+	const rawCitations = typeof record.citationCount === "number" && Number.isFinite(record.citationCount) ? record.citationCount : 0;
+	const citations = Math.max(0, rawCitations);
 	const metaBonus = indexCount * 1.5 + Math.log1p(citations) * 0.6;
 	if (profile.coreTokens.length === 0) return { score: roundScore(metaBonus), demoted: false, indexCount, citations };
 
@@ -255,7 +264,11 @@ export function rankDiscoveryRecords<T extends CanonicalRecordLike>(
 	});
 	evaluated.sort((l, r) => (r.score - l.score) || (r.indexCount - l.indexCount) || (r.citations - l.citations) || (l.originalIndex - r.originalIndex));
 	const strongCount = evaluated.filter((e) => !e.demoted).length;
-	const maxAllowed = Math.min(records.length, Math.max(0, Math.floor(options?.maxTopCandidates ?? DEFAULT_MAX_TOP_CANDIDATES)));
+	const requestedMax =
+		typeof options?.maxTopCandidates === "number" && Number.isFinite(options.maxTopCandidates)
+			? options.maxTopCandidates
+			: DEFAULT_MAX_TOP_CANDIDATES;
+	const maxAllowed = Math.min(records.length, Math.max(0, Math.floor(requestedMax)));
 	const topCandidateCount = Math.min(maxAllowed, Math.max(Math.min(maxAllowed, TOP_CANDIDATE_FLOOR), strongCount));
 	return { ranked: evaluated.map((e) => e.record), topCandidateCount, filteredLowRelevance: evaluated.slice(topCandidateCount).filter((e) => e.demoted).length, scoresById };
 }

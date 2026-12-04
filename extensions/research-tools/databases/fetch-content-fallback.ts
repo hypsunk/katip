@@ -4,9 +4,9 @@
 // (2) resmî akademik API'ler (OpenAlex, Crossref, Unpaywall, Europe PMC).
 // Güvenlik: WAF/CAPTCHA asla atlatılmaz; saptanınca HTTP durdurulur.
 
-import { createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
@@ -18,6 +18,7 @@ import {
 	ARXIV_TABLE_ENRICHMENT_HEADING,
 	collectInputUrls,
 	deriveAcademicHtmlFallbackUrl,
+	DOMAIN_POLICY_ERROR_PATTERNS,
 	extractInstitutionalTitleQuery,
 	extractLatexmlTablesMarkdown,
 	extractRawErrorFromContent,
@@ -27,12 +28,16 @@ import {
 	isPaywalledAbstractLandingPage,
 	isRecoverableOctetStream,
 	needsArxivTableEnrichment,
+	PDF_STUB_PATTERNS,
+	safeDecodeURIComponent,
+	safeFromCodePoint,
 	stripPiWebFallbackOptions,
 	titleOverlapRatio,
 	validateFallbackUrl,
 	type DnsLookupFn,
 } from "./fetch-content-helpers.js";
 import { pmcIdFromUrl } from "./fetch-content-pubmed.js";
+import { fetchSemanticScholar } from "./science-database-http.js";
 
 export { validateFallbackUrl, type DnsLookupFn };
 
@@ -46,8 +51,7 @@ const ABSTRACT_HEADING = "Akademik API kaydı — özet ve üstveri; tam metin d
 
 const NON_RECOVERABLE_ERRORS = [
 	/^Blocked internal /i,
-	/^Blocked hostname by fetch_content domain policy/i,
-	/^Hostname not allowed by fetch_content domain policy/i,
+	...DOMAIN_POLICY_ERROR_PATTERNS,
 	/^Refused cross-origin redirect/i,
 	/^Authenticated fetch refused/i,
 	/^Only HTTP and HTTPS URLs/i,
@@ -60,7 +64,7 @@ const NON_RECOVERABLE_ERRORS = [
 	/^HTTP (404|410)\b/i,
 	/\b127\.0\.0\.1\b/,
 	/\blocalhost\b/i,
-	/\b::1\b/,
+	/(?:^|[\s[\]()])::1(?=$|[\s[\]():/])/,
 ];
 
 const RECOVERABLE_ERRORS = [
@@ -78,7 +82,8 @@ const RECOVERABLE_ERRORS = [
 	/ECONNRESET/i,
 ];
 
-const PDF_STUB_PATTERNS = [/pi-web-pdf/i, /PDF extracted to\b/i, /PDF saved to\b/i];
+const SCRAPLING_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_SCRAPLING_REDIRECT_HOPS = 5;
 
 const ACADEMIC_HOSTS = new Set([
 	"papers.ssrn.com", "ssrn.com", "ieeexplore.ieee.org", "dl.acm.org",
@@ -96,25 +101,29 @@ const SCRAPLING_FETCH_SCRIPT = [
 	"import json, os, sys, tempfile",
 	"from scrapling.fetchers import Fetcher",
 	"url, pdf_dir = sys.argv[1], sys.argv[2]",
+	"temp_pdf = None",
 	"try:",
-	"    resp = Fetcher.get(url, timeout=15, retries=1)",
+	"    resp = Fetcher.get(url, timeout=15, retries=0, follow_redirects=False)",
 	"    headers = {str(k).lower(): str(v) for k, v in (getattr(resp, 'headers', None) or {}).items()}",
-	"    ct, cf = headers.get('content-type', ''), headers.get('cf-mitigated', '')",
+	"    ct, cf, loc = headers.get('content-type', ''), headers.get('cf-mitigated', ''), headers.get('location', '')",
 	"    status = int(getattr(resp, 'status', 0) or 0)",
 	"    final_url = str(getattr(resp, 'url', url) or url)",
 	"    raw = getattr(resp, 'body', b'')",
 	"    raw_bytes = raw.encode('utf-8', errors='replace') if isinstance(raw, str) else bytes(raw or b'')",
-	"    temp_pdf, body_text = None, ''",
-	"    if 'application/pdf' in ct.lower() or raw_bytes[:5] == b'%PDF-':",
+	"    body_text = ''",
+	"    if raw_bytes[:5] == b'%PDF-':",
 	"        if status == 200 and len(raw_bytes) <= 25 * 1024 * 1024:",
 	"            os.makedirs(pdf_dir, exist_ok=True)",
 	"            fd, temp_pdf = tempfile.mkstemp(prefix='katip-scrapling-', suffix='.pdf', dir=pdf_dir)",
 	"            with os.fdopen(fd, 'wb') as h: h.write(raw_bytes)",
 	"    else:",
 	"        body_text = raw_bytes[:2_000_000].decode('utf-8', errors='replace')",
-	"    print(json.dumps({'ok': True, 'status': status, 'finalUrl': final_url, 'contentType': ct, 'cfMitigated': cf, 'body': body_text, 'tempPdfPath': temp_pdf}, ensure_ascii=True))",
+	"    print(json.dumps({'ok': True, 'status': status, 'finalUrl': final_url, 'location': loc, 'contentType': ct, 'cfMitigated': cf, 'body': body_text, 'tempPdfPath': temp_pdf}, ensure_ascii=False))",
 	"except Exception as exc:",
-	"    print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=True))",
+	"    if temp_pdf and os.path.exists(temp_pdf):",
+	"        try: os.unlink(temp_pdf)",
+	"        except OSError: pass",
+	"    print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))",
 ].join("\n");
 
 type FetchEntry = Record<string, unknown>;
@@ -123,6 +132,7 @@ export type ScraplingFetchResponse = {
 	ok: boolean;
 	status?: number;
 	finalUrl?: string;
+	location?: string;
 	contentType?: string;
 	cfMitigated?: string;
 	body?: string;
@@ -176,30 +186,32 @@ function numberField(record: Record<string, unknown> | undefined, key: string): 
 }
 
 function decodeHtmlEntities(text: string): string {
-	const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", ndash: "-", mdash: "—", copy: "©" };
+	const named: Record<string, string> = {
+		amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", ndash: "-", mdash: "—", copy: "©",
+		rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", hellip: "…", times: "×", plusmn: "±",
+		le: "≤", ge: "≥", minus: "−", deg: "°",
+		uuml: "ü", ouml: "ö", ccedil: "ç", Uuml: "Ü", Ouml: "Ö", Ccedil: "Ç",
+	};
 	return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, entity: string) => {
+		if (Object.hasOwn(named, entity)) return named[entity]!;
 		const lower = entity.toLowerCase();
-		if (lower in named) return named[lower]!;
-		if (lower.startsWith("#x")) {
-			const code = Number.parseInt(lower.slice(2), 16);
-			return Number.isFinite(code) ? String.fromCodePoint(code) : full;
-		}
-		if (lower.startsWith("#")) {
-			const code = Number.parseInt(lower.slice(1), 10);
-			return Number.isFinite(code) ? String.fromCodePoint(code) : full;
-		}
+		if (Object.hasOwn(named, lower)) return named[lower]!;
+		if (lower.startsWith("#x")) return safeFromCodePoint(Number.parseInt(lower.slice(2), 16), full);
+		if (lower.startsWith("#")) return safeFromCodePoint(Number.parseInt(lower.slice(1), 10), full);
 		return full;
 	});
 }
 
+function stripHtmlTagsOnly(html: string): string {
+	return html
+		.replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+		.replace(/<[^>]+>/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
 function stripHtmlToText(html: string): string {
-	return decodeHtmlEntities(
-		html
-			.replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
-			.replace(/<[^>]+>/g, " ")
-			.replace(/\s+/g, " ")
-			.trim(),
-	);
+	return decodeHtmlEntities(stripHtmlTagsOnly(html));
 }
 
 /** WAF/CAPTCHA imzalarını saptar; eşleşme varsa HTTP denemesi derhâl durdurulur. */
@@ -207,21 +219,22 @@ export function detectWafOrCaptcha(response: { status?: number; cfMitigated?: st
 	if ((response.cfMitigated ?? "").toLowerCase().includes("challenge")) return "Cloudflare challenge (cf-mitigated: challenge)";
 	const body = response.body ?? "";
 	const lower = body.toLowerCase();
+	const allowWeakWidgetMatch = response.status !== 200 || stripHtmlToText(body).length < 1_500;
 	if (
 		lower.includes("cf-browser-verification") || lower.includes("cdn-cgi/challenge-platform") ||
-		lower.includes("challenges.cloudflare.com/turnstile") || lower.includes("<title>just a moment") ||
-		(body.length < 25_000 && lower.includes("just a moment..."))
+		lower.includes("<title>just a moment") ||
+		(allowWeakWidgetMatch && (lower.includes("challenges.cloudflare.com/turnstile") || (body.length < 25_000 && lower.includes("just a moment..."))))
 	) return "Cloudflare Turnstile/challenge";
 	if (lower.includes("?bm-verify") || lower.includes("_bm/verify") || lower.includes("akamai-bm")) return "Akamai Bot Manager (?bm-verify)";
-	if (lower.includes("g-recaptcha") || lower.includes("recaptcha/api.js") || lower.includes("google.com/recaptcha") || (body.length < 30_000 && lower.includes("recaptcha"))) {
+	if (allowWeakWidgetMatch && (lower.includes("g-recaptcha") || lower.includes("recaptcha/api.js") || lower.includes("google.com/recaptcha") || (body.length < 30_000 && lower.includes("recaptcha")))) {
 		return "reCAPTCHA challenge";
 	}
-	if (lower.includes("hcaptcha.com/1/api.js") || lower.includes("h-captcha")) return "hCaptcha challenge";
-	if (lower.includes("<title>client challenge") || (body.length < 15_000 && lower.includes("client challenge"))) return "Client Challenge";
-	if (lower.includes("making sure you're not a bot") || lower.includes("making sure you&#39;re not a bot") || lower.includes("anubis_challenge")) {
+	if (allowWeakWidgetMatch && (lower.includes("hcaptcha.com/1/api.js") || lower.includes("h-captcha"))) return "hCaptcha challenge";
+	if (lower.includes("<title>client challenge") || (allowWeakWidgetMatch && body.length < 15_000 && lower.includes("client challenge"))) return "Client Challenge";
+	if (lower.includes("anubis_challenge") || (allowWeakWidgetMatch && (lower.includes("making sure you're not a bot") || lower.includes("making sure you&#39;re not a bot")))) {
 		return "Anubis/PoW bot challenge";
 	}
-	if (lower.includes("ddos-guard") || lower.includes("px-captcha") || lower.includes("captcha-delivery.com")) return "WAF/CAPTCHA challenge";
+	if (lower.includes("px-captcha") || lower.includes("captcha-delivery.com") || (allowWeakWidgetMatch && lower.includes("ddos-guard"))) return "WAF/CAPTCHA challenge";
 	if (response.status === 202 && (stripHtmlToText(body).length < MIN_HEALTHY_HTML_CHARS || lower.includes("awswaf") || lower.includes("challenge.js"))) {
 		return "WAF challenge (HTTP 202)";
 	}
@@ -237,15 +250,21 @@ export function htmlToReadableMarkdown(html: string, fallbackTitle: string): { t
 		.replace(/<!--[\s\S]*?-->/g, "")
 		.replace(/<(script|style|noscript|svg|iframe|template|nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
 		.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl: string, inner: string) => {
-			const clean = stripHtmlToText(inner);
+			const clean = stripHtmlTagsOnly(inner);
 			return clean ? `\n\n${"#".repeat(Number(lvl))} ${clean}\n\n` : "";
 		})
 		.replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href: string, inner: string) => {
-			const label = stripHtmlToText(inner);
+			const label = stripHtmlTagsOnly(inner);
 			return !label ? "" : /^https?:\/\//i.test(href) ? `[${label}](${href})` : label;
 		})
-		.replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner: string) => (stripHtmlToText(inner) ? `\n- ${stripHtmlToText(inner)}` : ""))
-		.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner: string) => (stripHtmlToText(inner) ? `\n\n> ${stripHtmlToText(inner)}\n\n` : ""))
+		.replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner: string) => {
+			const clean = stripHtmlTagsOnly(inner);
+			return clean ? `\n- ${clean}` : "";
+		})
+		.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner: string) => {
+			const clean = stripHtmlTagsOnly(inner);
+			return clean ? `\n\n> ${clean}\n\n` : "";
+		})
 		.replace(/<br\s*\/?>/gi, "\n")
 		.replace(/<\/(p|div|section|tr|header|figcaption|dd|dt)>/gi, "\n\n")
 		.replace(/<[^>]+>/g, " ");
@@ -271,7 +290,12 @@ export function probeScraplingAvailable(): ScraplingProbeResult {
 	const candidates = process.platform === "win32" ? [findWindowsPython() ?? "python"] : ["python3", "python"];
 	const probeCode = "import importlib.util, json; print(json.dumps({'scrapling': importlib.util.find_spec('scrapling') is not None, 'curl_cffi': importlib.util.find_spec('curl_cffi') is not None}))";
 	for (const candidate of candidates) {
-		const res = spawnSync(candidate, ["-c", probeCode], { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1" }, timeout: 5_000 });
+		const res = spawnSync(candidate, ["-c", probeCode], {
+			encoding: "utf8",
+			env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+			timeout: 5_000,
+			windowsHide: true,
+		});
 		if (res.error || res.status !== 0) continue;
 		try {
 			const parsed = JSON.parse((res.stdout ?? "").trim()) as { scrapling?: boolean; curl_cffi?: boolean };
@@ -286,39 +310,117 @@ export function probeScraplingAvailable(): ScraplingProbeResult {
 }
 
 function runScraplingPython(pythonCommand: string, url: string, signal?: AbortSignal): Promise<ScraplingFetchResponse | null> {
+	if (signal?.aborted) return Promise.resolve({ ok: false, error: "İstek iptal edildi" });
+	const pdfRoot = join(tmpdir(), "pi-web-pdf");
+	mkdirSync(pdfRoot, { recursive: true, mode: 0o700 });
+	const runDir = mkdtempSync(join(pdfRoot, "req-"));
+	const cleanupDir = (): void => { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* yok say */ } };
 	return new Promise((resolvePromise) => {
-		const child = spawn(pythonCommand, ["-c", SCRAPLING_FETCH_SCRIPT, url, join(tmpdir(), "pi-web-pdf")], {
-			env: { ...process.env, PYTHONUTF8: "1" },
-			stdio: ["ignore", "pipe", "pipe"],
+		const child = spawn(pythonCommand, ["-c", SCRAPLING_FETCH_SCRIPT, url, runDir], {
+			env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+			stdio: ["ignore", "pipe", "ignore"],
+			windowsHide: true,
 		});
 		let stdout = "";
+		let truncated = false;
+		let keepRunDir = false;
 		let settled = false;
 		const finish = (value: ScraplingFetchResponse | null): void => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", onAbort);
+			keepRunDir = Boolean(value?.ok && value.tempPdfPath);
+			if (!keepRunDir) cleanupDir();
 			resolvePromise(value);
 		};
+		child.on("error", (error) => finish({ ok: false, error: error.message }));
 		const killChild = (): void => { try { child.kill(); } catch { /* yok say */ } };
 		const onAbort = (): void => { killChild(); finish({ ok: false, error: "İstek iptal edildi" }); };
 		const timer = setTimeout(() => { killChild(); finish({ ok: false, error: "Scrapling zaman aşımına uğradı" }); }, SCRAPLING_TIMEOUT_MS);
 		(timer as { unref?: () => void }).unref?.();
-		if (signal?.aborted) { onAbort(); return; }
 		signal?.addEventListener("abort", onAbort, { once: true });
 
 		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => { if (stdout.length < 3_000_000) stdout += chunk; });
-		child.on("error", (error) => finish({ ok: false, error: error.message }));
+		child.stdout.on("data", (chunk: string) => {
+			if (stdout.length + chunk.length <= 4_500_000) stdout += chunk;
+			else truncated = true;
+		});
 		child.on("close", () => {
+			if (settled) {
+				if (!keepRunDir) cleanupDir();
+				return;
+			}
+			if (truncated) {
+				finish({ ok: false, error: "Scrapling JSON çıktısı boyut sınırını aştı" });
+				return;
+			}
 			try { finish(JSON.parse(stdout.trim()) as ScraplingFetchResponse); }
 			catch { finish({ ok: false, error: "Scrapling JSON çıktısı ayrıştırılamadı" }); }
 		});
 	});
 }
 
+async function runScraplingValidated(
+	startUrl: string,
+	runner: ScraplingRunner,
+	lookup: DnsLookupFn | undefined,
+	signal?: AbortSignal,
+): Promise<{ ok: true; res: ScraplingFetchResponse; finalUrl: string } | { ok: false; ssrfReason?: string }> {
+	let currentUrl = startUrl;
+	for (let hop = 0; hop <= MAX_SCRAPLING_REDIRECT_HOPS; hop += 1) {
+		if (signal?.aborted) return { ok: false };
+		const pre = await validateFallbackUrl(currentUrl, lookup);
+		if (!pre.ok) return { ok: false, ssrfReason: pre.reason };
+		const res = await runner(currentUrl, signal);
+		if (!res?.ok) {
+			safeUnlink(res?.tempPdfPath);
+			return { ok: false };
+		}
+		if (res.status && SCRAPLING_REDIRECT_STATUSES.has(res.status) && res.location?.trim()) {
+			safeUnlink(res.tempPdfPath);
+			if (hop >= MAX_SCRAPLING_REDIRECT_HOPS) return { ok: false };
+			let nextUrl: string;
+			try { nextUrl = new URL(res.location.trim(), currentUrl).toString(); } catch { return { ok: false }; }
+			const nextCheck = await validateFallbackUrl(nextUrl, lookup);
+			if (!nextCheck.ok) return { ok: false, ssrfReason: nextCheck.reason };
+			currentUrl = nextUrl;
+			continue;
+		}
+		const finalUrl = res.finalUrl || currentUrl;
+		const post = await validateFallbackUrl(finalUrl, lookup);
+		if (!post.ok) {
+			safeUnlink(res.tempPdfPath);
+			return { ok: false, ssrfReason: post.reason };
+		}
+		return { ok: true, res, finalUrl };
+	}
+	return { ok: false };
+}
+
+function stripUnbalancedClosers(value: string): string {
+	let out = value;
+	while (out.endsWith(")") || out.endsWith("]")) {
+		const close = out.slice(-1);
+		const open = close === ")" ? "(" : "[";
+		let depth = 0;
+		for (const ch of out) {
+			if (ch === open) depth += 1;
+			else if (ch === close) depth -= 1;
+		}
+		if (depth >= 0) break;
+		out = out.slice(0, -1);
+	}
+	return out;
+}
+
 function cleanDoi(raw: string): string {
-	return decodeURIComponent(raw).replace(/\/(full|abstract|pdf|epdf|references|metrics|html)\/?$/i, "").replace(/[.,;)\]]+$/, "").trim();
+	const decoded = safeDecodeURIComponent(raw)
+		.replace(/\/(full|abstract|pdf|epdf|references|metrics|html)\/?$/i, "")
+		.replace(/(?:\.full)?\.(?:pdf|html?)$/i, "")
+		.replace(/[.,;]+$/, "")
+		.trim();
+	return stripUnbalancedClosers(decoded).replace(/[.,;]+$/, "").trim();
 }
 
 /** Akademik URL'den DOI, SSRN, IEEE, ScienceDirect PII veya akademik URL kimliği çıkarır. */
@@ -344,7 +446,7 @@ export function extractAcademicIdentifier(rawUrl: string): AcademicIdentifier | 
 		const nct = /\b(NCT\d{8})\b/i.exec(rawUrl)?.[1];
 		if (nct) return { kind: "clinicaltrials", id: nct.toUpperCase() };
 	}
-	const doiMatch = /(?:^|\/)(?:doi\/(?:abs\/|full\/|pdf\/|epdf\/)?|article\/|chapter\/|book\/)?(10\.\d{4,9}\/[^\s?#]+)/i.exec(path);
+	const doiMatch = /(?:^|\/)(?:doi\/(?:abs\/|full\/|pdf\/|epdf\/)?|article\/|chapter\/|book\/)?(10\.\d{4,9}(?:\/|%2f)[^\s?#]+)/i.exec(path);
 	if (doiMatch?.[1]) {
 		const doi = cleanDoi(doiMatch[1]);
 		if (/^10\.\d{4,9}\/\S+$/.test(doi)) return { kind: "doi", doi };
@@ -366,6 +468,7 @@ function reconstructInvertedAbstract(index: unknown): string | undefined {
 }
 
 async function fetchJsonWithTimeout(url: string, fetchApi: typeof fetch, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
+	if (signal?.aborted) return undefined;
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
 	(timer as { unref?: () => void }).unref?.();
@@ -373,7 +476,11 @@ async function fetchJsonWithTimeout(url: string, fetchApi: typeof fetch, headers
 	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		const resp = await fetchApi(url, { headers: { accept: "application/json", ...headers }, signal: controller.signal });
-		return resp.ok ? asRecord(await resp.json()) : undefined;
+		if (!resp.ok) {
+			await resp.body?.cancel().catch(() => {});
+			return undefined;
+		}
+		return asRecord(await resp.json());
 	} catch {
 		return undefined;
 	} finally {
@@ -578,7 +685,7 @@ export async function fetchAcademicApiMetadata(
 	}
 
 	if (activeDoi && (!merged || !merged.abstract)) {
-		const epmcUrl = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(`DOI:${activeDoi}`)}&format=json&resultType=core&pageSize=1`;
+		const epmcUrl = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(`DOI:"${activeDoi.replace(/"/g, '\\"')}"`)}&format=json&resultType=core&pageSize=1`;
 		const list = asRecord((await fetchJsonWithTimeout(epmcUrl, fetchApi, {}, options.signal))?.resultList);
 		const first = Array.isArray(list?.result) ? asRecord(list.result[0]) : undefined;
 		if (first) {
@@ -604,10 +711,11 @@ export async function fetchAcademicApiMetadata(
 	}
 
 	if (activeDoi && (!merged || !merged.abstract)) {
-		const s2Key = readEnv("SEMANTIC_SCHOLAR_API_KEY");
 		const s2Url = `https://api.semanticscholar.org/graph/v1/paper/DOI:${encodeURIComponent(activeDoi)}?fields=title,abstract,year,venue,authors,openAccessPdf`;
-		const s2Headers: Record<string, string> = s2Key ? { "x-api-key": s2Key } : {};
-		const s2 = await fetchJsonWithTimeout(s2Url, fetchApi, s2Headers, options.signal);
+		const useSharedS2 = !options.fetchApi || options.fetchApi === globalThis.fetch;
+		const s2 = useSharedS2
+			? await fetchSemanticScholar(new URL(s2Url), options.signal).then(asRecord).catch(() => undefined)
+			: await fetchJsonWithTimeout(s2Url, fetchApi, readEnv("SEMANTIC_SCHOLAR_API_KEY") ? { "x-api-key": readEnv("SEMANTIC_SCHOLAR_API_KEY")! } : {}, options.signal);
 		if (s2 && (stringField(s2, "title") || stringField(s2, "abstract"))) {
 			addEndpoint(s2Url);
 			const s2Abs = stringField(s2, "abstract");
@@ -809,6 +917,10 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 							mutated = tier1Repaired = true;
 						}
 					}
+				} else if (htmlRes.ssrfReason) {
+					entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${htmlRes.ssrfReason}).` };
+					mutated = true;
+					continue;
 				}
 			}
 			if (tier1Repaired) continue;
@@ -823,10 +935,9 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 				});
 				if (pdfRes.ok) {
 					const pdfDir = join(tmpdir(), "pi-web-pdf");
-					mkdirSync(pdfDir, { recursive: true });
-					const hash = createHash("sha256").update(pdfRes.bytes).digest("hex").slice(0, 12);
-					const tempPdfPath = join(pdfDir, `katip-pdf-${hash}.pdf`);
-					writeFileSync(tempPdfPath, pdfRes.bytes);
+					mkdirSync(pdfDir, { recursive: true, mode: 0o700 });
+					const tempPdfPath = join(pdfDir, `katip-pdf-${randomUUID()}.pdf`);
+					writeFileSync(tempPdfPath, pdfRes.bytes, { flag: "wx", mode: 0o600 });
 					entries[index] = {
 						...entry,
 						url: pdfRes.finalUrl,
@@ -850,16 +961,14 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 			if (tier1Repaired) continue;
 
 			if (runScrapling) {
-				const res = await runScrapling(htmlAltUrl ?? url, signal);
-				if (res?.ok) {
-					const finalUrl = res.finalUrl || htmlAltUrl || url;
-					const postCheck = await validateFallbackUrl(finalUrl, options.lookup);
-					if (!postCheck.ok) {
-						safeUnlink(res.tempPdfPath);
-						entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${postCheck.reason}).` };
-						mutated = true;
-						continue;
-					}
+				const outcome = await runScraplingValidated(htmlAltUrl ?? url, runScrapling, options.lookup, signal);
+				if (!outcome.ok && outcome.ssrfReason) {
+					entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${outcome.ssrfReason}).` };
+					mutated = true;
+					continue;
+				}
+				if (outcome.ok) {
+					const { res, finalUrl } = outcome;
 					const detectedWaf = detectWafOrCaptcha({ status: res.status, cfMitigated: res.cfMitigated, contentType: res.contentType, body: res.body });
 					if (detectedWaf) {
 						safeUnlink(res.tempPdfPath);

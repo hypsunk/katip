@@ -60,15 +60,19 @@ export function parseJournalCheckQuery(rawQuery: string): ParsedJournalCheckQuer
 	// Anahtar:değer bileşenlerini çıkar (`doi:...`, `issn:...`, `venue:...` / `journal:...` / `title:...`)
 	const doiMatch = trimmed.match(/(?:^|\s)doi\s*:\s*([^\s]+)/i);
 	const issnMatch = trimmed.match(/(?:^|\s)(?:e-?issn|p-?issn|issn-?l|issn)\s*:\s*([^\s]+)/i);
-	const venueMatch = trimmed.match(/(?:^|\s)(?:venue|journal|dergi|title)\s*:\s*(.+?)(?=\s+(?:doi|e-?issn|p-?issn|issn-?l|issn)\s*:|$)/i);
+	const hasKeyedId = Boolean(doiMatch || issnMatch);
+	const venueMatch = hasKeyedId
+		? trimmed.match(/(?:^|\s)(?:venue|journal|dergi|title)\s*:\s*(.+?)(?=\s+(?:doi|e-?issn|p-?issn|issn-?l|issn)\s*:|$)/i)
+		: trimmed.match(/^(?:venue|journal|dergi|title)\s*:\s*(.+)$/i) ?? trimmed.match(/(?:^|\s)venue\s*:\s*(.+)$/i);
 
 	if (doiMatch) {
-		const normalizedDoi = normalizeIntegrityDoi(doiMatch[1]);
+		const rawDoiToken = doiMatch[1]!.trim().replace(/[,;]+$/, "");
+		const normalizedDoi = normalizeIntegrityDoi(rawDoiToken);
 		if (!normalizedDoi) {
-			throw new Error(`Geçersiz DOI biçimi: "${doiMatch[1]}". Örnek: doi:10.1038/nature14539 venue:Nature`);
+			throw new Error(`Geçersiz DOI biçimi: "${rawDoiToken}". Örnek: doi:10.1038/nature14539 venue:Nature`);
 		}
 		const rawVenue = venueMatch?.[1]?.trim().replace(/^["']|["']$/g, "");
-		const rawIssn = issnMatch?.[1]?.trim();
+		const rawIssn = issnMatch?.[1]?.trim().replace(/[,;]+$/, "");
 		return {
 			mode: "doi_journal",
 			doi: normalizedDoi,
@@ -78,7 +82,7 @@ export function parseJournalCheckQuery(rawQuery: string): ParsedJournalCheckQuer
 	}
 
 	if (issnMatch) {
-		const rawIssn = issnMatch[1]!.trim();
+		const rawIssn = issnMatch[1]!.trim().replace(/[,;]+$/, "");
 		const rawVenue = venueMatch?.[1]?.trim().replace(/^["']|["']$/g, "");
 		return {
 			mode: "issn",
@@ -98,8 +102,13 @@ export function parseJournalCheckQuery(rawQuery: string): ParsedJournalCheckQuer
 		return { mode: "doi_journal", doi: bareDoi };
 	}
 
-	// Çıplak ISSN adayı (geçerli veya bozuk kontrol basamaklı 4-4 / 8 hane)
-	if (/^\d{4}-[\dX]{4}$/i.test(trimmed) || /^\d{4}-\d{3}[\dX]$/i.test(trimmed) || /^\d{7}[\dX]$/i.test(trimmed)) {
+	// Çıplak ISSN adayı (geçerli, portal.issn.org URL veya bozuk kontrol basamaklı 4-4 / 8 hane)
+	if (
+		/^https?:\/\/portal\.issn\.org\/resource\/issn\//i.test(trimmed) ||
+		/^\d{4}-[\dX]{4}$/i.test(trimmed) ||
+		/^\d{4}-\d{3}[\dX]$/i.test(trimmed) ||
+		/^\d{7}[\dX]$/i.test(trimmed)
+	) {
 		return { mode: "issn", rawIssn: trimmed };
 	}
 
@@ -202,6 +211,16 @@ export async function searchJournalCheck(params: JournalCheckParams): Promise<Re
 			endpoints: rawEndpoints,
 		},
 	);
+
+	if (params.signal?.aborted) {
+		throw params.signal.reason instanceof Error
+			? params.signal.reason
+			: Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+	}
+	if (!lookup.found && lookup.status === "error") {
+		const detail = Array.isArray(lookup.errors) && lookup.errors.length ? lookup.errors.join("; ") : "Crossref/OpenAlex erişilemedi";
+		throw new Error(`Dergi doğrulaması başarısız: ${detail}`);
+	}
 
 	const normalizedIssn = parsed.rawIssn ? normalizeIssn(parsed.rawIssn) : undefined;
 	const strictChecksum = parsed.rawIssn ? validateIssnChecksum(parsed.rawIssn) : undefined;

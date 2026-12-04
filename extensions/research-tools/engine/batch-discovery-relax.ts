@@ -71,14 +71,19 @@ function scoreTailToken(token: string): number {
 function extractContentTokens(baseQuery: string): string[] | null {
 	const trimmed = baseQuery.trim();
 	if (!trimmed) return null;
-	if (/["()]|\b(?:OR|AND|NOT)\b|^(?:semantic|openalex_\w+|trdizin_\w+|dergipark_\w+|arxiv\w*|pmid|pmcid|doi|article|fulltext):/iu.test(trimmed)) {
+	if (
+		/["()]|\b(?:OR|AND|NOT)\b/u.test(trimmed) ||
+		/^(?:semantic|openalex_\w+|trdizin_\w+|dergipark_\w+|arxiv\w*|pmid|pmcid|doi|article|fulltext|sparql):/iu.test(trimmed)
+	) {
 		return null;
 	}
 	const tokens = trimmed.split(/\s+/u).filter(Boolean);
 	const content: string[] = [];
 	const seen = new Set<string>();
 	for (const token of tokens) {
-		const folded = foldTurkish(token).toLowerCase().trim();
+		const stripped = stripEdgePunctuation(token);
+		if (!stripped) continue;
+		const folded = foldTurkish(stripped).toLowerCase().trim();
 		if (!folded || RELAX_STOPWORDS.has(folded) || seen.has(folded)) continue;
 		seen.add(folded);
 		content.push(token);

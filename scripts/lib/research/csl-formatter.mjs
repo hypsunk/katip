@@ -189,16 +189,18 @@ function inferCslType(record) {
 	if (rawType && VALID_CSL_TYPES.has(rawType)) return rawType;
 
 	if (rawType) {
-		if (/(inproceedings|proceedings|conference|symposium|workshop|meeting\s*paper|speech)/u.test(rawType)) return "paper-conference";
-		if (/(thesis|dissertation|yüksek lisans|doktora|tez)/u.test(rawType)) return "thesis";
-		if (/(dataset)/u.test(rawType)) return "dataset";
-		if (/(software)/u.test(rawType)) return "software";
-		if (/(book-chapter|incollection|inbook|chapter)/u.test(rawType)) return "chapter";
-		if (/(book|monograph)/u.test(rawType)) return "book";
-		if (/(preprint|posted-content|working[\s-]*paper)/u.test(rawType)) return "article";
-		if (/(report|techreport|trial|interventional|observational)/u.test(rawType)) return "report";
-		if (/(webpage|website|online)/u.test(rawType)) return "webpage";
-		if (/(article|journal|review|editorial|letter|case[\s-]*report|makale|derleme)/u.test(rawType)) return "article-journal";
+		const foldedType = foldTurkish(rawType);
+		if (/(inproceedings|proceedings|conference|symposium|workshop|meeting\s*paper|speech)/u.test(foldedType)) return "paper-conference";
+		if (/(?:(?<![\p{L}\p{N}_])(?:thesis|tezi?)(?![\p{L}\p{N}_])|phdthesis|mastersthesis|dissertation|yuksek lisans|tipta uzmanlik|doktora)/u.test(foldedType)) return "thesis";
+		if (/(dataset)/u.test(foldedType)) return "dataset";
+		if (/(software)/u.test(foldedType)) return "software";
+		if (/(case[\s-]*report|book[\s-]*review|review[\s-]*book)/u.test(foldedType)) return "article-journal";
+		if (/(book-chapter|incollection|inbook|chapter)/u.test(foldedType)) return "chapter";
+		if (/(book|monograph)/u.test(foldedType)) return "book";
+		if (/(preprint|posted-content|working[\s-]*paper)/u.test(foldedType)) return "article";
+		if (/(report|techreport|trial|interventional|observational)/u.test(foldedType)) return "report";
+		if (/(webpage|website|online)/u.test(foldedType)) return "webpage";
+		if (/(article|journal|review|editorial|letter|makale|derleme)/u.test(foldedType)) return "article-journal";
 	}
 	if (venue) {
 		if (/(proceedings|conference|symposium|workshop|kongre|sempozyum|konferans)/u.test(venue)) return "paper-conference";

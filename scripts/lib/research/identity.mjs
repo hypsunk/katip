@@ -29,7 +29,10 @@ export function foldTurkish(text) {
 		.replace(/[ğ]/g, "g")
 		.replace(/[ü]/g, "u")
 		.replace(/[ö]/g, "o")
-		.replace(/[ç]/g, "c");
+		.replace(/[ç]/g, "c")
+		.replace(/[â]/g, "a")
+		.replace(/[î]/g, "i")
+		.replace(/[û]/g, "u");
 }
 
 const ZENODO_DOI_RE = /^10\.5281\/zenodo\.\d+$/i;
@@ -88,11 +91,15 @@ export function areZenodoEquivalent(a, b) {
 export function normalizeDoi(value) {
 	const raw = stringValue(value);
 	if (!raw) return undefined;
-	const clean = raw
+	let clean = raw
+		.replace(/^doi:\s*/i, "")
 		.replace(/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i, "")
 		.replace(/^doi:\s*/i, "")
-		.replace(/[.\s]+$/, "")
+		.replace(/[.,;\s]+$/, "")
 		.trim();
+	while (clean.endsWith(")") && (clean.match(/\(/g)?.length ?? 0) < (clean.match(/\)/g)?.length ?? 0)) {
+		clean = clean.slice(0, -1).replace(/[.,;\s]+$/, "");
+	}
 	return /^10\.\d{4,9}\/\S+$/.test(clean) ? clean.toLowerCase() : undefined;
 }
 

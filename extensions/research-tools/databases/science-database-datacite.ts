@@ -109,19 +109,33 @@ function safeOffset(value: number | undefined): number {
 
 function safeAbstractChars(value: number | undefined): number {
 	if (value === undefined || !Number.isFinite(value)) return DEFAULT_ABSTRACT_CHARS;
-	return Math.max(1, Math.min(Math.floor(value), 20_000));
+	return Math.max(0, Math.min(Math.floor(value), 20_000));
 }
 
 function truncateText(value: string | undefined, maxChars: number): string | undefined {
-	if (!value) return undefined;
+	if (!value || maxChars <= 0) return undefined;
 	const clean = value.replace(/\s+/g, " ").trim();
 	if (!clean) return undefined;
 	return clean.length > maxChars ? `${clean.slice(0, maxChars).trimEnd()}...` : clean;
 }
 
-function sleep(ms: number): Promise<void> {
+function abortErrorFor(signal: AbortSignal, fallback = "This operation was aborted"): Error {
+	return signal.reason instanceof Error ? signal.reason : Object.assign(new Error(fallback), { name: "AbortError" });
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortErrorFor(signal));
+	if (ms <= 0) return Promise.resolve();
 	const pending = Promise.withResolvers<void>();
-	setTimeout(pending.resolve, ms);
+	const onAbort = () => {
+		clearTimeout(timer);
+		pending.reject(abortErrorFor(signal!));
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		pending.resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return pending.promise;
 }
 
@@ -180,6 +194,9 @@ function parseDataCiteQuery(rawQuery: string): ParsedDataCiteQuery {
 		.replace(/\s+/g, " ")
 		.trim();
 
+	if (yearFrom && yearTo && Number(yearFrom) > Number(yearTo)) {
+		throw new Error("DataCite aramasında başlangıç yılı bitiş yılından büyük olamaz.");
+	}
 	if (!cleaned && !resourceTypes.length && !yearFrom && !yearTo && !publisher) {
 		throw new Error("DataCite araması için geçerli bir sorgu metni veya tür filtresi gerekir.");
 	}
@@ -316,65 +333,64 @@ async function fetchDataCiteJson(
 	const userAgent = mailto ? `${BASE_USER_AGENT.slice(0, -1)}; mailto:${mailto})` : BASE_USER_AGENT;
 	const minGapMs = mailto ? MIN_GAP_POLITE_MS : MIN_GAP_ANON_MS;
 
-	return dataCitePacer(minGapMs, async () => {
-		let lastError: unknown;
-		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-			let retryable = false;
-			let waitMs = retryDelayMs;
-			try {
-				const response = await fetch(requestUrl, {
-					headers: { accept: "application/vnd.api+json, application/json", "user-agent": userAgent },
-					signal: requestSignal(options.signal, timeoutMs),
-				});
-				if (options.allowNotFound && response.status === 404) {
-					await response.body?.cancel();
-					return undefined;
-				}
-				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-				if (!response.ok) {
-					await response.body?.cancel();
-					lastError = new ScienceDatabaseRequestError(
-						`DataCite isteği başarısız: ${response.status} ${response.statusText}`,
-						response.status,
-						retryAfterMs,
-					);
-					waitMs = retryAfterMs ?? retryDelayMs;
-					retryable = response.status === 429 && waitMs <= MAX_SERVER_RETRY_MS;
-				} else {
-					const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-					const text = await response.text();
-					const trimmed = text.trimStart();
-					if (contentType.includes("text/html") || trimmed.startsWith("<")) {
-						throw new ScienceDatabaseRequestError("DataCite JSON yerine HTML yanıtı döndürdü.", response.status);
-					}
-					if (!trimmed) {
-						throw new ScienceDatabaseRequestError("DataCite boş yanıt döndürdü.", response.status);
-					}
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(trimmed);
-					} catch {
-						throw new ScienceDatabaseRequestError("DataCite yanıtı geçerli JSON değil.", response.status);
-					}
-					if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-						throw new ScienceDatabaseRequestError("DataCite beklenmeyen JSON kök yapısı döndürdü.", response.status);
-					}
-					return parsed as Record<string, unknown>;
-				}
-			} catch (error) {
-				if (error instanceof ScienceDatabaseRequestError) {
-					lastError = error;
-					retryable = false;
-				} else {
-					lastError = error;
-					retryable = true;
-				}
+	let lastError: unknown;
+	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+		if (options.signal?.aborted) throw abortErrorFor(options.signal);
+		let retryable = false;
+		let waitMs = retryDelayMs;
+		try {
+			const response = await dataCitePacer(minGapMs, () => fetch(requestUrl, {
+				headers: { accept: "application/vnd.api+json, application/json", "user-agent": userAgent },
+				signal: requestSignal(options.signal, timeoutMs),
+			}));
+			if (options.allowNotFound && response.status === 404) {
+				await response.body?.cancel().catch(() => {});
+				return undefined;
 			}
-			if (options.signal?.aborted || !retryable || attempt === MAX_ATTEMPTS) break;
-			await sleep(waitMs);
+			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+			if (!response.ok) {
+				await response.body?.cancel().catch(() => {});
+				lastError = new ScienceDatabaseRequestError(
+					`DataCite isteği başarısız: ${response.status} ${response.statusText}`,
+					response.status,
+					retryAfterMs,
+				);
+				waitMs = retryAfterMs ?? retryDelayMs;
+				retryable = response.status === 429 && waitMs <= MAX_SERVER_RETRY_MS;
+			} else {
+				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+				const text = await response.text();
+				const trimmed = text.trimStart();
+				if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+					throw new ScienceDatabaseRequestError("DataCite JSON yerine HTML yanıtı döndürdü.", response.status);
+				}
+				if (!trimmed) {
+					throw new ScienceDatabaseRequestError("DataCite boş yanıt döndürdü.", response.status);
+				}
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(trimmed);
+				} catch {
+					throw new ScienceDatabaseRequestError("DataCite yanıtı geçerli JSON değil.", response.status);
+				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError("DataCite beklenmeyen JSON kök yapısı döndürdü.", response.status);
+				}
+				return parsed as Record<string, unknown>;
+			}
+		} catch (error) {
+			if (error instanceof ScienceDatabaseRequestError) {
+				lastError = error;
+				retryable = false;
+			} else {
+				lastError = error;
+				retryable = !options.signal?.aborted;
+			}
 		}
-		throw lastError;
-	});
+		if (options.signal?.aborted || !retryable || attempt === MAX_ATTEMPTS) break;
+		await sleep(waitMs, options.signal);
+	}
+	throw lastError;
 }
 
 function buildBatchQueryUrl(chunk: string[]): URL {
@@ -436,7 +452,7 @@ export async function fetchDataCiteBatch(
 
 	const chunks = chunkDataCiteBatchDois(normalizedDois);
 	for (const chunk of chunks) {
-		if (options.signal?.aborted) throw new Error("DataCite toplu isteği iptal edildi.");
+		if (options.signal?.aborted) throw abortErrorFor(options.signal, "DataCite toplu isteği iptal edildi.");
 		if (chunk.length === 1) {
 			const record = await fetchSingleDoiRecord(chunk[0]!, abstractChars, endpoints, options.signal);
 			const recDoi = stringValue(record?.doi)?.toLowerCase();
@@ -508,19 +524,24 @@ export async function searchDataCite(params: DataCiteSearchParams): Promise<Reco
 	const pageSize = safeLimit(params.limit);
 	const offset = safeOffset(params.offset);
 	const pageNumber = Math.floor(offset / pageSize) + 1;
-	if (pageNumber * pageSize > MAX_OFFSET_RESULTS) {
+	const sliceStart = offset % pageSize;
+	if (offset + pageSize > MAX_OFFSET_RESULTS) {
 		throw new Error(`DataCite sayfalama sınırı: en fazla ${MAX_OFFSET_RESULTS} sonuca kadar ilerlenebilir.`);
 	}
 
 	const url = new URL(DATACITE_BASE);
-	const queryParts: string[] = [];
-	if (parsed.searchText) queryParts.push(parsed.searchText);
+	const filterParts: string[] = [];
 	if (parsed.yearFrom || parsed.yearTo) {
-		queryParts.push(`publicationYear:[${parsed.yearFrom ?? "*"} TO ${parsed.yearTo ?? "*"}]`);
+		filterParts.push(`publicationYear:[${parsed.yearFrom ?? "*"} TO ${parsed.yearTo ?? "*"}]`);
 	}
 	if (parsed.publisher) {
-		queryParts.push(`publisher:"${escapeLuceneQuoted(parsed.publisher)}"`);
+		filterParts.push(`publisher:"${escapeLuceneQuoted(parsed.publisher)}"`);
 	}
+	const queryParts: string[] = [];
+	if (parsed.searchText) {
+		queryParts.push(filterParts.length && /\bOR\b/i.test(parsed.searchText) ? `(${parsed.searchText})` : parsed.searchText);
+	}
+	queryParts.push(...filterParts);
 	if (queryParts.length) {
 		url.searchParams.set("query", queryParts.join(" AND "));
 	}
@@ -533,8 +554,18 @@ export async function searchDataCite(params: DataCiteSearchParams): Promise<Reco
 		url.searchParams.set("sort", "-published");
 	}
 
+	const endpoints = [publicEndpoint(url)];
 	const payload = await fetchDataCiteJson(url, { signal: params.signal });
-	const results = arrayValue(payload?.data).map((item) => normalizeDataCiteRecord(item, abstractChars));
+	const firstBatch = arrayValue(payload?.data);
+	const combinedRaw = [...firstBatch];
+	if (sliceStart > 0 && firstBatch.length === pageSize && (pageNumber + 1) * pageSize <= MAX_OFFSET_RESULTS) {
+		const nextUrl = new URL(url.toString());
+		nextUrl.searchParams.set("page[number]", String(pageNumber + 1));
+		endpoints.push(publicEndpoint(nextUrl));
+		const nextPayload = await fetchDataCiteJson(nextUrl, { signal: params.signal });
+		combinedRaw.push(...arrayValue(nextPayload?.data));
+	}
+	const results = combinedRaw.slice(sliceStart, sliceStart + pageSize).map((item) => normalizeDataCiteRecord(item, abstractChars));
 	const totalCount = numberValue(recordValue(payload?.meta).total) ?? results.length;
 
 	return {
@@ -548,7 +579,7 @@ export async function searchDataCite(params: DataCiteSearchParams): Promise<Reco
 		results,
 		provenance: {
 			docs: DATACITE_DOCS,
-			endpoints: [publicEndpoint(url)],
+			endpoints,
 		},
 	};
 }

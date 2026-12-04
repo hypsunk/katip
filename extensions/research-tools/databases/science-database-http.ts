@@ -15,7 +15,7 @@
 // araştırma metni asla yazılmaz.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -44,6 +44,8 @@ export const SEMANTIC_SCHOLAR_MIN_GAP_MS = 1_100;
 // süre 429 hatasının retryAfterMs alanıyla bildirilir. Kırpıp erken denemek,
 // sunucunun kotasını daha da uzatır.
 const QUOTA_DIRECTORY = "katip-semantic-scholar";
+const MAX_PERSISTED_COOLDOWN_MS = 3_600_000;
+const MAX_TIMER_MS = 2_147_483_647;
 
 export interface SemanticScholarRetryOptions {
 	maxAttempts?: number;
@@ -77,10 +79,13 @@ export class ScienceDatabaseRequestError extends Error {
 export function parseRetryAfterMs(value: string | null, nowMs = Date.now()): number | undefined {
 	const raw = value?.trim();
 	if (!raw) return undefined;
-	const seconds = Number(raw);
-	if (Number.isFinite(seconds)) return seconds < 0 ? undefined : seconds * 1000;
+	if (/^\d+(?:\.\d+)?$/.test(raw)) {
+		const ms = Number(raw) * 1000;
+		return Number.isFinite(ms) ? ms : undefined;
+	}
+	if (/^[+-]?\d/.test(raw) && !/[a-z]/i.test(raw)) return undefined;
 	const date = Date.parse(raw);
-	if (Number.isNaN(date)) return undefined;
+	if (!Number.isFinite(date)) return undefined;
 	return Math.max(0, date - nowMs);
 }
 
@@ -104,7 +109,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	const timer = setTimeout(() => {
 		signal?.removeEventListener("abort", onAbort);
 		resolve();
-	}, ms);
+	}, Math.min(ms, MAX_TIMER_MS));
 	signal?.addEventListener("abort", onAbort, { once: true });
 	return promise;
 }
@@ -156,6 +161,7 @@ export async function fetchJson(url: URL, headers: Record<string, string> = {}, 
 		signal: requestSignal(signal),
 	});
 	if (!response.ok) {
+		await response.body?.cancel().catch(() => {});
 		throw new ScienceDatabaseRequestError(
 			`${url.hostname} isteği başarısız: ${response.status} ${response.statusText}`,
 			response.status,
@@ -173,6 +179,7 @@ export async function postJson(url: URL, body: unknown, headers: Record<string, 
 		signal: requestSignal(signal),
 	});
 	if (!response.ok) {
+		await response.body?.cancel().catch(() => {});
 		throw new ScienceDatabaseRequestError(
 			`${url.hostname} isteği başarısız: ${response.status} ${response.statusText}`,
 			response.status,
@@ -236,7 +243,12 @@ function prepareQuotaState(statePath: string): void {
 		throw new Error(`Semantic Scholar kota dizini kullanılamıyor (${dirname(statePath)}): ${errorText(error)}. İstek gönderilmedi.`);
 	}
 	if (existsSync(statePath)) return;
-	writeQuotaState(statePath, { lastStartedAt: 0, cooldownUntil: 0 });
+	try {
+		writeFileSync(statePath, JSON.stringify({ lastStartedAt: 0, cooldownUntil: 0 }), { encoding: "utf8", flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+		throw new Error(`Semantic Scholar kota durumu yazılamadı (${statePath}): ${errorText(error)}. İstek gönderilmedi.`);
+	}
 }
 
 function assertNotCompromised(gate: QuotaGate): void {
@@ -299,9 +311,12 @@ function terminalRateLimitMessage(apiKey: string | undefined, attempts: number):
 }
 
 function resolveRetryConfig(options?: SemanticScholarRetryOptions): { maxAttempts: number; baseRetryDelayMs: number; maxRetryWaitMs: number } {
-	const maxAttempts = Math.max(1, Math.floor(options?.maxAttempts ?? s2DefaultMaxAttempts));
-	const baseRetryDelayMs = Math.max(0, options?.baseRetryDelayMs ?? s2DefaultBaseRetryMs);
-	const maxRetryWaitMs = Math.max(0, options?.maxRetryWaitMs ?? s2DefaultMaxRetryWaitMs);
+	const rawAttempts = options?.maxAttempts;
+	const rawBase = options?.baseRetryDelayMs;
+	const rawMaxWait = options?.maxRetryWaitMs;
+	const maxAttempts = Math.max(1, Math.floor(typeof rawAttempts === "number" && Number.isFinite(rawAttempts) ? rawAttempts : s2DefaultMaxAttempts));
+	const baseRetryDelayMs = Math.max(0, typeof rawBase === "number" && Number.isFinite(rawBase) ? rawBase : s2DefaultBaseRetryMs);
+	const maxRetryWaitMs = Math.max(0, typeof rawMaxWait === "number" && Number.isFinite(rawMaxWait) ? rawMaxWait : s2DefaultMaxRetryWaitMs);
 	return { maxAttempts, baseRetryDelayMs, maxRetryWaitMs };
 }
 
@@ -339,10 +354,12 @@ function refreshQuotaStartedAt(gate: QuotaGate, startedAt: number): void {
 }
 
 function publishCooldown(gate: QuotaGate, waitMs: number): void {
+	if (!Number.isFinite(waitMs) || waitMs <= 0) return;
+	const boundedWait = Math.min(waitMs, MAX_PERSISTED_COOLDOWN_MS);
 	const state = readQuotaState(gate.statePath);
 	writeQuotaState(gate.statePath, {
 		lastStartedAt: state.lastStartedAt,
-		cooldownUntil: Math.max(state.cooldownUntil, Date.now() + waitMs),
+		cooldownUntil: Math.max(state.cooldownUntil, Date.now() + boundedWait),
 	});
 }
 
@@ -397,7 +414,7 @@ async function semanticScholarAttempts(
 			const retryAfterMs = error.retryAfterMs ?? backoffMs;
 			// Her 429, terminal olsa bile cooldown yayımlar: sonraki çağrılar aynı
 			// bekleme süresini bekler.
-			if (gate) publishCooldown(gate, retryAfterMs);
+			if (gate && !gate.compromised()) publishCooldown(gate, retryAfterMs);
 			if (attempt >= maxAttempts - 1) throw new ScienceDatabaseRequestError(terminalRateLimitMessage(apiKey, maxAttempts), 429, retryAfterMs);
 			if (retryAfterMs > maxRetryWaitMs) throw new ScienceDatabaseRequestError(cooldownMessage(retryAfterMs, apiKey), 429, retryAfterMs);
 			if (gate) continue;

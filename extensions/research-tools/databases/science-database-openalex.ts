@@ -1,5 +1,5 @@
 import { readDatabaseEnv } from "./database-env.js";
-import { requestSignal } from "./science-database-http.js";
+import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 import { OPENALEX_API_KEY_HINT, openAlexRequestFailure, searchExactOpenAlex } from "./science-database-openalex-exact.js";
 import { createRequestPacer } from "./request-pacer.js";
 
@@ -103,7 +103,9 @@ type OpenAlexResponse =
 // semantic requests are paced. A 429 that asks for a short wait, such as one
 // caused by a subagent in another process, is retried once.
 const semanticPacer = createRequestPacer();
+const generalPacer = createRequestPacer();
 const SEMANTIC_MIN_GAP_MS = 1100;
+const GENERAL_MIN_GAP_MS = 120;
 const MAX_RETRY_WAIT_MS = 5000;
 
 function abortError(signal: AbortSignal): Error {
@@ -136,14 +138,24 @@ async function requestOnce(url: URL, signal?: AbortSignal): Promise<OpenAlexResp
 		},
 		signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
 	});
-	if (response.ok) return { ok: true, payload: await response.json() };
-	const retryAfter = response.headers.get("retry-after");
-	const retryAfterSeconds = retryAfter === null ? Number.NaN : Number(retryAfter);
+	if (response.ok) {
+		const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+		const text = await response.text();
+		const trimmed = text.trimStart();
+		if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+			throw new ScienceDatabaseRequestError("OpenAlex JSON yerine HTML yanıtı döndürdü.", response.status);
+		}
+		try {
+			return { ok: true, payload: JSON.parse(trimmed) };
+		} catch {
+			throw new ScienceDatabaseRequestError("OpenAlex yanıtı geçerli JSON değil.", response.status);
+		}
+	}
 	return {
 		ok: false,
 		status: response.status,
 		statusText: response.statusText,
-		retryAfterMs: Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0 ? retryAfterSeconds * 1000 : undefined,
+		retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after")),
 		body: (await response.text()).slice(0, 4096),
 	};
 }
@@ -155,7 +167,7 @@ async function fetchJson(url: URL, signal?: AbortSignal): Promise<{ credentialSt
 	const request = () =>
 		url.searchParams.has("search.semantic")
 			? semanticPacer(SEMANTIC_MIN_GAP_MS, () => requestOnce(url, signal))
-			: requestOnce(url, signal);
+			: generalPacer(GENERAL_MIN_GAP_MS, () => requestOnce(url, signal));
 	let response = await request();
 	if (!response.ok && !signal?.aborted && response.status === 429 && response.retryAfterMs !== undefined && response.retryAfterMs <= MAX_RETRY_WAIT_MS) {
 		const waitMs = response.retryAfterMs + Math.random() * 500;
@@ -172,7 +184,8 @@ async function fetchJson(url: URL, signal?: AbortSignal): Promise<{ credentialSt
 function shortOpenAlexId(value: unknown): string | undefined {
 	const raw = stringValue(value);
 	if (!raw) return undefined;
-	return raw.split("/").pop() || raw;
+	const trimmed = raw.replace(/\/+$/, "");
+	return trimmed.split("/").pop() || trimmed;
 }
 
 function doiValue(value: unknown): string | undefined {
@@ -184,28 +197,48 @@ function doiValue(value: unknown): string | undefined {
 function externalId(value: unknown): string | undefined {
 	const raw = stringValue(value);
 	if (!raw) return undefined;
-	return raw.split("/").pop() || raw;
+	const trimmed = raw.replace(/\/+$/, "");
+	return trimmed.split("/").pop() || trimmed;
 }
 
 function reconstructAbstract(index: unknown): string | undefined {
 	const inverted = recordValue(index);
 	const positions: Array<{ position: number; word: string }> = [];
 	for (const [word, rawPositions] of Object.entries(inverted)) {
+		if (!word) continue;
 		for (const position of arrayValue(rawPositions)) {
 			const numeric = numberValue(position);
-			if (numeric !== undefined) positions.push({ position: numeric, word });
+			if (numeric !== undefined && Number.isInteger(numeric) && numeric >= 0) {
+				positions.push({ position: numeric, word });
+			}
 		}
 	}
 	if (!positions.length) return undefined;
 	return positions.sort((a, b) => a.position - b.position).map((item) => item.word).join(" ");
 }
 
+function normalizeLicenseCode(raw: string): string {
+	const ccMatch = raw.match(/creativecommons\.org\/(?:licenses|publicdomain)\/([a-z-]+)(?:\/|$)/i);
+	if (ccMatch?.[1]) {
+		const code = ccMatch[1].toLowerCase();
+		if (code === "zero") return "cc0";
+		if (code === "mark") return "public-domain";
+		return code.startsWith("cc-") ? code : `cc-${code}`;
+	}
+	const trimmed = raw.replace(/\/+$/, "");
+	return (trimmed.split("/").pop() || trimmed).toLowerCase();
+}
+
 function workLicense(work: Record<string, unknown>): string | undefined {
+	let first: string | undefined;
 	for (const locationKey of ["primary_location", "best_oa_location"]) {
 		const raw = stringValue(recordValue(work[locationKey]).license);
-		if (raw) return raw.split("/").pop()?.toLowerCase() || raw.toLowerCase();
+		if (!raw) continue;
+		const code = normalizeLicenseCode(raw);
+		if (OPEN_ABSTRACT_LICENSES.has(code)) return code;
+		first ??= code;
 	}
-	return undefined;
+	return first;
 }
 
 function normalizeAuthorship(value: unknown): Record<string, unknown> {
@@ -324,25 +357,52 @@ function sortParam(value: string | undefined, hasSearch: boolean): string | unde
 	return undefined;
 }
 
+const STRICT_DOI_RE = /^10\.\d{4,9}\/\S+$/;
+const ISSN_RE = /^(?:issn:)?(\d{4}-\d{3}[\dXx])$/i;
+
 function normalizeWorkId(value: string): string {
 	const clean = value.trim();
-	const openAlexUrl = clean.match(/^https?:\/\/openalex\.org\/(W\d+)$/i);
+	const openAlexUrl = clean.match(/^https?:\/\/openalex\.org\/(W\d+)\/?$/i);
 	if (openAlexUrl?.[1]) return openAlexUrl[1].toUpperCase();
-	const doiUrl = clean.match(/^https?:\/\/(?:dx\.)?doi\.org\/(10\..+)$/i);
+	const doiUrl = clean.match(/^https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/\S+)$/i);
 	if (doiUrl?.[1]) return `doi:${doiUrl[1]}`;
-	if (/^doi:\s*10\./i.test(clean)) return `doi:${clean.replace(/^doi:\s*/i, "")}`;
-	if (/^10\..+\/.+/.test(clean)) return `doi:${clean}`;
+	const doiPref = clean.match(/^doi:\s*(10\.\d{4,9}\/\S+)$/i);
+	if (doiPref?.[1]) return `doi:${doiPref[1]}`;
+	if (STRICT_DOI_RE.test(clean)) return `doi:${clean}`;
 	if (/^W\d+$/i.test(clean)) return clean.toUpperCase();
 	return clean;
 }
 
 function normalizeEntityId(value: string, prefix: "A" | "S"): string {
 	const clean = value.trim();
-	const openAlexUrl = clean.match(new RegExp(`^https?://openalex\\.org/(${prefix}\\d+)$`, "i"));
+	const openAlexUrl = clean.match(new RegExp(`^https?://openalex\\.org/(${prefix}\\d+)/?$`, "i"));
 	if (openAlexUrl?.[1]) return openAlexUrl[1].toUpperCase();
 	if (new RegExp(`^${prefix}\\d+$`, "i").test(clean)) return clean.toUpperCase();
-	if (prefix === "S" && /^(?:issn:)?\d{4}-\d{3}[\dXx]$/.test(clean)) return clean.replace(/^issn:/i, "").toUpperCase();
+	if (prefix === "S") {
+		const issn = clean.match(ISSN_RE);
+		if (issn?.[1]) return `issn:${issn[1].toUpperCase()}`;
+	}
 	return clean;
+}
+
+function parseYearFlag(raw: string, name: string): number {
+	const clean = raw.trim();
+	if (!/^\d{4}$/.test(clean)) {
+		throw new Error(`Geçersiz ${name} değeri: "${raw}". 4 haneli yıl (YYYY) beklenir.`);
+	}
+	return Number.parseInt(clean, 10);
+}
+
+function isIsoDate(raw: string): boolean {
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
+	const [y, m, d] = raw.split("-").map(Number);
+	const dt = new Date(Date.UTC(y!, m! - 1, d!));
+	return dt.getUTCFullYear() === y && dt.getUTCMonth() === m! - 1 && dt.getUTCDate() === d;
+}
+
+function looksLikeWorkId(value: string): boolean {
+	const norm = normalizeWorkId(value);
+	return /^(?:W\d+|doi:10\.\d{4,9}\/\S+)$/i.test(norm);
 }
 
 function withMeta(payload: Record<string, unknown>, mode: string, query: string, endpoints: string[], credentialStatus: string): Record<string, unknown> {
@@ -378,6 +438,19 @@ async function resolveDoiWork(doiWorkId: string, signal?: AbortSignal): Promise<
 	workId: string;
 }> {
 	const doi = doiWorkId.replace(/^doi:/i, "");
+	if (/[,|]/.test(doi)) {
+		const singleUrl = endpointPath(`/works/${encodeURIComponent(`https://doi.org/${doi}`)}`);
+		const result = await fetchJson(singleUrl, signal);
+		const work = recordValue(result.payload);
+		const workId = shortOpenAlexId(work.id) ?? doiWorkId;
+		return {
+			claimants: doiClaimants([work]),
+			credentialStatus: result.credentialStatus,
+			endpoints: [result.endpoint],
+			payload: work,
+			workId,
+		};
+	}
 	const url = endpointPath("/works");
 	url.searchParams.set("filter", `doi:${doi}`);
 	url.searchParams.set("sort", "cited_by_count:desc");
@@ -426,7 +499,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 			results: [recordValue(result.payload)],
 		}, "rate-limit", query, [result.endpoint], result.credentialStatus);
 	}
-	if (/^(?:authors|author-search)(?::|\s+)/i.test(query)) {
+	if (/^(?:authors:|author-search(?::|\s+))/i.test(query)) {
 		const term = stripModePrefix(query, /^(?:authors|author-search)(?::|\s+)/i);
 		const url = endpointPath("/authors");
 		url.searchParams.set("search", term);
@@ -440,7 +513,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 			results: rows,
 		}, "author-search", query, [result.endpoint], result.credentialStatus);
 	}
-	if (/^author(?::|\s+)/i.test(query)) {
+	if (/^author:/i.test(query) || (/^author\s+/i.test(query) && /^(?:https?:\/\/openalex\.org\/)?A\d+\/?$|^(?:orcid:|https?:\/\/orcid\.org\/)?\d{4}-\d{4}-\d{4}-\d{3}[\dXx]$/i.test(stripModePrefix(query, /^author\s+/i)))) {
 		const rawId = stripModePrefix(query, /^author(?::|\s+)/i);
 		const id = normalizeEntityId(rawId, "A");
 		const url = endpointPath(`/authors/${encodeURIComponent(id)}`);
@@ -452,8 +525,8 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 			results: [normalizeAuthor(recordValue(result.payload))],
 		}, "author-detail", query, [result.endpoint], result.credentialStatus);
 	}
-	if (/^(?:sources|venues?)(?::|\s+)/i.test(query)) {
-		const term = stripModePrefix(query, /^(?:sources|venues?)(?::|\s+)/i);
+	if (/^(?:sources|venues?):/i.test(query)) {
+		const term = stripModePrefix(query, /^(?:sources|venues?):/i);
 		const url = endpointPath("/sources");
 		url.searchParams.set("search", term);
 		url.searchParams.set("per-page", String(limit));
@@ -466,7 +539,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 			results: rows,
 		}, "source-search", query, [result.endpoint], result.credentialStatus);
 	}
-	if (/^source(?::|\s+)/i.test(query)) {
+	if (/^source:/i.test(query) || (/^source\s+/i.test(query) && /^(?:(?:https?:\/\/openalex\.org\/)?S\d+\/?|(?:issn:)?\d{4}-\d{3}[\dXx])$/i.test(stripModePrefix(query, /^source\s+/i)))) {
 		const rawId = stripModePrefix(query, /^source(?::|\s+)/i);
 		const id = normalizeEntityId(rawId, "S");
 		const url = endpointPath(`/sources/${encodeURIComponent(id)}`);
@@ -478,7 +551,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 			results: [normalizeSource(recordValue(result.payload))],
 		}, "source-detail", query, [result.endpoint], result.credentialStatus);
 	}
-	if (/^citations?(?::|\s+)/i.test(query)) {
+	if (/^citations?:/i.test(query) || (/^citations?\s+/i.test(query) && looksLikeWorkId(stripModePrefix(query, /^citations?\s+/i)))) {
 		const inputWorkId = normalizeWorkId(stripModePrefix(query, /^citations?(?::|\s+)/i));
 		const resolved = /^doi:10\./i.test(inputWorkId) ? await resolveDoiWork(inputWorkId, signal) : undefined;
 		const workId = resolved?.workId ?? inputWorkId;
@@ -499,7 +572,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 			results: rows,
 		}, "citations", query, [...(resolved?.endpoints ?? []), result.endpoint], result.credentialStatus);
 	}
-	if (/^references?(?::|\s+)/i.test(query)) {
+	if (/^references?:/i.test(query) || (/^references?\s+/i.test(query) && looksLikeWorkId(stripModePrefix(query, /^references?\s+/i)))) {
 		const inputWorkId = normalizeWorkId(stripModePrefix(query, /^references?(?::|\s+)/i));
 		const resolved = /^doi:10\./i.test(inputWorkId) ? await resolveDoiWork(inputWorkId, signal) : undefined;
 		const workId = resolved?.workId ?? inputWorkId;
@@ -543,7 +616,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 	}
 	const detailMatch = /^(?:work|detail)(?::|\s+)(.+)$/i.exec(query);
 	const detailCandidate = normalizeWorkId(detailMatch?.[1] ?? query);
-	if (/^(?:W\d+|doi:10\..+|10\..+\/.+)$/i.test(detailCandidate)) {
+	if (/^(?:W\d+|doi:10\.\d{4,9}\/\S+)$/i.test(detailCandidate)) {
 		const resolved = /^doi:10\./i.test(detailCandidate) ? await resolveDoiWork(detailCandidate, signal) : undefined;
 		const result = resolved ? undefined : await fetchJson(endpointPath(`/works/${encodeURIComponent(detailCandidate)}`), signal);
 		const payload = recordValue(resolved?.payload ?? result?.payload);
@@ -562,17 +635,36 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 	}
 	// search.semantic is OpenAlex's embedding search: it finds conceptual matches
 	// keyword search misses, returns at most 50 rows, and takes no sort.
-	const semantic = /^semantic(?::|\s+)/i.test(query);
-	const parsed = parseKeyValueQuery(stripModePrefix(query, semantic ? /^semantic(?::|\s+)/i : /^search(?::|\s+)/i));
+	const semantic = /^semantic:/i.test(query);
+	const parsed = parseKeyValueQuery(stripModePrefix(query, semantic ? /^semantic:/i : /^search:/i));
 	const url = endpointPath("/works");
 	if (parsed.text) url.searchParams.set(semantic ? "search.semantic" : "search", parsed.text);
 	const filters: string[] = [];
-	if (parsed.flags.year_from && parsed.flags.year_to) filters.push(`publication_year:${parsed.flags.year_from}-${parsed.flags.year_to}`);
-	else if (parsed.flags.year_from) filters.push(`publication_year:>${Number(parsed.flags.year_from) - 1}`);
-	else if (parsed.flags.year_to) filters.push(`publication_year:<${Number(parsed.flags.year_to) + 1}`);
-	if (parsed.flags.type) filters.push(`type:${parsed.flags.type}`);
+	const hasDateFrom = Boolean(parsed.flags.date_from);
+	const hasDateTo = Boolean(parsed.flags.date_to);
+	if (hasDateFrom) {
+		if (isIsoDate(parsed.flags.date_from!)) filters.push(`from_publication_date:${parsed.flags.date_from}`);
+		else filters.push(`publication_year:>${parseYearFlag(parsed.flags.date_from!, "date_from") - 1}`);
+	}
+	if (hasDateTo) {
+		if (isIsoDate(parsed.flags.date_to!)) filters.push(`to_publication_date:${parsed.flags.date_to}`);
+		else filters.push(`publication_year:<${parseYearFlag(parsed.flags.date_to!, "date_to") + 1}`);
+	}
+	if (!hasDateFrom && !hasDateTo && parsed.flags.year_from && parsed.flags.year_to) {
+		filters.push(`publication_year:${parseYearFlag(parsed.flags.year_from, "year_from")}-${parseYearFlag(parsed.flags.year_to, "year_to")}`);
+	} else {
+		if (!hasDateFrom && parsed.flags.year_from) filters.push(`publication_year:>${parseYearFlag(parsed.flags.year_from, "year_from") - 1}`);
+		if (!hasDateTo && parsed.flags.year_to) filters.push(`publication_year:<${parseYearFlag(parsed.flags.year_to, "year_to") + 1}`);
+	}
+	if (parsed.flags.type) {
+		if (!/^[a-z0-9_-]+(?:\|[a-z0-9_-]+)*$/i.test(parsed.flags.type)) throw new Error(`Geçersiz OpenAlex type süzgeci: "${parsed.flags.type}".`);
+		filters.push(`type:${parsed.flags.type}`);
+	}
 	if (booleanValue(parsed.flags.oa ?? parsed.flags.open_access) === true) filters.push("open_access.is_oa:true");
-	if (parsed.flags.source) filters.push(`primary_location.source.id:${normalizeEntityId(parsed.flags.source, "S")}`);
+	if (parsed.flags.source) {
+		const issn = parsed.flags.source.trim().match(ISSN_RE);
+		filters.push(issn?.[1] ? `primary_location.source.issn:${issn[1].toUpperCase()}` : `primary_location.source.id:${normalizeEntityId(parsed.flags.source, "S")}`);
+	}
 	if (filters.length) url.searchParams.set("filter", filters.join(","));
 	if (semantic && !parsed.text) throw new Error("OpenAlex anlamsal araması için sorgu metni gerekir.");
 	const requestedSort = parsed.flags.sort ?? (params.sort === "pub_date" ? "pub_date" : "relevance");

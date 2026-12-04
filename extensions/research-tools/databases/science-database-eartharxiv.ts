@@ -1,7 +1,6 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
-import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 
 // EarthArXiv — yer bilimleri ön baskı sunucusu (California Digital Library / eScholarship).
@@ -109,27 +108,24 @@ function safeAbstractChars(value: number | undefined): number {
 	return Math.max(0, Math.floor(value));
 }
 
+const NAMED_ENTITIES: Record<string, string> = { nbsp: " ", lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
+
 function decodeHtmlEntities(text: string): string {
-	return text
-		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => {
-			const code = Number.parseInt(hex, 16);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
-		})
-		.replace(/&#(\d+);/g, (_match, dec: string) => {
-			const code = Number(dec);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
-		})
-		.replace(/&nbsp;/gi, " ")
-		.replace(/&lt;/gi, "<")
-		.replace(/&gt;/gi, ">")
-		.replace(/&quot;/gi, "\"")
-		.replace(/&(?:apos|#39);/gi, "'")
-		.replace(/&amp;/gi, "&");
+	return text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|(nbsp|lt|gt|quot|apos|amp));/gi, (match, hex?: string, dec?: string, named?: string) => {
+		if (named) return NAMED_ENTITIES[named.toLowerCase()] ?? match;
+		const code = hex ? Number.parseInt(hex, 16) : Number(dec);
+		return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+	});
 }
 
 function cleanText(raw: string | undefined): string | undefined {
 	if (!raw) return undefined;
-	const stripped = decodeHtmlEntities(stripXmlTagsPreservingInequalities(raw)).replace(/\s+/g, " ").trim();
+	const untagged = raw
+		.replace(/<(\/?)jats:/gi, "<$1")
+		.replace(/<!--[\s\S]*?-->/g, " ")
+		.replace(/<\/?(?:h[1-6]|p|div|sec|title|br|li|tr)(?:\s[^<>]*)?\/?>/gi, " ")
+		.replace(/<\/?[a-zA-Z!?][a-zA-Z0-9:_-]*(?:\s[^<>]*)?\/?>/g, "");
+	const stripped = decodeHtmlEntities(untagged).replace(/\s+/g, " ").trim();
 	return stripped || undefined;
 }
 
@@ -528,14 +524,15 @@ async function fallbackOpenAlexSearch(
 	if (parsed.toDate) filters.push(`to_publication_date:${parsed.toDate}`);
 	openAlexUrl.searchParams.set("filter", filters.join(","));
 	openAlexUrl.searchParams.set("search", parsed.query);
-	const page = Math.floor(offset / limit) + 1;
-	const sliceStart = offset % limit;
-	const perPage = Math.min(limit + sliceStart, MAX_LIMIT);
+	const perPage = Math.min(limit, MAX_LIMIT);
+	const page = Math.floor(offset / perPage) + 1;
+	const sliceStart = offset % perPage;
 	openAlexUrl.searchParams.set("per-page", String(perPage));
 	openAlexUrl.searchParams.set("page", String(page));
 	if (sort === "pub_date") openAlexUrl.searchParams.set("sort", "publication_date:desc");
 	appendOpenAlexAuth(openAlexUrl, mailto);
 
+	const endpoints = [crossrefEndpoint, scrubEndpoint(openAlexUrl)];
 	const fetched = await fetchJsonEndpoint(
 		openAlexUrl,
 		"EarthArXiv (OpenAlex yedeği)",
@@ -545,11 +542,33 @@ async function fallbackOpenAlexSearch(
 		signal,
 	);
 	const payload = fetched.payload ?? {};
-	const results = arrayValue(payload.results)
+	const metaCount = numberValue(recordValue(payload.meta).count);
+	const firstBatch = arrayValue(payload.results);
+	const rawItems = [...firstBatch];
+	if (
+		sliceStart > 0
+		&& firstBatch.length === perPage
+		&& (page + 1) * perPage <= 10_000
+		&& (metaCount === undefined || page * perPage < metaCount)
+	) {
+		const nextUrl = new URL(openAlexUrl.toString());
+		nextUrl.searchParams.set("page", String(page + 1));
+		endpoints.push(scrubEndpoint(nextUrl));
+		const nextFetched = await fetchJsonEndpoint(
+			nextUrl,
+			"EarthArXiv (OpenAlex yedeği)",
+			false,
+			EARTHARXIV_POLITE_GAP_MS,
+			mailto,
+			signal,
+		);
+		rawItems.push(...arrayValue(nextFetched.payload?.results));
+	}
+	const results = rawItems
+		.slice(sliceStart, sliceStart + limit)
 		.map((item) => normalizeOpenAlexEarthArxiv(item, abstractChars))
-		.filter((row) => Object.keys(row).length > 0)
-		.slice(sliceStart, sliceStart + limit);
-	const totalCount = numberValue(recordValue(payload.meta).count) ?? results.length;
+		.filter((row) => Object.keys(row).length > 0);
+	const totalCount = metaCount ?? results.length;
 
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
@@ -564,7 +583,7 @@ async function fallbackOpenAlexSearch(
 		...(results.length ? {} : { not_found: [parsed.query], note: "EarthArXiv (OpenAlex yedeği) bu sorgu için kayıt döndürmedi." }),
 		provenance: {
 			docs: EARTHARXIV_DOCS,
-			endpoints: [crossrefEndpoint, scrubEndpoint(openAlexUrl)],
+			endpoints,
 			resolvedVia: "openalex",
 			fallbackFrom: "crossref",
 			fallbackReason: `Crossref HTTP ${crossrefStatus} nedeniyle OpenAlex yedek yoluna geçildi.`,

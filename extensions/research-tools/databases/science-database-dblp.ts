@@ -168,7 +168,7 @@ function escapeSparqlLiteral(value: string): string {
 
 function tokenizeSearchTerms(searchText: string): string[] {
 	const terms: string[] = [];
-	for (const match of searchText.matchAll(/"([^"]+)"|(\S+)/g)) {
+	for (const match of searchText.matchAll(/"([^"]*)"|(\S+)/g)) {
 		const token = (match[1] ?? match[2] ?? "").trim().toLowerCase();
 		addUnique(terms, token);
 	}
@@ -193,6 +193,9 @@ function parseDblpQuery(rawQuery: string): ParsedDblpQuery {
 		})
 		.replace(/\s+/g, " ")
 		.trim();
+	if (yearFrom !== undefined && yearTo !== undefined && yearFrom > yearTo) {
+		throw new Error("DBLP aramasında başlangıç yılı bitiş yılından büyük olamaz.");
+	}
 	if (!searchText || !tokenizeSearchTerms(searchText).length) {
 		throw new Error("DBLP araması için aranacak bir konu, başlık veya yazar adı girin.");
 	}
@@ -483,7 +486,7 @@ export async function searchDblpRest(
 	if (sort === "pub_date") results = sortByYearDesc(results);
 	results = results.slice(0, limit);
 	const totalCount = parsed.mode === "doi" ? results.length : (numberValue(hitsObj["@total"]) ?? results.length);
-	const hasMore = parsed.mode === "search" ? totalCount > offset + results.length : undefined;
+	const hasMore = parsed.mode === "search" ? hitList.length > 0 && totalCount > offset + hitList.length : undefined;
 	return searchEnvelope(parsed, sort, results, totalCount, endpoints, hasMore);
 }
 
@@ -514,7 +517,7 @@ async function searchDblpSparql(
 	}
 	let results = normalizeSparqlBindings(arrayValue(resultsObj.bindings));
 	if (sort === "pub_date") results = sortByYearDesc(results);
-	const hasMore = parsed.mode === "search" && results.length >= limit;
+	const hasMore = parsed.mode === "search" && resultsObj.bindings.length >= limit;
 	results = results.slice(0, limit);
 	return searchEnvelope(parsed, sort, results, results.length, endpoints, hasMore);
 }

@@ -2,6 +2,7 @@ import { normalizeArxivId, normalizeDoi } from "../../../scripts/lib/research/id
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { normalizeOrcidId } from "./science-database-orcid.js";
 
 // Internet Archive Scholar / Fatcat v2 açık REST API'si (`scholar.archive.org/api/fatcat/v2`).
 // Anahtar gerektirmez. `scholar.archive.org/search` HTML arayüzü bot doğrulaması arkasında
@@ -34,7 +35,6 @@ const MAX_ATTEMPTS = 2;
 const RETRY_STATUSES = new Set([429, 503]);
 
 const FATCAT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ORCID_RE = /^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/i;
 const ISSN_RE = /^\d{4}-\d{3}[\dX]$/i;
 const PMCID_RE = /^PMC\d{4,}$/i;
 const WIKIDATA_RE = /^Q\d{2,}$/i;
@@ -156,11 +156,6 @@ function isAbortError(error: unknown): boolean {
 	return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
-function normalizeOrcid(raw: string): string | undefined {
-	const cleaned = raw.trim().replace(/^https?:\/\/orcid\.org\//i, "").replace(/^orcid\s*:\s*/i, "").trim().toUpperCase();
-	return ORCID_RE.test(cleaned) ? cleaned : undefined;
-}
-
 function normalizeIssn(raw: string): string | undefined {
 	const cleaned = raw.trim().replace(/^issnl?\s*:\s*/i, "").trim().toUpperCase();
 	return ISSN_RE.test(cleaned) ? cleaned : undefined;
@@ -188,7 +183,7 @@ export function parseIaScholarQuery(rawQuery: string): ParsedIaScholarQuery {
 		return { mode: "release", releaseId: trimmed.toLowerCase() };
 	}
 
-	const orcid = normalizeOrcid(trimmed);
+	const orcid = normalizeOrcidId(trimmed);
 	if (orcid) return { mode: "creator", orcid };
 
 	const issn = normalizeIssn(trimmed);
@@ -221,15 +216,25 @@ export function parseIaScholarQuery(rawQuery: string): ParsedIaScholarQuery {
 				const norm = val.toUpperCase().startsWith("PMC") ? val.toUpperCase() : `PMC${val}`;
 				return { mode: "id", idType: "pmcid", idValue: norm };
 			}
+			if (mappedType === "doi") {
+				const normDoi = normalizeDoi(val);
+				if (!normDoi) {
+					throw new Error(`Internet Archive Scholar için geçersiz DOI kimliği: "${val}".`);
+				}
+				return { mode: "doi", idType: "doi", idValue: normDoi };
+			}
 			if (mappedType === "isbn13") {
 				const isbn = normalizeIsbn13(val);
-				if (isbn) return { mode: "id", idType: "isbn13", idValue: isbn };
+				if (!isbn) {
+					throw new Error(`Internet Archive Scholar için geçersiz ISBN-13 kimliği: "${val}".`);
+				}
+				return { mode: "id", idType: "isbn13", idValue: isbn };
 			}
 			if (mappedType === "arxiv") {
 				const arxiv = normalizeArxivId(val);
 				return { mode: "id", idType: "arxiv", idValue: arxiv ?? val };
 			}
-			return { mode: mappedType === "doi" ? "doi" : "id", idType: mappedType, idValue: val };
+			return { mode: "id", idType: mappedType, idValue: val };
 		}
 	}
 
@@ -276,25 +281,35 @@ async function fetchFatcatJson(
 					signal: controller.signal,
 				});
 				if (options.allowNotFound && response.status === 404) {
+					await response.body?.cancel().catch(() => {});
 					return { kind: "not_found" as const };
 				}
 				if (!response.ok) {
+					const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
+					await response.body?.cancel().catch(() => {});
 					if (RETRY_STATUSES.has(response.status) && attempt + 1 < MAX_ATTEMPTS) {
-						const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
-						const waitMs = Math.min(retryAfter ?? retryDelayMs * (attempt + 1), MAX_SERVER_RETRY_MS);
-						return { kind: "retry" as const, waitMs };
+						const waitMs = retryAfter ?? retryDelayMs * (attempt + 1);
+						if (waitMs <= MAX_SERVER_RETRY_MS) {
+							return { kind: "retry" as const, waitMs };
+						}
 					}
 					throw new ScienceDatabaseRequestError(
 						`Internet Archive Scholar (Fatcat v2) isteği başarısız: HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`,
 						response.status,
+						retryAfter,
 					);
 				}
 				const text = await response.text();
+				let parsed: unknown;
 				try {
-					return { kind: "ok" as const, payload: JSON.parse(text) as unknown };
+					parsed = JSON.parse(text) as unknown;
 				} catch {
-					throw new Error(`Internet Archive Scholar (Fatcat v2) yanıtı geçerli JSON değil (HTTP ${response.status}).`);
+					throw new ScienceDatabaseRequestError(`Internet Archive Scholar (Fatcat v2) yanıtı geçerli JSON değil (HTTP ${response.status}).`, response.status);
 				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+					throw new ScienceDatabaseRequestError(`Internet Archive Scholar (Fatcat v2) beklenmeyen JSON kök yapısı döndürdü (HTTP ${response.status}).`, response.status);
+				}
+				return { kind: "ok" as const, payload: parsed };
 			} catch (error) {
 				if (options.signal?.aborted) throw error;
 				if (isAbortError(error)) {
@@ -371,7 +386,7 @@ function extractPreservedFiles(filesPayload: unknown): {
 	for (const item of items) {
 		const file = recordValue(item);
 		const mimetype = stringValue(file.mimetype);
-		const isPdf = !mimetype || mimetype.toLowerCase().includes("pdf");
+		const isPdfMime = Boolean(mimetype && mimetype.toLowerCase().includes("pdf"));
 		let waybackUrl: string | undefined;
 		let directUrl: string | undefined;
 		for (const u of arrayValue(file.urls)) {
@@ -385,11 +400,14 @@ function extractPreservedFiles(filesPayload: unknown): {
 				directUrl = href;
 			}
 		}
-		if (isPdf) {
+		const looksPdfUrl = (href?: string) => Boolean(href && /\.pdf(?:$|[?#])/i.test(href));
+		if (isPdfMime || (!mimetype && looksPdfUrl(waybackUrl))) {
 			if (!bestWaybackPdf && waybackUrl) bestWaybackPdf = waybackUrl;
+		}
+		if (isPdfMime || (!mimetype && looksPdfUrl(directUrl))) {
 			if (!bestDirectPdf && directUrl) bestDirectPdf = directUrl;
 		}
-		if (waybackUrl || directUrl) {
+		if ((waybackUrl || directUrl) && files.length < 6) {
 			files.push({
 				...(mimetype ? { mimetype } : {}),
 				...(stringValue(file.sha256) ? { sha256: stringValue(file.sha256) } : {}),
@@ -398,7 +416,6 @@ function extractPreservedFiles(filesPayload: unknown): {
 				...(directUrl ? { url: directUrl } : {}),
 			});
 		}
-		if (files.length >= 6) break;
 	}
 
 	return {
@@ -661,6 +678,11 @@ export async function searchIaScholar(params: IaScholarSearchParams): Promise<Re
 			fetchFatcatJson(filesUrl, { allowNotFound: true, signal: params.signal }),
 			containerUrl ? fetchFatcatJson(containerUrl, { allowNotFound: true, signal: params.signal }) : Promise.resolve(undefined),
 		]);
+		if (params.signal?.aborted) {
+			throw params.signal.reason instanceof Error
+				? params.signal.reason
+				: Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+		}
 		if (filesRes.status === "fulfilled" && !filesRes.value.notFound) {
 			filesPayload = filesRes.value.payload;
 		}

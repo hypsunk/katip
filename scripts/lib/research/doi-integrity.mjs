@@ -124,9 +124,10 @@ function parseRetryAfterMs(headerValue) {
 export function normalizeIntegrityDoi(value) {
 	const raw = stringValue(value);
 	if (!raw) return undefined;
-	const cleaned = raw
-		.replace(/^[<"']+/, "").replace(/[>"';]+$/, "")
-		.replace(/^doi:\s*/i, "").replace(/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i, "").replace(/\/+$/, "").trim();
+	const unwrapped = raw.startsWith("(") && raw.endsWith(")") ? raw.slice(1, -1).trim() : raw;
+	const cleaned = unwrapped
+		.replace(/^[<"']+/, "").replace(/[>"';.,]+$/, "")
+		.replace(/^doi:\s*/i, "").replace(/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i, "").replace(/^doi:\s*/i, "").replace(/\/+$/, "").trim();
 	return DOI_PATTERN.test(cleaned) ? cleaned.toLowerCase() : undefined;
 }
 
@@ -358,7 +359,9 @@ export async function fetchOpenAlexDoiBatch(dois, options = {}) {
 			...(mailto ? { mailto } : {}),
 			...(apiKey ? { api_key: apiKey } : {}),
 		}).toString();
-		options.endpoints?.push(url.toString());
+		const safeUrl = new URL(url.toString());
+		if (safeUrl.searchParams.has("api_key")) safeUrl.searchParams.set("api_key", "[redacted]");
+		options.endpoints?.push(safeUrl.toString());
 		const payload = await fetchJson(url, {
 			fetchFn: options.fetchFn,
 			timeoutMs: options.timeoutMs,
@@ -386,7 +389,7 @@ export async function fetchEuropePmcResult(doi, options = {}) {
 	const url = new URL(`${EUROPE_PMC_REST_BASE}/search`);
 	const synonym = options.synonym ?? "FALSE";
 	const timeoutMs = options.timeoutMs ?? EUROPE_PMC_INTEGRITY_TIMEOUT_MS;
-	url.search = new URLSearchParams({ query: `DOI:"${doi}"`, format: "json", resultType: "core", synonym }).toString();
+	url.search = new URLSearchParams({ query: `DOI:"${doi.replace(/"/g, '\\"')}"`, format: "json", resultType: "core", synonym }).toString();
 	options.endpoints?.push(url.toString());
 	try {
 		const payload = options.fetchJsonFn
@@ -410,7 +413,7 @@ export async function fetchEuropePmcBatch(dois, options = {}) {
 	const synonym = options.synonym ?? "FALSE";
 	const timeoutMs = options.timeoutMs ?? EUROPE_PMC_INTEGRITY_TIMEOUT_MS;
 	options.endpoints?.push(`${EUROPE_PMC_REST_BASE}/searchPOST?query=${encodeURIComponent(query)}&resultType=core&synonym=${encodeURIComponent(synonym)}`);
-	const formParams = { query, format: "json", resultType: "core", synonym, pageSize: String(Math.max(dois.length + 5, 25)) };
+	const formParams = { query, format: "json", resultType: "core", synonym, pageSize: String(Math.min(1000, Math.max(dois.length * 2, 50))) };
 	try {
 		let payload;
 		if (options.fetchPostJsonFn) {
@@ -440,7 +443,15 @@ export async function fetchEuropePmcBatch(dois, options = {}) {
 			const record = recordValue(item), key = stringValue(record.doi)?.toLowerCase();
 			if (!key) continue;
 			const existing = map.get(key);
-			if (!existing || (record.commentCorrectionList && !existing.commentCorrectionList) || (record.pmid && !existing.pmid)) map.set(key, record);
+			if (!existing) { map.set(key, record); continue; }
+			const prevList = listValue(recordValue(existing.commentCorrectionList).commentCorrection);
+			const nextList = listValue(recordValue(record.commentCorrectionList).commentCorrection);
+			const mergedList = [...prevList, ...nextList];
+			map.set(key, {
+				...existing,
+				...(!existing.pmid && record.pmid ? { pmid: record.pmid } : {}),
+				...(mergedList.length ? { commentCorrectionList: { commentCorrection: mergedList } } : {}),
+			});
 		}
 		return map;
 	} catch (error) {
@@ -453,6 +464,7 @@ export function noticeStatus(type) {
 	const normalized = String(type ?? "").toLowerCase().replace(/[\s_-]+/g, " ");
 	if (normalized.includes("expression of concern") || normalized.includes("concern")) return "expression_of_concern";
 	if (normalized.includes("retract")) return normalized.includes("reinstat") ? "reinstated" : "retracted";
+	if (normalized.includes("withdraw") || normalized === "removal" || normalized.includes("removed")) return "retracted";
 	if (normalized.includes("reinstat")) return "reinstated";
 	if (normalized.includes("correct") || normalized.includes("erratum") || normalized.includes("corrigendum")) return "corrected";
 	return undefined;
@@ -559,7 +571,11 @@ export function retractionWatchIndexFromCsv(text) {
 		if (!doi) continue;
 		const reason = cell(row, reasonCol), nature = cell(row, natureCol);
 		const noticeDoi = cell(row, noticeDoiCol)?.toLowerCase(), date = retractionWatchDate(cell(row, dateCol));
-		index.set(doi, { ...(reason ? { reason } : {}), ...(nature ? { nature } : {}), ...(noticeDoi ? { noticeDoi } : {}), ...(date ? { date } : {}) });
+		const nextEntry = { ...(reason ? { reason } : {}), ...(nature ? { nature } : {}), ...(noticeDoi ? { noticeDoi } : {}), ...(date ? { date } : {}) };
+		const prevEntry = index.get(doi);
+		const prevRank = prevEntry?.nature ? (STATUS_RANK[noticeStatus(prevEntry.nature)] ?? 0) : -1;
+		const nextRank = nature ? (STATUS_RANK[noticeStatus(nature)] ?? 0) : 0;
+		if (!prevEntry || nextRank > prevRank) index.set(doi, nextEntry);
 	}
 	return index;
 }
@@ -634,7 +650,7 @@ export function buildDoiIntegrityResult(doi, message, europePmcResult, retractio
 	const notices = message ? crossrefNotices(message) : [];
 	const europePmc = europePmcResult ? europePmcNotices(europePmcResult) : undefined;
 	notices.push(...(europePmc?.notices ?? []));
-	const rwEntry = retractionWatch?.get(doi);
+	const rwEntry = retractionWatch?.get(doi.toLowerCase());
 	let status = "clean";
 	for (const notice of notices) { const s = noticeStatus(notice.type); if (s && STATUS_RANK[s] > STATUS_RANK[status]) status = s; }
 	const watchStatus = rwEntry?.nature ? noticeStatus(rwEntry.nature) : undefined;

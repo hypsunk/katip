@@ -1,7 +1,7 @@
 import { normalizeArxivId, normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
-import { parseRetryAfterMs, REQUEST_TIMEOUT_MS } from "./science-database-http.js";
+import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
 
 // CORE (core.ac.uk) v3 arama ve çalışma API'si. Anahtarsız anonim erişim vardır;
 // CORE_API_KEY verilirse yalnızca Authorization üstbilgisinde kullanılır ve hiçbir
@@ -186,6 +186,9 @@ function parseCoreQuery(rawQuery: string): ParsedCoreQuery {
 		.replace(/\s+/g, " ")
 		.trim();
 
+	if (yearFrom !== undefined && yearTo !== undefined && yearFrom > yearTo) {
+		throw new Error("CORE aramasında başlangıç yılı bitiş yılından büyük olamaz.");
+	}
 	if (!searchText) {
 		throw new Error("CORE araması için aranacak bir konu, başlık, DOI veya core:<id> kimliği girin.");
 	}
@@ -199,6 +202,21 @@ function parseCoreQuery(rawQuery: string): ParsedCoreQuery {
 	};
 }
 
+function hasOuterParens(text: string): boolean {
+	if (!text.startsWith("(") || !text.endsWith(")")) return false;
+	let depth = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		if (text[i] === "(") depth += 1;
+		else if (text[i] === ")") depth -= 1;
+		if (depth === 0 && i < text.length - 1) return false;
+	}
+	return depth === 0;
+}
+
+function escapeLuceneQuoted(value: string): string {
+	return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 function buildCoreFilterQuery(parsed: Extract<ParsedCoreQuery, { mode: "query" }>): string {
 	const filters: string[] = [];
 	if (parsed.yearFrom !== undefined) filters.push(`yearPublished>=${parsed.yearFrom}`);
@@ -206,24 +224,24 @@ function buildCoreFilterQuery(parsed: Extract<ParsedCoreQuery, { mode: "query" }
 	if (parsed.language) filters.push(`language.code:${parsed.language}`);
 	if (parsed.documentType) filters.push(`documentType:"${parsed.documentType}"`);
 	if (!filters.length) return parsed.searchText;
-	const base = /\s/.test(parsed.searchText) && !/^\(.*\)$/.test(parsed.searchText)
+	const base = /\s/.test(parsed.searchText) && !hasOuterParens(parsed.searchText)
 		? `(${parsed.searchText})`
 		: parsed.searchText;
 	return `${base} AND ${filters.join(" AND ")}`;
 }
 
-function coreRequestFailure(status: number, statusText: string, usingApiKey: boolean): Error {
+function coreRequestFailure(status: number, statusText: string, usingApiKey: boolean, retryAfterMs?: number): ScienceDatabaseRequestError {
 	const base = `CORE isteği başarısız: ${status}${statusText ? ` ${statusText}` : ""}`;
 	if (status === 401 || status === 403) {
 		if (usingApiKey) {
-			return new Error(`${base}. CORE_API_KEY reddedildi; anahtarın geçerli ve etkin olduğunu kontrol edin.`);
+			return new ScienceDatabaseRequestError(`${base}. CORE_API_KEY reddedildi; anahtarın geçerli ve etkin olduğunu kontrol edin.`, status, retryAfterMs);
 		}
-		return new Error(`${base}. CORE anonim erişimi reddetti; CORE_API_KEY ayarlayın (https://core.ac.uk/services/api adresinden ücretsiz anahtar alınabilir).`);
+		return new ScienceDatabaseRequestError(`${base}. CORE anonim erişimi reddetti; CORE_API_KEY ayarlayın (https://core.ac.uk/services/api adresinden ücretsiz anahtar alınabilir).`, status, retryAfterMs);
 	}
 	if (status === 429) {
-		return new Error(`${base}. CORE hız sınırına takıldı; ${usingApiKey ? "kısa bir süre sonra yeniden deneyin." : "CORE_API_KEY ayarlamak kotayı artırabilir; kısa bir süre sonra yeniden deneyin."}`);
+		return new ScienceDatabaseRequestError(`${base}. CORE hız sınırına takıldı; ${usingApiKey ? "kısa bir süre sonra yeniden deneyin." : "CORE_API_KEY ayarlamak kotayı artırabilir; kısa bir süre sonra yeniden deneyin."}`, status, retryAfterMs);
 	}
-	return new Error(`${base}. CORE servisi yanıt veremedi; daha sonra yeniden deneyin.`);
+	return new ScienceDatabaseRequestError(`${base}. CORE servisi yanıt veremedi; daha sonra yeniden deneyin.`, status, retryAfterMs);
 }
 
 async function fetchCorePayload(
@@ -250,15 +268,19 @@ async function fetchCorePayload(
 				if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 				const response = await fetch(url, { headers, signal: controller.signal });
 				if (options.allowNotFound && response.status === 404) {
+					await response.body?.cancel().catch(() => {});
 					return { kind: "not_found" as const };
 				}
 				if (!response.ok) {
+					const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
+					await response.body?.cancel().catch(() => {});
 					if (RETRY_STATUSES.has(response.status) && attempt + 1 < MAX_ATTEMPTS) {
-						const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
-						const waitMs = Math.min(retryAfter ?? retryDelayMs * (attempt + 1), MAX_SERVER_RETRY_MS);
-						return { kind: "retry" as const, waitMs };
+						const waitMs = retryAfter ?? retryDelayMs * (attempt + 1);
+						if (waitMs <= MAX_SERVER_RETRY_MS) {
+							return { kind: "retry" as const, waitMs };
+						}
 					}
-					throw coreRequestFailure(response.status, response.statusText, Boolean(apiKey));
+					throw coreRequestFailure(response.status, response.statusText, Boolean(apiKey), retryAfter);
 				}
 				const text = await response.text();
 				try {
@@ -412,7 +434,7 @@ export async function searchCore(params: CoreSearchParams): Promise<Record<strin
 	const limit = safeLimit(params.limit);
 	const offset = parsed.mode === "doi" ? 0 : safeOffset(params.offset);
 	const url = new URL(CORE_SEARCH_URL);
-	url.searchParams.set("q", parsed.mode === "doi" ? `doi:"${parsed.doi}"` : buildCoreFilterQuery(parsed));
+	url.searchParams.set("q", parsed.mode === "doi" ? `doi:"${escapeLuceneQuoted(parsed.doi)}"` : buildCoreFilterQuery(parsed));
 	url.searchParams.set("limit", String(limit));
 	url.searchParams.set("offset", String(offset));
 	if (parsed.mode === "query" && params.sort === "pub_date") {
@@ -427,7 +449,7 @@ export async function searchCore(params: CoreSearchParams): Promise<Record<strin
 	const rows = arrayValue(envelope.results).map((item) => recordValue(item));
 	const mapped = rows.map((row) => normalizeCoreWork(row, abstractChars));
 	const results = parsed.mode === "doi" ? mapped.filter((row) => row.doi === parsed.doi) : mapped;
-	const totalCount = numberValue(envelope.totalHits) ?? rows.length;
+	const totalCount = parsed.mode === "doi" ? results.length : (numberValue(envelope.totalHits) ?? rows.length);
 	const hasMore = parsed.mode === "doi" ? false : totalCount > offset + results.length;
 
 	return {

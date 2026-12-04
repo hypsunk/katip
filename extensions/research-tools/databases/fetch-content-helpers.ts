@@ -4,7 +4,7 @@ import net from "node:net";
 export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 
 function normalizeHostname(hostname: string): string {
-	return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+	return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
 }
 
 function parseIPv6(address: string): number[] | null {
@@ -29,19 +29,26 @@ function parseIPv6(address: string): number[] | null {
 function isBlockedIPv4(address: string): boolean {
 	const parts = address.split(".").map(Number);
 	if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return true;
-	const [a, b] = parts as [number, number, number, number];
+	const [a, b, c] = parts as [number, number, number, number];
 	return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
-		(a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+		(a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)) ||
+		(a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 192 && b === 88 && c === 99) ||
+		(a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113) || a >= 224;
 }
 
 function isBlockedIPv6(address: string): boolean {
 	const groups = parseIPv6(address);
 	if (!groups) return true;
 	const first = groups[0]!;
-	if (groups.every((g) => g === 0)) return true;
-	if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true;
-	if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00) return true;
-	if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+	const zeroHead4 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0;
+	if (zeroHead4 && groups[4] === 0 && groups[5] === 0) return true; // ::/96 (::, ::1, IPv4-compatible)
+	if (zeroHead4 && groups[4] === 0xffff && groups[5] === 0) return true; // ::ffff:0:0:0/96 (IPv4-translated)
+	if (first === 0x0064 && groups[1] === 0xff9b && (groups[2] === 1 || (groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0))) return true; // NAT64
+	if (first === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true; // 100::/64 discard
+	if (first === 0x2001 && (groups[1] === 0 || groups[1] === 0x0db8 || (groups[1] === 2 && groups[2] === 0))) return true; // Teredo/doc/bench
+	if (first === 0x2002) return true; // 2002::/16 6to4
+	if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xffc0) === 0xfec0 || (first & 0xff00) === 0xff00) return true;
+	if (zeroHead4 && groups[4] === 0 && groups[5] === 0xffff) {
 		return isBlockedIPv4([groups[6]! >> 8, groups[6]! & 0xff, groups[7]! >> 8, groups[7]! & 0xff].join("."));
 	}
 	return false;
@@ -53,19 +60,25 @@ function isBlockedIp(address: string): boolean {
 	return version === 4 ? isBlockedIPv4(normalized) : version === 6 ? isBlockedIPv6(normalized) : true;
 }
 
-/** SSRF ön denetimi ve yönlendirme sonrası hedef doğrulaması (Node tarafında). */
-export async function validateFallbackUrl(
+export const PDF_STUB_PATTERNS = [/pi-web-pdf/i, /PDF extracted to\b/i, /PDF saved to\b/i];
+export const DOMAIN_POLICY_ERROR_PATTERNS = [
+	/^Blocked hostname by fetch_content domain policy/i,
+	/^Hostname not allowed by fetch_content domain policy/i,
+];
+
+export function validateUrlHostnameSync(
 	rawUrl: string,
-	lookup: DnsLookupFn = (hostname) => dnsLookup(hostname, { all: true, verbatim: true }),
-): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+	options: { requireHttps?: boolean } = {},
+): { ok: true; url: URL; hostname: string; isIp: boolean } | { ok: false; reason: string } {
 	let parsed: URL;
 	try {
 		parsed = new URL(rawUrl);
 	} catch {
 		return { ok: false, reason: "Geçersiz URL" };
 	}
-	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-		return { ok: false, reason: "Yalnız HTTP ve HTTPS adreslerine izin verilir" };
+	const allowedProto = options.requireHttps ? parsed.protocol === "https:" : (parsed.protocol === "http:" || parsed.protocol === "https:");
+	if (!allowedProto) {
+		return { ok: false, reason: options.requireHttps ? "Yalnız HTTPS adreslerine izin verilir" : "Yalnız HTTP ve HTTPS adreslerine izin verilir" };
 	}
 	const hostname = normalizeHostname(parsed.hostname);
 	if (!hostname) return { ok: false, reason: "URL ana bilgisayar adı içermiyor" };
@@ -73,8 +86,22 @@ export async function validateFallbackUrl(
 		return { ok: false, reason: `Blocked internal hostname: ${hostname}` };
 	}
 	if (net.isIP(hostname) !== 0) {
-		return isBlockedIp(hostname) ? { ok: false, reason: `Blocked internal address for ${hostname}: ${hostname}` } : { ok: true, url: parsed };
+		return isBlockedIp(hostname)
+			? { ok: false, reason: `Blocked internal address for ${hostname}: ${hostname}` }
+			: { ok: true, url: parsed, hostname, isIp: true };
 	}
+	return { ok: true, url: parsed, hostname, isIp: false };
+}
+
+/** SSRF ön denetimi ve yönlendirme sonrası hedef doğrulaması (Node tarafında). */
+export async function validateFallbackUrl(
+	rawUrl: string,
+	lookup: DnsLookupFn = (hostname) => dnsLookup(hostname, { all: true, verbatim: true }),
+): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+	const base = validateUrlHostnameSync(rawUrl);
+	if (!base.ok) return base;
+	if (base.isIp) return { ok: true, url: base.url };
+	const { url: parsed, hostname } = base;
 	let addresses: Array<{ address: string; family: number }>;
 	try {
 		addresses = await lookup(hostname);
@@ -345,6 +372,7 @@ export async function fetchPdfByMagicBytes(
 	| { ok: true; status: number; finalUrl: string; contentType: string; bytes: Uint8Array }
 	| { ok: false; ssrfReason?: string; reason?: string }
 > {
+	if (options.signal?.aborted) return { ok: false, reason: "aborted" };
 	const maxBytes = options.maxBytes ?? MAX_DIRECT_PDF_BYTES;
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), options.timeoutMs);
@@ -446,22 +474,30 @@ export function needsArxivTableEnrichment(rawUrl: string, content: string): bool
 	return (mdTableSeparators?.length ?? 0) < captionMatches.length;
 }
 
-function safeFromCodePoint(code: number, fallback: string): string {
+export function safeFromCodePoint(code: number, fallback: string): string {
 	if (!Number.isInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
 		return fallback;
 	}
 	return String.fromCodePoint(code);
 }
 
+export function safeDecodeURIComponent(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
 function cleanLatexmlCell(raw: string): string {
 	const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "-", mdash: "—", times: "×", plusmn: "±" };
 	const text = raw
-		.replace(/<(?:script|style|annotation|annotation-xml)\b[^>]*>[\s\S]*?<\/(?:script|style|annotation|annotation-xml)>/gi, "")
+		.replace(/<(script|style|annotation-xml|annotation)(?=[\s>/])[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
 		.replace(/<br\s*\/?>/gi, " ")
 		.replace(/<[^>]+>/g, " ")
 		.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, ent: string) => {
 			const lower = ent.toLowerCase();
-			if (lower in named) return named[lower]!;
+			if (Object.hasOwn(named, lower)) return named[lower]!;
 			if (lower.startsWith("#x")) {
 				return safeFromCodePoint(Number.parseInt(lower.slice(2), 16), full);
 			}
@@ -604,9 +640,22 @@ export function extractInstitutionalTitleQuery(rawUrl: string): string | undefin
 	return words.length >= 4 ? words.join(" ") : undefined;
 }
 
+function foldTurkishAscii(text: string): string {
+	return text
+		.replace(/[İIı]/g, "i")
+		.replace(/[ğĞ]/g, "g")
+		.replace(/[üÜ]/g, "u")
+		.replace(/[şŞ]/g, "s")
+		.replace(/[öÖ]/g, "o")
+		.replace(/[çÇ]/g, "c")
+		.normalize("NFD")
+		.replace(/\p{M}+/gu, "")
+		.toLowerCase();
+}
+
 function titleTokens(text: string): Set<string> {
-	const tokens = text
-		.toLowerCase()
+	const tokens = foldTurkishAscii(text)
+		.replace(/['’]/g, "")
 		.replace(/[^a-z0-9\s]/g, " ")
 		.split(/\s+/)
 		.filter((t) => t.length >= 3 && !TITLE_STOPWORDS.has(t));
@@ -638,9 +687,10 @@ export function stripPiWebFallbackOptions(errorText: string): { cleaned: string;
 	return { cleaned: summary, stripped: true };
 }
 
-async function readBoundedUtf8Text(resp: Response, maxBytes: number): Promise<string | null> {
+export async function readBoundedUtf8Text(resp: Response, maxBytes: number, options: { truncate?: boolean } = {}): Promise<string | null> {
+	const truncate = options.truncate === true;
 	const contentLength = parseContentLength(resp.headers);
-	if (contentLength !== undefined && contentLength > maxBytes) {
+	if (!truncate && contentLength !== undefined && contentLength > maxBytes) {
 		await resp.body?.cancel().catch(() => {});
 		return null;
 	}
@@ -653,11 +703,20 @@ async function readBoundedUtf8Text(resp: Response, maxBytes: number): Promise<st
 				const { done, value } = await reader.read();
 				if (done) break;
 				if (!value || value.byteLength === 0) continue;
-				total += value.byteLength;
-				if (total > maxBytes) {
+				if (total + value.byteLength > maxBytes) {
+					if (truncate) {
+						const take = maxBytes - total;
+						if (take > 0) {
+							chunks.push(value.subarray(0, take));
+							total += take;
+						}
+						await reader.cancel().catch(() => {});
+						break;
+					}
 					await reader.cancel().catch(() => {});
 					return null;
 				}
+				total += value.byteLength;
 				chunks.push(value);
 			}
 		} finally {
@@ -672,7 +731,9 @@ async function readBoundedUtf8Text(resp: Response, maxBytes: number): Promise<st
 		return new TextDecoder("utf-8", { fatal: false }).decode(merged);
 	}
 	const buf = new Uint8Array(await resp.arrayBuffer());
-	if (buf.byteLength > maxBytes) return null;
+	if (buf.byteLength > maxBytes) {
+		return truncate ? new TextDecoder("utf-8", { fatal: false }).decode(buf.subarray(0, maxBytes)) : null;
+	}
 	return new TextDecoder("utf-8", { fatal: false }).decode(buf);
 }
 
@@ -690,6 +751,7 @@ export async function fetchNormalizedHtmlPage(
 	| { ok: true; status: number; finalUrl: string; contentType: string; cfMitigated: string; body: string }
 	| { ok: false; ssrfReason?: string; reason?: string }
 > {
+	if (options.signal?.aborted) return { ok: false, reason: "aborted" };
 	const maxBytes = options.maxBytes ?? MAX_HTML_BYTES;
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), options.timeoutMs);

@@ -41,7 +41,7 @@ function minGapMs(url: URL): number {
 		if (Number.isFinite(override) && override >= 0) return override;
 	}
 	if (isBiocUrl(url)) return BIOC_MIN_GAP_MS;
-	return url.searchParams.has("api_key") ? API_KEY_MIN_GAP_MS : ANONYMOUS_MIN_GAP_MS;
+	return Boolean(url.searchParams.get("api_key")?.trim()) ? API_KEY_MIN_GAP_MS : ANONYMOUS_MIN_GAP_MS;
 }
 
 export function withNcbiRateLimit<T>(url: URL, start: () => Promise<T>): Promise<T> {
@@ -54,7 +54,7 @@ export function withNcbiRateLimit<T>(url: URL, start: () => Promise<T>): Promise
 	});
 	// The queue holds only the waits, never the requests, so a slow or failed
 	// request cannot stall a later start: start runs on the branch below.
-	chain = slot;
+	chain = slot.catch(() => {});
 	return slot.then(start);
 }
 
