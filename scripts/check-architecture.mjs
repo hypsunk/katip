@@ -57,16 +57,72 @@ function countLines(text) {
 	return text.endsWith("\n") ? text.split("\n").length - 1 : text.split("\n").length;
 }
 
-function stripCommentOnlyLines(text) {
-	return text
-		.split("\n")
-		.filter((line) => !/^\s*(?:\/\/|\/\*|\*)/.test(line))
-		.join("\n");
+function stripComments(text) {
+	let out = "";
+	let i = 0;
+	let quote = "";
+	while (i < text.length) {
+		const ch = text[i];
+		const next = text[i + 1];
+		if (quote) {
+			out += ch;
+			if (ch === "\\" && i + 1 < text.length) {
+				out += next;
+				i += 2;
+				continue;
+			}
+			if (ch === quote || (ch === "\n" && quote !== "`")) quote = "";
+			i += 1;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+				if (text[i] === "\n") out += "\n";
+				i += 1;
+			}
+			i += 2;
+			continue;
+		}
+		if (ch === "/" && next === "/" && (i === 0 || /[\s;{(,}]/.test(text[i - 1]))) {
+			while (i < text.length && text[i] !== "\n") i += 1;
+			continue;
+		}
+		if (ch === "/" && next && next !== "/" && next !== "*") {
+			const prev = out.trimEnd().slice(-1);
+			if (prev === "" || "=(,[!&|?:;{}+-~*%^<>".includes(prev)) {
+				let j = i + 1;
+				let inClass = false;
+				let closed = false;
+				while (j < text.length && text[j] !== "\n") {
+					if (text[j] === "\\") { j += 2; continue; }
+					if (text[j] === "[") inClass = true;
+					else if (text[j] === "]") inClass = false;
+					else if (text[j] === "/" && !inClass) { closed = true; break; }
+					j += 1;
+				}
+				if (closed) {
+					out += text.slice(i, j + 1);
+					i = j + 1;
+					continue;
+				}
+			}
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			quote = ch;
+			out += ch;
+			i += 1;
+			continue;
+		}
+		out += ch;
+		i += 1;
+	}
+	return out;
 }
 
 function extractImportSpecifiers(text) {
 	const specs = [];
-	const importRegex = /\b(?:import|export)\s+(?:[^'"]*?\s+from\s*)?["']([^"']+)["']|import\s*\(\s*["']([^"']+)["']\s*\)/g;
+	const importRegex = /^[ \t]*(?:import|export)\s+(?:[^'";`]*?\s+from\s*)?["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/gm;
 	let match;
 	while ((match = importRegex.exec(text)) !== null) {
 		specs.push(match[1] ?? match[2]);
@@ -110,7 +166,7 @@ checkPackageManifest(failures);
 for (const file of files) {
 	const rel = toRel(file);
 	const text = readFileSync(file, "utf8");
-	const code = stripCommentOnlyLines(text);
+	const code = stripComments(text);
 	const lineCount = countLines(text);
 	const sizeCheck = checkFileSize(rel, lineCount);
 	if (sizeCheck.kind === "fail") {
