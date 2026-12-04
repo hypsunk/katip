@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.0-f59e0b?style=flat-square" alt="Sürüm 0.9.0" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.1-f59e0b?style=flat-square" alt="Sürüm 0.9.1" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -252,7 +252,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
   | `OPENAIRE_API_TOKEN`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN` | Daha yüksek sayfa tavanı ve hız sınırı için isteğe bağlı taşıyıcı belirteçler |
   | `KATIP_RETRACTION_WATCH=1` | İsteğe bağlı yerel Retraction Watch CSV indirme/önbellekleme (~67 MB, 7 gün TTL, `~/.katip/cache/`) |
   | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE` | `~/.katip/agent/settings.json` içindeki varsayılan DOCX ayarlarını geçersiz kılar |
-  | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM`, `KATIP_NO_MAXIMIZE` | Veri dizini ve terminal arayüz davranışı geçersiz kılmaları |
+  | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM` | Veri dizini ve terminal arayüz davranışı geçersiz kılmaları |
 
   > Telemetri her zaman kapalıdır (`PI_TELEMETRY=0`). Tam şablon için [.env.example](.env.example) dosyasına bakın.
 </details>
@@ -353,7 +353,7 @@ Oturum içinde `/<komut>`, terminalden doğrudan `katip <komut>` olarak kullanı
   | `/docx-ayar [...]` | `/docx ayar` komutunun geriye dönük takma adı (varsayılan `/` tamamlamasında gizli) |
 
   - **Birinci sınıf Pi araçları (15 KATIP `[eklenti]` aracı):** `katip_science_database_search`, `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `hf_dataset_info`, `hf_repo_files`, `hf_repo_read_file`, `alpha_annotate_paper`, `alpha_list_annotations` — ayrıca `subagent` (`researcher`, `reviewer`, `verifier`), `web_search`, `fetch_content`, `get_search_content`, `document_parse`, `document_search`, `document_screenshot`.
-  - **Sık kullanılan CLI bayrakları:** `--model <saglayici/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `--export <oturum.jsonl> [cikti.html]`, `--cwd <yol>`, `--tui-mode <fullscreen|regular>`, `--no-splash`, `--no-anim`, `--no-maximize`, `-p` / `--prompt "<metin>"`, `-c` / `--continue`, `-r` / `--resume`.
+  - **Sık kullanılan CLI bayrakları:** `--model <saglayici/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `--export <oturum.jsonl> [cikti.html]`, `--cwd <yol>`, `--tui-mode <fullscreen|regular>`, `--no-splash`, `--no-anim`, `-p` / `--prompt "<metin>"`, `-c` / `--continue`, `-r` / `--resume`.
 </details>
 
 ---
@@ -466,4 +466,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.0`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.1`

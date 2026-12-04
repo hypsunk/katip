@@ -256,12 +256,10 @@ async function configureUiPreferences(settingsPath: string): Promise<SectionStat
 	const current = readKatipUiSettings(settingsPath);
 	const splash = await promptConfirm("Açılış animasyonu (splash) gösterilsin mi?", current.splash);
 	const animations = await promptConfirm("Başlık ve arayüz animasyonları açık olsun mu?", current.animations);
-	const autoMaximize = await promptConfirm("Windows'ta terminal açılışta otomatik büyütülsün mü?", current.autoMaximize);
 	const compactAlways = await promptConfirm("Kompakt başlık her zaman kullanılsın mı? (Hayır = otomatik yükseklik)", current.compactHeader === "always");
 	updateKatipUiSettings(settingsPath, {
 		splash,
 		animations,
-		autoMaximize,
 		compactHeader: compactAlways ? "always" : "auto",
 	});
 	printSuccess(`Görünüm ayarları kaydedildi (splash: ${splash ? "açık" : "kapalı"}, animasyon: ${animations ? "açık" : "kapalı"}).`);

@@ -24,7 +24,6 @@ export const CLI_OPTIONS = {
 	"no-themes": { type: "boolean" },
 	"no-splash": { type: "boolean" },
 	"no-anim": { type: "boolean" },
-	"no-maximize": { type: "boolean" },
 	"tui-mode": { type: "string" },
 	prompt: { type: "string", short: "p" },
 	resume: { type: "boolean", short: "r" },
@@ -69,7 +68,6 @@ export interface KatipCliValues {
 	"no-themes"?: boolean;
 	"no-splash"?: boolean;
 	"no-anim"?: boolean;
-	"no-maximize"?: boolean;
 	"tui-mode"?: string;
 	prompt?: string;
 	resume?: boolean;

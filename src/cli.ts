@@ -882,7 +882,6 @@ async function runMain(input: {
 
 	if (values["no-splash"]) process.env.KATIP_NO_SPLASH = "1";
 	if (values["no-anim"]) process.env.KATIP_NO_ANIM = "1";
-	if (values["no-maximize"]) process.env.KATIP_NO_MAXIMIZE = "1";
 
 	await launchPiChat({
 		...piOptions,

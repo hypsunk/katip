@@ -247,6 +247,9 @@ function updateSettingsWithoutPiSetter(settingsPath: string, appRoot: string, de
 		if (key === "terminal" || key in PI_SETTING_SETTERS) continue;
 		if (settings[key] === undefined) settings[key] = value;
 	}
+	if (isRecord(settings.katipUi) && "autoMaximize" in settings.katipUi) {
+		delete settings.katipUi.autoMaximize;
+	}
 	// A ~/.agents/<name>.md would otherwise silently replace KATIP's agents.
 	if (settings.subagents === undefined) settings.subagents = {};
 	if (isRecord(settings.subagents) && settings.subagents.agentExcludeDirs === undefined) {

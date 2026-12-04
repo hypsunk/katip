@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/version-0.9.0-f59e0b?style=flat-square" alt="Version 0.9.0" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/version-0.9.1-f59e0b?style=flat-square" alt="Version 0.9.1" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -255,7 +255,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
   | `OPENAIRE_API_TOKEN`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN` | Optional bearer tokens for higher page caps / rate limits |
   | `KATIP_RETRACTION_WATCH=1` | Opt-in local download/caching (~67 MB CSV, 7-day TTL) of Retraction Watch inside `~/.katip/cache/` |
   | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE` | Override default DOCX export settings from `~/.katip/agent/settings.json` |
-  | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM`, `KATIP_NO_MAXIMIZE` | Data directory and terminal UI behavior overrides |
+  | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM` | Data directory and terminal UI behavior overrides |
 
   > Telemetry is always disabled (`PI_TELEMETRY=0`). See [.env.example](.env.example) for the complete template.
 </details>
@@ -356,7 +356,7 @@ Available inside a session as `/<command>` or directly from your terminal as `ka
   | `/docx-ayar [...]` | Backward-compatible alias for `/docx ayar` (hidden from default `/` autocomplete) |
 
   - **First-class Pi tools (15 KATIP `[eklenti]` tools):** `katip_science_database_search`, `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `hf_dataset_info`, `hf_repo_files`, `hf_repo_read_file`, `alpha_annotate_paper`, `alpha_list_annotations` — alongside `subagent` (`researcher`, `reviewer`, `verifier`), `web_search`, `fetch_content`, `get_search_content`, `document_parse`, `document_search`, `document_screenshot`.
-  - **Common CLI flags:** `--model <provider/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `--export <session.jsonl> [out.html]`, `--cwd <path>`, `--tui-mode <fullscreen|regular>`, `--no-splash`, `--no-anim`, `--no-maximize`, `-p` / `--prompt "<text>"`, `-c` / `--continue`, `-r` / `--resume`.
+  - **Common CLI flags:** `--model <provider/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `--export <session.jsonl> [out.html]`, `--cwd <path>`, `--tui-mode <fullscreen|regular>`, `--no-splash`, `--no-anim`, `-p` / `--prompt "<text>"`, `-c` / `--continue`, `-r` / `--resume`.
 </details>
 
 ---
@@ -469,4 +469,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.0`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.1`

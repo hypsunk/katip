@@ -4,14 +4,12 @@ import { dirname } from "node:path";
 export interface KatipUiSettings {
 	splash: boolean;
 	animations: boolean;
-	autoMaximize: boolean;
 	compactHeader: "auto" | "always" | "never";
 }
 
 export const DEFAULT_KATIP_UI_SETTINGS: Readonly<KatipUiSettings> = Object.freeze({
 	splash: true,
 	animations: true,
-	autoMaximize: true,
 	compactHeader: "auto",
 });
 
@@ -23,7 +21,6 @@ export function readKatipUiSettings(settingsPath: string): KatipUiSettings {
 		return {
 			splash: typeof ui?.splash === "boolean" ? ui.splash : DEFAULT_KATIP_UI_SETTINGS.splash,
 			animations: typeof ui?.animations === "boolean" ? ui.animations : DEFAULT_KATIP_UI_SETTINGS.animations,
-			autoMaximize: typeof ui?.autoMaximize === "boolean" ? ui.autoMaximize : DEFAULT_KATIP_UI_SETTINGS.autoMaximize,
 			compactHeader: compact === "always" || compact === "never" ? compact : "auto",
 		};
 	} catch {

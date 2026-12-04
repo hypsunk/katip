@@ -4,6 +4,13 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.9.1 — 2026-12-04
+
+KATIP'in etkileşimli açılışta terminal penceresini otomatik olarak tam ekrana genişletmesi geri getirildi ve Windows pencere büyütme betiğindeki iki sessiz hata giderildi:
+
+- **`katipUi.autoMaximize` / `--no-maximize` / `KATIP_NO_MAXIMIZE` geri alındı (`src/pi/launch.ts`, `src/pi/ui-settings.ts`, `src/pi/settings.ts`, `.katip/settings.json`, `src/setup/setup.ts`, `src/cli-args.ts`, `src/cli.ts`, `metadata/commands.mjs`):** `v0.6.9` (`16d7cdd`) ile eklenen `shouldAutoMaximizeTerminal` kapısı ve `autoMaximize` ayarı kaldırılarak `v0.6.8` öncesi koşulsuz etkileşimli TTY büyütme davranışına (`if (tui && process.stdout.isTTY) await maximizeTerminalWindow()`) dönüldü; önceki taslaklardan `~/.katip/agent/settings.json` içinde kalan eski `katipUi.autoMaximize` anahtarı `ensureKatipSettings` sırasında otomatik temizlenir.
+- **Windows terminal büyütme onarımı (`src/pi/window.ts`):** PowerShell 5.1'de `AttachConsole(0xFFFFFFFF)` çağrısının işaretli `-1`→`UInt32` tür hatası vermesi ve `windowsHide: true` (`CREATE_NO_WINDOW`) ile gelen penceresiz konsoldan `FreeConsole()` yapılmadan `AttachConsole` çağrısının `ERROR_ACCESS_DENIED (5)` ile başarısız olması düzeltildi (`FreeConsole()` + `AttachConsole([uint32]::MaxValue)` + `KATIP_PARENT_PID` yedeği). Windows Terminal ConPTY zincirinde `OpenConsole`/`conhost` ara süreçlerinde erken `break` kaldırılarak `WindowsTerminal` ana penceresine kadar çıkılması, çok pencereli oturumlarda odaktaki pencerenin tercih edilmesi ve `WT_SESSION` açıkken tek görünür Windows Terminal penceresi yedeği eklendi; `Add-Type` soğuk derleme zaman aşımı `3000 ms` yapıldı.
+
 ## v0.9.0 — 2026-12-04
 
 Kapsamlı genel scraper güvenlik/doğruluk denetimi (69 kaynak dosya, 121 yeni çevrimdışı TDD testi) ve kör ablasyonla doğrulanan ajan-metni/mimari sertleştirme sürümü:

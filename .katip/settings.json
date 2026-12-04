@@ -16,7 +16,6 @@
   "katipUi": {
     "splash": true,
     "animations": true,
-    "autoMaximize": true,
     "compactHeader": "auto"
   }
 }

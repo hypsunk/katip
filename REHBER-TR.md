@@ -92,7 +92,7 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 ### Arayüz, Kısayollar ve Görünüm Ayarları (`katipUi`)
 
 - **Oturum panelleri ve kısayollar:** `/kisayollar` Türkçe kısayol kartını açar; `Alt+H` (`/yardim`), `Alt+O` (`/ciktilar`), `Alt+R` (`/arastirma panel`), `Alt+K` (`/kaynak panel`), `Alt+1..5` (`/sonraki`) ve çok satırlı giriş için `Alt+Enter` / `Ctrl+J` kullanılabilir. `/oturum-ozeti` aktif oturumun çıktıları ile maliyet/token özetini, `/tez panel` etkileşimli tez bölüm panosunu açar.
-- **Açık/koyu tema ve animasyon denetimi:** CLI ve açılış splash ekranı terminal görünümüne göre Catppuccin Latte (açık) veya Mocha (koyu) paletini seçer; `NO_COLOR`, `KATIP_NO_ANIM`, `KATIP_NO_MAXIMIZE`, `--no-splash`, `--no-anim`, `--no-maximize` bayrakları ve `.katip/settings.json` içindeki `katipUi` (`splash`, `animations`, `autoMaximize`, `compactHeader`) ayarları desteklenir. `katip arastirma durum|kontrol|kanal_durum` etkileşimli terminalde okunaklı tablo, boru hattında veya `--json` ile ham JSON verir.
+- **Açık/koyu tema ve animasyon denetimi:** CLI ve açılış splash ekranı terminal görünümüne göre Catppuccin Latte (açık) veya Mocha (koyu) paletini seçer; `NO_COLOR`, `KATIP_NO_ANIM`, `--no-splash`, `--no-anim` bayrakları ve `.katip/settings.json` içindeki `katipUi` (`splash`, `animations`, `compactHeader`) ayarları desteklenir. `katip arastirma durum|kontrol|kanal_durum` etkileşimli terminalde okunaklı tablo, boru hattında veya `--json` ile ham JSON verir.
 
 ### Çalıştırma Kapıları ve İngilizce Komutlar
 

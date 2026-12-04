@@ -239,7 +239,6 @@ export const legacyFlags = [
 	{ usage: "--no-session", description: "Diske kaydedilmeyen, bellekte tutulan bir oturum kullanır." },
 	{ usage: "--no-splash", description: "Etkileşimli açılış splash animasyonunu atlar." },
 	{ usage: "--no-anim", description: "Açılış ve başlık animasyonlarını devre dışı bırakır." },
-	{ usage: "--no-maximize", description: "Otomatik terminal penceresi büyütmeyi devre dışı bırakır." },
 	{ usage: "--no-themes", description: "Tema yüklemeyi atlar (pi-acp gibi ACP bağdaştırıcıları tarafından aktarılır)." },
 	{ usage: "--export <oturum.jsonl> [cikti.html]", description: "Bir oturum dosyasını HTML olarak dışa aktarıp çıkar." },
 ];

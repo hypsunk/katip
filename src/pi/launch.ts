@@ -132,14 +132,6 @@ export function shouldPlayStartupSplash(
 	return !(modeIndex >= 0 && args[modeIndex + 1] === "regular");
 }
 
-export function shouldAutoMaximizeTerminal(
-	katipUi: { autoMaximize?: boolean } | undefined,
-	env: NodeJS.ProcessEnv = process.env,
-): boolean {
-	if (env.KATIP_NO_MAXIMIZE === "1") return false;
-	return katipUi?.autoMaximize !== false;
-}
-
 export function ensureLaunchWebSearchConfig(
 	katipAgentDir: string,
 ): { created: boolean; configPath: string } | undefined {
@@ -159,8 +151,8 @@ export async function launchPiChat(options: PiRuntimeOptions): Promise<void> {
 	const stdin = explicitPrompt && options.mode !== "rpc" && !process.stdin.isTTY ? "ignore" : "inherit";
 	const notice = options.preLaunchNotice ?? "";
 	const tui = options.mode !== "rpc" && options.mode !== "json" && !options.oneShotPrompt;
+	if (tui && process.stdout.isTTY) await maximizeTerminalWindow();
 	const katipUi = readKatipUiSettings(resolve(options.katipAgentDir, "settings.json"));
-	if (tui && process.stdout.isTTY && shouldAutoMaximizeTerminal(katipUi)) await maximizeTerminalWindow();
 	if (notice && !tui) process.stderr.write(`${notice}\n`);
 	const env = buildPiEnv(options, executables);
 	env.KATIP_LAUNCH_NOTICE = notice && tui ? notice : undefined;

@@ -127,20 +127,18 @@ test("U6 & U19: terminal appearance detection, katipUi settings persistence, and
 	const darkPalette = getCliPalette({ COLORFGBG: "15;0" });
 	assert.notEqual(lightPalette.ink, darkPalette.ink);
 
-	const parsed = parseKatipArgs(["--no-splash", "--no-anim", "--no-maximize"]);
+	const parsed = parseKatipArgs(["--no-splash", "--no-anim"]);
 	assert.equal(parsed.values["no-splash"], true);
 	assert.equal(parsed.values["no-anim"], true);
-	assert.equal(parsed.values["no-maximize"], true);
 
 	const dir = makeTempDir("katip-ui-settings-");
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const settingsPath = join(dir, "settings.json");
 	const defaults = readKatipUiSettings(settingsPath);
-	assert.equal(defaults.autoMaximize, true);
 	assert.equal(defaults.splash, true);
-	const updated = updateKatipUiSettings(settingsPath, { splash: false, autoMaximize: false });
+	assert.equal(defaults.animations, true);
+	const updated = updateKatipUiSettings(settingsPath, { splash: false });
 	assert.equal(updated.splash, false);
-	assert.equal(updated.autoMaximize, false);
 	assert.equal(readKatipUiSettings(settingsPath).splash, false);
 });
 
