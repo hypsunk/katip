@@ -155,7 +155,7 @@ test("3 & 4 docs, metadata/commands.mjs, AGENTS.md, and commands.json are consis
 	assert.match(rehber, /altı bölümlü|yedi bölümlü/i);
 	assert.doesNotMatch(rehber, /beş bölümlü/i);
 
-	for (const readmeFile of ["README.md", "README.tr.md"]) {
+	for (const readmeFile of ["README.md", "README.en.md"]) {
 		const readme = readFileSync(resolve(appRoot, readmeFile), "utf8");
 		const kurulumRows = readme
 			.split(/\r?\n/)
@@ -376,7 +376,7 @@ test("7 GitHub & public npm publish readiness (identity, handle migration, priva
 	];
 	const docFilesToCheck = [
 		"README.md",
-		"README.tr.md",
+		"README.en.md",
 		"REHBER-TR.md",
 		"RELEASES.md",
 		"AGENTS.md",
@@ -408,15 +408,15 @@ test("7 GitHub & public npm publish readiness (identity, handle migration, priva
 	assert.match(e2eYml, /@hypsunk\/katip/);
 	assert.match(e2eYml, /hypsunk\/katip/);
 
-	// Verify README.md (English default) and README.tr.md (Turkish) metadata, disk-matched skill count (15), and 0 broken relative Markdown links.
+	// Verify README.md (Turkish default) and README.en.md (English) metadata, disk-matched skill count (15), and 0 broken relative Markdown links.
 	const diskSkillCount = readdirSync(resolve(appRoot, "skills"), { withFileTypes: true }).filter((e) =>
 		e.isDirectory(),
 	).length;
 	assert.equal(diskSkillCount, 15, `expected 15 skills on disk under skills/, found ${diskSkillCount}`);
 
 	const readmeSpecs: Array<{ file: string; skillPattern: RegExp }> = [
-		{ file: "README.md", skillPattern: new RegExp(`\\b${diskSkillCount}\\s+skills?\\b`, "i") },
-		{ file: "README.tr.md", skillPattern: new RegExp(`\\b${diskSkillCount}\\s+beceri\\b`, "i") },
+		{ file: "README.md", skillPattern: new RegExp(`\\b${diskSkillCount}\\s+beceri\\b`, "i") },
+		{ file: "README.en.md", skillPattern: new RegExp(`\\b${diskSkillCount}\\s+skills?\\b`, "i") },
 	];
 	const mdLinkPattern = /\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g;
 	for (const { file, skillPattern } of readmeSpecs) {

@@ -132,7 +132,7 @@ describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version 
 		);
 	});
 
-	it("keeps package.json, package-lock.json, AGENTS.md, README.md, README.tr.md, and RELEASES.md version in parity", () => {
+	it("keeps package.json, package-lock.json, AGENTS.md, README.md, README.en.md, and RELEASES.md version in parity", () => {
 		const pkg = JSON.parse(readRoot("package.json")) as { version: string };
 		const lock = JSON.parse(readRoot("package-lock.json")) as {
 			version: string;
@@ -153,12 +153,15 @@ describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version 
 
 		const readmeMd = readRoot("README.md");
 		const badgeVersion = version.replace("-", "--");
-		assert.ok(readmeMd.includes(`version-${badgeVersion}-`), `README.md badge must mention version-${badgeVersion}-`);
-
-		const readmeTrMd = readRoot("README.tr.md");
 		assert.ok(
-			readmeTrMd.includes(`s%C3%BCr%C3%BCm-${badgeVersion}-`),
-			`README.tr.md badge must mention s%C3%BCr%C3%BCm-${badgeVersion}-`,
+			readmeMd.includes(`s%C3%BCr%C3%BCm-${badgeVersion}-`),
+			`README.md badge must mention s%C3%BCr%C3%BCm-${badgeVersion}-`,
+		);
+
+		const readmeEnMd = readRoot("README.en.md");
+		assert.ok(
+			readmeEnMd.includes(`version-${badgeVersion}-`),
+			`README.en.md badge must mention version-${badgeVersion}-`,
 		);
 
 		const releasesMd = readRoot("RELEASES.md");

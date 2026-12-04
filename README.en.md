@@ -1,0 +1,472 @@
+<p align="right">
+  <a href="README.md">Türkçe</a> | <strong>English</strong>
+</p>
+
+<p align="center">
+  <img src="assets/banner.jpg" alt="KATIP hero artwork — brushed-gold fountain-pen nib and compass emblem over glowing teal and gold orbital citation nodes, flanked by a dark terminal window and a verified PRISMA flowchart card" width="100%" />
+</p>
+
+<h1 align="center">KATIP</h1>
+
+<p align="center">
+  <strong>Evidence-backed open-source AI academic research CLI built on <a href="https://github.com/earendil-works/pi">Pi</a>.</strong><br />
+  Unifies <strong>38 academic sources</strong>, <strong>real CSL bibliography &amp; DOI/hallucination/ISSN verification</strong>, <strong>multi-chapter thesis workspaces</strong>, and <strong>KAEÜ / YÖK Tez / DergiPark Microsoft Word (<code>.docx</code>) export</strong> in one terminal environment — with a native Turkish interface and slash commands designed for rigorous scholarly workflows.
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0" /></a>
+  <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
+  <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
+  <a href="https://github.com/earendil-works/pi"><img src="https://img.shields.io/badge/runtime-Pi-2563eb?style=flat-square" alt="Pi runtime" /></a>
+  <a href="#38-academic-sources"><img src="https://img.shields.io/badge/sources-38-0f766e?style=flat-square" alt="38 academic sources" /></a>
+  <a href="#complete-command-reference"><img src="https://img.shields.io/badge/commands-29%20%2Fslash-334155?style=flat-square" alt="29 slash commands" /></a>
+</p>
+
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#whats-new-in-v080">What's New</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="#38-academic-sources">Sources</a> ·
+  <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
+  <a href="#installation--first-time-setup">Installation</a> ·
+  <a href="#complete-command-reference">Commands</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#project-structure--development">Development</a>
+</p>
+
+> [!NOTE]
+> **Turkish-first CLI by design:** KATIP's interactive UI, CLI subcommands, and all 29 `/` slash commands are Turkish (`katip arastir`, `/literatur`, `/tez`, `/kaynak`, `/docx`), while supporting bilingual **Turkish + English** discovery, `tr-TR` and `en-US` CSL locales, and full English academic sources. For the default Turkish README and complete Turkish user manual, see [README.md](README.md) and [REHBER-TR.md](REHBER-TR.md).
+
+---
+
+## Overview
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.8.0 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+  </picture>
+</p>
+
+---
+
+## What's New in v0.8.0
+
+Validated through a **58+ session live Pi RPC audit** covering all **29 `/` commands**, resolving **64 verified issues** with **1,423+ passing tests** and **0 TypeScript / architecture violations**:
+
+- **P0 Evidence-Digest Deadlock Eliminated:** Aligned `rapor_uret` and `teslim` digest/bundle precedence (`channelStatsSnapshot` pinning + `validatedEvidence` priority) so systematic and deep reviews never deadlock on `E_EVIDENCE_DIGEST_MISMATCH`.
+- **Pi 1.4 RPC Guards &amp; Package-Mode Tool Discovery:** Protected every `ctx.ui.custom()` overlay with `canUseTuiOverlay(ctx)` (`select`/report fallbacks across 7 commands), bridged `/sonraki` across isolated `jiti` module graphs, fixed `/araclar` to list all 15 KATIP-owned `[eklenti]` tools under Pi 1.4 `origin: "package"`, and added `cacheRead`/`cacheWrite` token metrics in `/oturum-ozeti`.
+- **Hardened `fetch_content` &amp; Confined Local Receipts:** Manual redirect chasing (`max 5 hops`) with pre-hop SSRF validation, 2 MB streaming HTML read cap, safe Unicode codepoint decoding, bot-challenge/paywall stub rejection, Zenodo PDF magic-byte sniffing, arXiv LaTeXML table preservation, and workspace-confined local `read` receipts (excluding `.env`, keys, and `.git`).
+- **False-Positive Hallucination &amp; Integrity Elimination:** Crossref HTTP `429/502/503/504` exponential backoff, Crossref `404` → DataCite → OpenAlex fallback, bilingual TR/EN title &amp; `original-title` matching, DOI-less arXiv `10.48550/arxiv.<id>` DataCite resolution, Turkish NFC + `U+0307` folding, Zenodo concept-DOI equivalence, institutional/YÖK Tez exemption before partial conflict, and clean TR Dizin `authorAffiliations` separation.
+- **DOCX Engine Polish &amp; Bilingual GitHub Overhaul:** First-class `## Öz` parsing, zero double-numbered headings (`1. 1. Giriş`), dynamic DergiPark review-type banners, generic `yok-varsayilan` cover on `yok-tez`, thesis cover branding + live `integrityReport` counts (`thesis-integrity.ts`), `genre`/`publisher` CSL pass-through for APA 7 theses, and full Turkish + English README overhaul with the top hero banner and refreshed `v0.8.0` dark/light adaptive SVG diagrams.
+
+See [RELEASES.md](RELEASES.md) for the complete version history.
+
+---
+
+## How It Works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-pipeline-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-pipeline-light.svg" />
+    <img src="assets/katip-pipeline-dark.svg" alt="KATIP end-to-end research, verification, and publication pipeline diagram" width="100%" />
+  </picture>
+</p>
+
+KATIP wraps the [Pi coding agent](https://github.com/earendil-works/pi) with deterministic research machinery (zero model calls inside the verification/export engine itself):
+
+1. **Multi-channel discovery &amp; deduplication** — Runs parallel bilingual TR/EN searches across up to 38 registered scholarly sources (20 default topic channels), records machine-auditable receipts (`outputs/.drafts/.katip-receipts.jsonl` &amp; `channel-ledger.jsonl`), reconciles DOIs/arXiv IDs/ORCIDs/Zenodo concept DOIs, and enforces post-fetch `yearFrom`/`yearTo` filtering.
+2. **Stage-gated evidence &amp; subagents** — Orchestrates 3 bundled Pi subagents (`.katip/agents/*.md`): `researcher` (parallel evidence collection + `gorev=kimlik-erisim-uzlastir`), `verifier` (verbatim quote positioning, URL re-fetch, DOI/retraction checks, `.claims.validated.json`), and `reviewer` (adversarial `FATAL`/`MAJOR`/`MINOR` audit). Synthesis drafting always stays on the coordinator agent.
+3. **Deterministic rendering, provenance &amp; lint** — Compiles structured `synthesis` or auxiliary JSON payloads into audited Markdown, `.provenance.md` sidecars, `.verification.md` reports, and deduplicated `outputs/.library/references.json` entries — checking citation bounds, heading structure, and placeholder hygiene (`output-linter.mjs`).
+4. **Publication-ready DOCX &amp; CSL output** — Exports directly to **KAEÜ Tez** (`kaeu`), **YÖK Tez** (`yok-tez`), and **DergiPark / TR Dizin** (`dergipark`) Word files with real CSL styles, Word `SEQ`/`REF` fields, PRISMA 2020 figures, preflight checks (`--on-kontrol`), blind review scrubbing (`--kor-hakem`), and strict integrity gates (`--dogrula --kati`).
+
+---
+
+## 38 Academic Sources
+
+Every factual claim is routed through real scholarly APIs via `katip_science_database_search`, `katip_kesif_yurut` (20 default topic channels with `domainHint: "auto"` routing), or interactive `/arama` — never fabricated from model memory.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-sources-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-sources-light.svg" />
+    <img src="assets/katip-sources-dark.svg" alt="KATIP 38 academic sources ecosystem and citation verification layer" width="100%" />
+  </picture>
+</p>
+
+| Category | Count | Registered Channels |
+| :--- | :---: | :--- |
+| **Core Bibliographic Indexes** | 3 | `semanticscholar`, `openalex`, `crossref` |
+| **Biomedical &amp; Clinical** | 4 | `pubmed`, `europepmc`, `bioc` *(OA full-text JSON/XML)*, `clinicaltrials` |
+| **Preprint Servers** | 7 | `arxiv`, `biorxiv`, `medrxiv`, `chemrxiv`, `eartharxiv`, `psyarxiv`, `socarxiv` |
+| **Turkish National Archives** | 4 | `trdizin` *(clean `authorAffiliations`)*, `yoktez`, `dergipark`, `harman` *(ULAKBİM)* |
+| **Open Access, Data &amp; Repositories** | 7 | `doaj`, `core` *(v3)*, `openaire`, `datacite`, `osf`, `zenodo`, `iascholar` *(Internet Archive / Fatcat v2)* |
+| **Domain &amp; Scholarly Graph** | 5 | `dblp` *(CS)*, `eric` *(Education)*, `lens` *(patents/ORCID)*, `dimensions` *(RCR/FCR DOI metrics; topic search via key)*, `orcid` |
+| **Access &amp; Full-Text Resolvers** | 2 | `unpaywall` *(DOI + `UNPAYWALL_EMAIL`)*, `scidb` *(DOI, parallel mirror probe)* |
+| **Verification, Citations &amp; Merge** | 6 | `citations` *(sentence context)*, `cited_by` *(4-source forward citations)*, `opencitations`, `integrity` *(Crossref + DataCite + OpenAlex + Retraction Watch)*, `journal_check` *(ISSN checksum &amp; status)*, `merge` *(preprint↔published + ORCID dedup)* |
+
+> Most channels work **without any API key** (`trdizin`, `dergipark`, `yoktez`, `harman`, `arxiv`, `biorxiv`, `medrxiv`, `chemrxiv`, `eartharxiv`, `psyarxiv`, `socarxiv`, `europepmc`, `doaj`, `bioc`, `clinicaltrials`, `dblp`, `eric`, `iascholar`, `orcid`, `cited_by`, `journal_check`).
+
+---
+
+## DOCX Export &amp; Citation Integrity
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-docx-csl-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-docx-csl-light.svg" />
+    <img src="assets/katip-docx-csl-dark.svg" alt="KATIP KAEÜ Tez, YÖK Tez, and DergiPark DOCX studio with offline CSL citation styles" width="100%" />
+  </picture>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>Three Independent DOCX Plugins (<code>docx-export</code>)</h4>
+      <ul>
+        <li><strong><code>kaeu</code> (default):</strong> First-class Kırşehir Ahi Evran University Thesis Guide layout (A4 30/25 mm, Times New Roman 12 pt, 1.5 spacing, Roman front-matter, Arabic body, three-line numbered tables, Vancouver bibliography). Pure Node.js.</li>
+        <li><strong><code>yok-tez</code>:</strong> Generic Turkish YÖK Thesis generator supporting <strong>5 built-in YAML profiles</strong> (<code>kaeu</code>, <code>yok-varsayilan</code>, <code>itu</code>, <code>odtu</code>, <code>hacettepe</code>) plus custom workspace <code>.yaml</code>/<code>.json</code> profiles, with thesis cover branding and live integrity badges. Pure Node.js.</li>
+        <li><strong><code>dergipark</code>:</strong> Peer-reviewed TR Dizin / DergiPark journal manuscript generator with dynamic review-type header banners, blind-review scrubbing (<code>--kor-hakem</code>), and embedded PRISMA 2020 PNG charts (<code>python-docx</code>, <code>lxml</code>, <code>matplotlib</code>).</li>
+      </ul>
+      <sub><code>both</code> and <code>all</code> export separate independent <code>.docx</code> files — formats are never merged into one document.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <h4>Offline CSL &amp; Hallucination / Integrity Gates</h4>
+      <ul>
+        <li><strong>Shared reference library:</strong> <code>outputs/.library/references.json</code> with BibTeX &amp; CSL-JSON import, DOI/arXiv/Zenodo/URL deduplication, and <code>[@citekey]</code> resolution preserving page locators (<code>[@key, s. 438]</code>).</li>
+        <li><strong>5 offline CSL styles (<code>tr-TR</code> / <code>en-US</code>):</strong> <code>apa</code> (APA 7, incl. thesis <code>[Doktora Tezi, Üniversite]</code>), <code>isnad</code> (İSNAD), <code>ieee</code>, <code>vancouver</code>, and <code>numeric</code>.</li>
+        <li><strong>Multi-registry integrity gate:</strong> Crossref (with 429/502/503/504 backoff) → DataCite → OpenAlex → optional local Retraction Watch CSV; detects retracted papers, expressions of concern, corrections, DOI metadata mismatches (bilingual TR/EN aware), DOI-less suspected hallucinations, and journal/ISSN issues.</li>
+        <li><strong>Multi-chapter thesis workspace:</strong> <code>outputs/.tez/&lt;slug&gt;/</code> with seed transfer from <code>/oneri</code> and <code>/literatur</code>, global bibliography deduplication, cross-reference consistency checks, and upfront profile validation.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+> See [docs/docx-disa-aktarma.md](docs/docx-disa-aktarma.md) for the complete DOCX, YAML profile, `SEQ`/`REF`, `--on-kontrol`, `--kor-hakem`, and `--dogrula` guide.
+
+---
+
+## Installation &amp; First-Time Setup
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-onboarding-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-onboarding-light.svg" />
+    <img src="assets/katip-onboarding-dark.svg" alt="KATIP 3-step quickstart diagram: Install, Configure, Research" width="100%" />
+  </picture>
+</p>
+
+### Option 1 — Global npm Install *(Recommended)*
+
+```bash
+npm install -g @hypsunk/katip
+katip
+```
+
+### Requirements
+
+| Component | Status | Notes |
+| :--- | :---: | :--- |
+| **Node.js `>=22.22.0`** | **Required** | Recommended version pinned in [.nvmrc](.nvmrc): **`24.21.0`** (`24.x`). |
+| **Git Bash** *(Git for Windows)* | **Windows only** | Required by Pi shell tools — install [Git for Windows](https://git-scm.com/downloads/win). |
+| **Python 3** (`python-docx`, `lxml`, `matplotlib`) | *Optional* | Required **only** for the `dergipark` DOCX plugin and PRISMA 2020 PNG diagram (`pip install python-docx lxml matplotlib`). |
+
+> [!TIP]
+> **`kaeu` (default) and `yok-tez` DOCX export run in pure Node.js** — no Python, Pandoc, LibreOffice, or LaTeX installation is required.
+
+### First-Time Setup Wizard &amp; Diagnostics
+
+On first launch, `katip` opens the **7-section setup wizard** automatically (model providers, research access, alphaXiv, packages, preview dependencies, DOCX export, and appearance/animation). Re-run or verify anytime:
+
+```bash
+katip kurulum           # 7-section interactive setup wizard
+katip kurulum docx      # Configure DOCX format, university profile, citation style & auto-export
+katip kurulum onizleme  # Check or install optional preview dependencies
+katip durum             # Show active installation, model, and provider summary
+katip tani              # Diagnose environment, Retraction Watch cache, 5/5 YAML profiles & CSL XML
+katip docx durum        # Inspect active DOCX profile, style, and KAEÜ / YÖK Tez / DergiPark engines
+```
+
+### Quick Start Examples
+
+```bash
+# Fast 20-channel scan, 3–6 full-text reads, and Turkish synthesis
+katip arastir "eğitimde üretken yapay zekâ değerlendirme yöntemleri"
+
+# Systematic literature review (PRISMA 2020 + RoB2 + GRADE + automatic DOCX)
+katip literatur "klinik karar destek sistemlerinde büyük dil modelleri kip:sistemli"
+
+# Import BibTeX/CSL-JSON, resolve [@citekey] citations, and run strict DOI integrity checks
+katip kaynak ice-aktar kaynaklar.bib
+katip kaynak coz outputs/rapor.md --stil isnad --dil tr-TR
+katip kaynak dogrula --kati
+
+# Initialize and assemble a multi-chapter thesis seeded from proposal & literature outputs
+katip tez baslat ornek-tez --baslik "Tez Başlığı" --profil kaeu --stil vancouver --oneri ornek-oneri --literatur ornek-lit
+katip tez birlestir ornek-tez --dogrula
+
+# Export KAEÜ Tez or blind-review DergiPark DOCX with preflight & integrity verification
+katip docx uret ornek-tez --tez --bicim kaeu --on-kontrol --dogrula
+katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
+```
+
+<details>
+  <summary><strong>Option 2 — Install from GitHub Source / Platform Scripts / Windows <code>baslat.bat</code></strong></summary>
+
+  <br />
+
+  ```bash
+  git clone https://github.com/hypsunk/katip.git
+  cd katip
+  npm install
+  npm run build
+  npm link
+  katip
+  ```
+
+  - **Windows (PowerShell installer):** `.\scripts\install\install.ps1`
+  - **Windows (dedicated window launcher):** `baslat.bat` (or `baslat.bat devam` to resume the last session)
+  - **macOS / Linux (shell installer):** `sh scripts/install/install.sh`
+  - **Run without global linking:** `npm run dev -- yardim` or `node bin/katip.js yardim`
+</details>
+
+<details>
+  <summary><strong>Environment Variables (<code>.env</code>) Priority &amp; Optional API Keys</strong></summary>
+
+  <br />
+
+  Configuration loads in strict precedence order:
+
+  ```text
+  shell environment  >  project working dir (.env)  >  global ~/.katip/.env
+  ```
+
+  | Variable | Purpose |
+  | :--- | :--- |
+  | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY` | Cloud LLM providers (also supports local/custom gateways: Evren, Magpie, LM Studio, LiteLLM, Ollama) |
+  | `UNPAYWALL_EMAIL` | Required by `source: "unpaywall"` DOI open-access resolution (never written to outputs/provenance) |
+  | `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `NCBI_API_KEY`, `CROSSREF_MAILTO`, `DATACITE_MAILTO` | Higher rate limits &amp; polite pools on major scholarly indexes |
+  | `LENS_API_KEY`, `DIMENSIONS_API_KEY`, `HF_TOKEN` | Optional keys for Lens patent search, Dimensions DSL v2 topic search, and gated Hugging Face datasets |
+  | `OPENAIRE_API_TOKEN`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN` | Optional bearer tokens for higher page caps / rate limits |
+  | `KATIP_RETRACTION_WATCH=1` | Opt-in local download/caching (~67 MB CSV, 7-day TTL) of Retraction Watch inside `~/.katip/cache/` |
+  | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE` | Override default DOCX export settings from `~/.katip/agent/settings.json` |
+  | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM`, `KATIP_NO_MAXIMIZE` | Data directory and terminal UI behavior overrides |
+
+  > Telemetry is always disabled (`PI_TELEMETRY=0`). See [.env.example](.env.example) for the complete template.
+</details>
+
+### Updating &amp; Uninstalling
+
+**Update:**
+```bash
+# Global npm install
+npm install -g @hypsunk/katip@latest
+
+# Optional bundled Pi packages
+katip guncelle
+
+# From a cloned GitHub checkout
+git pull && npm install && npm run build
+```
+
+**Uninstall:**
+```bash
+npm uninstall -g @hypsunk/katip
+# Optional: remove stored user configuration, auth, and caches
+rm -rf ~/.katip        # PowerShell: Remove-Item -Recurse -Force "$env:USERPROFILE\.katip"
+```
+
+---
+
+## Complete Command Reference
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/katip-tui-showcase-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/katip-tui-showcase-light.svg" />
+    <img src="assets/katip-tui-showcase-dark.svg" alt="KATIP interactive TUI command guide and 3 specialized subagents (researcher, reviewer, verifier)" width="100%" />
+  </picture>
+</p>
+
+### Top-Level CLI Commands
+
+| Command | Description |
+| :--- | :--- |
+| `katip` / `katip sohbet [prompt]` | Launches an interactive research session (`-c`/`--continue` resumes the previous session; `-r`/`--resume` picks one) |
+| `katip yardim [--tumu]` | Prints tiered CLI help; `--tumu` lists the complete catalog including `katip gunluk`, `alpha`, and engine subcommands |
+| `katip kurulum [docx\|onizleme]` | Runs the 7-section setup wizard (model providers, research access, alphaXiv, packages, preview, DOCX export, appearance/animation) |
+| `katip tani` / `katip durum` | Runs environment diagnostics (Retraction Watch cache, 5 YAML profiles, CSL XML, Python/preview deps) or shows current setup summary |
+| `katip model <liste\|giris\|cikis\|sec\|katman\|yardim>` | Manages provider credentials (OAuth / API key), default research model, and service tier |
+| `katip arastirma <liste\|durum\|kontrol\|kanal_durum\|kanit\|asama\|revize\|teslim>` | Deterministic stage-gated research engine CLI (no model calls): inspects runs/receipts/digests, commits stages, opens revisions, and publishes reports + optional DOCX |
+| `katip kaynak <ice-aktar\|liste\|coz\|dogrula>` | Manages `outputs/.library/references.json`, resolves `[@citekey]` with offline CSL (`apa`, `isnad`, `ieee`, `numeric`, `vancouver`), and verifies DOI/hallucination/ISSN integrity |
+| `katip tez <baslat\|birlestir\|durum>` | Creates (`--oneri`/`--literatur` seed transfer, upfront `--profil` validation), inspects, and assembles multi-chapter theses under `outputs/.tez/<slug>/` |
+| `katip docx <durum\|profiller\|ayarla\|uret>` | Exports `kaeu` (default), `yok-tez`, `dergipark`, `both`, or `all` `.docx` files with built-in/custom YAML profiles (`--rapor`, `--tez`, `--on-kontrol`, `--kor-hakem`, `--dogrula`, `--kati`) |
+| `katip ara <durum\|ayarla\|temizle>` | Manages the Pi web-search provider and credentials |
+| `katip paketler <liste\|kur\|kaldir>` | Lists, installs, or removes core and optional Pi packages |
+| `katip guncelle [paket]` | Updates installed optional Pi packages |
+| `katip alpha <login\|logout\|status\|search\|get\|ask\|code\|annotate>` | Delegates to the bundled alphaXiv CLI |
+
+### 15 Research &amp; Writing Workflow `/` Commands
+
+Available inside a session as `/<command>` or directly from your terminal as `katip <command>`:
+
+| Workflow | Output Path | Purpose |
+| :--- | :--- | :--- |
+| `/arastir <konu>` | `outputs/<slug>-hizli.md` | Fast 20-channel scan, deterministic ranking, 3–6 full-text reads, matrix &amp; synthesis |
+| `/derinarastir <konu>` | `outputs/<slug>.md` | Multi-round parallel research (`researcher`, `verifier`, `reviewer`), provenance &amp; auto-DOCX |
+| `/literatur <konu> [kip:...]` | `outputs/<slug>.md` | 6-mode literature review (`konu`, `hizli`, `kapsam`, `sistemli`, `kulliyat`, `guncelle`) with PRISMA 2020, RoB2 &amp; GRADE gates |
+| `/oneri <konu>` | `outputs/<slug>-oneri.md` | 11-section thesis/research proposal with Ethics &amp; KVKK checklist (seedable into `/tez`) |
+| `/tez <konu-veya-slug>` | `outputs/.tez/<slug>/` | Multi-chapter thesis workspace &amp; writing; also supports deterministic `/tez panel\|baslat\|durum\|birlestir\|yardim` |
+| `/scrape <konu>` | `outputs/<slug>-scrape.*` | Multi-channel discovery + bulk DOI matrix exporting Markdown, `.bib`, `.json` (CSL-JSON), and `.csv` |
+| `/incele <belge>` | `outputs/<slug>-review.md` | Structured adversarial review with `FATAL`/`MAJOR`/`MINOR` findings and revision plan |
+| `/denetle <makale-veya-depo>` | `outputs/<slug>-audit.md` | Paper-vs-code claim audit using confined local `read` receipts and `.claims.validated.json` |
+| `/tekrarla <makale>` | `outputs/<slug>-reproduction.md` | Reproduction plan (`outputs/.plans/<slug>-reproduction-plan.md`) + approved execution |
+| `/tarif <gorev-veya-makale>` | `outputs/<slug>-recipe.md` | Evidence-backed ML training recipe ranking with Hugging Face dataset schema verification |
+| `/karsilastir <konu>` | `outputs/<slug>-comparison.md` | Multi-source comparison matrix (consensus, disagreements, confidence, Mermaid diagrams) |
+| `/taslak <konu>` | `papers/<slug>.md` | Academic manuscript draft synthesized from workspace evidence, notes, and experiment logs |
+| `/deney <fikir>` | `autoresearch.jsonl` | Bounded hypothesis-test loop logging `baseline`/`keep`/`discard`/`crash` metric deltas |
+| `/ozetle <kaynak>` | `outputs/<slug>-summary.md` | Windowed paper/PDF/arXiv-HTML summarizer (`--window-size`, `--overlap`, tiered reading) |
+| `/gunluk [konu-veya-not]` | `notes/session-logs/*.md` | Persistent chronological session log preserving findings, open questions &amp; next commands |
+
+<details>
+  <summary><strong>14 In-Session Extension <code>/</code> Commands, First-Class Pi Tools &amp; Common Flags</strong></summary>
+
+  <br />
+
+  | Extension Command | Purpose |
+  | :--- | :--- |
+  | `/yardim [--tumu]` | Opens the grouped interactive command picker (`--tumu` includes hidden Pi/alias commands) |
+  | `/kisayollar` | Displays the Turkish keyboard shortcut reference card |
+  | `/oturum-ozeti` | Shows session artifacts, tool counts, live input/output/`cacheRead`/`cacheWrite` tokens &amp; cost |
+  | `/baslat` | Initializes `AGENTS.md` and session-log folders for a research workspace |
+  | `/ciktilar` | Interactive artifact browser with preview, system open &amp; context-aware handoff actions |
+  | `/sonraki [1-5\|kapat]` | Triggers or dismisses deterministic Next-Steps bar suggestions (`Alt+1..5`) |
+  | `/hizmet-katmani` | Displays or changes the model provider's service tier |
+  | `/araclar [filtre]` | Lists and inspects all registered research tools (15 KATIP `[eklenti]` + 7 external tools) |
+  | `/kurulum` | Opens the interactive configuration flow inside a running session |
+  | `/arama [kaynak] [--sayfa <no>] [--oku <n>] [--kaydet] [sorgu]` | Interactive 38-source paginated search with multi-select save to `references.json` |
+  | `/arastirma [panel] \| <liste\|durum\|kontrol\|kanal_durum> [slug]` | Model-free research run &amp; receipt inspector overlay |
+  | `/kaynak [panel] \| <liste\|ice-aktar\|coz\|dogrula> ...` | Two-column interactive library explorer and model-free CSL/DOI verifier |
+  | `/docx <slug\|ayar> ...` | Live DOCX export (with 5-style citation preview &amp; auto-discovery across 12 output types) |
+  | `/docx-ayar [...]` | Backward-compatible alias for `/docx ayar` (hidden from default `/` autocomplete) |
+
+  - **First-class Pi tools (15 KATIP `[eklenti]` tools):** `katip_science_database_search`, `katip_kesif_yurut`, `katip_kimlik_uzlastir`, `katip_kaynak_tara`, `katip_arastirma`, `katip_kaynak`, `katip_tez`, `katip_docx_kaeu`, `katip_docx_yok_tez`, `katip_docx_dergipark`, `hf_dataset_info`, `hf_repo_files`, `hf_repo_read_file`, `alpha_annotate_paper`, `alpha_list_annotations` — alongside `subagent` (`researcher`, `reviewer`, `verifier`), `web_search`, `fetch_content`, `get_search_content`, `document_parse`, `document_search`, `document_screenshot`.
+  - **Common CLI flags:** `--model <provider/model>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`, `--devam <slug>`, `--export <session.jsonl> [out.html]`, `--cwd <path>`, `--tui-mode <fullscreen|regular>`, `--no-splash`, `--no-anim`, `--no-maximize`, `-p` / `--prompt "<text>"`, `-c` / `--continue`, `-r` / `--resume`.
+</details>
+
+---
+
+## Keyboard Shortcuts
+
+Available inside the interactive KATIP TUI (run `/kisayollar` anytime). On macOS, use `Option` (`⌥`) in place of `Alt`.
+
+| Shortcut | Category | Action |
+| :---: | :--- | :--- |
+| `Alt+1` – `Alt+5` | Quick Access | Execute action 1–5 from the **Next Steps** bar (`/sonraki`) |
+| `Alt+H` | Quick Access | Insert `/yardim` command guide into the editor |
+| `Alt+O` | Quick Access | Insert `/ciktilar` artifact action hub into the editor |
+| `Alt+R` | Quick Access | Insert `/arastirma` run inspector panel into the editor |
+| `Alt+K` | Quick Access | Insert `/kaynak` reference library panel into the editor |
+| `Alt+Enter` / `Ctrl+J` | Editor | Insert a newline in the prompt editor |
+| `Shift+Enter` | Editor | Queue a follow-up message while the agent is running |
+| `Tab` | Editor | Autocomplete slash commands, modes, flags, slugs, or file paths |
+| `Enter` / `Esc` | Editor | Submit prompt / confirm selection · Cancel active operation or close overlay |
+| `Ctrl+O` / `Ctrl+T` | View | Expand/collapse tool &amp; report cards · Toggle model thinking display |
+
+---
+
+## Troubleshooting
+
+<details>
+  <summary><strong>Node.js version mismatch (<code>Node &gt;= 22.22.0 required</code>)</strong></summary>
+
+  KATIP requires **Node.js `>=22.22.0`** (ESM / `NodeNext`). The recommended LTS version is pinned in [.nvmrc](.nvmrc) (`24.21.0`). Check with `node -v` and switch via `nvm use` (macOS/Linux) or `nvm-windows` / official installer.
+</details>
+
+<details>
+  <summary><strong>Windows: shell commands fail or <code>bash</code> not found</strong></summary>
+
+  Pi's shell tools require **Git Bash** on Windows. Install [Git for Windows](https://git-scm.com/downloads/win) with default PATH integration and verify using `katip tani`. Note that Windows' built-in Microsoft Store `python3` alias (exit code `49`) is not a real Python interpreter — install Python 3 from python.org or use `python` / `py -3`.
+</details>
+
+<details>
+  <summary><strong>Optional DergiPark DOCX or PRISMA 2020 PNG skipped</strong></summary>
+
+  `kaeu` and `yok-tez` exports work out of the box in pure Node.js. If `dergipark` reports missing Python packages, install:
+  ```bash
+  pip install python-docx lxml matplotlib
+  ```
+  Then confirm status with `katip docx durum` and `katip tani`.
+</details>
+
+<details>
+  <summary><strong>API rate limits (HTTP 429) or gated Hugging Face datasets (HTTP 401/403)</strong></summary>
+
+  KATIP applies exponential backoff and OpenAlex/DataCite fallbacks automatically. For heavy literature reviews or `/scrape` runs, add free polite-pool keys to `~/.katip/.env`: `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `NCBI_API_KEY`, `CORE_API_KEY`, `CROSSREF_MAILTO`, and `UNPAYWALL_EMAIL`. For gated Hugging Face datasets (e.g. CheXpert), set `HF_TOKEN` and accept the dataset terms on Hugging Face.
+</details>
+
+<details>
+  <summary><strong><code>dimensions</code> or <code>unpaywall</code> marked <code>blocked</code></strong></summary>
+
+  `unpaywall` requires `UNPAYWALL_EMAIL` in your shell or `~/.katip/.env`. `dimensions` DOI impact metrics work keyless, while topic/text search via Dimensions DSL v2 requires `DIMENSIONS_API_KEY`. `lens` requires `LENS_API_KEY`. See [.env.example](.env.example).
+</details>
+
+---
+
+## Project Structure &amp; Development
+
+<details>
+  <summary><strong>Directory layout (<code>src/</code>, <code>extensions/</code>, 15 prompts, 15 skills, 3 subagents)</strong></summary>
+
+  <br />
+
+  ```text
+  katip/
+  ├── bin/katip.js                 # CLI entrypoint (Node/Pi checks → dist/index.js)
+  ├── src/                         # CLI, setup wizard, model runtime, Pi bridge & DOCX core
+  ├── extensions/                  # 2 Pi extensions: research-tools/ (38 sources) & docx-export/
+  ├── scripts/                     # Build/install/check scripts & deterministic research engine (.mjs)
+  ├── prompts/                     # 15 workflow prompt templates (/arastir .. /gunluk)
+  ├── skills/                      # 15 bundled skill definitions (SKILL.md)
+  ├── .katip/                      # SYSTEM.md, 3 subagents (researcher, reviewer, verifier), themes
+  ├── metadata/                    # Command catalog (commands.mjs) & 5 built-in DOCX YAML profiles
+  ├── assets/                      # Hero banner (banner.jpg) & 12 dark/light SVG diagrams
+  ├── docs/                        # Extended DOCX export documentation
+  ├── tests/                       # Unit & integration test suite (node:test, 1,423+ tests)
+  └── outputs/ papers/ notes/      # Generated workspace artifacts (gitignored)
+  ```
+</details>
+
+`dist/` is compiled output and must never be edited by hand. After changing code, run:
+
+```bash
+npm run dev                        # Run directly from TypeScript source
+npm run build                      # Compile dist/ and emit .d.ts declarations
+npm run typecheck                  # Strict TypeScript check (tsc --noEmit)
+npm test                           # Full unit & integration test suite (node:test)
+npm run architecture:check         # Verify module boundaries & <= 1,200-line file limit
+node scripts/check-pi-rpc.mjs      # Smoke-test Pi RPC extension & command loading
+npm pack --dry-run                 # Preview npm tarball contents & 2 MiB release budget
+```
+
+### Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| [README.md](README.md) | Default Turkish README (Türkçe ana sayfa) |
+| [REHBER-TR.md](REHBER-TR.md) | Comprehensive Turkish manual: providers, 38 sources, SciDB mirrors &amp; `~/.katip` setup |
+| [docs/docx-disa-aktarma.md](docs/docx-disa-aktarma.md) | KAEÜ, YÖK Tez &amp; DergiPark DOCX export guide (YAML profiles, CSL, `SEQ`/`REF`, preflight) |
+| [RELEASES.md](RELEASES.md) | Full release notes and changelog history |
+| [AGENTS.md](AGENTS.md) | Repository agent contract, provenance rules, and SemVer release policy |
+| [.env.example](.env.example) | Complete environment variable template |
+
+---
+
+## License
+
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.8.0`

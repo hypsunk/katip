@@ -37,7 +37,7 @@ Sembol/refs tablosu ve modül sınırları: `src/AGENTS.md`; öne çıkanlar: `m
 - `dist/` elle düzenlenmez; `npm run build` üretir.
 - **Sürümleme Kuralı (Doğrudan Kararlı SemVer):**
   - Her kod, CI, betik, yapılandırma veya doküman değişikliğinde sürüm numarası doğrudan kararlı sürüm olarak 1 artırılır; `x.x.9` sonrasında yama `0`'lanarak bir üst sürüme geçilir (`0.6.8` → `0.6.9` → `0.7.0`, `0.9.9` → `1.0.0`). `-devNNN` ön sürüm soneki kullanılmaz.
-  - Sürüm artırılırken `package.json`, `package-lock.json` (`npm install --package-lock-only`), `AGENTS.md`, `README.md`, `README.tr.md` ve `RELEASES.md` birlikte senkronize edilir.
+  - Sürüm artırılırken `package.json`, `package-lock.json` (`npm install --package-lock-only`), `AGENTS.md`, `README.md`, `README.en.md` ve `RELEASES.md` birlikte senkronize edilir.
 
 ## KOMUTLAR
 ```bash
