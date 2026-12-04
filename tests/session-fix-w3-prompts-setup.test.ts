@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -132,7 +132,7 @@ describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version 
 		);
 	});
 
-	it("keeps package.json, package-lock.json, AGENTS.md, README.md, README.en.md, and RELEASES.md version in parity", () => {
+	it("keeps package.json, package-lock.json, AGENTS.md, README.md, README.en.md, RELEASES.md, and assets/*.svg version in parity", () => {
 		const pkg = JSON.parse(readRoot("package.json")) as { version: string };
 		const lock = JSON.parse(readRoot("package-lock.json")) as {
 			version: string;
@@ -168,5 +168,18 @@ describe("session-fix w3: prompts, setup web-search seeding, CLI docs & version 
 
 		const releasesMd = readRoot("RELEASES.md");
 		assert.ok(releasesMd.includes(`v${version}`), `RELEASES.md must document v${version}`);
+
+		const svgFiles = readdirSync(join(ROOT, "assets")).filter((f) => f.endsWith(".svg"));
+		assert.ok(svgFiles.length > 0, "assets/ must contain SVG diagrams");
+		for (const file of svgFiles) {
+			const svg = readRoot(join("assets", file));
+			const matches = svg.match(/\bv\d+\.\d+\.\d+\b/g) ?? [];
+			assert.ok(matches.length > 0, `assets/${file} must include version label v${version}`);
+			for (const tag of matches) {
+				assert.equal(tag, `v${version}`, `assets/${file} has stale version ${tag} (expected v${version})`);
+			}
+		}
+		assert.ok(readmeMd.includes(`KATIP v${version}`), `README.md hero SVG alt must reference v${version}`);
+		assert.ok(readmeEnMd.includes(`KATIP v${version}`), `README.en.md hero SVG alt must reference v${version}`);
 	});
 });
