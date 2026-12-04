@@ -359,11 +359,12 @@ test("7 GitHub & public npm publish readiness (identity, handle migration, priva
 		for (const entry of readdirSync(dir, { withFileTypes: true })) {
 			const full = join(dir, entry.name);
 			const rel = relative(appRoot, full).replaceAll("\\", "/");
+			if (skippedDirs.has(entry.name) || skippedRelDirs.has(rel)) continue;
 			if (entry.isDirectory()) {
-				if (skippedDirs.has(entry.name) || skippedRelDirs.has(rel)) continue;
 				scanForLegacyHandle(full);
 				continue;
 			}
+			if (!entry.isFile()) continue;
 			if (skippedFiles.has(entry.name) || binaryExtPattern.test(entry.name)) continue;
 			if (statSync(full).size > 2_000_000) continue;
 			const content = readFileSync(full, "utf8");
@@ -385,11 +386,12 @@ test("7 GitHub & public npm publish readiness (identity, handle migration, priva
 		for (const entry of readdirSync(dir, { withFileTypes: true })) {
 			const full = join(dir, entry.name);
 			const rel = relative(appRoot, full).replaceAll("\\", "/");
+			if (skippedDirs.has(entry.name) || skippedRelDirs.has(rel)) continue;
 			if (entry.isDirectory()) {
-				if (skippedDirs.has(entry.name) || skippedRelDirs.has(rel)) continue;
 				findAgentsFiles(full);
 				continue;
 			}
+			if (!entry.isFile()) continue;
 			if (entry.name === "AGENTS.md" && rel !== "AGENTS.md") {
 				existingNestedAgents.push(rel);
 			}
