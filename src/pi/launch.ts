@@ -143,6 +143,8 @@ export function ensureLaunchWebSearchConfig(
 }
 
 export async function launchPiChat(options: PiRuntimeOptions): Promise<void> {
+	const tui = options.mode !== "rpc" && options.mode !== "json" && !options.oneShotPrompt;
+	const maximizePromise = tui && process.stdout.isTTY ? maximizeTerminalWindow() : undefined;
 	const executables = await resolveAllExecutables();
 	ensureKatipCommandShim(options.appRoot, options.katipAgentDir);
 	ensureKatipWorkspaceScaffold(options.workingDir);
@@ -150,8 +152,7 @@ export async function launchPiChat(options: PiRuntimeOptions): Promise<void> {
 	const explicitPrompt = Boolean(options.oneShotPrompt || options.initialPrompt);
 	const stdin = explicitPrompt && options.mode !== "rpc" && !process.stdin.isTTY ? "ignore" : "inherit";
 	const notice = options.preLaunchNotice ?? "";
-	const tui = options.mode !== "rpc" && options.mode !== "json" && !options.oneShotPrompt;
-	if (tui && process.stdout.isTTY) await maximizeTerminalWindow();
+	if (maximizePromise) await maximizePromise;
 	const katipUi = readKatipUiSettings(resolve(options.katipAgentDir, "settings.json"));
 	if (notice && !tui) process.stderr.write(`${notice}\n`);
 	const env = buildPiEnv(options, executables);

@@ -4,6 +4,13 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.9.2 — 2026-12-04
+
+Windows 11 Windows Terminal (`ConPTY` / DefTerm) altında açılışta tam ekran pencere büyütmenin `PseudoConsoleWindow` vekil penceresine takılması düzeltildi:
+
+- **`PseudoConsoleWindow` dışlama ve `GA_ROOTOWNER` çözümleme (`src/pi/window.ts`):** `v0.9.1` ile `AttachConsole` onarıldığında `GetConsoleWindow()` artık Windows Terminal'ın `WS_VISIBLE` bayraklı `0x0` `PseudoConsoleWindow` penceresini döndürdüğü için 1. adım asıl `CASCADIA_HOSTING_WINDOW_CLASS` penceresi yerine bu vekil pencereye `ShowWindow(3)` gönderiyordu. 1. adım yalnızca gerçek `ConsoleWindowClass` pencereleriyle sınırlandı, `PseudoConsoleWindow` tüm adımlarda dışlandı ve `GetAncestor(..., GA_ROOTOWNER)` / `GetWindow(..., GW_OWNER)` ile sahip terminal çerçevesine doğrudan geçilmesi eklendi.
+- **DefTerm `-Embedding` yedeği, `WM_SYSCOMMAND` ve erken başlatma (`src/pi/window.ts`, `src/pi/launch.ts`):** `WT_SESSION` ortam değişkeninin bulunmadığı Windows 11 DefTerm (`cmd.exe` / `OpenConsole.exe -Embedding`) oturumlarında `OpenConsole` yolu (`Microsoft.WindowsTerminal`) ve IDE-dışı `PseudoConsoleWindow` denetimiyle tek görünür Windows Terminal penceresi yedeği açıldı; `F11` tam ekran koruması (`IsFullMonitor`), `ShowWindow` sonrası `PostMessage(WM_SYSCOMMAND, SC_MAXIMIZE)` yedeği, no-op çıkış kodu (`10`) ile gereksiz `waitForResize` beklemesinin kaldırılması, TTY için `4000 ms` derleme zaman aşımı ve `launchPiChat` başında paralel pencere büyütme eklendi (`mintty`, `wezterm-gui`, `alacritty`, `ConEmu` desteği dâhil).
+
 ## v0.9.1 — 2026-12-04
 
 KATIP'in etkileşimli açılışta terminal penceresini otomatik olarak tam ekrana genişletmesi geri getirildi ve Windows pencere büyütme betiğindeki iki sessiz hata giderildi:
