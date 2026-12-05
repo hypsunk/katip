@@ -801,14 +801,10 @@ export function extractObservedIntegrityByDoi(input: {
 	const scannedSnapshots = new Set<string>();
 
 	for (const receipt of input.receipts ?? []) {
-		const cached = ARTIFACT_DIGEST_CACHE.get(receipt.artifact);
-		const cacheHit = cached !== undefined && matchesArtifactCache(cached, receipt.artifact);
-		const isIntegrityRaw = asRecord(receipt.raw)?.source === "integrity";
-		if (!isIntegrityRaw && !cacheHit) continue;
-		const snapshotId = cacheHit ? cached.id : getArtifactDigest(receipt.artifact, false).id;
+		if (asRecord(receipt.raw)?.source !== "integrity" || receipt.artifact.kind !== "text") continue;
+		const snapshotId = getArtifactDigest(receipt.artifact, false).id;
 		if (!toolSnapshotIds.has(snapshotId)) continue;
 		scannedSnapshots.add(snapshotId);
-		if (!isIntegrityRaw || receipt.artifact.kind !== "text") continue;
 		for (const row of parseIntegrityResultsFromText(receipt.artifact.text)) {
 			recordRow(row.doi, row.status, snapshotId);
 		}

@@ -231,6 +231,61 @@ describe("v1.0.0 engine & provider bugfix regressions", () => {
 				receipts: [],
 			});
 			assert.equal(noMeta.size, 0);
+
+			// Cached non-integrity receipt with identical payload bytes must NOT suppress an official persisted disk integrity snapshot
+			const realDbReceipts = captureReceipts({
+				toolCallId: "tc-real-int",
+				toolName: "katip_science_database_search",
+				isError: false,
+				details: {
+					source: "integrity",
+					results: [{ doi: "10.1000/retracted-real", status: "retracted" }],
+				},
+			});
+			const officialMat = materializeSnapshots({
+				workspaceRoot: ws,
+				workspace: ws,
+				documentPath: "outputs/doc.md",
+				receipts: realDbReceipts,
+			});
+			const collidingArtifact: Artifact = {
+				kind: "text",
+				text: (realDbReceipts[0]!.artifact as { kind: "text"; text: string }).text,
+			};
+			const collidingWebReceipt = makeReceipt({
+				toolCallId: "tc-web-collide",
+				toolName: "fetch_content",
+				url: "https://mirror.example/retracted.json",
+				completenessEvidence: "getirilen tam sayfa metni (120 karakter)",
+				artifact: collidingArtifact,
+				raw: { source: "web" },
+			});
+			// Warm ARTIFACT_DIGEST_CACHE for collidingWebReceipt
+			const webMat = materializeSnapshots({
+				workspaceRoot: ws,
+				workspace: ws,
+				documentPath: "outputs/doc.md",
+				receipts: [collidingWebReceipt],
+			});
+			assert.equal(webMat.snapshots[0]!.id, officialMat.snapshots[0]!.id);
+			const warmWithOfficial = extractObservedIntegrityByDoi({
+				workspaceRoot: ws,
+				snapshots: officialMat.snapshots,
+				receipts: [collidingWebReceipt],
+			});
+			const coldWithOfficial = extractObservedIntegrityByDoi({
+				workspaceRoot: ws,
+				snapshots: officialMat.snapshots,
+				receipts: [{ ...collidingWebReceipt, artifact: { ...collidingArtifact } }],
+			});
+			assert.deepEqual(warmWithOfficial.get("10.1000/retracted-real"), {
+				status: "retracted",
+				snapshotId: officialMat.snapshots[0]!.id,
+			});
+			assert.deepEqual(coldWithOfficial.get("10.1000/retracted-real"), {
+				status: "retracted",
+				snapshotId: officialMat.snapshots[0]!.id,
+			});
 		} finally {
 			rmSync(ws, { recursive: true, force: true });
 		}
