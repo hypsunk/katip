@@ -7,7 +7,7 @@ import {
 } from "docx";
 
 import { normalizeCitationStyle, normalizeCslLocale } from "../../../../scripts/lib/research/csl-formatter.mjs";
-import { postProcessDocx, validateDocx } from "../../ooxml.js";
+import { postProcessDocxBuffer, validateDocxBuffer } from "../../ooxml.js";
 import { createBookmarkedCaptionParagraph, type CrossReferenceTargets } from "../../ooxml-fields.js";
 import { runYokTezPreflight } from "../../preflight.js";
 import { loadDocxProfile, type DocxProfile } from "../../profiles.js";
@@ -16,8 +16,8 @@ import {
 	buildCalloutBox, buildCslBibliographyParagraphs, buildFigureParagraphs, buildRunningHeader,
 	buildSectionFooter, buildStyledTable, collectCaptionsAndTargets, createBodyParagraph,
 	createCenteredHeading, createYokTheme, findPrismaImageIfPresent, formatIntegrityCountsLine, getVerdictColors,
-	makeSimpleCell, parseInlineRuns, parseProvenanceSummary, parseVerificationSummary, stripLeadingHeadingNumber,
-	type FigureCaptionInfo, type ProvenanceSummary, type TableCaptionInfo,
+	makeSimpleCell, parseInlineRuns, parseProvenanceSummary, parseVerificationSummary, preloadFigureAssets, stripLeadingHeadingNumber,
+	type FigureCaptionInfo, type PreloadedFigureAsset, type ProvenanceSummary, type TableCaptionInfo,
 	type VerificationSummary, type YokTheme,
 } from "./helpers.js";
 import { exportKaeuDocx } from "./kaeu.js";
@@ -289,6 +289,8 @@ function buildMainBodySections(
 	locale: string,
 	outPath: string,
 	workspace?: string,
+	prismaImgFallback = "",
+	preloadedFigures?: ReadonlyMap<string, PreloadedFigureAsset | null>,
 ): ISectionOptions[] {
 	const sections: ISectionOptions[] = [];
 	const runningHeader = buildRunningHeader(ir.title || "Literatür Taraması", theme);
@@ -384,7 +386,7 @@ function buildMainBodySections(
 			} else if (block.type === "figure") {
 				const figInfo = { number: block.number || renderedFigureBookmarks.size + 1, caption: block.caption || sec.title, imagePath: block.imagePath, bookmarkId: block.bookmarkId || `katip_sekil_${block.number || renderedFigureBookmarks.size + 1}` };
 				renderedFigureBookmarks.add(figInfo.bookmarkId);
-				currentPortraitChildren.push(...buildFigureParagraphs(figInfo, theme, ir, outPath, workspace));
+				currentPortraitChildren.push(...buildFigureParagraphs(figInfo, theme, ir, outPath, workspace, preloadedFigures));
 			} else if (block.type === "table") {
 				const capInfo = tableCaptions[tableIdx] ?? { number: block.number ?? tableIdx + 1, caption: block.caption ?? sec.title, wide: Boolean(block.wide), bookmarkId: block.bookmarkId ?? `katip_tablo_${tableIdx + 1}` };
 				tableIdx += 1;
@@ -414,8 +416,8 @@ function buildMainBodySections(
 			if (renderedFigureBookmarks.has(fig.bookmarkId)) continue;
 			if (fig.sectionTitle === sec.title) {
 				renderedFigureBookmarks.add(fig.bookmarkId);
-				const resolvedImg = fig.imagePath || findPrismaImageIfPresent(ir, outPath, workspace);
-				currentPortraitChildren.push(...buildFigureParagraphs({ ...fig, imagePath: resolvedImg }, theme, ir, outPath, workspace));
+				const resolvedImg = fig.imagePath || prismaImgFallback;
+				currentPortraitChildren.push(...buildFigureParagraphs({ ...fig, imagePath: resolvedImg }, theme, ir, outPath, workspace, preloadedFigures));
 			}
 		}
 	});
@@ -424,8 +426,8 @@ function buildMainBodySections(
 	for (const fig of figureCaptions) {
 		if (renderedFigureBookmarks.has(fig.bookmarkId)) continue;
 		renderedFigureBookmarks.add(fig.bookmarkId);
-		const resolvedImg = fig.imagePath || findPrismaImageIfPresent(ir, outPath, workspace);
-		currentPortraitChildren.push(...buildFigureParagraphs({ ...fig, imagePath: resolvedImg }, theme, ir, outPath, workspace));
+		const resolvedImg = fig.imagePath || prismaImgFallback;
+		currentPortraitChildren.push(...buildFigureParagraphs({ ...fig, imagePath: resolvedImg }, theme, ir, outPath, workspace, preloadedFigures));
 	}
 
 	currentPortraitChildren.push(
@@ -471,6 +473,7 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 			profile: activeProfile,
 			citationStyle: activeCitationStyle,
 			locale: activeLocale,
+			preflight: false,
 		}));
 	}
 	const theme = createYokTheme(activeProfile);
@@ -482,6 +485,20 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 	const provenanceInfo = parseProvenanceSummary(ir.provenanceRaw, ir.sources, ir.integrityReport);
 
 	const resolvedOut = resolve(outPath);
+	const needsPrismaFallback = figureCaptions.some((f) => !f.imagePath);
+	const prismaImgFallback = needsPrismaFallback ? findPrismaImageIfPresent(ir, resolvedOut, options.workspace) : "";
+	const figPathsToPreload: string[] = [];
+	for (const sec of bodySections) {
+		for (const blk of sec.blocks) if (blk.type === "figure" && blk.imagePath) figPathsToPreload.push(blk.imagePath);
+	}
+	for (const f of figureCaptions) {
+		const p = f.imagePath || prismaImgFallback;
+		if (p) figPathsToPreload.push(p);
+	}
+	const preloadedFigures = figPathsToPreload.length > 0
+		? await preloadFigureAssets(figPathsToPreload, ir, resolvedOut, options.workspace)
+		: undefined;
+
 	const sections: ISectionOptions[] = [];
 	if (activeProfile.frontMatterOrder.includes("cover")) {
 		sections.push(buildCoverSection(ir, verificationInfo, theme, isThesis));
@@ -491,7 +508,7 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 	sections.push(
 		...buildMainBodySections(
 			ir, bodySections, tableCaptions, figureCaptions, targets, verificationInfo, provenanceInfo,
-			theme, activeCitationStyle, activeLocale, resolvedOut, options.workspace,
+			theme, activeCitationStyle, activeLocale, resolvedOut, options.workspace, prismaImgFallback, preloadedFigures,
 		),
 	);
 
@@ -508,7 +525,7 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 		styles: {
 			default: {
 				document: {
-					run: { font: theme.fontBody, size: theme.twips.bodySizeHalfPt, color: theme.colors.text },
+					run: { font: theme.fontBody, size: theme.twips.bodySizeHalfPt, color: theme.colors.text, language: { value: activeLocale } },
 					paragraph: { spacing: { line: theme.twips.lineTwip, lineRule: LineRuleType.AUTO, after: activeProfile.paragraph.spacingAfterTwip } },
 				},
 			},
@@ -518,10 +535,10 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 	});
 
 	mkdirSync(dirname(resolvedOut), { recursive: true });
-	writeFileSync(resolvedOut, await Packer.toBuffer(doc));
-
-	await postProcessDocx(resolvedOut, { updateFields: true, lang: activeLocale });
-	const validation = await validateDocx(resolvedOut);
+	const packed = await Packer.toBuffer(doc);
+	const { buffer: finalBuffer } = await postProcessDocxBuffer(packed, { updateFields: true, lang: activeLocale });
+	writeFileSync(resolvedOut, finalBuffer);
+	const validation = await validateDocxBuffer(finalBuffer);
 
 	return attachPreflight({
 		pluginId: "yok-tez",

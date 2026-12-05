@@ -12,6 +12,7 @@ Kullanım:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -20,22 +21,65 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
-
 from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.oxml import OxmlElement, parse_xml
-from docx.oxml.ns import nsdecls, qn
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Cm, Inches, Pt, RGBColor
 from lxml import etree
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+# Precomputed OOXML qualified names, Pt cache, and shared colors
+_QN_W_W = qn("w:w")
+_QN_W_TYPE = qn("w:type")
+_QN_W_FILL = qn("w:fill")
+_QN_W_VAL = qn("w:val")
+_QN_W_SZ = qn("w:sz")
+_QN_W_SPACE = qn("w:space")
+_QN_W_COLOR = qn("w:color")
+_QN_W_FLDCHARTYPE = qn("w:fldCharType")
+_QN_XML_SPACE = qn("xml:space")
+_QN_W_ID = qn("w:id")
+_QN_W_NAME = qn("w:name")
+_QN_W_FMT = qn("w:fmt")
+_QN_W_TBLBORDERS = qn("w:tblBorders")
+_TCMAR_TEMPLATE_CACHE: dict[tuple[int, int, int, int], Any] = {}
+_PT_CACHE: dict[float, Pt] = {}
+
+
+def _pt(size: float) -> Pt:
+    cached = _PT_CACHE.get(size)
+    if cached is None:
+        cached = Pt(size)
+        _PT_CACHE[size] = cached
+    return cached
+
+
+_COLOR_NAVY = RGBColor(0x1B, 0x36, 0x5D)
+_COLOR_SLATE = RGBColor(0x47, 0x55, 0x69)
+_COLOR_TEXT = RGBColor(0x11, 0x18, 0x27)
+_COLOR_TITLE = RGBColor(0x0F, 0x17, 0x2A)
+_COLOR_H2 = RGBColor(0x2C, 0x3E, 0x50)
+_COLOR_H3 = RGBColor(0x33, 0x41, 0x55)
+
+_MPL_CACHE: tuple[Any, Any, Any] | None = None
+
+
+def _get_matplotlib() -> tuple[Any, Any, Any]:
+    """Lazy-import matplotlib Agg backend only when a PRISMA flowchart is actually rendered."""
+    global _MPL_CACHE
+    if _MPL_CACHE is None:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
+
+        _MPL_CACHE = (plt, FancyArrowPatch, FancyBboxPatch)
+    return _MPL_CACHE
 
 # ---------------------------------------------------------------------------
 # PRISMA 2020 Flowchart (matplotlib Agg, 300 DPI, Türkçe)
@@ -43,7 +87,7 @@ W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
 
 def _draw_box(
-    ax: plt.Axes,
+    ax: Any,
     cx: float,
     cy: float,
     w: float,
@@ -55,6 +99,7 @@ def _draw_box(
     fontsize: float = 8.5,
     bold_first_line: bool = False,
 ) -> None:
+    _, _, FancyBboxPatch = _get_matplotlib()
     box = FancyBboxPatch(
         (cx - w / 2.0, cy - h / 2.0),
         w,
@@ -108,13 +153,14 @@ def _draw_box(
 
 
 def _draw_arrow(
-    ax: plt.Axes,
+    ax: Any,
     x1: float,
     y1: float,
     x2: float,
     y2: float,
     color: str = "#1B365D",
 ) -> None:
+    _, FancyArrowPatch, _ = _get_matplotlib()
     arrow = FancyArrowPatch(
         (x1, y1),
         (x2, y2),
@@ -127,8 +173,9 @@ def _draw_arrow(
 
 
 def _draw_stage_band(
-    ax: plt.Axes, y_center: float, height: float, label: str, facecolor: str, edgecolor: str
+    ax: Any, y_center: float, height: float, label: str, facecolor: str, edgecolor: str
 ) -> None:
+    _, _, FancyBboxPatch = _get_matplotlib()
     band = FancyBboxPatch(
         (0.015, y_center - height / 2.0),
         0.055,
@@ -155,6 +202,9 @@ def _draw_stage_band(
     )
 
 
+_INT_RE = re.compile(r"-?\d+")
+
+
 def _safe_int(val: Any, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
@@ -163,7 +213,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
     s = str(val).strip()
     if not s:
         return default
-    m = re.search(r"-?\d+", s)
+    m = _INT_RE.search(s)
     return int(m.group(0)) if m else default
 
 
@@ -194,6 +244,7 @@ def _tr_lower(text: str) -> str:
 
 
 def render_prisma_flowchart(prisma: dict[str, Any], out_path: Path) -> None:
+    plt, _, _ = _get_matplotlib()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     identified = _safe_int(prisma.get("identified"), 0)
@@ -379,8 +430,19 @@ def render_prisma_flowchart(prisma: dict[str, Any], out_path: Path) -> None:
     )
 
     plt.tight_layout(pad=0.3)
-    fig.savefig(str(out_path), dpi=300, bbox_inches="tight", facecolor="#FFFFFF")
-    plt.close(fig)
+    tmp_path = out_path.with_name(f".{out_path.stem}.{os.getpid()}.tmp{out_path.suffix}")
+    try:
+        fig.savefig(str(tmp_path), format="png", dpi=300, bbox_inches="tight", facecolor="#FFFFFF")
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        plt.close(fig)
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +453,11 @@ _INLINE_TOKEN_RE = re.compile(
     r"(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\([^)]+\))"
 )
 _CROSS_REF_RE = re.compile(r"(?<![\w])(Tablo|Şekil)\s+(\d+)(?!\d)", re.IGNORECASE | re.UNICODE)
+_HAS_XREF_WORD_RE = re.compile(r"(?:tablo|şekil)\s+\d", re.IGNORECASE | re.UNICODE)
+_SAFE_BM_SUB_RE = re.compile(r"[^A-Za-z0-9_]")
+_SAFE_BM_LEAD_RE = re.compile(r"^[A-Za-z_]")
+_HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+_KW_SPLIT_RE = re.compile(r"[,;]")
 _RASTER_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp"})
 _DEFAULT_FONT = "Times New Roman"
 _ACTIVE_FONT = _DEFAULT_FONT
@@ -467,8 +534,8 @@ def _apply_section_geometry(
 
 
 def _sanitize_bookmark_id(raw: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", (raw or "").strip())
-    if cleaned and not re.match(r"^[A-Za-z_]", cleaned):
+    cleaned = _SAFE_BM_SUB_RE.sub("_", (raw or "").strip())
+    if cleaned and not _SAFE_BM_LEAD_RE.match(cleaned):
         cleaned = f"b_{cleaned}"
     return (cleaned or "katip_ref")[:40]
 
@@ -481,7 +548,7 @@ def _style_run(
     base_color: RGBColor | None = None,
 ) -> None:
     run.font.name = _ACTIVE_FONT
-    run.font.size = Pt(font_size)
+    run.font.size = _pt(font_size)
     if bold:
         run.bold = True
     if italic:
@@ -502,29 +569,26 @@ def _append_complex_field(
     r_begin = paragraph.add_run()
     _style_run(r_begin, font_size, bold, italic, base_color)
     fld_begin = OxmlElement("w:fldChar")
-    fld_begin.set(qn("w:fldCharType"), "begin")
+    fld_begin.set(_QN_W_FLDCHARTYPE, "begin")
     r_begin._r.append(fld_begin)
 
     r_instr = paragraph.add_run()
-    _style_run(r_instr, font_size, bold, italic, base_color)
     instr = OxmlElement("w:instrText")
-    instr.set(qn("xml:space"), "preserve")
+    instr.set(_QN_XML_SPACE, "preserve")
     instr.text = f" {instruction.strip()} "
     r_instr._r.append(instr)
 
     r_sep = paragraph.add_run()
-    _style_run(r_sep, font_size, bold, italic, base_color)
     fld_sep = OxmlElement("w:fldChar")
-    fld_sep.set(qn("w:fldCharType"), "separate")
+    fld_sep.set(_QN_W_FLDCHARTYPE, "separate")
     r_sep._r.append(fld_sep)
 
     r_val = paragraph.add_run(fallback_text)
     _style_run(r_val, font_size, bold, italic, base_color)
 
     r_end = paragraph.add_run()
-    _style_run(r_end, font_size, bold, italic, base_color)
     fld_end = OxmlElement("w:fldChar")
-    fld_end.set(qn("w:fldCharType"), "end")
+    fld_end.set(_QN_W_FLDCHARTYPE, "end")
     r_end._r.append(fld_end)
 
 
@@ -539,7 +603,11 @@ def _add_plain_with_cross_refs(
 ) -> None:
     if not text:
         return
-    if not cross_ref_targets or (not cross_ref_targets.get("tables") and not cross_ref_targets.get("figures")):
+    if (
+        not cross_ref_targets
+        or (not cross_ref_targets.get("tables") and not cross_ref_targets.get("figures"))
+        or not _HAS_XREF_WORD_RE.search(text)
+    ):
         run = paragraph.add_run(text)
         _style_run(run, font_size, bold, italic, base_color)
         return
@@ -548,7 +616,7 @@ def _add_plain_with_cross_refs(
     figures_map = cross_ref_targets.get("figures") or {}
     last_idx = 0
     for match in _CROSS_REF_RE.finditer(text):
-        is_table = _tr_lower(match.group(1)) == "tablo"
+        is_table = match.group(1)[0] in ("T", "t")
         num = int(match.group(2))
         bookmark_id = tables_map.get(num) if is_table else figures_map.get(num)
         if not bookmark_id:
@@ -620,6 +688,11 @@ def add_formatted_runs(
     cross_ref_targets: dict[str, dict[int, str]] | None = None,
 ) -> None:
     """Markdown satır içi biçimlendirmelerini (**kalın**, *italik*, `kod`, [metin](url)) ve Tablo/Şekil REF alanlarını run'lara dönüştürür."""
+    if not text:
+        return
+    if "*" not in text and "`" not in text and "[" not in text:
+        _add_plain_with_cross_refs(paragraph, text, font_size, False, False, base_color, cross_ref_targets)
+        return
     parts = _INLINE_TOKEN_RE.split(text)
     for part in parts:
         if not part:
@@ -728,29 +801,33 @@ def add_apa_reference_paragraph(doc: Document, source: dict[str, Any]) -> None:
 
 def _set_cell_shading(cell, fill_hex: str) -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
-    shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>')
+    shd = OxmlElement("w:shd")
+    shd.set(_QN_W_FILL, fill_hex)
     tc_pr.append(shd)
 
 
 def _set_cell_margins(cell, top: int = 60, bottom: int = 60, left: int = 90, right: int = 90) -> None:
-    tc_pr = cell._tc.get_or_add_tcPr()
-    tc_mar = OxmlElement("w:tcMar")
-    for side, val in (("top", top), ("bottom", bottom), ("left", left), ("right", right)):
-        node = OxmlElement(f"w:{side}")
-        node.set(qn("w:w"), str(val))
-        node.set(qn("w:type"), "dxa")
-        tc_mar.append(node)
-    tc_pr.append(tc_mar)
+    key = (top, bottom, left, right)
+    tpl = _TCMAR_TEMPLATE_CACHE.get(key)
+    if tpl is None:
+        tpl = OxmlElement("w:tcMar")
+        for side, val in (("top", top), ("bottom", bottom), ("left", left), ("right", right)):
+            node = OxmlElement(f"w:{side}")
+            node.set(_QN_W_W, str(val))
+            node.set(_QN_W_TYPE, "dxa")
+            tpl.append(node)
+        _TCMAR_TEMPLATE_CACHE[key] = tpl
+    cell._tc.get_or_add_tcPr().append(copy.deepcopy(tpl))
 
 
 def _set_cell_bottom_border(cell, sz: str = "6", color: str = "000000") -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
     tc_borders = OxmlElement("w:tcBorders")
     bottom = OxmlElement("w:bottom")
-    bottom.set(qn("w:val"), "single")
-    bottom.set(qn("w:sz"), sz)
-    bottom.set(qn("w:space"), "0")
-    bottom.set(qn("w:color"), color)
+    bottom.set(_QN_W_VAL, "single")
+    bottom.set(_QN_W_SZ, sz)
+    bottom.set(_QN_W_SPACE, "0")
+    bottom.set(_QN_W_COLOR, color)
     tc_borders.append(bottom)
     tc_pr.append(tc_borders)
 
@@ -758,7 +835,7 @@ def _set_cell_bottom_border(cell, sz: str = "6", color: str = "000000") -> None:
 def apply_booktabs_borders(table) -> None:
     """3-çizgili akademik booktabs tablo kenarlıkları (üst kalın, başlık altı orta, alt kalın; dikey çizgi yok)."""
     tbl_pr = table._tbl.tblPr
-    for existing in tbl_pr.findall(qn("w:tblBorders")):
+    for existing in tbl_pr.findall(_QN_W_TBLBORDERS):
         tbl_pr.remove(existing)
 
     tbl_borders = OxmlElement("w:tblBorders")
@@ -772,11 +849,11 @@ def apply_booktabs_borders(table) -> None:
     }
     for edge, (val, sz, color) in specs.items():
         el = OxmlElement(f"w:{edge}")
-        el.set(qn("w:val"), val)
+        el.set(_QN_W_VAL, val)
         if val != "none":
-            el.set(qn("w:sz"), sz)
-            el.set(qn("w:space"), "0")
-            el.set(qn("w:color"), color)
+            el.set(_QN_W_SZ, sz)
+            el.set(_QN_W_SPACE, "0")
+            el.set(_QN_W_COLOR, color)
         tbl_borders.append(el)
     tbl_pr.append(tbl_borders)
 
@@ -1007,49 +1084,118 @@ def _add_booktabs_table(
     tbl.autofit = True
     apply_booktabs_borders(tbl)
 
+    # Snapshot rows & cache per-row cells once to avoid python-docx O(R*C^2) XML grid traversals.
+    all_rows = list(tbl.rows)
+    pt0 = _pt(0)
+    pt95 = _pt(9.5)
+
     # Header row
-    hdr_row = tbl.rows[0]
+    hdr_row = all_rows[0]
     mark_row_header_and_cantsplit(hdr_row, is_header=True)
+    hdr_cells = hdr_row.cells
     for col_idx, htext in enumerate(headers):
-        cell = hdr_row.cells[col_idx]
+        cell = hdr_cells[col_idx]
         cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
         _set_cell_shading(cell, "F1F5F9")
         _set_cell_margins(cell, top=60, bottom=60, left=80, right=80)
         _set_cell_bottom_border(cell, sz="6", color="000000")
         p = cell.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        p.paragraph_format.space_before = Pt(0)
-        p.paragraph_format.space_after = Pt(0)
-        p.paragraph_format.line_spacing = 1.05
+        pf = p.paragraph_format
+        pf.space_before = pt0
+        pf.space_after = pt0
+        pf.line_spacing = 1.05
         r = p.add_run(htext)
         r.bold = True
         r.font.name = _ACTIVE_FONT
-        r.font.size = Pt(9.5)
+        r.font.size = pt95
 
-    # Body rows
-    for r_idx, row_data in enumerate(rows):
-        row = tbl.rows[r_idx + 1]
-        mark_row_header_and_cantsplit(row, is_header=False)
+    # Body rows: clone prebuilt lxml templates for tcMar/vAlign/pPr/rPr to avoid python-docx per-cell proxy overhead (~15x faster).
+    from docx.text.paragraph import Paragraph as _DocxParagraph
+
+    has_xref_targets = bool(cross_ref_targets and (cross_ref_targets.get("tables") or cross_ref_targets.get("figures")))
+    body_mar_tpl = _TCMAR_TEMPLATE_CACHE.get((50, 50, 80, 80))
+    if body_mar_tpl is None:
+        body_mar_tpl = OxmlElement("w:tcMar")
+        for side, val_s in (("top", "50"), ("bottom", "50"), ("left", "80"), ("right", "80")):
+            node = OxmlElement(f"w:{side}")
+            node.set(_QN_W_W, val_s)
+            node.set(_QN_W_TYPE, "dxa")
+            body_mar_tpl.append(node)
+        _TCMAR_TEMPLATE_CACHE[(50, 50, 80, 80)] = body_mar_tpl
+
+    valign_top_tpl = OxmlElement("w:vAlign")
+    valign_top_tpl.set(_QN_W_VAL, "top")
+
+    body_ppr_tpl = OxmlElement("w:pPr")
+    jc_left = OxmlElement("w:jc")
+    jc_left.set(_QN_W_VAL, "left")
+    spacing_el = OxmlElement("w:spacing")
+    spacing_el.set(qn("w:before"), "0")
+    spacing_el.set(qn("w:after"), "0")
+    spacing_el.set(qn("w:line"), "252")
+    spacing_el.set(qn("w:lineRule"), "auto")
+    body_ppr_tpl.append(spacing_el)
+    body_ppr_tpl.append(jc_left)
+
+    body_rpr_tpl = OxmlElement("w:rPr")
+    rfonts_el = OxmlElement("w:rFonts")
+    rfonts_el.set(qn("w:ascii"), _ACTIVE_FONT)
+    rfonts_el.set(qn("w:hAnsi"), _ACTIVE_FONT)
+    sz_el = OxmlElement("w:sz")
+    sz_el.set(_QN_W_VAL, "19")
+    sz_cs_el = OxmlElement("w:szCs")
+    sz_cs_el.set(_QN_W_VAL, "19")
+    body_rpr_tpl.append(rfonts_el)
+    body_rpr_tpl.append(sz_el)
+    body_rpr_tpl.append(sz_cs_el)
+
+    cant_split_tpl = OxmlElement("w:cantSplit")
+    tag_wr = f"{{{W_NS}}}r"
+    tag_wt = f"{{{W_NS}}}t"
+    deepcopy = copy.deepcopy
+    make_el = etree.SubElement
+
+    for row, row_data in zip(all_rows[1:], rows):
+        tr = row._tr
+        tr.get_or_add_trPr().append(deepcopy(cant_split_tpl))
+        tc_list = tr.tc_lst
+        row_len = len(row_data)
         for col_idx in range(ncols):
-            val = row_data[col_idx] if col_idx < len(row_data) else ""
-            cell = row.cells[col_idx]
-            cell.vertical_alignment = WD_ALIGN_VERTICAL.TOP
-            _set_cell_margins(cell, top=50, bottom=50, left=80, right=80)
-            p = cell.paragraphs[0]
-            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            p.paragraph_format.space_before = Pt(0)
-            p.paragraph_format.space_after = Pt(0)
-            p.paragraph_format.line_spacing = 1.05
-            add_formatted_runs(p, val, font_size=9.5, cross_ref_targets=cross_ref_targets)
+            val = row_data[col_idx] if col_idx < row_len else ""
+            tc = tc_list[col_idx]
+            tc_pr = tc.get_or_add_tcPr()
+            tc_pr.append(deepcopy(body_mar_tpl))
+            tc_pr.append(deepcopy(valign_top_tpl))
+            p_el = tc.p_lst[0]
+            p_el.insert(0, deepcopy(body_ppr_tpl))
+            if not val:
+                continue
+            if (
+                "*" not in val
+                and "`" not in val
+                and "[" not in val
+                and "\n" not in val
+                and "\t" not in val
+                and (not has_xref_targets or not _HAS_XREF_WORD_RE.search(val))
+            ):
+                r_el = make_el(p_el, tag_wr)
+                r_el.append(deepcopy(body_rpr_tpl))
+                t_el = make_el(r_el, tag_wt)
+                if val[0].isspace() or val[-1].isspace():
+                    t_el.set(_QN_XML_SPACE, "preserve")
+                t_el.text = val
+            else:
+                add_formatted_runs(_DocxParagraph(p_el, tbl), val, font_size=9.5, cross_ref_targets=cross_ref_targets)
 
     sp = doc.add_paragraph()
-    sp.paragraph_format.space_before = Pt(0)
-    sp.paragraph_format.space_after = Pt(4)
+    sp.paragraph_format.space_before = pt0
+    sp.paragraph_format.space_after = _pt(4)
 
 
 def _resolve_figure_path(image_path: str, ir: dict[str, Any]) -> Path | None:
     raw = (image_path or "").strip()
-    if not raw or re.match(r"^https?://", raw, re.IGNORECASE):
+    if not raw or _HTTP_URL_RE.match(raw):
         return None
     p = Path(raw)
     if p.is_absolute():
@@ -1209,7 +1355,7 @@ def _extract_tr_abstract_from_sections(raw_sections: list[dict[str, Any]]) -> tu
                 continue
             m = _TR_KW_LINE_RE.match(txt)
             if m:
-                kws = [k.strip(" .;,*") for k in re.split(r"[,;]", m.group(1)) if k.strip(" .;,*")]
+                kws = [k.strip(" .;,*") for k in _KW_SPLIT_RE.split(m.group(1)) if k.strip(" .;,*")]
             else:
                 paras.append(txt)
         if paras or kws:
@@ -1295,12 +1441,19 @@ def _resolve_review_type_labels(metadata: dict[str, Any], has_prisma: bool) -> d
     }
 
 
-def build_dergipark_docx(ir: dict[str, Any], out_docx: Path, prisma_img: Path) -> bool:
+def build_dergipark_docx(
+    ir: dict[str, Any],
+    out_docx: Path,
+    prisma_img: Path,
+    *,
+    reuse_prisma_img: bool = False,
+    strip_metadata: bool = False,
+) -> bool:
     global _ACTIVE_FONT
     out_docx.parent.mkdir(parents=True, exist_ok=True)
     prisma_data = ir.get("prisma") or {}
     has_prisma = _has_prisma_counts(prisma_data)
-    if has_prisma:
+    if has_prisma and not (reuse_prisma_img and prisma_img.is_file()):
         render_prisma_flowchart(prisma_data, prisma_img)
 
     layout = _extract_profile_layout(ir)
@@ -1326,6 +1479,7 @@ def build_dergipark_docx(ir: dict[str, Any], out_docx: Path, prisma_img: Path) -
             portrait_margins=portrait_margins,
             landscape_margins=landscape_margins,
             box_width_cm=box_width_cm,
+            strip_metadata=strip_metadata,
         )
     finally:
         _ACTIVE_FONT = _DEFAULT_FONT
@@ -1343,6 +1497,7 @@ def _build_dergipark_docx_body(
     portrait_margins: tuple[float, float, float, float],
     landscape_margins: tuple[float, float, float, float],
     box_width_cm: float,
+    strip_metadata: bool = False,
 ) -> bool:
     doc = Document()
     _configure_styles(doc, font_name=_ACTIVE_FONT, body_size_pt=body_size_pt)
@@ -1635,14 +1790,66 @@ def _build_dergipark_docx_body(
         for src in ir.get("sources") or []:
             add_apa_reference_paragraph(doc, src)
 
+    _apply_in_memory_ooxml_settings(doc, lang=doc_lang, strip_metadata=strip_metadata)
     doc.save(str(out_docx))
-    postprocess_ooxml(out_docx, lang=doc_lang)
     return has_prisma
 
 
 # ---------------------------------------------------------------------------
-# OOXML Post-processing (lxml: updateFields + tr-TR lang)
+# OOXML Post-processing (in-memory before doc.save + legacy postprocess_ooxml)
 # ---------------------------------------------------------------------------
+
+
+def _apply_in_memory_ooxml_settings(doc: Document, lang: str = "tr-TR", strip_metadata: bool = False) -> None:
+    """word/settings.xml updateFields, word/styles.xml lang ve isteğe bağlı kör hakemlik üstveri temizliğini bellekte uygular."""
+    settings_el = doc.settings.element
+    existing_uf = settings_el.find(f"{{{W_NS}}}updateFields")
+    if existing_uf is None:
+        uf = etree.SubElement(settings_el, f"{{{W_NS}}}updateFields")
+        uf.set(f"{{{W_NS}}}val", "true")
+    else:
+        existing_uf.set(f"{{{W_NS}}}val", "true")
+
+    styles_el = doc.styles.element
+    doc_defaults = styles_el.find(f"{{{W_NS}}}docDefaults")
+    if doc_defaults is None:
+        doc_defaults = etree.Element(f"{{{W_NS}}}docDefaults")
+        styles_el.insert(0, doc_defaults)
+    rpr_def = doc_defaults.find(f"{{{W_NS}}}rPrDefault")
+    if rpr_def is None:
+        rpr_def = etree.SubElement(doc_defaults, f"{{{W_NS}}}rPrDefault")
+    rpr = rpr_def.find(f"{{{W_NS}}}rPr")
+    if rpr is None:
+        rpr = etree.SubElement(rpr_def, f"{{{W_NS}}}rPr")
+    lang_el = rpr.find(f"{{{W_NS}}}lang")
+    if lang_el is None:
+        lang_el = etree.SubElement(rpr, f"{{{W_NS}}}lang")
+    lang_el.set(f"{{{W_NS}}}val", lang)
+
+    if strip_metadata:
+        cp = doc.core_properties
+        cp.author = ""
+        cp.last_modified_by = ""
+        cp.comments = ""
+        cp.keywords = ""
+        pkg = doc.part.package
+        if pkg is not None:
+            for part in pkg.iter_parts():
+                if str(part.partname) == "/docProps/app.xml":
+                    blob = part.blob
+                    if blob:
+                        app_root = etree.fromstring(blob)
+                        modified = False
+                        for child in app_root:
+                            local = etree.QName(child).localname
+                            if local in ("Company", "Manager") and (child.text or "").strip():
+                                child.text = None
+                                modified = True
+                        if modified:
+                            part._blob = etree.tostring(
+                                app_root, xml_declaration=True, encoding="UTF-8", standalone="yes"
+                            )
+                    break
 
 
 def postprocess_ooxml(docx_path: Path, lang: str = "tr-TR") -> None:
@@ -1697,7 +1904,11 @@ def main() -> None:
     parser.add_argument("--ir", required=True, help="KATIP IR JSON dosya yolu")
     parser.add_argument("--out", required=True, help="Çıktı DOCX dosya yolu")
     parser.add_argument("--prisma-img", required=True, help="Çıktı PRISMA PNG dosya yolu")
+    parser.add_argument("--blind-ir", required=False, help="İsteğe bağlı kör hakemlik IR JSON dosya yolu")
+    parser.add_argument("--blind-out", required=False, help="İsteğe bağlı kör hakemlik çıktı DOCX dosya yolu")
     args = parser.parse_args()
+    if bool(args.blind_ir) != bool(args.blind_out):
+        parser.error("--blind-ir ve --blind-out bayrakları birlikte belirtilmelidir.")
 
     ir_path = Path(args.ir)
     out_docx = Path(args.out)
@@ -1708,6 +1919,19 @@ def main() -> None:
 
     prisma_generated = build_dergipark_docx(ir, out_docx, prisma_img)
     print(f"Generated DOCX: {out_docx} ({out_docx.stat().st_size} bytes)")
+    if args.blind_ir and args.blind_out:
+        blind_ir_path = Path(args.blind_ir)
+        blind_out_docx = Path(args.blind_out)
+        with blind_ir_path.open("r", encoding="utf-8") as bfh:
+            blind_ir = json.load(bfh)
+        build_dergipark_docx(
+            blind_ir,
+            blind_out_docx,
+            prisma_img,
+            reuse_prisma_img=prisma_generated,
+            strip_metadata=True,
+        )
+        print(f"Generated blind-review DOCX: {blind_out_docx} ({blind_out_docx.stat().st_size} bytes)")
     if prisma_generated and prisma_img.exists():
         print(f"Generated PRISMA PNG: {prisma_img} ({prisma_img.stat().st_size} bytes)")
     else:

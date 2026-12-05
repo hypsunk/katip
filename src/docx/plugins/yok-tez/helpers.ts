@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import {
 	AlignmentType, BorderStyle, ExternalHyperlink, Footer, Header, HeadingLevel, ImageRun,
@@ -17,6 +18,7 @@ export interface YokTheme {
 	fontBody: string;
 	fontMono: string;
 	alignment: (typeof AlignmentType)[keyof typeof AlignmentType];
+	defaultRunColor: string;
 	colors: {
 		navy: string;
 		navyLight: string;
@@ -70,13 +72,14 @@ const ALIGNMENT_MAP: Record<DocxParagraphAlignment, (typeof AlignmentType)[keyof
 	right: AlignmentType.RIGHT,
 };
 
-export function createYokTheme(profile: DocxProfile): YokTheme {
+export function createYokTheme(profile: DocxProfile, defaultRunColor?: string): YokTheme {
 	return {
 		profile,
 		twips: profileToTwips(profile),
 		fontBody: profile.font.body,
 		fontMono: profile.font.mono,
 		alignment: ALIGNMENT_MAP[profile.paragraph.alignment] ?? AlignmentType.JUSTIFIED,
+		defaultRunColor: defaultRunColor ?? profile.colors.text,
 		colors: {
 			navy: profile.colors.primary,
 			navyLight: profile.colors.accentLight,
@@ -95,6 +98,23 @@ export function createYokTheme(profile: DocxProfile): YokTheme {
 	};
 }
 
+const INLINE_TOKEN_RE = /(\[([^\]]+)\]\((https?:\/\/[^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*|_([^_]+)_)/gu;
+const HAS_INLINE_SYNTAX_RE = /[*`_[]/u;
+
+/**
+ * Strips run properties matching `w:docDefaults` and omits explicit `bold: false` / `italics: false`
+ * to cut redundant OOXML `<w:rPr>` bloat (assumes a non-bold, non-italic base paragraph style such as `Normal`/plain `para()`).
+ */
+export function compactRunStyle(style: InlineStyle, theme: YokTheme): InlineStyle {
+	const out: InlineStyle = {};
+	if (style.font && style.font !== theme.fontBody) out.font = style.font;
+	if (style.size !== undefined && style.size !== theme.twips.bodySizeHalfPt) out.size = style.size;
+	if (style.color && style.color !== theme.defaultRunColor) out.color = style.color;
+	if (style.bold === true) out.bold = true;
+	if (style.italics === true) out.italics = true;
+	return out;
+}
+
 function pushTextOrCrossRef(nodes: ParagraphChild[], text: string, style: InlineStyle, targets?: CrossReferenceTargets): void {
 	if (!text) return;
 	if (targets && ((targets.tables?.length ?? 0) > 0 || (targets.figures?.length ?? 0) > 0)) {
@@ -111,24 +131,42 @@ export function parseInlineRuns(
 	targets?: CrossReferenceTargets,
 ): ParagraphChild[] {
 	const raw = String(text ?? "");
-	const style: InlineStyle = { font: theme.fontBody, size: theme.twips.bodySizeHalfPt, color: theme.colors.text, ...baseStyle };
+	const effectiveSize = baseStyle.size ?? theme.twips.bodySizeHalfPt;
+	const effectiveColor = baseStyle.color ?? theme.colors.text;
+	const style = compactRunStyle(
+		{
+			font: baseStyle.font ?? theme.fontBody,
+			size: effectiveSize,
+			color: effectiveColor,
+			bold: baseStyle.bold,
+			italics: baseStyle.italics,
+		},
+		theme,
+	);
 	if (!raw) return [new TextRun({ text: "", ...style })];
+	if (!HAS_INLINE_SYNTAX_RE.test(raw)) {
+		const nodes: ParagraphChild[] = [];
+		pushTextOrCrossRef(nodes, raw, style, targets);
+		return nodes;
+	}
 	const nodes: ParagraphChild[] = [];
-	const tokenRe = /(\[([^\]]+)\]\((https?:\/\/[^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*|_([^_]+)_)/gu;
+	INLINE_TOKEN_RE.lastIndex = 0;
 	let lastIdx = 0;
 	let match: RegExpExecArray | null;
-	while ((match = tokenRe.exec(raw)) !== null) {
+	while ((match = INLINE_TOKEN_RE.exec(raw)) !== null) {
 		if (match.index > lastIdx) pushTextOrCrossRef(nodes, raw.slice(lastIdx, match.index), style, targets);
 		if (match[2] && match[3]) {
-			nodes.push(new ExternalHyperlink({ link: match[3], children: [new TextRun({ text: match[2], ...style, color: theme.colors.link, underline: {} })] }));
+			const linkStyle = compactRunStyle({ ...style, color: theme.colors.link }, theme);
+			nodes.push(new ExternalHyperlink({ link: match[3], children: [new TextRun({ text: match[2], ...linkStyle, underline: {} })] }));
 		} else if (match[4]) {
 			pushTextOrCrossRef(nodes, match[4], { ...style, bold: true }, targets);
 		} else if (match[5]) {
-			nodes.push(new TextRun({ text: match[5], font: theme.fontMono, size: Math.max(18, (style.size ?? 24) - 4), color: style.color ?? theme.colors.text }));
+			const codeStyle = compactRunStyle({ font: theme.fontMono, size: Math.max(18, effectiveSize - 4), color: effectiveColor }, theme);
+			nodes.push(new TextRun({ text: match[5], ...codeStyle }));
 		} else if (match[6] || match[7]) {
 			pushTextOrCrossRef(nodes, match[6] ?? match[7], { ...style, italics: true }, targets);
 		}
-		lastIdx = tokenRe.lastIndex;
+		lastIdx = INLINE_TOKEN_RE.lastIndex;
 	}
 	if (lastIdx < raw.length) pushTextOrCrossRef(nodes, raw.slice(lastIdx), style, targets);
 	return nodes.length > 0 ? nodes : [new TextRun({ text: raw, ...style })];
@@ -386,12 +424,19 @@ export function buildStyledTable(
 ): Table {
 	const colWidths = computeColumnWidths(headers, rows, totalWidthTwip);
 	const fontSize = compact ? 18 : 20;
-	const makeCell = (text: string, width: number, fill: string, bold: boolean, color: string, pad: number) =>
+	const cellSpacing = { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO } as const;
+	const hdrMargins = { top: 100, bottom: 100, left: 110, right: 110 } as const;
+	const bodyMargins = { top: 80, bottom: 80, left: 110, right: 110 } as const;
+	const hdrShading = { type: ShadingType.CLEAR, fill: theme.colors.navy } as const;
+	const zebraShading = { type: ShadingType.CLEAR, fill: theme.colors.zebra } as const;
+	const hdrStyle: InlineStyle = { font: theme.fontBody, size: fontSize, bold: true, color: "FFFFFF" };
+	const bodyStyle: InlineStyle = { font: theme.fontBody, size: fontSize, color: theme.colors.text };
+	const makeCell = (text: string, width: number, shading: typeof hdrShading | typeof zebraShading | undefined, style: InlineStyle, margins: typeof hdrMargins | typeof bodyMargins) =>
 		new TableCell({
 			width: { size: width, type: WidthType.DXA },
-			shading: { type: ShadingType.CLEAR, fill },
-			margins: { top: pad, bottom: pad, left: 110, right: 110 },
-			children: [new Paragraph({ alignment: AlignmentType.LEFT, spacing: { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO }, children: parseInlineRuns(text, theme, { font: theme.fontBody, size: fontSize, bold, color }, targets) })],
+			...(shading ? { shading } : {}),
+			margins,
+			children: [new Paragraph({ alignment: AlignmentType.LEFT, spacing: cellSpacing, children: parseInlineRuns(text, theme, style, targets) })],
 		});
 
 	return new Table({
@@ -406,8 +451,11 @@ export function buildStyledTable(
 			insideVertical: { style: BorderStyle.SINGLE, size: 4, color: theme.colors.border },
 		},
 		rows: [
-			new TableRow({ tableHeader: true, cantSplit: true, children: headers.map((h, idx) => makeCell(h, colWidths[idx], theme.colors.navy, true, "FFFFFF", 100)) }),
-			...rows.map((row, rIdx) => new TableRow({ cantSplit: true, children: headers.map((_, cIdx) => makeCell(row[cIdx] ?? "", colWidths[cIdx], rIdx % 2 === 1 ? theme.colors.zebra : "FFFFFF", false, theme.colors.text, 80)) })),
+			new TableRow({ tableHeader: true, cantSplit: true, children: headers.map((h, idx) => makeCell(h, colWidths[idx], hdrShading, hdrStyle, hdrMargins)) }),
+			...rows.map((row, rIdx) => {
+				const shd = rIdx % 2 === 1 ? zebraShading : undefined;
+				return new TableRow({ cantSplit: true, children: headers.map((_, cIdx) => makeCell(row[cIdx] ?? "", colWidths[cIdx], shd, bodyStyle, bodyMargins)) });
+			}),
 		],
 	});
 }
@@ -464,33 +512,105 @@ export function resolveFigurePath(imagePath: string, ir: DocxIr, outPath: string
 	return candidates.find((p) => existsSync(p)) ?? null;
 }
 
+function hasSupportedImageHeader(filePath: string): boolean {
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, "r");
+		const header = Buffer.alloc(10);
+		const bytes = readSync(fd, header, 0, 10, 0);
+		if (bytes >= 4 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) return true;
+		if (bytes >= 2 && header[0] === 0xff && header[1] === 0xd8) return true;
+		if (bytes >= 4 && header[0] === 0x47 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x38) return true;
+		return extname(filePath).toLowerCase() === ".bmp" && bytes >= 2;
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) {
+			try { closeSync(fd); } catch { /* ignore */ }
+		}
+	}
+}
+
+export interface PreloadedFigureAsset {
+	resolvedPath: string;
+	data: Buffer;
+	meta: { type: "png" | "jpg" | "gif" | "bmp"; width: number; height: number };
+}
+
+/** Benzersiz görsel yollarını tekilleştirerek paralel `fs.promises.readFile` ile önceden yükler. */
+export async function preloadFigureAssets(
+	imagePaths: Iterable<string>,
+	ir: DocxIr,
+	outPath: string,
+	workspace?: string,
+): Promise<Map<string, PreloadedFigureAsset | null>> {
+	const rawToResolved = new Map<string, string | null>();
+	const uniqueResolved = new Set<string>();
+	for (const imagePath of imagePaths) {
+		const raw = imagePath.trim();
+		if (!raw || rawToResolved.has(raw)) continue;
+		const resolved = resolveFigurePath(raw, ir, outPath, workspace);
+		rawToResolved.set(raw, resolved);
+		if (resolved) uniqueResolved.add(resolved);
+	}
+	const byResolved = new Map<string, PreloadedFigureAsset | null>();
+	await Promise.all(
+		[...uniqueResolved].map(async (resolvedPath) => {
+			try {
+				if (!hasSupportedImageHeader(resolvedPath)) {
+					byResolved.set(resolvedPath, null);
+					return;
+				}
+				const data = await readFile(resolvedPath);
+				const meta = detectImageMeta(data, resolvedPath);
+				byResolved.set(resolvedPath, meta ? { resolvedPath, data, meta } : null);
+			} catch {
+				byResolved.set(resolvedPath, null);
+			}
+		}),
+	);
+	const out = new Map<string, PreloadedFigureAsset | null>();
+	for (const [raw, resolved] of rawToResolved) {
+		out.set(raw, resolved ? (byResolved.get(resolved) ?? null) : null);
+	}
+	return out;
+}
+
 export function buildFigureParagraphs(
 	fig: { number: number; caption: string; imagePath: string; bookmarkId: string },
 	theme: YokTheme,
 	ir: DocxIr,
 	outPath: string,
 	workspace?: string,
+	preloaded?: ReadonlyMap<string, PreloadedFigureAsset | null>,
 ): Paragraph[] {
-	const resolved = resolveFigurePath(fig.imagePath, ir, outPath, workspace);
+	const rawKey = fig.imagePath.trim();
 	let visualPara: Paragraph | null = null;
-	if (resolved) {
-		try {
-			const data = readFileSync(resolved);
-			const meta = detectImageMeta(data, resolved);
-			if (meta) {
-				const maxW = 490;
-				const maxH = 540;
-				const scale = Math.min(1, maxW / meta.width, maxH / meta.height);
-				visualPara = new Paragraph({
-					alignment: AlignmentType.CENTER,
-					keepNext: true,
-					spacing: { before: 160, after: 80 },
-					children: [new ImageRun({ type: meta.type, data, transformation: { width: Math.max(80, Math.round(meta.width * scale)), height: Math.max(60, Math.round(meta.height * scale)) } })],
-				});
+	let asset: PreloadedFigureAsset | null | undefined = rawKey && preloaded?.has(rawKey) ? preloaded.get(rawKey) : undefined;
+	if (asset === undefined) {
+		const resolved = resolveFigurePath(fig.imagePath, ir, outPath, workspace);
+		if (resolved && hasSupportedImageHeader(resolved)) {
+			try {
+				const data = readFileSync(resolved);
+				const meta = detectImageMeta(data, resolved);
+				asset = meta ? { resolvedPath: resolved, data, meta } : null;
+			} catch {
+				asset = null;
 			}
-		} catch {
-			visualPara = null;
+		} else {
+			asset = null;
 		}
+	}
+	if (asset) {
+		const maxW = 490;
+		const maxH = 540;
+		const scale = Math.min(1, maxW / asset.meta.width, maxH / asset.meta.height);
+		visualPara = new Paragraph({
+			alignment: AlignmentType.CENTER,
+			keepNext: true,
+			spacing: { before: 160, after: 80 },
+			children: [new ImageRun({ type: asset.meta.type, data: asset.data, transformation: { width: Math.max(80, Math.round(asset.meta.width * scale)), height: Math.max(60, Math.round(asset.meta.height * scale)) } })],
+		});
 	}
 	if (!visualPara) {
 		visualPara = new Paragraph({
@@ -700,45 +820,75 @@ const KNOWN_SYMBOLS: ReadonlyArray<[string, string, RegExp]> = [
 	["≥", "Büyük veya Eşit", /≥/u],
 ];
 
+const KNOWN_ABBR_LOOKUP = new Map<string, string>(KNOWN_ABBREVIATIONS);
+const KNOWN_ABBR_RE = new RegExp(
+	`(?<![\\p{L}\\p{N}])(?:${[...KNOWN_ABBREVIATIONS]
+		.map(([abbr]) => abbr)
+		.sort((a, b) => b.length - a.length)
+		.map((abbr) => abbr.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
+		.join("|")})(?![\\p{L}\\p{N}])`,
+	"gu",
+);
+
 /** Rapor metninden kullanılan simgeleri ve alfabetik kısaltma listesini otomatik çıkarır. */
 export function extractSymbolsAndAbbreviations(
 	ir: DocxIr,
 ): { symbols: Array<[string, string]>; abbreviations: Array<[string, string]> } {
-	const corpus = [
-		ir.title,
-		ir.abstractTr ?? "",
-		ir.abstractEn ?? "",
-		ir.markdownRaw ?? "",
-		...ir.sections.flatMap((s) => [
-			s.title,
-			...s.blocks.flatMap((b) =>
-				b.type === "paragraph" || b.type === "callout" || b.type === "subheading"
-					? [b.text]
-					: b.type === "list"
-						? b.items
-						: b.type === "table"
-							? [...b.headers, ...b.rows.flat()]
-							: [],
-			),
-		]),
-	].join("\n");
+	const foundSymbols = new Array<boolean>(KNOWN_SYMBOLS.length).fill(false);
+	let remainingSymbols = KNOWN_SYMBOLS.length;
+	const abbrMap = new Map<string, string>();
+	abbrMap.set("KAEÜ", "Kırşehir Ahi Evran Üniversitesi");
+	const totalAbbrs = KNOWN_ABBR_LOOKUP.size;
+
+	const scanChunk = (text: string | null | undefined): void => {
+		if (!text || (remainingSymbols === 0 && abbrMap.size >= totalAbbrs)) return;
+		if (remainingSymbols > 0) {
+			for (let i = 0; i < KNOWN_SYMBOLS.length; i += 1) {
+				if (!foundSymbols[i] && KNOWN_SYMBOLS[i][2].test(text)) {
+					foundSymbols[i] = true;
+					remainingSymbols -= 1;
+				}
+			}
+		}
+		if (abbrMap.size < totalAbbrs) {
+			KNOWN_ABBR_RE.lastIndex = 0;
+			let m: RegExpExecArray | null;
+			while ((m = KNOWN_ABBR_RE.exec(text)) !== null) {
+				const token = m[0];
+				if (!abbrMap.has(token)) {
+					const desc = KNOWN_ABBR_LOOKUP.get(token);
+					if (desc) abbrMap.set(token, desc);
+					if (abbrMap.size >= totalAbbrs) break;
+				}
+			}
+		}
+	};
+
+	scanChunk(ir.title);
+	scanChunk(ir.abstractTr);
+	scanChunk(ir.abstractEn);
+	scanChunk(ir.markdownRaw);
+	for (const s of ir.sections) {
+		scanChunk(s.title);
+		for (const b of s.blocks) {
+			if (b.type === "paragraph" || b.type === "callout" || b.type === "subheading") {
+				scanChunk(b.text);
+			} else if (b.type === "list") {
+				for (const item of b.items) scanChunk(item);
+			} else if (b.type === "table") {
+				for (const h of b.headers) scanChunk(h);
+				for (const row of b.rows) for (const cell of row) scanChunk(cell);
+			}
+		}
+	}
 
 	const symbols: Array<[string, string]> = [];
-	for (const [sym, desc, re] of KNOWN_SYMBOLS) {
-		if (re.test(corpus)) symbols.push([sym, desc]);
+	for (let i = 0; i < KNOWN_SYMBOLS.length; i += 1) {
+		if (foundSymbols[i]) symbols.push([KNOWN_SYMBOLS[i][0], KNOWN_SYMBOLS[i][1]]);
 	}
 	if (symbols.length === 0) {
 		symbols.push(["%", "Yüzde"], ["n", "Örneklem Sayısı"]);
 	}
-
-	const abbrMap = new Map<string, string>();
-	for (const [abbr, desc] of KNOWN_ABBREVIATIONS) {
-		const escaped = abbr.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-		const re = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "u");
-		if (re.test(corpus)) abbrMap.set(abbr, desc);
-	}
-	// Always include KAEÜ institution abbreviation
-	abbrMap.set("KAEÜ", "Kırşehir Ahi Evran Üniversitesi");
 
 	const abbreviations = [...abbrMap.entries()].sort((a, b) => a[0].localeCompare(b[0], "tr-TR"));
 	return { symbols, abbreviations };
@@ -754,21 +904,26 @@ export function buildThreeLineTable(
 ): Array<Table | Paragraph> {
 	const colWidths = computeColumnWidths(headers, rows, totalWidthTwip);
 	const cellSize = options.fontSizeHalfPt ?? 19; // 9.5 pt (≤ 10 pt kuralı)
-	const noneBorder = { style: BorderStyle.NONE, size: 0, color: "auto" };
-	const topRule = { style: BorderStyle.SINGLE, size: 8, color: "000000" };
-	const headerBottomRule = { style: BorderStyle.SINGLE, size: 6, color: "000000" };
+	const noneBorder = { style: BorderStyle.NONE, size: 0, color: "auto" } as const;
+	const topRule = { style: BorderStyle.SINGLE, size: 8, color: "000000" } as const;
+	const headerBottomRule = { style: BorderStyle.SINGLE, size: 6, color: "000000" } as const;
+	const hdrBorders = { top: topRule, bottom: headerBottomRule, left: noneBorder, right: noneBorder } as const;
+	const hdrMargins = { top: 80, bottom: 80, left: 100, right: 100 } as const;
+	const bodyMargins = { top: 60, bottom: 60, left: 100, right: 100 } as const;
+	const cellSpacing = { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO } as const;
+	const hdrStyle: InlineStyle = { font: theme.fontBody, size: cellSize, bold: true, color: "000000" };
+	const bodyStyle: InlineStyle = { font: theme.fontBody, size: cellSize, color: "000000" };
 
 	const makeHeaderCell = (text: string, width: number) =>
 		new TableCell({
 			width: { size: width, type: WidthType.DXA },
-			shading: { type: ShadingType.CLEAR, fill: "FFFFFF" },
-			borders: { top: topRule, bottom: headerBottomRule, left: noneBorder, right: noneBorder },
-			margins: { top: 80, bottom: 80, left: 100, right: 100 },
+			borders: hdrBorders,
+			margins: hdrMargins,
 			children: [
 				new Paragraph({
 					alignment: AlignmentType.LEFT,
-					spacing: { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO },
-					children: parseInlineRuns(text, theme, { font: theme.fontBody, size: cellSize, bold: true, color: "000000" }, options.targets),
+					spacing: cellSpacing,
+					children: parseInlineRuns(text, theme, hdrStyle, options.targets),
 				}),
 			],
 		});
@@ -776,14 +931,12 @@ export function buildThreeLineTable(
 	const makeBodyCell = (text: string, width: number) =>
 		new TableCell({
 			width: { size: width, type: WidthType.DXA },
-			shading: { type: ShadingType.CLEAR, fill: "FFFFFF" },
-			borders: { top: noneBorder, bottom: noneBorder, left: noneBorder, right: noneBorder },
-			margins: { top: 60, bottom: 60, left: 100, right: 100 },
+			margins: bodyMargins,
 			children: [
 				new Paragraph({
 					alignment: AlignmentType.LEFT,
-					spacing: { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO },
-					children: parseInlineRuns(text, theme, { font: theme.fontBody, size: cellSize, bold: false, color: "000000" }, options.targets),
+					spacing: cellSpacing,
+					children: parseInlineRuns(text, theme, bodyStyle, options.targets),
 				}),
 			],
 		});

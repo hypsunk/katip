@@ -1,8 +1,8 @@
 import { readFileSync, statSync, writeFileSync } from "node:fs";
-import JSZip from "jszip";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 
 import type { DocxPostProcessResult, DocxValidationResult } from "./types.js";
+import { patchZipEntriesFast, readZipEntriesFast } from "./zip-fast.js";
 
 export interface PostProcessDocxOptions {
 	updateFields?: boolean;
@@ -19,68 +19,154 @@ const PARSER_OPTIONS = {
 	trimValues: false,
 };
 
+const SETTINGS_PARSER = new XMLParser(PARSER_OPTIONS);
+
+const REQUIRED_PARTS = ["[Content_Types].xml", "_rels/.rels", "word/document.xml"] as const;
+const XML_PARTS_TO_VALIDATE = [
+	"[Content_Types].xml",
+	"_rels/.rels",
+	"word/document.xml",
+	"word/styles.xml",
+	"word/settings.xml",
+] as const;
+
+const UPDATE_FIELDS_TAG_RE = /<w:updateFields\b[^>]*\/?>/u;
+const CLOSE_SETTINGS_RE = /<\/w:settings>/u;
+const DOC_DEFAULTS_BLOCK_RE = /<w:docDefaults\b[^>]*>[\s\S]*?<\/w:docDefaults>/u;
+const OPEN_STYLES_RE = /<w:styles\b[^>]*>/u;
+const LANG_TAG_RE = /<w:lang\b[^>]*>/u;
+const CLOSE_RPR_RE = /<\/w:rPr>/u;
+const CLOSE_RPR_DEFAULT_RE = /<\/w:rPrDefault>/u;
+const CLOSE_DOC_DEFAULTS_RE = /<\/w:docDefaults>/u;
+
+const HEADING_STYLE_RE = /^(Heading\d|Başlık\d|Balk\d|TOC\s*Heading|Subtitle|Title)/iu;
+const TURKISH_CHAR_RE = /[ğüşıöçĞÜŞİÖÇ]/u;
+const NUMERIC_ENTITY_RE = /&#(?:x([0-9a-fA-F]+)|(\d+));/gu;
+const SEQ_INSTR_RE = /^SEQ\s+/iu;
+const REF_INSTR_RE = /^REF\s+/iu;
+const DOCUMENT_OPEN_RE = /<w:document(?=[\s/>])/u;
+const BODY_OPEN_RE = /<w:body((?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*)>/u;
+const ATTR_VAL_RE = /\bw:val=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_ORIENT_RE = /\bw:orient=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_W_RE = /\bw:w=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_H_RE = /\bw:h=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_FMT_RE = /\bw:fmt=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_INSTR_RE = /\bw:instr=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_FLDCHARTYPE_RE = /\bw:fldCharType=(?:"(begin|separate|end)"|'(begin|separate|end)')/u;
+const COMMENT_OR_PI_RE = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>/gu;
+const HAS_ELEMENT_TAG_RE = /<[A-Za-z_]/u;
+
+const FRESH_SETTINGS_XML = [
+	'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+	'<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">',
+	'  <w:updateFields w:val="true"/>',
+	"</w:settings>",
+	"",
+].join("\n");
+
+// Single-pass token scanner for <w:body> (comments/CDATA/PIs + tracked-change containers + quote-aware attributes).
+const BODY_TOKEN_RE =
+	/<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<(\/)?w:(tbl|txbxContent|sdtContent|pPrChange|sectPrChange)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<w:bookmarkStart(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<w:pStyle(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:pgSz(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:pgNumType(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:fldSimple(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:fldChar(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:instrText(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|>([^<]+)</gu;
+
+// Full tag-aware fallback tokenizer used only when an unmatched tag contains a quoted `>` inside an attribute value.
+const STRICT_TOKEN_RE =
+	/<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<(\/)?([A-Za-z_][\w:.-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>|([^<]+)/gu;
+
+function readAttr(attrs: string, re: RegExp): string | undefined {
+	const m = re.exec(attrs);
+	return m ? (m[1] ?? m[2]) : undefined;
+}
+
 function isXmlRecord(val: unknown): val is XmlRecord {
 	return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 
-function toArray(val: unknown): unknown[] {
-	if (val === undefined || val === null) return [];
-	return Array.isArray(val) ? val : [val];
+function decodeNumericEntities(text: string): string {
+	return text.replace(NUMERIC_ENTITY_RE, (full, hex?: string, dec?: string) => {
+		const code = hex ? Number.parseInt(hex, 16) : Number.parseInt(dec ?? "", 10);
+		return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+	});
 }
 
-function createParser(): XMLParser {
-	return new XMLParser(PARSER_OPTIONS);
+function containsTurkishChar(text: string): boolean {
+	if (TURKISH_CHAR_RE.test(text)) return true;
+	if (text.includes("&#")) return TURKISH_CHAR_RE.test(decodeNumericEntities(text));
+	return false;
 }
 
 function injectUpdateFieldsXml(settingsXml: string, enable: boolean): string {
 	if (!enable) return settingsXml;
-	if (/<w:updateFields\b[^>]*\/?>/u.test(settingsXml)) {
-		return settingsXml.replace(
-			/<w:updateFields\b([^>]*)\/?>/u,
-			'<w:updateFields w:val="true"/>',
-		);
+	const match = UPDATE_FIELDS_TAG_RE.exec(settingsXml);
+	if (match) {
+		const replacement = '<w:updateFields w:val="true"/>';
+		if (match[0] === replacement) return settingsXml;
+		return `${settingsXml.slice(0, match.index)}${replacement}${settingsXml.slice(match.index + match[0].length)}`;
 	}
-	if (/<\/w:settings>/u.test(settingsXml)) {
-		return settingsXml.replace(
-			/<\/w:settings>/u,
-			'  <w:updateFields w:val="true"/>\n</w:settings>',
-		);
+	const closeMatch = CLOSE_SETTINGS_RE.exec(settingsXml);
+	if (closeMatch) {
+		return `${settingsXml.slice(0, closeMatch.index)}  <w:updateFields w:val="true"/>\n</w:settings>${settingsXml.slice(closeMatch.index + closeMatch[0].length)}`;
 	}
 	return settingsXml;
 }
 
 function ensureDocDefaultsLangXml(stylesXml: string, lang: string): string {
 	if (!lang) return stylesXml;
-	const docDefaultsMatch = /<w:docDefaults\b[^>]*>[\s\S]*?<\/w:docDefaults>/u.exec(stylesXml);
+	const docDefaultsMatch = DOC_DEFAULTS_BLOCK_RE.exec(stylesXml);
 	if (!docDefaultsMatch) {
-		if (/<w:styles\b[^>]*>/u.test(stylesXml)) {
+		const openMatch = OPEN_STYLES_RE.exec(stylesXml);
+		if (openMatch) {
+			const insertAt = openMatch.index + openMatch[0].length;
 			const block = `\n  <w:docDefaults>\n    <w:rPrDefault>\n      <w:rPr>\n        <w:lang w:val="${lang}"/>\n      </w:rPr>\n    </w:rPrDefault>\n  </w:docDefaults>`;
-			return stylesXml.replace(/(<w:styles\b[^>]*>)/u, `$1${block}`);
+			return `${stylesXml.slice(0, insertAt)}${block}${stylesXml.slice(insertAt)}`;
 		}
 		return stylesXml;
 	}
 
 	const block = docDefaultsMatch[0];
-	if (/<w:lang\b[^>]*>/u.test(block)) {
+	if (LANG_TAG_RE.test(block)) {
 		return stylesXml;
 	}
 
 	let updatedBlock = block;
-	if (/<\/w:rPr>/u.test(block)) {
-		updatedBlock = block.replace(/<\/w:rPr>/u, `  <w:lang w:val="${lang}"/>\n      </w:rPr>`);
-	} else if (/<\/w:rPrDefault>/u.test(block)) {
+	if (CLOSE_RPR_RE.test(block)) {
+		updatedBlock = block.replace(CLOSE_RPR_RE, () => `  <w:lang w:val="${lang}"/>\n      </w:rPr>`);
+	} else if (CLOSE_RPR_DEFAULT_RE.test(block)) {
 		updatedBlock = block.replace(
-			/<\/w:rPrDefault>/u,
-			`  <w:rPr><w:lang w:val="${lang}"/></w:rPr>\n    </w:rPrDefault>`,
+			CLOSE_RPR_DEFAULT_RE,
+			() => `  <w:rPr><w:lang w:val="${lang}"/></w:rPr>\n    </w:rPrDefault>`,
 		);
 	} else {
 		updatedBlock = block.replace(
-			/<\/w:docDefaults>/u,
-			`  <w:rPrDefault><w:rPr><w:lang w:val="${lang}"/></w:rPr></w:rPrDefault>\n  </w:docDefaults>`,
+			CLOSE_DOC_DEFAULTS_RE,
+			() => `  <w:rPrDefault><w:rPr><w:lang w:val="${lang}"/></w:rPr></w:rPrDefault>\n  </w:docDefaults>`,
 		);
 	}
 
-	return stylesXml.replace(block, updatedBlock);
+	const start = docDefaultsMatch.index;
+	return `${stylesXml.slice(0, start)}${updatedBlock}${stylesXml.slice(start + block.length)}`;
+}
+
+/**
+ * Bellek içi DOCX tamponuna OOXML son işlemlerini uygular (dokunulmamış ZIP girdilerini
+ * yeniden sıkıştırmadan kopyalar; değişiklik yoksa orijinal tamponu döndürür).
+ */
+export async function postProcessDocxBuffer(
+	buffer: Buffer,
+	{ updateFields = true, lang = "tr-TR" }: PostProcessDocxOptions = {},
+): Promise<{ buffer: Buffer; changed: boolean }> {
+	const transforms = new Map<string, (raw: string | null) => string | null>();
+	if (updateFields) {
+		transforms.set("word/settings.xml", (raw) =>
+			raw === null ? FRESH_SETTINGS_XML : injectUpdateFieldsXml(raw, true),
+		);
+	}
+	if (lang) {
+		transforms.set("word/styles.xml", (raw) =>
+			raw === null ? null : ensureDocDefaultsLangXml(raw, lang),
+		);
+	}
+	if (transforms.size === 0) return { buffer, changed: false };
+	return patchZipEntriesFast(buffer, transforms);
 }
 
 /**
@@ -93,42 +179,10 @@ export async function postProcessDocx(
 	{ updateFields = true, lang = "tr-TR" }: PostProcessDocxOptions = {},
 ): Promise<DocxPostProcessResult> {
 	const buffer = readFileSync(docxPath);
-	const zip = await JSZip.loadAsync(buffer);
-
-	const settingsFile = zip.file("word/settings.xml");
-	if (settingsFile && updateFields) {
-		const rawSettings = await settingsFile.async("string");
-		const nextSettings = injectUpdateFieldsXml(rawSettings, updateFields);
-		if (nextSettings !== rawSettings) {
-			zip.file("word/settings.xml", nextSettings);
-		}
-	} else if (!settingsFile && updateFields) {
-		const freshSettings = [
-			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-			'<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">',
-			'  <w:updateFields w:val="true"/>',
-			"</w:settings>",
-			"",
-		].join("\n");
-		zip.file("word/settings.xml", freshSettings);
+	const { buffer: outBuffer, changed } = await postProcessDocxBuffer(buffer, { updateFields, lang });
+	if (changed) {
+		writeFileSync(docxPath, outBuffer);
 	}
-
-	const stylesFile = zip.file("word/styles.xml");
-	if (stylesFile && lang) {
-		const rawStyles = await stylesFile.async("string");
-		const nextStyles = ensureDocDefaultsLangXml(rawStyles, lang);
-		if (nextStyles !== rawStyles) {
-			zip.file("word/styles.xml", nextStyles);
-		}
-	}
-
-	const outBuffer = await zip.generateAsync({
-		type: "nodebuffer",
-		compression: "DEFLATE",
-		compressionOptions: { level: 6 },
-	});
-	writeFileSync(docxPath, outBuffer);
-
 	return {
 		docxPath,
 		sizeBytes: outBuffer.length,
@@ -137,241 +191,366 @@ export async function postProcessDocx(
 	};
 }
 
-function collectTextNodes(node: unknown, chunks: string[]): void {
-	if (node === null || node === undefined) return;
-	if (typeof node === "string") {
-		chunks.push(node);
-		return;
-	}
-	if (Array.isArray(node)) {
-		for (const item of node) collectTextNodes(item, chunks);
-		return;
-	}
-	if (isXmlRecord(node)) {
-		for (const [key, val] of Object.entries(node)) {
-			if (key.startsWith("@_")) continue;
-			if (key === "w:t" || key === "w:delText" || key === "#text") {
-				if (typeof val === "string") chunks.push(val);
-				else collectTextNodes(val, chunks);
-			} else {
-				collectTextNodes(val, chunks);
-			}
-		}
-	}
-}
-
-function countElements(node: unknown, tagName: string): number {
-	if (!node || typeof node !== "object") return 0;
-	if (Array.isArray(node)) {
-		return node.reduce<number>((sum, item) => sum + countElements(item, tagName), 0);
-	}
-	let total = 0;
-	for (const [key, val] of Object.entries(node as XmlRecord)) {
-		if (key.startsWith("@_")) continue;
-		if (key === tagName) {
-			total += Array.isArray(val) ? val.length : 1;
-		}
-		total += countElements(val, tagName);
-	}
-	return total;
-}
-
-function collectHeadingParagraphs(body: XmlRecord): number {
-	let count = 0;
-	const paras = toArray(body["w:p"]);
-	for (const p of paras) {
-		if (!isXmlRecord(p)) continue;
-		const pPr = p["w:pPr"];
-		if (!isXmlRecord(pPr)) continue;
-		const pStyleObj = pPr["w:pStyle"];
-		if (!isXmlRecord(pStyleObj)) continue;
-		const pStyle = pStyleObj["@_w:val"];
-		if (
-			typeof pStyle === "string" &&
-			/^(Heading\d|Başlık\d|Balk\d|TOC\s*Heading|Subtitle|Title)/iu.test(pStyle)
-		) {
-			count += 1;
-		}
-	}
-	return count;
-}
-
-function collectSectionInfo(body: XmlRecord): {
+interface BodyScanStats {
+	hasBody: boolean;
+	turkishCharsPresent: boolean;
+	hasMinimumText: boolean;
+	tableCount: number;
+	headingCount: number;
 	landscapeSections: number;
 	pageNumberFormats: string[];
-} {
-	const sectPrs: XmlRecord[] = [];
-	for (const p of toArray(body["w:p"])) {
-		if (!isXmlRecord(p)) continue;
-		const pPr = p["w:pPr"];
-		if (!isXmlRecord(pPr)) continue;
-		const sp = pPr["w:sectPr"];
-		if (isXmlRecord(sp)) sectPrs.push(sp);
-	}
-	if (body["w:sectPr"]) {
-		for (const sp of toArray(body["w:sectPr"])) {
-			if (isXmlRecord(sp)) sectPrs.push(sp);
-		}
-	}
-
-	let landscapeSections = 0;
-	const pageNumberFormats: string[] = [];
-	for (const sp of sectPrs) {
-		const pgSz = sp["w:pgSz"];
-		if (isXmlRecord(pgSz)) {
-			const orient = pgSz["@_w:orient"];
-			const w = Number(pgSz["@_w:w"] ?? 0);
-			const h = Number(pgSz["@_w:h"] ?? 0);
-			if (orient === "landscape" || (w > 0 && h > 0 && w > h)) {
-				landscapeSections += 1;
-			}
-		}
-		const pgNumType = sp["w:pgNumType"];
-		if (isXmlRecord(pgNumType) && typeof pgNumType["@_w:fmt"] === "string") {
-			pageNumberFormats.push(pgNumType["@_w:fmt"]);
-		}
-	}
-	return { landscapeSections, pageNumberFormats };
+	seqFieldCount: number;
+	refFieldCount: number;
+	bookmarkCount: number;
 }
 
-function collectFieldAndBookmarkStats(
-	docXml: string,
-	body: XmlRecord,
-): { seqFieldCount: number; refFieldCount: number; bookmarkCount: number } {
-	const instructions: string[] = [];
+const NESTED_CONTAINERS = new Set([
+	"w:tbl",
+	"w:txbxContent",
+	"w:sdtContent",
+	"w:pPrChange",
+	"w:sectPrChange",
+]);
 
-	// 1) Simple fields: <w:fldSimple w:instr="SEQ Tablo \* ARABIC">
-	const simpleFieldRe = /<w:fldSimple\b[^>]*\bw:instr="([^"]+)"/gu;
-	for (const match of docXml.matchAll(simpleFieldRe)) {
-		instructions.push(match[1]);
-	}
-
-	// 2) Complex fields: <w:fldChar w:fldCharType="begin"/> ... <w:instrText>...</w:instrText> ... separate/end
-	const complexTokenRe =
-		/<w:fldChar\b[^>]*\bw:fldCharType="(begin|separate|end)"[^>]*\/?>|<w:instrText\b[^>]*>([\s\S]*?)<\/w:instrText>/gu;
-	const stack: Array<{ collecting: boolean; buffer: string }> = [];
-
-	for (const match of docXml.matchAll(complexTokenRe)) {
-		const charType = match[1];
-		const instrChunk = match[2];
-		if (charType === "begin") {
-			stack.push({ collecting: true, buffer: "" });
-		} else if (charType === "separate") {
-			const top = stack[stack.length - 1];
-			if (top) top.collecting = false;
-		} else if (charType === "end") {
-			const completed = stack.pop();
-			if (completed && completed.buffer.trim().length > 0) {
-				instructions.push(completed.buffer);
-			}
-		} else if (instrChunk !== undefined) {
-			const top = stack[stack.length - 1];
-			if (top && top.collecting) {
-				top.buffer += instrChunk;
-			}
-		}
-	}
-
-	let seqFieldCount = 0;
-	let refFieldCount = 0;
-	for (const rawInstr of instructions) {
-		const instr = rawInstr.trim();
-		if (/^SEQ\s+/iu.test(instr)) seqFieldCount += 1;
-		else if (/^REF\s+/iu.test(instr)) refFieldCount += 1;
-	}
-
-	const bookmarkCount = countElements(body, "w:bookmarkStart");
-	return { seqFieldCount, refFieldCount, bookmarkCount };
-}
-
-/**
- * DOCX dosyasının ZIP/OOXML bütünlüğünü, Türkçe karakter varlığını,
- * updateFields ayarını, tablo/başlık/görsel, yatay bölüm ve SEQ/REF/yer imi sayılarını doğrular.
- */
-export async function validateDocx(docxPath: string): Promise<DocxValidationResult> {
-	const errors: string[] = [];
-	let sizeBytes = 0;
-	let hasUpdateFields = false;
+function scanBodyXmlStrict(bodyXml: string): BodyScanStats {
 	let turkishCharsPresent = false;
+	let textLen = 0;
+	let hasAnyChunk = false;
 	let tableCount = 0;
 	let headingCount = 0;
-	let imageCount = 0;
 	let landscapeSections = 0;
-	let pageNumberFormats: string[] = [];
+	const pageNumberFormats: string[] = [];
 	let seqFieldCount = 0;
 	let refFieldCount = 0;
 	let bookmarkCount = 0;
+	let nestedDepth = 0;
+	let inInstrText = false;
+	const fieldStack: Array<{ collecting: boolean; buffer: string }> = [];
 
-	try {
-		const stat = statSync(docxPath);
-		sizeBytes = stat.size;
-	} catch (err) {
-		return {
-			ok: false,
-			sizeBytes: 0,
-			hasUpdateFields: false,
-			turkishCharsPresent: false,
-			tableCount: 0,
-			headingCount: 0,
-			imageCount: 0,
-			landscapeSections: 0,
-			pageNumberFormats: [],
-			seqFieldCount: 0,
-			refFieldCount: 0,
-			bookmarkCount: 0,
-			errors: [`Dosya okunamadı: ${err instanceof Error ? err.message : String(err)}`],
-		};
+	const countInstr = (rawInstr: string): void => {
+		const instr = (rawInstr.includes("&#") ? decodeNumericEntities(rawInstr) : rawInstr).trim();
+		if (SEQ_INSTR_RE.test(instr)) seqFieldCount += 1;
+		else if (REF_INSTR_RE.test(instr)) refFieldCount += 1;
+	};
+	const recordText = (chunk: string): void => {
+		if (!chunk) return;
+		if (inInstrText) {
+			const top = fieldStack[fieldStack.length - 1];
+			if (top && top.collecting) top.buffer += chunk;
+		}
+		if (!turkishCharsPresent && containsTurkishChar(chunk)) turkishCharsPresent = true;
+		if (textLen < 20) {
+			const trimmed = chunk.trim();
+			if (trimmed.length > 0) {
+				textLen += (hasAnyChunk ? 1 : 0) + trimmed.length;
+				hasAnyChunk = true;
+			}
+		}
+	};
+
+	STRICT_TOKEN_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = STRICT_TOKEN_RE.exec(bodyXml)) !== null) {
+		if (m[1] !== undefined) {
+			recordText(m[1]);
+			continue;
+		}
+		if (m[5] !== undefined) {
+			recordText(m[5]);
+			continue;
+		}
+		const tagName = m[3];
+		if (!tagName) continue;
+		const isClose = m[2] === "/";
+		const tagAttrs = m[4] ?? "";
+		const selfClosing = tagAttrs.trimEnd().endsWith("/");
+		if (NESTED_CONTAINERS.has(tagName)) {
+			if (!isClose) {
+				if (tagName === "w:tbl") tableCount += 1;
+				if (!selfClosing) nestedDepth += 1;
+			} else if (nestedDepth > 0) {
+				nestedDepth -= 1;
+			}
+		} else if (tagName === "w:instrText") {
+			if (!isClose && !selfClosing) inInstrText = true;
+			else if (isClose) inInstrText = false;
+		} else if (!isClose) {
+			if (tagName === "w:bookmarkStart") bookmarkCount += 1;
+			else if (tagName === "w:pStyle" && nestedDepth === 0) {
+				const rawVal = readAttr(tagAttrs, ATTR_VAL_RE);
+				if (rawVal) {
+					const val = rawVal.includes("&#") ? decodeNumericEntities(rawVal) : rawVal;
+					if (HEADING_STYLE_RE.test(val)) headingCount += 1;
+				}
+			} else if (tagName === "w:pgSz" && nestedDepth === 0) {
+				const orient = readAttr(tagAttrs, ATTR_ORIENT_RE);
+				const w = Number(readAttr(tagAttrs, ATTR_W_RE) ?? 0);
+				const h = Number(readAttr(tagAttrs, ATTR_H_RE) ?? 0);
+				if (orient === "landscape" || (w > 0 && h > 0 && w > h)) landscapeSections += 1;
+			} else if (tagName === "w:pgNumType" && nestedDepth === 0) {
+				const fmt = readAttr(tagAttrs, ATTR_FMT_RE);
+				if (fmt !== undefined) pageNumberFormats.push(fmt);
+			} else if (tagName === "w:fldSimple") {
+				const instr = readAttr(tagAttrs, ATTR_INSTR_RE);
+				if (instr) countInstr(instr);
+			} else if (tagName === "w:fldChar") {
+				const ct = readAttr(tagAttrs, ATTR_FLDCHARTYPE_RE);
+				if (ct === "begin") fieldStack.push({ collecting: true, buffer: "" });
+				else if (ct === "separate") {
+					const top = fieldStack[fieldStack.length - 1];
+					if (top) top.collecting = false;
+				} else if (ct === "end") {
+					const completed = fieldStack.pop();
+					if (completed && completed.buffer.trim().length > 0) countInstr(completed.buffer);
+				}
+			}
+		}
 	}
 
-	let zip: JSZip;
+	return {
+		hasBody: true,
+		turkishCharsPresent,
+		hasMinimumText: textLen >= 20,
+		tableCount,
+		headingCount,
+		landscapeSections,
+		pageNumberFormats,
+		seqFieldCount,
+		refFieldCount,
+		bookmarkCount,
+	};
+}
+
+function scanDocumentXml(docXml: string): BodyScanStats {
+	const empty: BodyScanStats = {
+		hasBody: false,
+		turkishCharsPresent: false,
+		hasMinimumText: false,
+		tableCount: 0,
+		headingCount: 0,
+		landscapeSections: 0,
+		pageNumberFormats: [],
+		seqFieldCount: 0,
+		refFieldCount: 0,
+		bookmarkCount: 0,
+	};
+	const docScan = docXml.includes("<!--") || docXml.includes("<?")
+		? docXml.replace(COMMENT_OR_PI_RE, (tok) => " ".repeat(tok.length))
+		: docXml;
+	if (!DOCUMENT_OPEN_RE.test(docScan)) return empty;
+	const openMatch = BODY_OPEN_RE.exec(docScan);
+	if (!openMatch) return empty;
+	const attrs = openMatch[1] ?? "";
+	if (attrs.trimEnd().endsWith("/")) return empty;
+	const bodyStart = openMatch.index + openMatch[0].length;
+	const bodyEnd = docScan.lastIndexOf("</w:body>");
+	if (bodyEnd < bodyStart) return empty;
+	const bodyXml = docXml.slice(bodyStart, bodyEnd);
+	const probeBody = docScan.slice(bodyStart, bodyEnd);
+	if (!HAS_ELEMENT_TAG_RE.test(probeBody) && attrs.trim().length === 0) return empty;
+
+	let turkishCharsPresent = false;
+	let textLen = 0;
+	let hasAnyChunk = false;
+	let tableCount = 0;
+	let headingCount = 0;
+	let landscapeSections = 0;
+	const pageNumberFormats: string[] = [];
+	let seqFieldCount = 0;
+	let refFieldCount = 0;
+	let bookmarkCount = 0;
+	let nestedDepth = 0;
+	const fieldStack: Array<{ collecting: boolean; buffer: string }> = [];
+
+	const countInstr = (rawInstr: string): void => {
+		const instr = (rawInstr.includes("&#") ? decodeNumericEntities(rawInstr) : rawInstr).trim();
+		if (SEQ_INSTR_RE.test(instr)) seqFieldCount += 1;
+		else if (REF_INSTR_RE.test(instr)) refFieldCount += 1;
+	};
+
+	const recordText = (chunk: string): void => {
+		if (!chunk) return;
+		if (!turkishCharsPresent && containsTurkishChar(chunk)) {
+			turkishCharsPresent = true;
+		}
+		if (textLen < 20) {
+			const trimmed = chunk.trim();
+			if (trimmed.length > 0) {
+				textLen += (hasAnyChunk ? 1 : 0) + trimmed.length;
+				hasAnyChunk = true;
+			}
+		}
+	};
+
+	BODY_TOKEN_RE.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = BODY_TOKEN_RE.exec(bodyXml)) !== null) {
+		const full = match[0];
+		// Skip XML comments (<!--...-->) and processing instructions (<?...?>) without side effects.
+		if (full.charCodeAt(0) === 60 && (full.charCodeAt(1) === 33 || full.charCodeAt(1) === 63)) {
+			if (match[1] !== undefined) recordText(match[1]); // CDATA payload
+			continue;
+		}
+		const containerTag = match[3];
+		if (containerTag !== undefined) {
+			const isClose = match[2] === "/";
+			const selfClosing = full.charCodeAt(full.length - 2) === 47; // '/'
+			if (!isClose) {
+				if (containerTag === "tbl") tableCount += 1;
+				if (!selfClosing) nestedDepth += 1;
+			} else if (nestedDepth > 0) {
+				nestedDepth -= 1;
+			}
+			continue;
+		}
+		if (match[4] !== undefined) {
+			if (nestedDepth === 0) {
+				const rawStyle = readAttr(match[4], ATTR_VAL_RE);
+				if (rawStyle) {
+					const val = rawStyle.includes("&#") ? decodeNumericEntities(rawStyle) : rawStyle;
+					if (HEADING_STYLE_RE.test(val)) headingCount += 1;
+				}
+			}
+			continue;
+		}
+		if (match[5] !== undefined) {
+			if (nestedDepth === 0) {
+				const pgAttrs = match[5];
+				const orient = readAttr(pgAttrs, ATTR_ORIENT_RE);
+				const w = Number(readAttr(pgAttrs, ATTR_W_RE) ?? 0);
+				const h = Number(readAttr(pgAttrs, ATTR_H_RE) ?? 0);
+				if (orient === "landscape" || (w > 0 && h > 0 && w > h)) {
+					landscapeSections += 1;
+				}
+			}
+			continue;
+		}
+		if (match[6] !== undefined) {
+			if (nestedDepth === 0) {
+				const fmt = readAttr(match[6], ATTR_FMT_RE);
+				if (fmt !== undefined) pageNumberFormats.push(fmt);
+			}
+			continue;
+		}
+		if (match[7] !== undefined) {
+			const instr = readAttr(match[7], ATTR_INSTR_RE);
+			if (instr) countInstr(instr);
+			continue;
+		}
+		if (match[8] !== undefined) {
+			const charType = readAttr(match[8], ATTR_FLDCHARTYPE_RE);
+			if (charType === "begin") {
+				fieldStack.push({ collecting: true, buffer: "" });
+			} else if (charType === "separate") {
+				const top = fieldStack[fieldStack.length - 1];
+				if (top) top.collecting = false;
+			} else if (charType === "end") {
+				const completed = fieldStack.pop();
+				if (completed && completed.buffer.trim().length > 0) {
+					countInstr(completed.buffer);
+				}
+			}
+			continue;
+		}
+		if (match[9] !== undefined) {
+			if (!match[9].trimEnd().endsWith("/")) {
+				const closeIdx = bodyXml.indexOf("</w:instrText>", BODY_TOKEN_RE.lastIndex);
+				if (closeIdx !== -1) {
+					const inner = bodyXml.slice(BODY_TOKEN_RE.lastIndex, closeIdx);
+					if (inner.includes("<!--") || inner.includes("<![CDATA[") || inner.includes("<?")) {
+						return scanBodyXmlStrict(bodyXml);
+					}
+					const top = fieldStack[fieldStack.length - 1];
+					if (top && top.collecting) top.buffer += inner;
+					recordText(inner);
+					BODY_TOKEN_RE.lastIndex = closeIdx + "</w:instrText>".length;
+				}
+			}
+			continue;
+		}
+		if (match[10] !== undefined) {
+			// If an unmatched tag held a quoted `>` inside an attribute value, valid XML 1.0 guarantees
+			// its real closing `>` appears before the next `<`, triggering our strict tag-aware scanner.
+			if (match[10].includes(">")) return scanBodyXmlStrict(bodyXml);
+			BODY_TOKEN_RE.lastIndex -= 1;
+			recordText(match[10]);
+			continue;
+		}
+		// Only remaining alternative is <w:bookmarkStart ...>
+		bookmarkCount += 1;
+	}
+
+	return {
+		hasBody: true,
+		turkishCharsPresent,
+		hasMinimumText: textLen >= 20,
+		tableCount,
+		headingCount,
+		landscapeSections,
+		pageNumberFormats,
+		seqFieldCount,
+		refFieldCount,
+		bookmarkCount,
+	};
+}
+
+function emptyValidation(sizeBytes: number, error: string): DocxValidationResult {
+	return {
+		ok: false,
+		sizeBytes,
+		hasUpdateFields: false,
+		turkishCharsPresent: false,
+		tableCount: 0,
+		headingCount: 0,
+		imageCount: 0,
+		landscapeSections: 0,
+		pageNumberFormats: [],
+		seqFieldCount: 0,
+		refFieldCount: 0,
+		bookmarkCount: 0,
+		errors: [error],
+	};
+}
+
+/**
+ * Bellek içi DOCX tamponunun ZIP/OOXML bütünlüğünü doğrular (disk tekrar okumasını ve
+ * çift XML açılımını önler; `XMLValidator.validate` tüm temel parçalarda korunur).
+ */
+export async function validateDocxBuffer(buffer: Buffer): Promise<DocxValidationResult> {
+	const sizeBytes = buffer.length;
+	let entries: Map<string, string>;
+	let fileNames: Set<string>;
 	try {
-		zip = await JSZip.loadAsync(readFileSync(docxPath));
+		const loaded = await readZipEntriesFast(buffer, XML_PARTS_TO_VALIDATE);
+		entries = loaded.entries;
+		fileNames = loaded.fileNames;
 	} catch (err) {
-		return {
-			ok: false,
+		return emptyValidation(
 			sizeBytes,
-			hasUpdateFields: false,
-			turkishCharsPresent: false,
-			tableCount: 0,
-			headingCount: 0,
-			imageCount: 0,
-			landscapeSections: 0,
-			pageNumberFormats: [],
-			seqFieldCount: 0,
-			refFieldCount: 0,
-			bookmarkCount: 0,
-			errors: [`Geçersiz ZIP arşivi: ${err instanceof Error ? err.message : String(err)}`],
-		};
+			`Geçersiz ZIP arşivi: ${err instanceof Error ? err.message : String(err)}`,
+		);
 	}
 
-	const requiredParts = ["[Content_Types].xml", "_rels/.rels", "word/document.xml"];
-	for (const part of requiredParts) {
-		if (!zip.file(part)) {
+	const errors: string[] = [];
+	for (const part of REQUIRED_PARTS) {
+		if (!fileNames.has(part)) {
 			errors.push(`Zorunlu OOXML parçası eksik: ${part}`);
 		}
 	}
 
-	const parser = createParser();
-	const xmlPartsToValidate = [
-		"[Content_Types].xml",
-		"_rels/.rels",
-		"word/document.xml",
-		"word/styles.xml",
-		"word/settings.xml",
-	];
-	for (const part of xmlPartsToValidate) {
-		const file = zip.file(part);
-		if (!file) continue;
-		const xmlText = await file.async("string");
+	for (const part of XML_PARTS_TO_VALIDATE) {
+		const xmlText = entries.get(part);
+		if (xmlText === undefined) continue;
 		const check = XMLValidator.validate(xmlText);
 		if (check !== true) {
 			errors.push(`XML sözdizimi hatası (${part}): ${check.err?.msg ?? "bilinmeyen hata"}`);
 		}
 	}
 
-	const settingsFile = zip.file("word/settings.xml");
-	if (settingsFile) {
-		const settingsObj: unknown = parser.parse(await settingsFile.async("string"));
+	let hasUpdateFields = false;
+	const settingsXml = entries.get("word/settings.xml");
+	if (settingsXml !== undefined) {
+		const settingsObj: unknown = SETTINGS_PARSER.parse(settingsXml);
 		if (isXmlRecord(settingsObj) && isXmlRecord(settingsObj["w:settings"])) {
 			const uf = settingsObj["w:settings"]["w:updateFields"];
 			if (isXmlRecord(uf)) {
@@ -381,40 +560,39 @@ export async function validateDocx(docxPath: string): Promise<DocxValidationResu
 		}
 	}
 
-	const docFile = zip.file("word/document.xml");
-	if (docFile) {
-		const docXml = await docFile.async("string");
-		const docObj: unknown = parser.parse(docXml);
-		const body =
-			isXmlRecord(docObj) && isXmlRecord(docObj["w:document"])
-				? docObj["w:document"]["w:body"]
-				: undefined;
-		if (!isXmlRecord(body)) {
+	let turkishCharsPresent = false;
+	let tableCount = 0;
+	let headingCount = 0;
+	let landscapeSections = 0;
+	let pageNumberFormats: string[] = [];
+	let seqFieldCount = 0;
+	let refFieldCount = 0;
+	let bookmarkCount = 0;
+
+	const docXml = entries.get("word/document.xml");
+	if (docXml !== undefined) {
+		const stats = scanDocumentXml(docXml);
+		if (!stats.hasBody) {
 			errors.push("word/document.xml içinde w:body bulunamadı.");
 		} else {
-			const textChunks: string[] = [];
-			collectTextNodes(body, textChunks);
-			const fullText = textChunks.join(" ");
-			turkishCharsPresent = /[ğüşıöçĞÜŞİÖÇ]/u.test(fullText);
-			tableCount = countElements(body, "w:tbl");
-			headingCount = collectHeadingParagraphs(body);
-			if (headingCount === 0 && fullText.trim().length < 20) {
+			turkishCharsPresent = stats.turkishCharsPresent;
+			tableCount = stats.tableCount;
+			headingCount = stats.headingCount;
+			if (headingCount === 0 && !stats.hasMinimumText) {
 				errors.push("Üretilen DOCX belgesi boş veya başlık/içerik içermiyor.");
 			}
-			const sectInfo = collectSectionInfo(body);
-			landscapeSections = sectInfo.landscapeSections;
-			pageNumberFormats = sectInfo.pageNumberFormats;
-			const fieldStats = collectFieldAndBookmarkStats(docXml, body);
-			seqFieldCount = fieldStats.seqFieldCount;
-			refFieldCount = fieldStats.refFieldCount;
-			bookmarkCount = fieldStats.bookmarkCount;
+			landscapeSections = stats.landscapeSections;
+			pageNumberFormats = stats.pageNumberFormats;
+			seqFieldCount = stats.seqFieldCount;
+			refFieldCount = stats.refFieldCount;
+			bookmarkCount = stats.bookmarkCount;
 		}
 	}
 
-	const mediaFiles = Object.keys(zip.files).filter(
-		(name) => name.startsWith("word/media/") && !zip.files[name].dir,
-	);
-	imageCount = mediaFiles.length;
+	let imageCount = 0;
+	for (const name of fileNames) {
+		if (name.startsWith("word/media/")) imageCount += 1;
+	}
 
 	return {
 		ok: errors.length === 0,
@@ -431,4 +609,23 @@ export async function validateDocx(docxPath: string): Promise<DocxValidationResu
 		bookmarkCount,
 		errors,
 	};
+}
+
+/**
+ * DOCX dosyasının ZIP/OOXML bütünlüğünü, Türkçe karakter varlığını,
+ * updateFields ayarını, tablo/başlık/görsel, yatay bölüm ve SEQ/REF/yer imi sayılarını doğrular.
+ */
+export async function validateDocx(docxPath: string): Promise<DocxValidationResult> {
+	let sizeBytes = 0;
+	let buffer: Buffer;
+	try {
+		sizeBytes = statSync(docxPath).size;
+		buffer = readFileSync(docxPath);
+	} catch (err) {
+		return emptyValidation(
+			sizeBytes,
+			`Dosya okunamadı: ${err instanceof Error ? err.message : String(err)}`,
+		);
+	}
+	return validateDocxBuffer(buffer);
 }

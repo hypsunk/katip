@@ -1,10 +1,10 @@
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { XMLValidator } from "fast-xml-parser";
-import JSZip from "jszip";
 
-import { hasBibliographySection, resolveBibliographySources } from "./parser.js";
+import { hasBibliographySection, resolveBibliographySources } from "./bibliography.js";
 import type { DocxProfile } from "./profiles.js";
 import type { DocxBlock, DocxIr, DocxSource } from "./types.js";
+import { patchZipEntriesFast } from "./zip-fast.js";
 
 export type PreflightCheckStatus = "pass" | "warn" | "fail";
 export interface OrcidValidationResult { valid: boolean; normalized: string | null; reason?: string; }
@@ -63,7 +63,10 @@ const BLIND_METADATA_FIELDS: ReadonlyArray<readonly [string, string | undefined]
 const trLower = (value: string): string => value.toLocaleLowerCase("tr-TR");
 const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-function buildTurkishInsensitiveRegex(term: string, requireEndBoundary: boolean): RegExp {
+const BLIND_METADATA_MASK_LOWER = trLower(BLIND_METADATA_MASK);
+const BLIND_TEXT_MASK_LOWER = trLower(BLIND_TEXT_MASK);
+
+function buildTurkishInsensitivePattern(term: string): string {
 	let pattern = "";
 	for (const ch of term) {
 		if (ch === "i" || ch === "İ") pattern += "[iİI]";
@@ -71,8 +74,35 @@ function buildTurkishInsensitiveRegex(term: string, requireEndBoundary: boolean)
 		else if (/\s/u.test(ch)) pattern += "\\s+";
 		else pattern += escapeRegex(ch);
 	}
+	return pattern;
+}
+
+function buildTurkishInsensitiveRegex(term: string, requireEndBoundary: boolean): RegExp {
+	const pattern = buildTurkishInsensitivePattern(term);
 	return new RegExp(`(?<![\\p{L}\\p{N}_])${pattern}${requireEndBoundary ? "(?![\\p{L}\\p{N}_])" : ""}`, "giu");
 }
+
+const SELF_IDENTIFYING_REGEXES: readonly RegExp[] = SELF_IDENTIFYING_PHRASES.map((p) =>
+	buildTurkishInsensitiveRegex(p, false),
+);
+const SELF_IDENTIFYING_ANY_RE = new RegExp(
+	`(?<![\\p{L}\\p{N}_])(?:${SELF_IDENTIFYING_PHRASES.map(buildTurkishInsensitivePattern).join("|")})`,
+	"iu",
+);
+const CORE_XML_STRIP_RULES: ReadonlyArray<readonly [string, RegExp]> = CORE_XML_STRIP_TAGS.map((tag) => [
+	tag,
+	new RegExp(`<(${escapeRegex(tag)})\\b([^>]*)>([\\s\\S]*?)<\\/\\1>`, "gu"),
+]);
+const APP_XML_STRIP_RULES: ReadonlyArray<readonly [string, RegExp]> = APP_XML_STRIP_TAGS.map((tag) => [
+	tag,
+	new RegExp(`<(${escapeRegex(tag)})\\b([^>]*)>([\\s\\S]*?)<\\/\\1>`, "gu"),
+]);
+const NORM_CONJ_RE = /\s+(?:ve|and)\s+/gu;
+const NORM_AMP_RE = /\s*&\s*/gu;
+const NORM_DOTS_RE = /\.+/gu;
+const NORM_SPACES_RE = /\s+/gu;
+const LETTER_RE = /\p{L}/u;
+const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
 
 function computeOrcidCheckDigit(baseDigits: string): string {
 	let total = 0;
@@ -105,7 +135,7 @@ export function validateOrcid(value: string): OrcidValidationResult {
 function isMaskedPlaceholder(value: string | undefined): boolean {
 	if (!value) return false;
 	const lowered = trLower(value.trim());
-	return lowered === trLower(BLIND_METADATA_MASK) || lowered === trLower(BLIND_TEXT_MASK);
+	return lowered === BLIND_METADATA_MASK_LOWER || lowered === BLIND_TEXT_MASK_LOWER;
 }
 
 function extractIdentityTerms(raw: string | undefined, splitPeople: boolean): string[] {
@@ -135,18 +165,52 @@ function collectIdentityRules(ir: DocxIr): Array<{ kind: string; regex: RegExp }
 	);
 }
 
-function collectBlockTexts(block: DocxBlock): string[] {
-	if (block.type === "list") return block.items;
-	if (block.type === "table") return [...(block.caption ? [block.caption] : []), ...block.headers, ...block.rows.flat()];
-	if (block.type === "figure") return block.altText ? [block.caption, block.altText] : [block.caption];
-	return [block.text];
+function visitBlockTexts(block: DocxBlock, loc: string, visitor: (location: string, text: string) => void): void {
+	if (block.type === "list") {
+		for (const item of block.items) visitor(loc, item);
+		return;
+	}
+	if (block.type === "table") {
+		if (block.caption) visitor(loc, block.caption);
+		for (const h of block.headers) visitor(loc, h);
+		for (const row of block.rows) {
+			for (const cell of row) visitor(loc, cell);
+		}
+		return;
+	}
+	if (block.type === "figure") {
+		visitor(loc, block.caption);
+		if (block.altText) visitor(loc, block.altText);
+		return;
+	}
+	visitor(loc, block.text);
 }
 
-function detectBlindReviewLeakages(ir: DocxIr): LeakageFinding[] {
+function visitIrTextChunks(
+	ir: DocxIr,
+	options: { abstractTrLabel: string; includeKeywords: boolean },
+	visitor: (location: string, text: string | null | undefined, isKeyword: boolean) => void,
+): void {
+	visitor("Başlık", ir.title, false);
+	visitor(options.abstractTrLabel, ir.abstractTr, false);
+	visitor("Abstract", ir.abstractEn, false);
+	if (options.includeKeywords) {
+		for (const kw of ir.keywordsTr ?? []) visitor("Anahtar Kelimeler", kw, true);
+		for (const kw of ir.keywordsEn ?? []) visitor("Keywords", kw, true);
+	}
+	for (const sec of ir.sections ?? []) {
+		const loc = `Bölüm: ${sec.title}`;
+		visitor(loc, sec.title, false);
+		for (const block of sec.blocks) {
+			visitBlockTexts(block, loc, (l, t) => visitor(l, t, false));
+		}
+	}
+}
+
+function createLeakageScanner(ir: DocxIr) {
 	const findings: LeakageFinding[] = [];
 	const seen = new Set<string>();
 	const identityRules = collectIdentityRules(ir);
-	const phraseRules = SELF_IDENTIFYING_PHRASES.map((p) => buildTurkishInsensitiveRegex(p, false));
 
 	const record = (location: string, kind: string, match: string): void => {
 		const key = `${location}|${kind}|${trLower(match)}`;
@@ -163,28 +227,26 @@ function detectBlindReviewLeakages(ir: DocxIr): LeakageFinding[] {
 			const found = rule.regex.exec(text);
 			if (found) record(location, rule.kind, found[0]);
 		}
-		for (const m of text.matchAll(EMAIL_RE)) record(location, "e-posta", m[0]);
-		for (const m of text.matchAll(ORCID_INLINE_RE)) record(location, "ORCID", m[0]);
-		for (const regex of phraseRules) {
-			regex.lastIndex = 0;
-			const found = regex.exec(text);
-			if (found) record(location, "kimlik ele veren ifade", found[0]);
+		if (text.includes("@")) {
+			EMAIL_RE.lastIndex = 0;
+			let m: RegExpExecArray | null;
+			while ((m = EMAIL_RE.exec(text)) !== null) record(location, "e-posta", m[0]);
+		}
+		if (text.includes("-")) {
+			ORCID_INLINE_RE.lastIndex = 0;
+			let m: RegExpExecArray | null;
+			while ((m = ORCID_INLINE_RE.exec(text)) !== null) record(location, "ORCID", m[0]);
+		}
+		if (SELF_IDENTIFYING_ANY_RE.test(text)) {
+			for (const regex of SELF_IDENTIFYING_REGEXES) {
+				regex.lastIndex = 0;
+				const found = regex.exec(text);
+				if (found) record(location, "kimlik ele veren ifade", found[0]);
+			}
 		}
 	};
 
-	scanText("Başlık", ir.title);
-	scanText("Öz", ir.abstractTr);
-	scanText("Abstract", ir.abstractEn);
-	for (const kw of ir.keywordsTr) scanText("Anahtar Kelimeler", kw);
-	for (const kw of ir.keywordsEn) scanText("Keywords", kw);
-	for (const sec of ir.sections) {
-		const loc = `Bölüm: ${sec.title}`;
-		scanText(loc, sec.title);
-		for (const block of sec.blocks) {
-			for (const chunk of collectBlockTexts(block)) scanText(loc, chunk);
-		}
-	}
-	return findings;
+	return { findings, scanText };
 }
 
 function evaluateStatement(
@@ -219,33 +281,36 @@ function evaluateOrcidCheck(rawOrcid: string | undefined): DergiparkPreflightChe
 
 function normalizeCitationAuthorSpan(value: string): string {
 	return trLower(value)
-		.replace(/\s+(?:ve|and)\s+/gu, " & ")
-		.replace(/\s*&\s*/gu, " & ")
-		.replace(/\.+/gu, ".")
-		.replace(/\s+/gu, " ")
+		.replace(NORM_CONJ_RE, " & ")
+		.replace(NORM_AMP_RE, " & ")
+		.replace(NORM_DOTS_RE, ".")
+		.replace(NORM_SPACES_RE, " ")
 		.trim();
 }
 
 export function findDoubledCitationsInText(text: string): string[] {
-	if (!text) return [];
+	if (!text || !text.includes("(")) return [];
 	const hits: string[] = [];
 	const seen = new Set<string>();
 	PARENTHETICAL_RE.lastIndex = 0;
-	for (const match of text.matchAll(PARENTHETICAL_RE)) {
+	let match: RegExpExecArray | null;
+	while ((match = PARENTHETICAL_RE.exec(text)) !== null) {
 		const inner = match[1] ?? "";
-		const startIdx = match.index ?? 0;
-		const beforeRaw = text.slice(Math.max(0, startIdx - 120), startIdx).trimEnd();
-		if (!beforeRaw) continue;
-		const normBefore = normalizeCitationAuthorSpan(beforeRaw);
-		const firstEntry = inner.split(";")[0] ?? "";
+		if (!inner.includes(",")) continue;
+		const semiIdx = inner.indexOf(";");
+		const firstEntry = semiIdx === -1 ? inner : inner.slice(0, semiIdx);
 		const authorMatch = AUTHOR_YEAR_ENTRY_RE.exec(firstEntry);
 		if (!authorMatch) continue;
 		const citedAuthor = authorMatch[1].trim();
-		if (!/\p{L}/u.test(citedAuthor)) continue;
+		if (!LETTER_RE.test(citedAuthor)) continue;
+		const startIdx = match.index;
+		const beforeRaw = text.slice(Math.max(0, startIdx - 120), startIdx).trimEnd();
+		if (!beforeRaw) continue;
+		const normBefore = normalizeCitationAuthorSpan(beforeRaw);
 		const normAuthor = normalizeCitationAuthorSpan(citedAuthor);
 		if (!normAuthor || !normBefore.endsWith(normAuthor)) continue;
 		const boundaryIdx = normBefore.length - normAuthor.length - 1;
-		if (boundaryIdx >= 0 && /[\p{L}\p{N}_]/u.test(normBefore[boundaryIdx])) continue;
+		if (boundaryIdx >= 0 && WORD_CHAR_RE.test(normBefore[boundaryIdx])) continue;
 		const snippet = `${citedAuthor} (${inner.trim()})`;
 		const key = trLower(snippet);
 		if (!seen.has(key)) {
@@ -256,11 +321,11 @@ export function findDoubledCitationsInText(text: string): string[] {
 	return hits;
 }
 
-export function detectDoubledCitations(ir: DocxIr): string[] {
+function createDoubledCitationScanner() {
 	const findings: string[] = [];
 	const seen = new Set<string>();
 	const scan = (loc: string, text: string | null | undefined): void => {
-		if (!text?.trim()) return;
+		if (!text?.trim() || !text.includes("(")) return;
 		for (const hit of findDoubledCitationsInText(text)) {
 			const entry = `[${loc}] ${hit}`;
 			const key = trLower(entry);
@@ -270,23 +335,18 @@ export function detectDoubledCitations(ir: DocxIr): string[] {
 			}
 		}
 	};
-	scan("Başlık", ir.title);
-	scan("Öz", ir.abstractTr);
-	scan("Abstract", ir.abstractEn);
-	for (const sec of ir.sections ?? []) {
-		const loc = `Bölüm: ${sec.title}`;
-		scan(loc, sec.title);
-		for (const block of sec.blocks) {
-			for (const chunk of collectBlockTexts(block)) scan(loc, chunk);
-		}
-	}
-	return findings;
+	return { findings, scan };
 }
 
-export function detectUnfilledCoverOrEthicsPlaceholders(
-	ir: DocxIr,
-	options: { includeStatementMetadata?: boolean } = {},
-): string[] {
+export function detectDoubledCitations(ir: DocxIr): string[] {
+	const scanner = createDoubledCitationScanner();
+	visitIrTextChunks(ir, { abstractTrLabel: "Öz", includeKeywords: false }, (loc, text) => {
+		scanner.scan(loc, text);
+	});
+	return scanner.findings;
+}
+
+function createCoverPlaceholderScanner() {
 	const findings: string[] = [];
 	const seen = new Set<string>();
 	const scan = (loc: string, text: string | null | undefined): void => {
@@ -300,28 +360,32 @@ export function detectUnfilledCoverOrEthicsPlaceholders(
 			findings.push(entry);
 		}
 	};
+	return { findings, scan };
+}
+
+const COVER_META_KEYS = [
+	"yazar", "kurum", "danisman", "enstitu", "enstitü",
+	"anabilimDali", "anabilim dalı", "bolum", "bölüm",
+	"instituteEn", "departmentEn",
+] as const;
+const STATEMENT_META_KEYS = [
+	"etikBeyani", "cikarCatismasi", "telifFormu", "telifHakki", "yazarKatkisi",
+] as const;
+
+export function detectUnfilledCoverOrEthicsPlaceholders(
+	ir: DocxIr,
+	options: { includeStatementMetadata?: boolean } = {},
+): string[] {
+	const scanner = createCoverPlaceholderScanner();
 	const md = ir.metadata ?? {};
-	for (const key of [
-		"yazar", "kurum", "danisman", "enstitu", "enstitü",
-		"anabilimDali", "anabilim dalı", "bolum", "bölüm",
-		"instituteEn", "departmentEn",
-		...(options.includeStatementMetadata ? ["etikBeyani", "cikarCatismasi", "telifFormu", "telifHakki", "yazarKatkisi"] : []),
-	]) {
-		scan(`Meta veri: ${key}`, md[key]);
+	for (const key of COVER_META_KEYS) scanner.scan(`Meta veri: ${key}`, md[key]);
+	if (options.includeStatementMetadata) {
+		for (const key of STATEMENT_META_KEYS) scanner.scan(`Meta veri: ${key}`, md[key]);
 	}
-	scan("Başlık", ir.title);
-	scan("Öz", ir.abstractTr);
-	scan("Abstract", ir.abstractEn);
-	for (const kw of ir.keywordsTr ?? []) scan("Anahtar Kelimeler", kw);
-	for (const kw of ir.keywordsEn ?? []) scan("Keywords", kw);
-	for (const sec of ir.sections ?? []) {
-		const loc = `Bölüm: ${sec.title}`;
-		scan(loc, sec.title);
-		for (const block of sec.blocks) {
-			for (const chunk of collectBlockTexts(block)) scan(loc, chunk);
-		}
-	}
-	return findings;
+	visitIrTextChunks(ir, { abstractTrLabel: "Öz", includeKeywords: true }, (loc, text) => {
+		scanner.scan(loc, text);
+	});
+	return scanner.findings;
 }
 
 /** DergiPark gönderim öncesi zorunlu meta veri, ORCID ve kör hakemlik denetimini çalıştırır. */
@@ -332,10 +396,19 @@ export function runDergiparkPreflight(
 	const blindReview = Boolean(options.blindReview);
 	const md = ir.metadata;
 	const copyrightRaw = md.telifFormu ?? md.telifHakki ?? md["telif formu"] ?? md["telif hakkı"];
-	const leakages = detectBlindReviewLeakages(ir);
+	const leakScanner = createLeakageScanner(ir);
+	const placeholderScanner = createCoverPlaceholderScanner();
+	const doubledScanner = createDoubledCitationScanner();
+	for (const key of COVER_META_KEYS) placeholderScanner.scan(`Meta veri: ${key}`, md?.[key]);
+	visitIrTextChunks(ir, { abstractTrLabel: "Öz", includeKeywords: true }, (loc, text, isKeyword) => {
+		leakScanner.scanText(loc, text);
+		placeholderScanner.scan(loc, text);
+		if (!isKeyword) doubledScanner.scan(loc, text);
+	});
+	const leakages = leakScanner.findings;
 	const leakLocations = [...new Set(leakages.map((f) => f.location))].join(", ");
-	const unfilledPlaceholders = detectUnfilledCoverOrEthicsPlaceholders(ir, { includeStatementMetadata: false });
-	const doubledCitations = detectDoubledCitations(ir);
+	const unfilledPlaceholders = placeholderScanner.findings;
+	const doubledCitations = doubledScanner.findings;
 
 	const checks: DergiparkPreflightCheck[] = [
 		evaluateOrcidCheck(md.orcid),
@@ -391,24 +464,28 @@ export function runDergiparkPreflight(
 
 /** Orijinal IR'yi bozmadan kör hakemlik için anonimleştirilmiş bir kopya üretir. */
 export function createBlindReviewIr(ir: DocxIr): BlindReviewRedactionResult {
-	const cloned = structuredClone(ir);
+	const metadata = { ...ir.metadata };
 	const identityRules = collectIdentityRules(ir);
 	const redactedFields = new Set<string>();
 	let redactionCount = 0;
 
 	for (const [key, replacement] of BLIND_METADATA_FIELDS) {
-		const current = cloned.metadata[key];
+		const current = metadata[key];
 		if (!current?.trim() || isMaskedPlaceholder(current)) continue;
-		if (replacement === undefined) delete cloned.metadata[key];
-		else cloned.metadata[key] = replacement;
+		if (replacement === undefined) delete metadata[key];
+		else metadata[key] = replacement;
 		redactedFields.add(`metadata.${key}`);
 		redactionCount += 1;
 	}
 
 	const patterns = [ORCID_INLINE_RE, EMAIL_RE, ...identityRules.map((r) => r.regex)];
 	const redactText = (text: string, fieldName: string): string => {
+		if (!text) return text;
 		let next = text;
-		for (const regex of patterns) {
+		for (let i = 0; i < patterns.length; i += 1) {
+			if (i === 0 && !next.includes("-")) continue;
+			if (i === 1 && !next.includes("@")) continue;
+			const regex = patterns[i];
 			regex.lastIndex = 0;
 			next = next.replace(regex, () => {
 				redactionCount += 1;
@@ -419,71 +496,109 @@ export function createBlindReviewIr(ir: DocxIr): BlindReviewRedactionResult {
 		return next;
 	};
 
-	cloned.title = redactText(cloned.title, "title");
-	if (cloned.abstractTr) cloned.abstractTr = redactText(cloned.abstractTr, "abstractTr");
-	if (cloned.abstractEn) cloned.abstractEn = redactText(cloned.abstractEn, "abstractEn");
-	cloned.keywordsTr = cloned.keywordsTr.map((kw) => redactText(kw, "keywordsTr"));
-	cloned.keywordsEn = cloned.keywordsEn.map((kw) => redactText(kw, "keywordsEn"));
+	const title = redactText(ir.title, "title");
+	const abstractTr = ir.abstractTr ? redactText(ir.abstractTr, "abstractTr") : ir.abstractTr;
+	const abstractEn = ir.abstractEn ? redactText(ir.abstractEn, "abstractEn") : ir.abstractEn;
+	const keywordsTr = ir.keywordsTr.map((kw) => redactText(kw, "keywordsTr"));
+	const keywordsEn = ir.keywordsEn.map((kw) => redactText(kw, "keywordsEn"));
 
-	for (const sec of cloned.sections) {
+	const sections = ir.sections.map((sec) => {
 		const loc = `section:${sec.title}`;
-		sec.title = redactText(sec.title, loc);
-		for (const block of sec.blocks) {
-			if (block.type === "list") block.items = block.items.map((item) => redactText(item, loc));
-			else if (block.type === "table") {
-				if (block.caption) block.caption = redactText(block.caption, loc);
-				block.headers = block.headers.map((h) => redactText(h, loc));
-				block.rows = block.rows.map((row) => row.map((cell) => redactText(cell, loc)));
-			} else if (block.type === "figure") {
-				block.caption = redactText(block.caption, loc);
-				if (block.altText) block.altText = redactText(block.altText, loc);
-			} else block.text = redactText(block.text, loc);
-		}
-	}
-	for (const fig of cloned.figures ?? []) fig.caption = redactText(fig.caption, "figures");
-	for (const tbl of cloned.tables ?? []) tbl.caption = redactText(tbl.caption, "tables");
+		const nextTitle = redactText(sec.title, loc);
+		const blocks: DocxBlock[] = sec.blocks.map((block) => {
+			if (block.type === "list") return { ...block, items: block.items.map((item) => redactText(item, loc)) };
+			if (block.type === "table") {
+				return {
+					...block,
+					...(block.caption ? { caption: redactText(block.caption, loc) } : {}),
+					headers: block.headers.map((h) => redactText(h, loc)),
+					rows: block.rows.map((row) => row.map((cell) => redactText(cell, loc))),
+				};
+			}
+			if (block.type === "figure") {
+				return {
+					...block,
+					caption: redactText(block.caption, loc),
+					...(block.altText ? { altText: redactText(block.altText, loc) } : {}),
+				};
+			}
+			return { ...block, text: redactText(block.text, loc) };
+		});
+		return { ...sec, title: nextTitle, blocks };
+	});
+	const figures = ir.figures ? ir.figures.map((fig) => ({ ...fig, caption: redactText(fig.caption, "figures") })) : ir.figures;
+	const tables = ir.tables ? ir.tables.map((tbl) => ({ ...tbl, caption: redactText(tbl.caption, "tables") })) : ir.tables;
+
+	const cloned: DocxIr = {
+		...ir,
+		metadata,
+		title,
+		abstractTr,
+		abstractEn,
+		keywordsTr,
+		keywordsEn,
+		sections,
+		figures,
+		tables,
+	};
 
 	return { ir: cloned, redactionCount, redactedFields: [...redactedFields] };
 }
 
-function stripXmlTags(xml: string, tags: readonly string[], stripped: string[]): string {
+function stripXmlTags(xml: string, rules: ReadonlyArray<readonly [string, RegExp]>, stripped: Set<string>): string {
 	let next = xml;
-	for (const tag of tags) {
-		const tagRegex = new RegExp(`<(${escapeRegex(tag)})\\b([^>]*)>([\\s\\S]*?)<\\/\\1>`, "gu");
+	for (const [tag, tagRegex] of rules) {
+		tagRegex.lastIndex = 0;
 		let cleared = false;
 		next = next.replace(tagRegex, (fullMatch, name: string, _attrs: string, inner: string) => {
 			if (inner.trim().length === 0) return fullMatch;
 			cleared = true;
 			return `<${name}/>`;
 		});
-		if (cleared) stripped.push(tag);
+		if (cleared) stripped.add(tag);
 	}
 	return next;
 }
 
 /** DOCX arşivindeki docProps/core.xml ve docProps/app.xml kimlik etiketlerini atomik olarak temizler. */
 export async function stripDocxCoreMetadata(docxPath: string): Promise<StripDocxMetadataResult> {
-	const zip = await JSZip.loadAsync(readFileSync(docxPath));
-	const stripped: string[] = [];
+	const rawBuf = readFileSync(docxPath);
+	const strippedSet = new Set<string>();
+	const transforms = new Map<string, (raw: string | null) => string | null>([
+		[
+			"docProps/core.xml",
+			(rawXml) => {
+				if (rawXml === null) return null;
+				const updatedXml = stripXmlTags(rawXml, CORE_XML_STRIP_RULES, strippedSet);
+				if (updatedXml !== rawXml) {
+					const validation = XMLValidator.validate(updatedXml);
+					if (validation !== true) {
+						throw new Error(`Metadata temizliği sonrası geçersiz XML (docProps/core.xml): ${validation.err?.msg ?? "bilinmeyen hata"}`);
+					}
+				}
+				return updatedXml;
+			},
+		],
+		[
+			"docProps/app.xml",
+			(rawXml) => {
+				if (rawXml === null) return null;
+				const updatedXml = stripXmlTags(rawXml, APP_XML_STRIP_RULES, strippedSet);
+				if (updatedXml !== rawXml) {
+					const validation = XMLValidator.validate(updatedXml);
+					if (validation !== true) {
+						throw new Error(`Metadata temizliği sonrası geçersiz XML (docProps/app.xml): ${validation.err?.msg ?? "bilinmeyen hata"}`);
+					}
+				}
+				return updatedXml;
+			},
+		],
+	]);
 
-	for (const [partPath, tags] of [
-		["docProps/core.xml", CORE_XML_STRIP_TAGS],
-		["docProps/app.xml", APP_XML_STRIP_TAGS],
-	] as const) {
-		const part = zip.file(partPath);
-		if (!part) continue;
-		const rawXml = await part.async("string");
-		const updatedXml = stripXmlTags(rawXml, tags, stripped);
-		if (updatedXml !== rawXml) {
-			const validation = XMLValidator.validate(updatedXml);
-			if (validation !== true) {
-				throw new Error(`Metadata temizliği sonrası geçersiz XML (${partPath}): ${validation.err?.msg ?? "bilinmeyen hata"}`);
-			}
-			zip.file(partPath, updatedXml);
-		}
-	}
+	const { buffer: outBuffer, changed } = await patchZipEntriesFast(rawBuf, transforms);
+	const stripped = [...strippedSet];
+	if (!changed) return { stripped };
 
-	const outBuffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE", compressionOptions: { level: 6 } });
 	const tmpPath = `${docxPath}.${process.pid}.${Date.now()}.tmp`;
 	try {
 		writeFileSync(tmpPath, outBuffer);
@@ -566,25 +681,15 @@ export function runYokTezPreflight(ir: DocxIr, profile?: DocxProfile): DocxPrefl
 
 	const hardHits: string[] = [];
 	const softHits: string[] = [];
-	const scanPlaceholders = (loc: string, text: string | null | undefined): void => {
+	const doubledScanner = createDoubledCitationScanner();
+	visitIrTextChunks(ir, { abstractTrLabel: "Özet", includeKeywords: true }, (loc, text, isKeyword) => {
 		if (!text?.trim()) return;
 		const hard = HARD_TODO_RE.exec(text);
 		if (hard) hardHits.push(`[${loc}] ${hard[0]}`);
 		const soft = PLACEHOLDER_RE.exec(text);
 		if (soft) softHits.push(`[${loc}] ${soft[0]}`);
-	};
-	scanPlaceholders("Başlık", ir.title);
-	scanPlaceholders("Özet", ir.abstractTr);
-	scanPlaceholders("Abstract", ir.abstractEn);
-	for (const kw of ir.keywordsTr ?? []) scanPlaceholders("Anahtar Kelimeler", kw);
-	for (const kw of ir.keywordsEn ?? []) scanPlaceholders("Keywords", kw);
-	for (const sec of ir.sections ?? []) {
-		const loc = `Bölüm: ${sec.title}`;
-		scanPlaceholders(loc, sec.title);
-		for (const block of sec.blocks) {
-			for (const chunk of collectBlockTexts(block)) scanPlaceholders(loc, chunk);
-		}
-	}
+		if (!isKeyword) doubledScanner.scan(loc === "Özet" ? "Öz" : loc, text);
+	});
 	const placeholderCheck: DergiparkPreflightCheck = hardHits.length > 0
 		? { id: "placeholders", label: "Yer Tutucu Taraması", status: "fail", message: `${hardHits.length} adet tamamlanmamış TODO/TBD ifadesi bulundu.`, details: hardHits }
 		: softHits.length > 0
@@ -599,7 +704,7 @@ export function runYokTezPreflight(ir: DocxIr, profile?: DocxProfile): DocxPrefl
 			? { id: "bibliography", label: "Kaynakça Kontrolü", status: "warn", message: `${sources.length} kaynaktan ${incompleteSources.length} tanesinde başlık veya DOI/URL eksik.` }
 			: { id: "bibliography", label: "Kaynakça Kontrolü", status: "pass", message: `${sources.length} kaynak doğrulandı.` };
 
-	const doubledCitations = detectDoubledCitations(ir);
+	const doubledCitations = doubledScanner.findings;
 	const checks: DergiparkPreflightCheck[] = [coverCheck, abstractCheck, keywordsCheck, placeholderCheck, bibCheck];
 	if (doubledCitations.length > 0) {
 		checks.push({

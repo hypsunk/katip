@@ -100,6 +100,7 @@ export function registerYokTezDocxTool(pi: ExtensionAPI): void {
 
 			let integrityReport: Awaited<ReturnType<typeof import("../../../scripts/lib/research/verify-gate.mjs")["verifySourcesGate"]>>["report"] | undefined;
 			let formatIntegrityReportTurkish: ((report: NonNullable<typeof integrityReport>) => string) | undefined;
+			let parsedIr: import("../../../dist/docx/types.js").DocxIr | undefined;
 			if (params.verify) {
 				const [{ parseKatipWorkspace }, { verifySourcesGate }, doiIntegrity] = await Promise.all([
 					import("../../../dist/docx/parser.js"),
@@ -107,8 +108,8 @@ export function registerYokTezDocxTool(pi: ExtensionAPI): void {
 					import("../../../scripts/lib/research/doi-integrity.mjs"),
 				]);
 				formatIntegrityReportTurkish = doiIntegrity.formatIntegrityReportTurkish;
-				const ir = parseKatipWorkspace({ workspace: ctx.cwd, slug: params.slug, reportPath });
-				const gate = await verifySourcesGate(ir.sources, {
+				parsedIr = parseKatipWorkspace({ workspace: ctx.cwd, slug: params.slug, reportPath });
+				const gate = await verifySourcesGate(parsedIr.sources, {
 					strict: Boolean(params.strict),
 					offlineOnly: Boolean(params.offlineOnly),
 					signal: _signal,
@@ -129,6 +130,7 @@ export function registerYokTezDocxTool(pi: ExtensionAPI): void {
 					workspace: ctx.cwd,
 					slug: params.slug,
 					reportPath,
+					...(parsedIr ? { ir: parsedIr } : {}),
 					formats: ["yok-tez"] as ["yok-tez"],
 					...(tempDir ? { outDir: tempDir } : {}),
 					appRoot: APP_ROOT,

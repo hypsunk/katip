@@ -1,7 +1,9 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, extname, isAbsolute, relative, resolve } from "node:path";
-import { convertMillimetersToTwip } from "docx";
 import { parse as parseYaml } from "yaml";
+
+// Matches `docx` v9 `convertMillimetersToTwip` bit-for-bit without eagerly importing `docx`.
+const convertMillimetersToTwip = (millimeters: number): number => Math.floor((millimeters / 25.4) * 72 * 20);
 
 export const BUILTIN_DOCX_PROFILE_IDS = ["yok-varsayilan", "kaeu", "itu", "odtu", "hacettepe"] as const;
 export type BuiltinDocxProfileId = (typeof BUILTIN_DOCX_PROFILE_IDS)[number];
@@ -545,16 +547,80 @@ function buildValidatedProfile(raw: RawRecord, base: DocxProfile | null, sourceP
 	};
 }
 
-function loadDefaultProfile(appRoot: string): DocxProfile {
+interface CachedProfileEntry {
+	stamp: string;
+	profile: DocxProfile;
+}
+
+const MAX_PROFILE_CACHE = 32;
+const profileCache = new Map<string, CachedProfileEntry>();
+
+function cloneProfile(p: DocxProfile): DocxProfile {
+	return {
+		...p,
+		pageSize: { ...p.pageSize },
+		marginsMm: {
+			portrait: { ...p.marginsMm.portrait },
+			landscape: { ...p.marginsMm.landscape },
+		},
+		font: { ...p.font },
+		paragraph: { ...p.paragraph },
+		colors: { ...p.colors },
+		...(p.headings ? { headings: { ...p.headings } } : {}),
+		...(p.pageNumbering ? { pageNumbering: { ...p.pageNumbering } } : {}),
+		...(p.tables ? { tables: { ...p.tables } } : {}),
+		...(p.figures ? { figures: { ...p.figures } } : {}),
+		frontMatterOrder: [...p.frontMatterOrder],
+		...(p.backMatter ? { backMatter: { ...p.backMatter } } : {}),
+	};
+}
+
+function getFileStamp(filePath: string): string | null {
+	try {
+		const st = statSync(filePath);
+		return `${st.mtimeMs}:${st.size}`;
+	} catch {
+		return null;
+	}
+}
+
+function loadCachedProfile(
+	targetPath: string,
+	base: DocxProfile | null,
+	baseStamp: string,
+	defaultId?: string,
+): { profile: DocxProfile; stamp: string } {
+	const fileStamp = getFileStamp(targetPath);
+	if (fileStamp === null) {
+		throw new Error(`DOCX profil dosyası bulunamadı: ${targetPath}`);
+	}
+	const cacheKey = `${targetPath}\0${defaultId ?? ""}`;
+	const stamp = `${fileStamp}|${baseStamp}`;
+	const cached = profileCache.get(cacheKey);
+	if (cached && cached.stamp === stamp) {
+		return { profile: cached.profile, stamp };
+	}
+	const validated = buildValidatedProfile(readRawProfileFile(targetPath), base, targetPath, defaultId);
+	if (profileCache.size >= MAX_PROFILE_CACHE) profileCache.clear();
+	profileCache.set(cacheKey, { stamp, profile: validated });
+	return { profile: validated, stamp };
+}
+
+function loadDefaultProfileInternal(appRoot: string): { profile: DocxProfile; stamp: string } {
 	const defaultPath = builtinProfilePath(appRoot, "yok-varsayilan");
-	return buildValidatedProfile(readRawProfileFile(defaultPath), null, defaultPath);
+	return loadCachedProfile(defaultPath, null, "");
 }
 
 /** Yerleşik YÖK ve üniversite DOCX biçim profillerinin özet listesini döndürür. */
 export function listBuiltinDocxProfiles(appRoot: string): DocxProfileSummary[] {
 	if (!appRoot?.trim()) throw new Error("listBuiltinDocxProfiles: 'appRoot' parametresi zorunludur.");
+	const resolvedRoot = resolve(appRoot);
+	const { profile: defaultProfile, stamp: defaultStamp } = loadDefaultProfileInternal(resolvedRoot);
 	return BUILTIN_DOCX_PROFILE_IDS.map((id) => {
-		const loaded = loadDocxProfile({ profile: id, appRoot });
+		const loaded =
+			id === "yok-varsayilan"
+				? defaultProfile
+				: loadCachedProfile(builtinProfilePath(resolvedRoot, id), defaultProfile, defaultStamp).profile;
 		return { id, name: loaded.name, institution: loaded.institution, citationStyle: loaded.citationStyle, path: loaded.sourcePath };
 	});
 }
@@ -564,14 +630,14 @@ export function loadDocxProfile(options: LoadDocxProfileOptions): DocxProfile {
 	if (!options?.appRoot?.trim()) throw new Error("loadDocxProfile: 'appRoot' parametresi zorunludur.");
 	const appRoot = resolve(options.appRoot);
 	const rawProfile = options.profile?.trim();
-	const defaultProfile = loadDefaultProfile(appRoot);
-	if (!rawProfile) return defaultProfile;
+	const { profile: defaultProfile, stamp: defaultStamp } = loadDefaultProfileInternal(appRoot);
+	if (!rawProfile) return cloneProfile(defaultProfile);
 
 	const builtinId = normalizeBuiltinId(rawProfile);
 	if (builtinId) {
-		if (builtinId === "yok-varsayilan") return defaultProfile;
+		if (builtinId === "yok-varsayilan") return cloneProfile(defaultProfile);
 		const targetPath = builtinProfilePath(appRoot, builtinId);
-		return buildValidatedProfile(readRawProfileFile(targetPath), defaultProfile, targetPath);
+		return cloneProfile(loadCachedProfile(targetPath, defaultProfile, defaultStamp).profile);
 	}
 
 	if (PROFILE_FILE_EXT_RE.test(rawProfile)) {
@@ -579,7 +645,7 @@ export function loadDocxProfile(options: LoadDocxProfileOptions): DocxProfile {
 		assertInsideWorkspace(rawProfile, workspaceDir, rawProfile);
 		const targetPath = resolve(workspaceDir, rawProfile);
 		const fallbackId = basename(targetPath, extname(targetPath)).trim() || defaultProfile.id;
-		return buildValidatedProfile(readRawProfileFile(targetPath), defaultProfile, targetPath, fallbackId);
+		return cloneProfile(loadCachedProfile(targetPath, defaultProfile, defaultStamp, fallbackId).profile);
 	}
 
 	throw new Error(

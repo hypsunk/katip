@@ -90,7 +90,20 @@ export function parseFigureLine(line: string): ParsedFigureLine | null {
 /** Paragraf toplama döngüsünün durması gereken görsel veya şekil/tablo başlığı satırını tanır. */
 export function isFigureOrCaptionStart(line: string): boolean {
 	const trimmed = line.trim();
-	return parseFigureLine(trimmed) !== null || parseCaptionLine(trimmed) !== null;
+	if (trimmed.length === 0) return false;
+	const c0 = trimmed.charCodeAt(0);
+	// Fast guard: only !, *, _, T/t, S/s, F/f, Ş (0x015e), ş (0x015f) can start an image or figure/table caption.
+	if (
+		c0 !== 33 && c0 !== 42 && c0 !== 95 &&
+		c0 !== 84 && c0 !== 116 &&
+		c0 !== 83 && c0 !== 115 &&
+		c0 !== 70 && c0 !== 102 &&
+		c0 !== 0x015e && c0 !== 0x015f
+	) {
+		return false;
+	}
+	if (c0 === 33) return parseFigureLine(trimmed) !== null;
+	return parseCaptionLine(trimmed) !== null;
 }
 
 function popPrecedingCaption(blocks: DocxBlock[], kind: "figure" | "table"): string | undefined {
@@ -152,11 +165,13 @@ export function assignFigureAndTableNumbers(
 	let tableNum = 0;
 	let figureNum = 0;
 
-	const hasExplicitPrismaFigure = sections.some((sec) =>
-		sec.blocks.some(
-			(b) => b.type === "figure" && (PRISMA_TITLE_RE.test(b.imagePath) || PRISMA_TITLE_RE.test(b.caption)),
-		),
-	);
+	const hasExplicitPrismaFigure =
+		hasPrismaFlowchart &&
+		sections.some((sec) =>
+			sec.blocks.some(
+				(b) => b.type === "figure" && (PRISMA_TITLE_RE.test(b.imagePath) || PRISMA_TITLE_RE.test(b.caption)),
+			),
+		);
 	let prismaAssigned = !hasPrismaFlowchart || hasExplicitPrismaFigure;
 	const pushPrismaFigure = (sectionTitle: string): void => {
 		figureNum += 1;

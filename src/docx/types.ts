@@ -255,6 +255,8 @@ export interface ExportLiteraturDocxOptions {
 	workspace: string;
 	slug?: string;
 	reportPath?: string;
+	/** Önceden ayrıştırılmış IR varsa `parseKatipWorkspace` yinelemesini atlar (not: `exportLiteraturDocx` `ir` alanlarını yerinde günceller). */
+	ir?: DocxIr;
 	formats: DocxPluginId[];
 	outDir?: string;
 	appRoot: string;
