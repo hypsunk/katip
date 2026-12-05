@@ -24,6 +24,12 @@ export {
 
 const MAX_RESULT_ROWS = 40;
 const FALLBACK_BELOW_THRESHOLD_ROWS = 20;
+const MAX_PROVENANCE_REJECTED = 25;
+const ACCESS_LIMIT_LABELS = {
+	unpaywall: "Unpaywall",
+	scidb: "SciDB",
+	arxiv: "arXiv",
+};
 
 const STUDY_DESIGN_LABELS = {
 	rct: "RCT",
@@ -93,6 +99,19 @@ function escapeCell(value) {
 		.replace(/\s+/gu, " ")
 		.replace(/\|/gu, "\\|")
 		.trim();
+}
+
+function cleanKeyFinding(value) {
+	const trimmed = String(value ?? "").replace(/[;\s]+$/u, "").trim();
+	if (!trimmed) return "";
+	if (trimmed.endsWith("...")) return trimmed;
+	return trimmed.replace(/[.;\s]+$/u, "").trim();
+}
+
+function formatKeyFindings(items, maxItems) {
+	if (!Array.isArray(items)) return "";
+	const cleaned = items.map(cleanKeyFinding).filter(Boolean);
+	return (typeof maxItems === "number" ? cleaned.slice(0, maxItems) : cleaned).join("; ");
 }
 
 function recordNumericId(recordId) {
@@ -383,9 +402,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 					: baseDesign;
 			const sampleCol = summary.sampleOrSetting?.trim() || "—";
 			const dir = summary.effectDirection?.trim();
-			const findings = Array.isArray(summary.keyFindings)
-				? summary.keyFindings.map((f) => f.trim()).filter(Boolean).slice(0, 2).join("; ")
-				: "";
+			const findings = formatKeyFindings(summary.keyFindings, 2);
 			const findingCol = dir && findings ? `${dir}: ${findings}` : (dir || findings || "—");
 			const isFullText = summary.readingDepth !== "abstract_only" && (fullTextSet.has(summary.recordId) || summary.readingDepth === "full_text");
 			const depthCol = isFullText ? "Tam metin" : "Özet ve üstveri";
@@ -424,8 +441,9 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 			const structuredBullets = [];
 			if (summary?.methodology) structuredBullets.push(`- **Yöntem:** ${summary.methodology.trim()}`);
 			if (summary?.sampleOrSetting) structuredBullets.push(`- **Örneklem ve Bağlam:** ${summary.sampleOrSetting.trim()}`);
-			if (Array.isArray(summary?.keyFindings) && summary.keyFindings.length > 0) {
-				structuredBullets.push(`- **Öne Çıkan Bulgular:** ${summary.keyFindings.map((f) => f.trim()).filter(Boolean).join("; ")}`);
+			const formattedFindings = formatKeyFindings(summary?.keyFindings);
+			if (formattedFindings) {
+				structuredBullets.push(`- **Öne Çıkan Bulgular:** ${formattedFindings}`);
 			}
 			if (summary?.caveat) structuredBullets.push(`- **Sınırlılık:** ${summary.caveat.trim()}`);
 			if (structuredBullets.length > 0) {
@@ -468,13 +486,20 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 
 	const userLimits = valid.limitations.map((item) => sanitizeInlineRecordIds(item.trim())).filter(Boolean);
 	const userMentionsFullText = userLimits.some((l) => /tam metin|full[- ]?text|lite tarama/iu.test(l));
-	const userMentionsUnpaywall = userLimits.some((l) => /unpaywall/iu.test(l));
-	const userMentionsSciDb = userLimits.some((l) => /scidb/iu.test(l));
+	const userMentionsChannel = (channel) => {
+		const escaped = String(channel).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+		return userLimits.some((l) => new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").test(l));
+	};
 	const autoLimits = [];
 	if (fullTextIds.length > 0) {
 		if (!userMentionsFullText) {
 			const labels = fullTextIds
 				.filter((id) => (scoreById.size > 0 ? scoreById.has(id) : rowByRecordId.has(id)))
+				.sort((left, right) => {
+					const leftRow = rowByRecordId.get(left) ?? Number.MAX_SAFE_INTEGER;
+					const rightRow = rowByRecordId.get(right) ?? Number.MAX_SAFE_INTEGER;
+					return leftRow - rightRow || recordNumericId(left) - recordNumericId(right);
+				})
 				.map((id) => {
 					const rowNum = rowByRecordId.get(id);
 					if (rowNum) return `#${rowNum}`;
@@ -492,13 +517,23 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 		autoLimits.push("Bu taramada tam metin incelenmedi; değerlendirmeler kaynak özetleri ve üstveriye dayanmaktadır.");
 	}
 	autoLimits.push("Alaka yüzdeleri model değerlendirmesidir, kesin ölçüm değildir.");
-	const unpaywallStat = (inventory.channelStats ?? []).find((entry) => entry.channel === "unpaywall");
-	if (!userMentionsUnpaywall && unpaywallStat && (unpaywallStat.status === "blocked" || unpaywallStat.status === "error")) {
-		autoLimits.push(`Unpaywall erişim denemesi tamamlanamadı: ${unpaywallStat.detail || unpaywallStat.status}.`);
+	const channelStats = inventory.channelStats ?? [];
+	const seenFailedChannels = new Set();
+	for (const channel of ["unpaywall", "scidb", "arxiv"]) {
+		const entry = channelStats.find((item) => item.channel === channel);
+		if (!entry || (entry.status !== "blocked" && entry.status !== "error")) continue;
+		seenFailedChannels.add(channel);
+		if (userMentionsChannel(channel)) continue;
+		const detail = String(entry.detail || entry.status).replace(/\.+$/u, "");
+		autoLimits.push(`${ACCESS_LIMIT_LABELS[channel]} erişim denemesi tamamlanamadı: ${detail}.`);
 	}
-	const scidbLimitStat = (inventory.channelStats ?? []).find((entry) => entry.channel === "scidb");
-	if (!userMentionsSciDb && scidbLimitStat && (scidbLimitStat.status === "blocked" || scidbLimitStat.status === "error")) {
-		autoLimits.push(`SciDB erişim denemesi tamamlanamadı: ${scidbLimitStat.detail || scidbLimitStat.status}.`);
+	for (const entry of channelStats) {
+		if (!entry?.channel || seenFailedChannels.has(entry.channel)) continue;
+		if (entry.status !== "blocked" && entry.status !== "error") continue;
+		seenFailedChannels.add(entry.channel);
+		if (userMentionsChannel(entry.channel)) continue;
+		const detail = String(entry.detail || entry.status).replace(/\.+$/u, "");
+		autoLimits.push(`${entry.channel} kanalı tamamlanamadı: ${detail}.`);
 	}
 	const retractedCount = records.filter((record) => record.integrity === "retracted").length;
 	if (retractedCount > 0) {
@@ -645,6 +680,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 		provenance,
 		digest: sha256(final),
 		verificationStatus: verification.status,
+		verificationNotes: verification.notes,
 		lint,
 		stats: {
 			rawCount: inventory.rawCount ?? records.length,
@@ -694,10 +730,27 @@ function buildQuickScanProvenance({
 		unresolved: records.filter((record) => record.doiResolution === "unresolved").length,
 	};
 	const acceptedTitles = passingAll.map((record) => `#${rowByRecordId.get(record.recordId)} ${record.title}`);
-	const rejectedTitles = records
-		.filter((record) => record.integrity === "retracted" || (!record.doi && !record.url && !record.pmid && !record.arxivId) || (scoreById.get(record.recordId)?.relevance ?? 0) < QUICK_SCAN_RELEVANCE_THRESHOLD)
-		.slice(0, 25)
-		.map((record) => `${record.recordId} (${record.integrity === "retracted" ? "geri çekilmiş" : `alaka ${scoreById.get(record.recordId)?.relevance ?? 0}`})`);
+	const rejectedRecords = records.filter(
+		(record) =>
+			record.integrity === "retracted" ||
+			(!record.doi && !record.url && !record.pmid && !record.arxivId) ||
+			(scoreById.get(record.recordId)?.relevance ?? -1) < QUICK_SCAN_RELEVANCE_THRESHOLD,
+	);
+	const rejectedOverflow = Math.max(0, rejectedRecords.length - MAX_PROVENANCE_REJECTED);
+	const rejectedTitles = rejectedRecords.slice(0, MAX_PROVENANCE_REJECTED).map((record) => {
+		const relevance = scoreById.get(record.recordId)?.relevance;
+		const reason = record.integrity === "retracted"
+			? "geri çekilmiş"
+			: relevance == null
+				? "puanlanmadı"
+				: `alaka ${relevance}`;
+		return `${record.recordId} (${reason})`;
+	});
+	const rejectedSummary = rejectedTitles.length === 0
+		? "yok"
+		: rejectedOverflow > 0
+			? `${rejectedTitles.join("; ")} (+${rejectedOverflow} daha)`
+			: rejectedTitles.join("; ");
 
 	const scidbStat = statsByChannel.get("scidb");
 	const unpaywallLine = statsByChannel.get("unpaywall");
@@ -716,7 +769,7 @@ function buildQuickScanProvenance({
 		`- **Bulunan / eşiği geçen:** ${records.length} / ${passingAll.length}`,
 		`- **Eşik:** ${QUICK_SCAN_RELEVANCE_THRESHOLD} (model değerlendirmesi)`,
 		`- **Kabul edilen kaynaklar:** ${acceptedTitles.length > 0 ? acceptedTitles.join("; ") : "yok"}`,
-		`- **Reddedilen/dışlanan kaynaklar:** ${rejectedTitles.length > 0 ? rejectedTitles.join("; ") : "yok"}`,
+		`- **Reddedilen/dışlanan kaynaklar:** ${rejectedSummary}`,
 		`- **Verification:** ${verification.status}`,
 		`- **Doğrulama notları:** ${[...verification.notes, ...lint.warnings.map((w) => w.message)].join(" | ")}`,
 		`- **Rapor:** outputs/${inventory.slug}-hizli.md`,

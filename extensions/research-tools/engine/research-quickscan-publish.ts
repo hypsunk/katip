@@ -737,18 +737,28 @@ export function handleQuickScanPublish(input: {
 
 		const finalUri = pathToFileURL(targets.finalTarget.absolute).href;
 		const provenanceUri = pathToFileURL(targets.provenanceTarget.absolute).href;
+		const verificationNotes = rendered.verificationNotes ?? [];
+		const passingIdSet = new Set(passingInventoryRecords.map((rec) => rec.recordId));
+		const belowThresholdFullTextIds = reconciled.verifiedFullTextIds.filter((id) => !passingIdSet.has(id));
 		const lines = [
 			`Hızlı tarama yayınlandı (${rendered.verificationStatus}):`,
 			`- Rapor: ${targets.finalTarget.relative} (${finalUri})`,
 			`- Kaynak kökeni: ${targets.provenanceTarget.relative} (${provenanceUri})`,
 			`- Ham kayıt: ${rendered.stats.rawCount} · Tekil çalışma: ${rendered.stats.uniqueCount} · Eşik üstü (≥85): ${rendered.stats.passingCount} · Listelenen: ${rendered.stats.displayedCount} · Tam metin okunan: ${rendered.stats.fullTextCount ?? reconciled.verifiedFullTextIds.length}`,
-			`Son yanıtında kullanıcıya yalnızca başlık listesi vermek yerine sorusunu doğrudan, anlaşılır ve akıcı Türkçeyle açıkla; okunan çalışmalardan elde edilen somut bulguları, koşulları ve sınırlılıkları özetle. Sona "/docx ...", "/derinarastir ..." veya "/literatur ..." gibi sonraki adım komut listesi ekleme; KATIP arayüzü bunları otomatik gösterir.`,
 		];
+		if (verificationNotes.length > 0) lines.push(`- Doğrulama notları: ${verificationNotes.join(" | ")}`);
+		if (belowThresholdFullTextIds.length > 0) {
+			lines.push(`- Eşik altı tam metin notu: ${belowThresholdFullTextIds.join(", ")} tam metinden okundu ancak eşik (≥${QUICK_SCAN_RELEVANCE_THRESHOLD}) altında/dışlandı; bulgularını eşik üstü kaynaklara atfetmeyin.`);
+		}
 		if (reconciled.warning) lines.push(`- Tam metin doğrulama uyarısı: ${reconciled.warning}`);
 		if (bibPath) lines.push(`- BibTeX: ${bibPath}`);
 		if (jsonPath) lines.push(`- CSL-JSON: ${jsonPath}`);
 		if (librarySavedCount !== undefined) lines.push(`- Kaynak kütüphanesi: ${librarySavedCount} kayıt güncellendi/eklendi${libraryPath ? ` (${libraryPath})` : ""}`);
 		if (rendered.lint.warnings.length > 0) lines.push(`- Linter notları (${rendered.lint.warnings.length}): ${rendered.lint.warnings.map((w) => w.message).join("; ")}`);
+		lines.push(
+			"",
+			`Son yanıtında kullanıcıya yalnızca başlık listesi vermek yerine sorusunu doğrudan, anlaşılır ve akıcı Türkçeyle açıkla; okunan çalışmalardan elde edilen somut bulguları, koşulları ve sınırlılıkları özetle. Sona "/docx ...", "/derinarastir ..." veya "/literatur ..." gibi sonraki adım komut listesi ekleme; KATIP arayüzü bunları otomatik gösterir.`,
+		);
 
 		clearPendingPayload({ workspaceRoot: input.workspaceRoot, slug, islem: "hizli_yayinla" });
 		return {
@@ -757,6 +767,7 @@ export function handleQuickScanPublish(input: {
 			details: {
 				slug, finalPath: targets.finalTarget.relative, provenancePath: targets.provenanceTarget.relative,
 				finalUri, provenanceUri, digest: rendered.digest, verificationStatus: rendered.verificationStatus,
+				verificationNotes,
 				stats: rendered.stats, lint: rendered.lint, verifiedFullTextIds: reconciled.verifiedFullTextIds,
 				...(reconciled.downgradedIds.length > 0 ? { downgradedFullTextIds: reconciled.downgradedIds } : {}),
 				...(extraWarnings.length > 0 ? { warnings: extraWarnings } : {}),
