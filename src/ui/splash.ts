@@ -123,6 +123,7 @@ function fillGradientLut(lut: string[], shinePos: number, shineStrength: number)
 
 // The water samples three sines per cell; a lookup table keeps the frame inside budget.
 const SIN_SIZE = 2048;
+const SIN_MASK = SIN_SIZE - 1;
 const TWO_PI = Math.PI * 2;
 let cachedSinLut: Float64Array | undefined;
 
@@ -298,9 +299,9 @@ function paintScene(
 			let i3 = (((arg3[ci] as number) - waterTime14) / TWO_PI % 1) * SIN_SIZE;
 			if (i3 < 0) i3 += SIN_SIZE;
 			const wave =
-				0.5 * (sinLut[i1 | 0] as number) +
-				0.3 * (sinLut[i2 | 0] as number) +
-				0.2 * (sinLut[i3 | 0] as number);
+				0.5 * (sinLut[(i1 | 0) & SIN_MASK] as number) +
+				0.3 * (sinLut[(i2 | 0) & SIN_MASK] as number) +
+				0.2 * (sinLut[(i3 | 0) & SIN_MASK] as number);
 			const amplitude = (0.5 + 0.5 * wave) * (edgePow[x] as number) * fade + (jitterOffset[ci] as number);
 			const char = waterChar(amplitude);
 			if (char === null) continue;

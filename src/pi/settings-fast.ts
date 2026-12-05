@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -118,31 +118,77 @@ export function getModelsJsonPathFast(authPath: string): string {
 	return resolve(dirname(authPath), "models.json");
 }
 
-type ManifestCacheEntry = { mtimeMs: number; size: number; name?: string; piExtensions: string[] };
+const MANIFEST_RACY_WINDOW_NS = 50_000_000n;
+const MANIFEST_CACHE_MAX = 64;
+type ManifestCacheEntry = {
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	size: bigint;
+	ino: bigint;
+	cachedAtNs: bigint;
+	cachedRawText?: string;
+	name?: string;
+	piExtensions: string[];
+};
 const manifestCache = new Map<string, ManifestCacheEntry>();
 
+function manifestCacheKey(manifestPath: string): string {
+	return process.platform === "win32" ? manifestPath.toLowerCase() : manifestPath;
+}
+
+function isRacyManifestStat(atNs: bigint, mtimeNs: bigint, ctimeNs: bigint): boolean {
+	return atNs - mtimeNs < MANIFEST_RACY_WINDOW_NS || atNs - ctimeNs < MANIFEST_RACY_WINDOW_NS;
+}
+
 function readManifestCached(manifestPath: string): ManifestCacheEntry | undefined {
+	const key = manifestCacheKey(manifestPath);
+	const nowNs = BigInt(Date.now()) * 1_000_000n;
 	try {
-		const st = statSync(manifestPath);
-		const prev = manifestCache.get(manifestPath);
-		if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
-			return prev;
+		const st: BigIntStats = statSync(manifestPath, { bigint: true });
+		const prev = manifestCache.get(key);
+		let rawText: string | undefined;
+		if (
+			prev &&
+			prev.mtimeNs === st.mtimeNs &&
+			prev.ctimeNs === st.ctimeNs &&
+			prev.size === st.size &&
+			prev.ino === st.ino
+		) {
+			const racy = isRacyManifestStat(prev.cachedAtNs, prev.mtimeNs, prev.ctimeNs);
+			if (!racy) return prev;
+			rawText = readFileSync(manifestPath, "utf8");
+			if (prev.cachedRawText !== undefined && rawText === prev.cachedRawText) {
+				if (!isRacyManifestStat(nowNs, st.mtimeNs, st.ctimeNs)) {
+					prev.cachedAtNs = nowNs;
+					prev.cachedRawText = undefined;
+				}
+				return prev;
+			}
 		}
-		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+		const source = rawText ?? readFileSync(manifestPath, "utf8");
+		const manifest = parseJsonText(source) as {
 			name?: unknown;
 			pi?: { extensions?: unknown };
 		};
-		const rawEntries = Array.isArray(manifest.pi?.extensions) ? manifest.pi.extensions : [];
+		const rawEntries = Array.isArray(manifest?.pi?.extensions) ? manifest.pi.extensions : [];
 		const entry: ManifestCacheEntry = {
-			mtimeMs: st.mtimeMs,
+			mtimeNs: st.mtimeNs,
+			ctimeNs: st.ctimeNs,
 			size: st.size,
-			name: typeof manifest.name === "string" ? manifest.name : undefined,
+			ino: st.ino,
+			cachedAtNs: nowNs,
+			cachedRawText: isRacyManifestStat(nowNs, st.mtimeNs, st.ctimeNs) ? source : undefined,
+			name: typeof manifest?.name === "string" ? manifest.name : undefined,
 			piExtensions: rawEntries.filter((item): item is string => typeof item === "string" && item.length > 0),
 		};
-		manifestCache.set(manifestPath, entry);
+		if (manifestCache.size >= MANIFEST_CACHE_MAX) {
+			const oldest = manifestCache.keys().next().value;
+			if (oldest !== undefined) manifestCache.delete(oldest);
+		}
+		manifestCache.set(key, entry);
 		return entry;
 	} catch {
-		manifestCache.delete(manifestPath);
+		manifestCache.delete(key);
 		return undefined;
 	}
 }
@@ -535,22 +581,82 @@ function isProClassModelSpecFast(spec: string | undefined): boolean {
 	return PRO_CLASS_MODEL_PATTERN.test(normalized);
 }
 
+const CONFIG_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CONFIG_ENV_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
+
+function readEnvVarCaseAware(env: NodeJS.ProcessEnv, name: string): string | undefined {
+	if (Object.hasOwn(env, name) && env[name] !== undefined) return env[name];
+	if (process.platform !== "win32" || env === process.env) return undefined;
+	const lower = name.toLowerCase();
+	for (const key of Object.keys(env)) {
+		if (key.toLowerCase() === lower && env[key] !== undefined) return env[key];
+	}
+	return undefined;
+}
+
+/**
+ * Mirrors Pi's `resolve-config-value.js` conservatively without executing shell commands.
+ * Returns `false` for `!command` values or any unescaped `$VAR`/`${VAR}` template
+ * referencing an unset/empty variable (respecting `$$` and `$!` escapes) so callers
+ * fall back to full `ModelRuntime` validation.
+ */
 function resolveInlineApiKey(raw: unknown, env: NodeJS.ProcessEnv): boolean {
 	if (typeof raw !== "string") return false;
 	const trimmed = raw.trim();
 	if (!trimmed) return false;
-	const envRef = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(trimmed);
-	if (envRef) {
-		const value = env[envRef[1]!];
-		return typeof value === "string" && value.trim().length > 0;
+	if (raw.startsWith("!") || trimmed.startsWith("!")) return false;
+
+	let resolved = "";
+	let index = 0;
+	while (index < trimmed.length) {
+		const dollarIndex = trimmed.indexOf("$", index);
+		if (dollarIndex < 0) {
+			resolved += trimmed.slice(index);
+			break;
+		}
+		resolved += trimmed.slice(index, dollarIndex);
+		const nextChar = trimmed[dollarIndex + 1];
+		if (nextChar === "$" || nextChar === "!") {
+			resolved += nextChar;
+			index = dollarIndex + 2;
+			continue;
+		}
+		if (nextChar === "{") {
+			const endIndex = trimmed.indexOf("}", dollarIndex + 2);
+			if (endIndex < 0) {
+				resolved += "$";
+				index = dollarIndex + 1;
+				continue;
+			}
+			const name = trimmed.slice(dollarIndex + 2, endIndex);
+			if (CONFIG_ENV_NAME_RE.test(name)) {
+				const value = readEnvVarCaseAware(env, name);
+				if (typeof value !== "string" || value.length === 0) return false;
+				resolved += value;
+			} else {
+				resolved += trimmed.slice(dollarIndex, endIndex + 1);
+			}
+			index = endIndex + 1;
+			continue;
+		}
+		const match = CONFIG_ENV_PREFIX_RE.exec(trimmed.slice(dollarIndex + 1));
+		if (match) {
+			const value = readEnvVarCaseAware(env, match[0]!);
+			if (typeof value !== "string" || value.length === 0) return false;
+			resolved += value;
+			index = dollarIndex + 1 + match[0]!.length;
+			continue;
+		}
+		resolved += "$";
+		index = dollarIndex + 1;
 	}
-	return true;
+	return resolved.trim().length > 0;
 }
 
-function hasValidAuthEntry(entry: unknown): boolean {
+function hasValidAuthEntry(entry: unknown, env: NodeJS.ProcessEnv): boolean {
 	if (!isRecord(entry)) return false;
 	if (entry.type === "api_key") {
-		return typeof entry.key === "string" && entry.key.trim().length > 0;
+		return resolveInlineApiKey(entry.key, env);
 	}
 	if (entry.type === "oauth") {
 		return (
@@ -632,7 +738,7 @@ export function canSkipModelRuntimeValidationFast(
 
 	let authData: Record<string, unknown> = {};
 	try {
-		const parsed = JSON.parse(readFileSync(authPath, "utf8")) as unknown;
+		const parsed = parseJsonText(readFileSync(authPath, "utf8"));
 		if (!isRecord(parsed)) return false;
 		authData = parsed;
 	} catch (error) {
@@ -665,13 +771,21 @@ export function canSkipModelRuntimeValidationFast(
 		return false;
 	}
 
-	if (hasValidAuthEntry(authData[provider])) return true;
+	if (hasValidAuthEntry(authData[provider], env)) return true;
 	if (modelsProvider && resolveInlineApiKey(modelsProvider.apiKey, env)) return true;
+
+	if (provider === MAGPIE_PROVIDER_ID) {
+		const magpieKey = readEnvVarCaseAware(env, "MAGPIE_API_KEY");
+		if (typeof magpieKey === "string" && magpieKey.trim().length > 0) return true;
+	}
 
 	const envHint = PI_PROVIDER_ENV_HINTS[provider];
 	if (envHint) {
 		const candidateVars = envHint.split("/").map((part) => part.trim()).filter(Boolean);
-		if (candidateVars.some((varName) => typeof env[varName] === "string" && env[varName]!.trim().length > 0)) {
+		if (candidateVars.some((varName) => {
+			const val = readEnvVarCaseAware(env, varName);
+			return typeof val === "string" && val.trim().length > 0;
+		})) {
 			return true;
 		}
 	}

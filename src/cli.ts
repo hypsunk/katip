@@ -1049,7 +1049,9 @@ async function runMain(input: {
 	let windowsBash: { path: string; addDir?: string } | null | undefined;
 	if (process.platform === "win32" && mode !== "rpc" && mode !== "json" && process.stdout.isTTY) {
 		const configuredShellPath = typeof cachedSettings?.shellPath === "string" ? cachedSettings.shellPath : undefined;
-		if (!configuredShellPath) {
+		if (configuredShellPath) {
+			windowsBash = null;
+		} else {
 			windowsBash = findWindowsBash() ?? null;
 			if (!windowsBash) {
 				preLaunchNotice = [preLaunchNotice, WINDOWS_BASH_MISSING_NOTICE].filter(Boolean).join("\n");

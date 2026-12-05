@@ -30,6 +30,7 @@
     "logo.d.mts",
     "scripts/check-node-version.mjs",
     "scripts/check-pi-rpc.mjs",
+    "scripts/scidb-cookie.mjs",
     "scripts/lib/research/",
     "scripts/install/",
     "skills/",

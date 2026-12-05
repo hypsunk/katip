@@ -141,7 +141,11 @@ function moveDirectory(source, destination) {
 			// Keep npm's relative .bin links; cpSync otherwise rewrites them to absolute
 			// staging paths that dangle once the bundle is unpacked elsewhere.
 			cpSync(source, destination, { recursive: true, verbatimSymlinks: true });
-			rmSync(source, { recursive: true, force: true });
+			try {
+				rmSync(source, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+			} catch {
+				// Destination copy already succeeded; outer stagingRoot cleanup handles locked files.
+			}
 			return;
 		}
 		throw error;

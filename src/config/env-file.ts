@@ -89,6 +89,10 @@ type ValidEnvCacheEntry = {
 const VALID_FALLBACK_ENV_CACHE_MAX = 16;
 const validFallbackEnvCache = new Map<string, ValidEnvCacheEntry>();
 
+function envCacheKey(path: string): string {
+	return process.platform === "win32" ? path.toLowerCase() : path;
+}
+
 function isRacyStat(atNs: bigint, mtimeNs: bigint, ctimeNs: bigint): boolean {
 	return atNs - mtimeNs < RACY_MTIME_WINDOW_NS || atNs - ctimeNs < RACY_MTIME_WINDOW_NS;
 }
@@ -101,16 +105,17 @@ function readValidatedFallbackEnvCached(
 	values: Record<string, string>;
 	upperMap?: Map<string, string>;
 } {
+	const cacheKey = envCacheKey(path);
 	const nowNs = BigInt(Date.now()) * 1_000_000n;
 	let st: BigIntStats;
 	try {
 		st = statSync(path, { bigint: true });
 	} catch (error) {
-		validFallbackEnvCache.delete(path);
+		validFallbackEnvCache.delete(cacheKey);
 		if (isEnoent(error)) return { source: "", values: {} };
 		throw new Error(`.env dosyası okunamadı: ${path}`);
 	}
-	const prev = validFallbackEnvCache.get(path);
+	const prev = validFallbackEnvCache.get(cacheKey);
 	let source: string | undefined;
 	if (
 		prev &&
@@ -128,7 +133,7 @@ function readValidatedFallbackEnvCached(
 		try {
 			source = readFileSync(path, "utf8");
 		} catch (error) {
-			validFallbackEnvCache.delete(path);
+			validFallbackEnvCache.delete(cacheKey);
 			if (isEnoent(error)) return { source: "", values: {} };
 			throw new Error(`.env dosyası okunamadı: ${path}`);
 		}
@@ -147,7 +152,7 @@ function readValidatedFallbackEnvCached(
 		try {
 			source = readFileSync(path, "utf8");
 		} catch (error) {
-			validFallbackEnvCache.delete(path);
+			validFallbackEnvCache.delete(cacheKey);
 			if (isEnoent(error)) return { source: "", values: {} };
 			throw new Error(`.env dosyası okunamadı: ${path}`);
 		}
@@ -157,7 +162,7 @@ function readValidatedFallbackEnvCached(
 		// Never cache malformed `.env` files so transient errors always throw and recover immediately.
 		assertValidEnvSource(body, path);
 	} catch (error) {
-		validFallbackEnvCache.delete(path);
+		validFallbackEnvCache.delete(cacheKey);
 		throw error;
 	}
 	const values = parseEnvText(body);
@@ -183,7 +188,7 @@ function readValidatedFallbackEnvCached(
 		values,
 		upperMap,
 	};
-	validFallbackEnvCache.set(path, entry);
+	validFallbackEnvCache.set(cacheKey, entry);
 	return { source, values, upperMap };
 }
 
@@ -551,7 +556,7 @@ function writeEnvAtomically(path: string, content: string): void {
 			// Windows has no POSIX mode bits; the file is still user-owned.
 		}
 		renameSync(temp, path);
-		validFallbackEnvCache.delete(path);
+		validFallbackEnvCache.delete(envCacheKey(path));
 	} catch {
 		try {
 			rmSync(temp, { force: true });

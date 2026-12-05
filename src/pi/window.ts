@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { getKatipHome, getKatipStateDir } from "../config/paths.js";
@@ -429,15 +429,29 @@ export function getWindowHelperCachePath(): string {
 	return join(getKatipStateDir(getKatipHome()), `${CACHE_FILE_PREFIX}${getWindowHelperHash()}${CACHE_FILE_SUFFIX}`);
 }
 
-function pruneStaleWindowHelpers(stateDir: string, keepFileName: string): void {
+const STALE_TMP_HELPER_AGE_MS = 60_000;
+
+export function pruneStaleWindowHelpers(
+	stateDir: string,
+	keepFileName: string,
+	nowMs: number = Date.now(),
+): void {
+	const tmpPrefix = `.${CACHE_FILE_PREFIX}`;
+	const tmpSuffix = `.tmp${CACHE_FILE_SUFFIX}`;
 	try {
 		for (const entry of readdirSync(stateDir)) {
-			if (entry.startsWith(CACHE_FILE_PREFIX) && entry.endsWith(CACHE_FILE_SUFFIX) && entry !== keepFileName) {
-				try {
-					rmSync(join(stateDir, entry), { force: true });
-				} catch {
-					// Best-effort cleanup; ignore locked or quarantined cache files.
+			const isOldCache = entry.startsWith(CACHE_FILE_PREFIX) && entry.endsWith(CACHE_FILE_SUFFIX) && entry !== keepFileName;
+			const isTempArtifact = entry.startsWith(tmpPrefix) && entry.endsWith(tmpSuffix);
+			if (!isOldCache && !isTempArtifact) continue;
+			const fullPath = join(stateDir, entry);
+			try {
+				if (isTempArtifact) {
+					const st = statSync(fullPath);
+					if (nowMs - st.mtimeMs < STALE_TMP_HELPER_AGE_MS) continue;
 				}
+				rmSync(fullPath, { force: true });
+			} catch {
+				// Best-effort cleanup; ignore locked or quarantined cache files.
 			}
 		}
 	} catch {

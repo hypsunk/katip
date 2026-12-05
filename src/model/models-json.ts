@@ -1,6 +1,8 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
+import { parseJsonText } from "../config/json-file.js";
+
 const UNSAFE_PROVIDER_ID = /[./\\]/;
 
 function validateProviderId(providerId: string): { ok: true } | { ok: false; error: string } {
@@ -23,8 +25,8 @@ function readModelsJson(modelsJsonPath: string): { ok: true; value: ModelsJson }
 		if (!raw) {
 			return { ok: true, value: { providers: {} } };
 		}
-		const parsed = JSON.parse(raw) as unknown;
-		if (!parsed || typeof parsed !== "object") {
+		const parsed = parseJsonText(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 			return { ok: false, error: `Geçersiz models.json (nesne bekleniyordu): ${modelsJsonPath}` };
 		}
 		return { ok: true, value: parsed as ModelsJson };

@@ -317,6 +317,7 @@ export async function runStatus(options: DoctorOptions): Promise<void> {
 export async function runDoctor(options: DoctorOptions): Promise<void> {
 	// Launch async subprocess/network probes early so they overlap with local sync checks.
 	const scraplingPromise = probeScraplingRuntimeAsync();
+	scraplingPromise.catch(() => {});
 	const alphaPromise = verifyAlphaAuthStatus({ getValidToken: getValidAlphaToken }).catch(
 		(error: unknown) => ({ authenticated: false as const, error: error instanceof Error ? error.message : String(error) }),
 	);
@@ -325,6 +326,7 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 	const missingKeysPromise = modelRuntime.getError()
 		? Promise.resolve<string[]>([])
 		: findProvidersMissingApiKey(modelRuntime, options.authPath);
+	missingKeysPromise.catch(() => {});
 	const modelRecords = await getModelRecordsPairFromRuntime(modelRuntime, options.authPath);
 	const supportedModels = modelRecords.supported;
 	const pandocPath = resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS);
