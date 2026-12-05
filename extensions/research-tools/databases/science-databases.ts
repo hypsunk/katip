@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { runWithAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
-import { fetchJson, fetchSemanticScholar, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError, SEMANTIC_SCHOLAR_BASE, SEMANTIC_SCHOLAR_FIELDS } from "./science-database-http.js";
+import { fetchJson, fetchSemanticScholar, postSemanticScholar, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError, SEMANTIC_SCHOLAR_BASE, SEMANTIC_SCHOLAR_FIELDS } from "./science-database-http.js";
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import type { SourceResult } from "./science-database-merge.js";
 import { createRequestPacer } from "./request-pacer.js";
@@ -468,7 +468,14 @@ async function searchSemanticScholar(params: ScienceDatabaseSearchParams): Promi
 	// 429 burada yutulmaz: kullanıcının ilgililik tercihi sessizce atıf
 	// sıralamasına çevrilmez, hata withIndexFallback'e ulaşır.
 	const payload = recordValue(await fetchSemanticScholar(endpoints[0]!, params.signal));
-	const results = arrayValue(payload.data).flatMap(semanticScholarRecord).slice(0, limit);
+	const rawRows = arrayValue(payload.data);
+	const results: Record<string, unknown>[] = [];
+	for (let i = 0; i < rawRows.length && results.length < limit; i += 1) {
+		const mapped = semanticScholarRecord(rawRows[i]);
+		for (let j = 0; j < mapped.length && results.length < limit; j += 1) {
+			results.push(mapped[j]!);
+		}
+	}
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: "semanticscholar",
@@ -539,10 +546,28 @@ async function withIndexFallback(
 }
 
 async function semanticScholarByArxivIds(ids: string[], signal?: AbortSignal): Promise<Record<string, unknown>> {
+	const targets = ids.slice(0, 10);
 	const endpoints: string[] = [];
 	const results: Record<string, unknown>[] = [];
 	const notFound: string[] = [];
-	for (const id of ids.slice(0, 10)) {
+	if (targets.length > 1) {
+		if (!signal?.aborted) {
+			const batchUrl = new URL(`${SEMANTIC_SCHOLAR_BASE}/paper/batch`);
+			batchUrl.searchParams.set("fields", SEMANTIC_SCHOLAR_FIELDS);
+			endpoints.push(batchUrl.toString());
+			const batchIds = targets.map((id) => `ARXIV:${id.replace(/v\d+$/, "")}`);
+			const payload = await postSemanticScholar(batchUrl, { ids: batchIds }, signal);
+			const items = Array.isArray(payload) ? payload : [];
+			for (let i = 0; i < targets.length; i += 1) {
+				const item = items[i];
+				const mapped = item ? semanticScholarRecord(item) : [];
+				if (mapped.length) results.push(...mapped);
+				else notFound.push(targets[i]!);
+			}
+		}
+		return { schema: "katip.scienceDatabaseSearch.v1", source: "semanticscholar", query: ids.join(","), not_found: notFound, results, provenance: { endpoints } };
+	}
+	for (const id of targets) {
 		if (signal?.aborted) break;
 		const bare = id.replace(/v\d+$/, "");
 		const url = new URL(`${SEMANTIC_SCHOLAR_BASE}/paper/ARXIV:${bare}`);

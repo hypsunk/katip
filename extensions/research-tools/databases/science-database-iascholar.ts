@@ -1,8 +1,8 @@
 import { normalizeArxivId, normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
-import { createRequestPacer } from "./request-pacer.js";
+import { normalizeOrcidId } from "./orcid-id.js";
+import { createStartPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
-import { normalizeOrcidId } from "./science-database-orcid.js";
 
 // Internet Archive Scholar / Fatcat v2 açık REST API'si (`scholar.archive.org/api/fatcat/v2`).
 // Anahtar gerektirmez. `scholar.archive.org/search` HTML arayüzü bot doğrulaması arkasında
@@ -57,7 +57,7 @@ const SUPPORTED_RELEASE_ID_TYPES = new Set([
 	"legacy_ident",
 ]);
 
-const iaScholarPacer = createRequestPacer();
+const iaScholarPacer = createStartPacer();
 
 let timeoutMs = REQUEST_TIMEOUT_MS;
 let retryDelayMs = DEFAULT_RETRY_DELAY_MS;

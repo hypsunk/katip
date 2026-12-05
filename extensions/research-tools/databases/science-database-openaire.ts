@@ -324,32 +324,34 @@ async function fetchOpenAireJson(url: URL, signal?: AbortSignal): Promise<Record
 
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-		const controller = new AbortController();
-		const effectiveSignal = combineAdapterSignal(controller.signal, signal);
-		const timer = setTimeout(() => controller.abort(), timeoutMs);
 		let retryable = false;
 		let waitMs = retryDelayMs;
-		try {
-			const headers: Record<string, string> = {
-				accept: "application/json",
-				"user-agent": USER_AGENT,
-				...(token ? { authorization: `Bearer ${token}` } : {}),
-			};
-			const response = await openAirePacer(minGapMs, () => fetch(url, { headers, signal: effectiveSignal }));
-			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-			if (!response.ok) {
-				await response.body?.cancel().catch(() => {});
-				const tokenHint = (response.status === 401 || response.status === 403 || response.status === 429) && !token
-					? " OPENAIRE_API_TOKEN ayarlamak hız sınırını yükseltebilir."
-					: "";
-				lastError = new ScienceDatabaseRequestError(
-					`OpenAIRE Graph isteği başarısız: ${response.status} ${response.statusText}.${tokenHint}`,
-					response.status,
-					retryAfterMs,
-				);
-				waitMs = retryAfterMs ?? retryDelayMs;
-				retryable = response.status === 429 && waitMs <= MAX_SERVER_RETRY_MS;
-			} else {
+		const headers: Record<string, string> = {
+			accept: "application/json",
+			"user-agent": USER_AGENT,
+			...(token ? { authorization: `Bearer ${token}` } : {}),
+		};
+		const parsed = await openAirePacer(minGapMs, async () => {
+			const controller = new AbortController();
+			const effectiveSignal = combineAdapterSignal(controller.signal, signal);
+			const timer = setTimeout(() => controller.abort(), timeoutMs);
+			try {
+				const response = await fetch(url, { headers, signal: effectiveSignal });
+				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+				if (!response.ok) {
+					await response.body?.cancel().catch(() => {});
+					const tokenHint = (response.status === 401 || response.status === 403 || response.status === 429) && !token
+						? " OPENAIRE_API_TOKEN ayarlamak hız sınırını yükseltebilir."
+						: "";
+					lastError = new ScienceDatabaseRequestError(
+						`OpenAIRE Graph isteği başarısız: ${response.status} ${response.statusText}.${tokenHint}`,
+						response.status,
+						retryAfterMs,
+					);
+					waitMs = retryAfterMs ?? retryDelayMs;
+					retryable = response.status === 429 && waitMs <= MAX_SERVER_RETRY_MS;
+					return undefined;
+				}
 				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 				const text = await response.text();
 				const trimmed = text.trimStart();
@@ -359,31 +361,33 @@ async function fetchOpenAireJson(url: URL, signal?: AbortSignal): Promise<Record
 				if (!trimmed) {
 					throw new ScienceDatabaseRequestError("OpenAIRE Graph boş yanıt döndürdü.", response.status);
 				}
-				let parsed: unknown;
+				let body: unknown;
 				try {
-					parsed = JSON.parse(trimmed);
+					body = JSON.parse(trimmed);
 				} catch {
 					throw new ScienceDatabaseRequestError("OpenAIRE Graph yanıtı geçerli JSON değil.", response.status);
 				}
-				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				if (!body || typeof body !== "object" || Array.isArray(body)) {
 					throw new ScienceDatabaseRequestError("OpenAIRE Graph beklenmeyen JSON kök yapısı döndürdü.", response.status);
 				}
-				return parsed as Record<string, unknown>;
+				return body as Record<string, unknown>;
+			} catch (error) {
+				const isAborted = effectiveSignal.aborted
+					|| (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"));
+				if (error instanceof ScienceDatabaseRequestError || isAborted) {
+					lastError = error;
+					retryable = false;
+				} else {
+					lastError = error;
+					retryable = true;
+				}
+				return undefined;
+			} finally {
+				clearTimeout(timer);
 			}
-		} catch (error) {
-			const isAborted = effectiveSignal.aborted
-				|| (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"));
-			if (error instanceof ScienceDatabaseRequestError || isAborted) {
-				lastError = error;
-				retryable = false;
-			} else {
-				lastError = error;
-				retryable = true;
-			}
-		} finally {
-			clearTimeout(timer);
-		}
-		if (effectiveSignal.aborted || !retryable || attempt === MAX_ATTEMPTS) break;
+		});
+		if (parsed !== undefined) return parsed;
+		if (signal?.aborted || !retryable || attempt === MAX_ATTEMPTS) break;
 		await sleep(waitMs, signal);
 	}
 	throw lastError;

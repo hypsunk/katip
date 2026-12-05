@@ -144,9 +144,13 @@ const TRDIZIN_ORDERS: Record<string, string> = {
 
 // TR Dizin codes languages as ISO-639-2; a Turkish article and its English
 // abstract are separate entries in `abstracts`.
+const TRDIZIN_LANGUAGE_LABELS: Record<string, string> = {
+	TUR: "Türkçe", ENG: "İngilizce", GER: "Almanca", FRE: "Fransızca",
+	ARA: "Arapça", RUS: "Rusça", ITA: "İtalyanca", SPA: "İspanyolca",
+};
+
 function trDizinLanguageLabel(code: string | undefined): string | undefined {
-	const labels: Record<string, string> = { TUR: "Türkçe", ENG: "İngilizce", GER: "Almanca", FRE: "Fransızca", ARA: "Arapça", RUS: "Rusça", ITA: "İtalyanca", SPA: "İspanyolca" };
-	return code ? labels[code.toUpperCase()] ?? code : undefined;
+	return code ? TRDIZIN_LANGUAGE_LABELS[code.toUpperCase()] ?? code : undefined;
 }
 
 function trDizinAbstracts(source: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -155,27 +159,37 @@ function trDizinAbstracts(source: Record<string, unknown>): Array<Record<string,
 
 // `orderTitle` is TR Dizin's sorting key and drops the spaces ("ANOVEL", "TheEffect"),
 // so the readable title comes from the abstract record; orderTitle is only a fallback.
-function trDizinTitle(source: Record<string, unknown>): { title?: string; titleTr?: string } {
-	const abstracts = trDizinAbstracts(source);
-	const byLanguage = (language: string): string | undefined => {
-		const target = language.toUpperCase();
-		const hit = abstracts.find((entry) => stringValue(entry.language)?.toUpperCase() === target && stringValue(entry.title));
-		return hit ? stringValue(hit.title) : undefined;
-	};
-	const recordLanguage = stringValue(source.language);
-	const titleTr = byLanguage("TUR");
-	const anyTitle = abstracts.map((entry) => stringValue(entry.title)).find(Boolean);
-	const main = (recordLanguage ? byLanguage(recordLanguage) : undefined) ?? byLanguage("ENG") ?? titleTr ?? anyTitle ?? stringValue(source.orderTitle);
+function trDizinTitle(source: Record<string, unknown>, abstracts: Array<Record<string, unknown>>, recordLanguageUpper?: string): { title?: string; titleTr?: string } {
+	let titleRec: string | undefined;
+	let titleEng: string | undefined;
+	let titleTr: string | undefined;
+	let anyTitle: string | undefined;
+	for (const entry of abstracts) {
+		const t = stringValue(entry.title);
+		if (!t) continue;
+		anyTitle ??= t;
+		const lang = stringValue(entry.language)?.toUpperCase();
+		if (recordLanguageUpper && lang === recordLanguageUpper) titleRec ??= t;
+		if (lang === "ENG") titleEng ??= t;
+		if (lang === "TUR") titleTr ??= t;
+	}
+	const main = titleRec ?? titleEng ?? titleTr ?? anyTitle ?? stringValue(source.orderTitle);
 	return { ...(main ? { title: main } : {}), ...(titleTr && titleTr !== main ? { titleTr } : {}) };
 }
 
-function trDizinAbstract(source: Record<string, unknown>, maxChars = ABSTRACT_CHARS): string | undefined {
-	const language = stringValue(source.language)?.toUpperCase();
-	const abstracts = trDizinAbstracts(source);
-	const match =
-		(language ? abstracts.find((entry) => stringValue(entry.language)?.toUpperCase() === language && stringValue(entry.abstract)) : undefined) ??
-		abstracts.find((entry) => stringValue(entry.abstract));
-	const truncated = truncate(stringValue(recordValue(match).abstract), maxChars);
+function trDizinAbstract(abstracts: Array<Record<string, unknown>>, languageUpper: string | undefined, maxChars = ABSTRACT_CHARS): string | undefined {
+	let preferred: string | undefined;
+	let fallback: string | undefined;
+	for (const entry of abstracts) {
+		const text = stringValue(entry.abstract);
+		if (!text) continue;
+		fallback ??= text;
+		if (languageUpper && stringValue(entry.language)?.toUpperCase() === languageUpper) {
+			preferred = text;
+			break;
+		}
+	}
+	const truncated = truncate(preferred ?? fallback, maxChars);
 	return truncated || undefined;
 }
 
@@ -185,12 +199,15 @@ function parseKeywordsField(keywords: unknown): string[] {
 	return text ? text.split(/[;,]/).map((entry) => entry.trim()).filter(Boolean) : [];
 }
 
-function trDizinKeywords(source: Record<string, unknown>): string[] {
-	const language = stringValue(source.language)?.toUpperCase();
-	const abstracts = trDizinAbstracts(source);
-	const preferred = language ? abstracts.find((entry) => stringValue(entry.language)?.toUpperCase() === language && parseKeywordsField(entry.keywords).length > 0) : undefined;
-	const chosen = preferred ?? abstracts.find((entry) => parseKeywordsField(entry.keywords).length > 0);
-	return chosen ? parseKeywordsField(chosen.keywords) : [];
+function trDizinKeywords(abstracts: Array<Record<string, unknown>>, languageUpper: string | undefined): string[] {
+	let fallback: string[] | undefined;
+	for (const entry of abstracts) {
+		const parsed = parseKeywordsField(entry.keywords);
+		if (parsed.length === 0) continue;
+		fallback ??= parsed;
+		if (languageUpper && stringValue(entry.language)?.toUpperCase() === languageUpper) return parsed;
+	}
+	return fallback ?? [];
 }
 
 function trDizinAuthors(source: Record<string, unknown>): string[] {
@@ -249,7 +266,8 @@ function normalizeTrDizinRecord(item: unknown, abstractChars = ABSTRACT_CHARS): 
 	const hit = recordValue(item);
 	const source = recordValue(hit._source);
 	// `id` arrives as a number in the DOI endpoint and as `_id` (string) in search hits.
-	const id = stringValue(source.id) ?? (numberValue(source.id) === undefined ? undefined : String(numberValue(source.id))) ?? stringValue(hit._id);
+	const rawIdNum = numberValue(source.id);
+	const id = stringValue(source.id) ?? (rawIdNum === undefined ? undefined : String(rawIdNum)) ?? stringValue(hit._id);
 	if (!id) return {};
 	const rawDoi = stringValue(source.doi);
 	const doi = rawDoi ? (trDizinDoi(rawDoi) ?? rawDoi) : undefined;
@@ -257,27 +275,39 @@ function normalizeTrDizinRecord(item: unknown, abstractChars = ABSTRACT_CHARS): 
 	const accessType = stringValue(source.accessType);
 	const pageStart = scalarString(source.startPage);
 	const pageEnd = scalarString(source.endPage);
+	const rawLang = stringValue(source.language);
+	const langUpper = rawLang?.toUpperCase();
+	const abstracts = trDizinAbstracts(source);
 	const authorAffiliations = trDizinAuthorAffiliations(source);
+	const journal = trDizinJournal(source);
+	const issue = trDizinIssue(source);
+	const language = trDizinLanguageLabel(rawLang);
+	const docType = stringValue(source.docType);
+	const publicationType = stringValue(source.publicationType);
+	const subjects = trDizinSubjects(source);
+	const keywords = trDizinKeywords(abstracts, langUpper);
+	const abstract = trDizinAbstract(abstracts, langUpper, abstractChars);
+	const citationCount = numberValue(source.orderCitationCount);
 	return {
 		trDizinId: id,
-		...trDizinTitle(source),
+		...trDizinTitle(source, abstracts, langUpper),
 		year: numberValue(source.publicationYear),
 		...(doi ? { doi, doiUrl: `https://doi.org/${doi}` } : {}),
-		...(trDizinJournal(source) ? { journal: trDizinJournal(source) } : {}),
-		...(trDizinIssue(source) ? { issue: trDizinIssue(source) } : {}),
+		...(journal ? { journal } : {}),
+		...(issue ? { issue } : {}),
 		...(pageStart ? { pages: pageEnd ? `${pageStart}-${pageEnd}` : pageStart } : {}),
 		authors: trDizinAuthors(source),
 		...(authorAffiliations.length > 0 ? { authorAffiliations } : {}),
-		...(trDizinLanguageLabel(stringValue(source.language)) ? { language: trDizinLanguageLabel(stringValue(source.language)) } : {}),
-		...(stringValue(source.docType) ? { documentType: stringValue(source.docType) } : {}),
-		...(stringValue(source.publicationType) ? { publicationType: stringValue(source.publicationType) } : {}),
+		...(language ? { language } : {}),
+		...(docType ? { documentType: docType } : {}),
+		...(publicationType ? { publicationType } : {}),
 		...(accessType ? { accessType, isOpenAccess: accessType === "OPEN" } : {}),
 		// TR Dizin flags a retracted record itself; Crossref may not know it yet.
 		...(source.retreat === true ? { isRetracted: true } : {}),
-		...(trDizinSubjects(source).length ? { subjects: trDizinSubjects(source) } : {}),
-		...(trDizinKeywords(source).length ? { keywords: trDizinKeywords(source) } : {}),
-		...(trDizinAbstract(source, abstractChars) ? { abstract: trDizinAbstract(source, abstractChars) } : {}),
-		...(numberValue(source.orderCitationCount) !== undefined ? { citationCount: numberValue(source.orderCitationCount) } : {}),
+		...(subjects.length ? { subjects } : {}),
+		...(keywords.length ? { keywords } : {}),
+		...(abstract ? { abstract } : {}),
+		...(citationCount !== undefined ? { citationCount } : {}),
 		url: `${TRDIZIN_DETAIL_BASE}/${id}`,
 		...(pdfId ? { pdfViewerUrl: `${TRDIZIN_PDF_BASE}/${pdfId}` } : {}),
 	};

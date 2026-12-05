@@ -1,6 +1,7 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { readDatabaseEnv } from "./database-env.js";
-import { createRequestPacer } from "./request-pacer.js";
+import { mapWithConcurrency } from "./database-utils.js";
+import { createStartPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { parseRetryAfterMs, requestSignal, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
 
@@ -22,7 +23,7 @@ const DEFAULT_RETRY_DELAY_MS = 1_500;
 const MAX_SERVER_RETRY_MS = 10_000;
 const MAX_ATTEMPTS = 2;
 
-const dataCitePacer = createRequestPacer();
+const dataCitePacer = createStartPacer();
 
 let timeoutMs = REQUEST_TIMEOUT_MS;
 let retryDelayMs = DEFAULT_RETRY_DELAY_MS;
@@ -401,16 +402,29 @@ function buildBatchQueryUrl(chunk: string[]): URL {
 	return url;
 }
 
+const DATACITE_BASE_QUERY_PREFIX_LEN = `${DATACITE_BASE}?query=&page%5Bsize%5D=`.length;
+const ENCODED_OR_LEN = new URLSearchParams([["q", " OR "]]).toString().length - 2; // "+OR+" = 4
+
+function encodedDoiClauseLength(doi: string): number {
+	return new URLSearchParams([["q", `doi:"${escapeLuceneQuoted(doi)}"`]]).toString().length - 2;
+}
+
 function chunkDataCiteBatchDois(dois: string[]): string[][] {
 	const chunks: string[][] = [];
 	let current: string[] = [];
+	let queryLen = 0;
 	for (const doi of dois) {
-		const candidate = [...current, doi];
-		if (current.length > 0 && (candidate.length > BATCH_MAX_DOIS || buildBatchQueryUrl(candidate).toString().length > BATCH_MAX_URL_LENGTH)) {
+		const clauseLen = encodedDoiClauseLength(doi);
+		const nextQueryLen = current.length === 0 ? clauseLen : queryLen + ENCODED_OR_LEN + clauseLen;
+		const nextCount = current.length + 1;
+		const estimatedUrlLen = DATACITE_BASE_QUERY_PREFIX_LEN + nextQueryLen + (nextCount >= 10 ? 2 : 1);
+		if (current.length > 0 && (nextCount > BATCH_MAX_DOIS || estimatedUrlLen > BATCH_MAX_URL_LENGTH)) {
 			chunks.push(current);
 			current = [doi];
+			queryLen = clauseLen;
 		} else {
-			current = candidate;
+			current.push(doi);
+			queryLen = nextQueryLen;
 		}
 	}
 	if (current.length) chunks.push(current);
@@ -451,33 +465,44 @@ export async function fetchDataCiteBatch(
 	}
 
 	const chunks = chunkDataCiteBatchDois(normalizedDois);
-	for (const chunk of chunks) {
+	const chunkOutputs = await mapWithConcurrency(chunks, 3, async (chunk) => {
 		if (options.signal?.aborted) throw abortErrorFor(options.signal, "DataCite toplu isteği iptal edildi.");
+		const localEndpoints: string[] = [];
+		const localRecords: Record<string, unknown>[] = [];
 		if (chunk.length === 1) {
-			const record = await fetchSingleDoiRecord(chunk[0]!, abstractChars, endpoints, options.signal);
-			const recDoi = stringValue(record?.doi)?.toLowerCase();
-			if (record && recDoi) byDoi.set(recDoi, record);
-			continue;
+			const record = await fetchSingleDoiRecord(chunk[0]!, abstractChars, localEndpoints, options.signal);
+			if (record) localRecords.push(record);
+			return { localEndpoints, localRecords };
 		}
 		const batchUrl = buildBatchQueryUrl(chunk);
-		endpoints.push(publicEndpoint(batchUrl));
+		localEndpoints.push(publicEndpoint(batchUrl));
 		try {
 			const payload = await fetchDataCiteJson(batchUrl, { signal: options.signal });
 			for (const rawItem of arrayValue(payload?.data)) {
-				const record = normalizeDataCiteRecord(rawItem, abstractChars);
-				const recDoi = stringValue(record.doi)?.toLowerCase();
-				if (recDoi) byDoi.set(recDoi, record);
+				localRecords.push(normalizeDataCiteRecord(rawItem, abstractChars));
 			}
 		} catch (error) {
 			if (error instanceof ScienceDatabaseRequestError && (error.status === 400 || error.status === 414)) {
-				for (const doi of chunk) {
-					const record = await fetchSingleDoiRecord(doi, abstractChars, endpoints, options.signal);
-					const recDoi = stringValue(record?.doi)?.toLowerCase();
-					if (record && recDoi) byDoi.set(recDoi, record);
+				const singles = await mapWithConcurrency(chunk, 3, async (doi) => {
+					const singleEndpoints: string[] = [];
+					const record = await fetchSingleDoiRecord(doi, abstractChars, singleEndpoints, options.signal);
+					return { singleEndpoints, record };
+				});
+				for (const item of singles) {
+					localEndpoints.push(...item.singleEndpoints);
+					if (item.record) localRecords.push(item.record);
 				}
 			} else {
 				throw error;
 			}
+		}
+		return { localEndpoints, localRecords };
+	});
+	for (const { localEndpoints, localRecords } of chunkOutputs) {
+		endpoints.push(...localEndpoints);
+		for (const record of localRecords) {
+			const recDoi = stringValue(record.doi)?.toLowerCase();
+			if (recDoi) byDoi.set(recDoi, record);
 		}
 	}
 

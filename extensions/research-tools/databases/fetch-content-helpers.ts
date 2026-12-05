@@ -322,9 +322,13 @@ async function fetchWithValidatedRedirects(
 		? Object.fromEntries(Object.entries(options.headers).filter(([key]) => key.toLowerCase() !== "cookie"))
 		: options.headers;
 	let currentUrl = startUrl;
+	let validatedCurrent = false;
 	for (let hop = 0; hop <= maxHops; hop += 1) {
-		const check = await options.validateUrl(currentUrl);
-		if (!check.ok) return { ok: false, ssrfReason: check.reason };
+		if (!validatedCurrent) {
+			const check = await options.validateUrl(currentUrl);
+			if (!check.ok) return { ok: false, ssrfReason: check.reason };
+		}
+		validatedCurrent = false;
 		const hopUrl = URL.canParse(currentUrl) ? new URL(currentUrl) : undefined;
 		const samePort = !startParsed || hopUrl?.hostname.toLowerCase() !== startParsed.hostname.toLowerCase() || hopUrl.port === startParsed.port;
 		const scoped = !scopeHost || !hasCookie || (hopUrl?.hostname.toLowerCase() === scopeHost && samePort && !(startIsHttps && hopUrl.protocol !== "https:"));
@@ -339,6 +343,7 @@ async function fetchWithValidatedRedirects(
 			const nextCheck = await options.validateUrl(nextUrl);
 			if (!nextCheck.ok) return { ok: false, ssrfReason: nextCheck.reason };
 			currentUrl = nextUrl;
+			validatedCurrent = true;
 			continue;
 		}
 		const finalUrl = resp.url || currentUrl;
@@ -491,26 +496,21 @@ export function safeDecodeURIComponent(value: string): string {
 	}
 }
 
+const LATEXML_NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "-", mdash: "—", times: "×", plusmn: "±" };
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+
 function cleanLatexmlCell(raw: string): string {
-	const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "-", mdash: "—", times: "×", plusmn: "±" };
-	const text = raw
-		.replace(/<(script|style|annotation-xml|annotation)(?=[\s>/])[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-		.replace(/<br\s*\/?>/gi, " ")
-		.replace(/<[^>]+>/g, " ")
-		.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, ent: string) => {
+	let text = raw.replace(/<(script|style|annotation-xml|annotation)(?=[\s>/])[^>]*>[\s\S]*?<\/\1\s*>/gi, "").replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " ");
+	if (text.includes("&")) {
+		text = text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, ent: string) => {
 			const lower = ent.toLowerCase();
-			if (Object.hasOwn(named, lower)) return named[lower]!;
-			if (lower.startsWith("#x")) {
-				return safeFromCodePoint(Number.parseInt(lower.slice(2), 16), full);
-			}
-			if (lower.startsWith("#")) {
-				return safeFromCodePoint(Number.parseInt(lower.slice(1), 10), full);
-			}
+			if (Object.hasOwn(LATEXML_NAMED_ENTITIES, lower)) return LATEXML_NAMED_ENTITIES[lower]!;
+			if (lower.startsWith("#x")) return safeFromCodePoint(Number.parseInt(lower.slice(2), 16), full);
+			if (lower.startsWith("#")) return safeFromCodePoint(Number.parseInt(lower.slice(1), 10), full);
 			return full;
-		})
-		.replace(/\s+/g, " ")
-		.trim();
-	return text.replace(/\|/g, "\\|");
+		});
+	}
+	return text.replace(/\s+/g, " ").trim().replace(/\|/g, "\\|");
 }
 
 function renderHtmlTableToMarkdown(tableHtml: string, maxRows: number): string | undefined {
@@ -724,19 +724,14 @@ export async function readBoundedUtf8Text(resp: Response, maxBytes: number, opti
 		} finally {
 			reader.releaseLock();
 		}
-		const merged = new Uint8Array(total);
-		let pos = 0;
-		for (const c of chunks) {
-			merged.set(c, pos);
-			pos += c.byteLength;
-		}
-		return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+		const merged = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+		return UTF8_DECODER.decode(merged);
 	}
 	const buf = new Uint8Array(await resp.arrayBuffer());
 	if (buf.byteLength > maxBytes) {
-		return truncate ? new TextDecoder("utf-8", { fatal: false }).decode(buf.subarray(0, maxBytes)) : null;
+		return truncate ? UTF8_DECODER.decode(buf.subarray(0, maxBytes)) : null;
 	}
-	return new TextDecoder("utf-8", { fatal: false }).decode(buf);
+	return UTF8_DECODER.decode(buf);
 }
 
 export async function fetchNormalizedHtmlPage(

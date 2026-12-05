@@ -2,8 +2,9 @@ import { XMLParser } from "fast-xml-parser";
 
 import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
-import { createRequestPacer, pacingDisabled } from "./request-pacer.js";
-import { parseRetryAfterMs } from "./science-database-http.js";
+import { mapWithConcurrency, reconstructInvertedAbstract } from "./database-utils.js";
+import { createRequestPacer, createStartPacer, pacingDisabled } from "./request-pacer.js";
+import { dbFetch, parseRetryAfterMs } from "./science-database-http.js";
 
 // DergiPark hosts most Turkish journals, and its own /search is off limits twice
 // over: robots.txt disallows /search, /tr/search and /en/search, and the page
@@ -61,8 +62,10 @@ const MAX_REFERENCES = 40;
 const USER_AGENT =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const dergiParkPacer = createRequestPacer();
+const dergiParkPacer = createStartPacer();
 const DERGIPARK_MIN_GAP_MS = 500;
+const crossrefFallbackPacer = createStartPacer();
+const CROSSREF_FALLBACK_MIN_GAP_MS = 100;
 
 // DergiPark topic searches route through OpenAlex; serialize them through their
 // own pacer so parallel EN/TR discovery queries do not burst OpenAlex into 429s.
@@ -129,24 +132,31 @@ function safeLimit(value: number | undefined): number {
 	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
 }
 
-// Google Scholar style citation_* tags are the only machine-readable metadata the
-// article page exposes; every Turkish journal on DergiPark emits them.
-function metaValues(html: string, name: string): string[] {
-	const target = name.toLowerCase();
-	const values: string[] = [];
-	for (const match of html.matchAll(/<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>/gi)) {
-		const tag = match[0];
-		const nameMatch = /\sname=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-		if ((nameMatch?.[1] ?? nameMatch?.[2])?.toLowerCase() !== target) continue;
-		const contentMatch = /\scontent=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-		const value = decodeEntities(contentMatch?.[1] ?? contentMatch?.[2] ?? "").trim();
-		if (value && !values.includes(value)) values.push(value);
-	}
-	return values;
-}
+const META_TAG_RE = /<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>/gi;
+const META_NAME_RE = /\sname=(?:"([^"]*)"|'([^']*)')/i;
+const META_CONTENT_RE = /\scontent=(?:"([^"]*)"|'([^']*)')/i;
 
-function metaValue(html: string, name: string): string | undefined {
-	return metaValues(html, name)[0];
+// Single-pass extraction of `<meta name=... content=...>` tags (scoped to `<head>` when present).
+function extractMetaMap(html: string): Map<string, string[]> {
+	const headEnd = html.search(/<\/head>/i);
+	const scope = headEnd >= 0 ? html.slice(0, headEnd) : html;
+	const map = new Map<string, string[]>();
+	META_TAG_RE.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = META_TAG_RE.exec(scope)) !== null) {
+		const tag = match[0];
+		const nameMatch = META_NAME_RE.exec(tag);
+		const rawName = nameMatch?.[1] ?? nameMatch?.[2];
+		if (!rawName) continue;
+		const contentMatch = META_CONTENT_RE.exec(tag);
+		const value = decodeEntities(contentMatch?.[1] ?? contentMatch?.[2] ?? "").trim();
+		if (!value) continue;
+		const key = rawName.toLowerCase();
+		const list = map.get(key);
+		if (!list) map.set(key, [value]);
+		else if (!list.includes(value)) list.push(value);
+	}
+	return map;
 }
 
 function absoluteUrl(href: string | undefined, base: string): string | undefined {
@@ -169,7 +179,7 @@ async function fetchDergiParkPage(url: string): Promise<{ body: string; status: 
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 		try {
-			const response = await fetch(url, {
+			const response = await dbFetch(url, {
 				headers: { accept: "text/html,application/xhtml+xml", "user-agent": USER_AGENT },
 				redirect: "follow",
 				signal: combineAdapterSignal(controller.signal),
@@ -216,7 +226,7 @@ async function fetchJson(url: URL, options: FetchJsonOptions = {}): Promise<Reco
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 			try {
-				const response = await fetch(url, {
+				const response = await dbFetch(url, {
 					headers: { accept: "application/json", "user-agent": `KATIP (https://github.com/hypsunk/katip)` },
 					signal: combineAdapterSignal(controller.signal),
 				});
@@ -424,40 +434,49 @@ export function dergiParkDoi(input: string): string | undefined {
 }
 
 export function parseDergiParkArticle(html: string, pageUrl: string, doi: string, abstractChars = ABSTRACT_CHARS): Record<string, unknown> {
-	const resolvedDoi = stringValue(doi) ?? dergiParkDoi(metaValue(html, "citation_doi") ?? "") ?? "";
-	const title = metaValue(html, "citation_title");
-	const authors = metaValues(html, "citation_author").slice(0, 10);
-	const orcids = metaValues(html, "citation_author_orcid").slice(0, 10);
-	const pdfUrl = absoluteUrl(metaValue(html, "citation_pdf_url"), pageUrl);
-	const firstPage = metaValue(html, "citation_firstpage");
-	const lastPage = metaValue(html, "citation_lastpage");
-	const abstract = metaValue(html, "citation_abstract") ?? metaValue(html, "description");
-	const keywords = [...metaValues(html, "citation_keywords"), ...metaValues(html, "keywords")]
+	const metas = extractMetaMap(html);
+	const first = (name: string): string | undefined => metas.get(name)?.[0];
+	const all = (name: string): string[] => metas.get(name) ?? [];
+	const resolvedDoi = stringValue(doi) ?? dergiParkDoi(first("citation_doi") ?? "") ?? "";
+	const title = first("citation_title");
+	const authors = all("citation_author").slice(0, 10);
+	const orcids = all("citation_author_orcid").slice(0, 10);
+	const pdfUrl = absoluteUrl(first("citation_pdf_url"), pageUrl);
+	const firstPage = first("citation_firstpage");
+	const lastPage = first("citation_lastpage");
+	const abstract = first("citation_abstract") ?? first("description");
+	const keywords = [...all("citation_keywords"), ...all("keywords")]
 		.flatMap((value) => value.split(/[;,]/))
 		.map((value) => value.trim())
 		.filter(Boolean);
-	// The reference list is the reason a DergiPark page is worth fetching: it is the
-	// bibliography of a Turkish article that Crossref often carries only partially.
-	const references = metaValues(html, "citation_reference").slice(0, MAX_REFERENCES);
-	const date = metaValue(html, "citation_publication_date");
+	const references = all("citation_reference").slice(0, MAX_REFERENCES);
+	const date = first("citation_publication_date");
 	const yearMatch = date?.match(/\d{4}/);
 	const truncatedAbstract = abstract ? truncate(abstract, abstractChars) : undefined;
+	const journal = first("citation_journal_title");
+	const journalAbbrev = first("citation_journal_abbrev");
+	const publisher = first("citation_publisher");
+	const volume = first("citation_volume");
+	const issue = first("citation_issue");
+	const issn = first("citation_issn");
+	const articleType = first("citation_article_type");
+	const language = first("citation_language");
 	return {
 		doi: resolvedDoi,
 		...(title ? { title } : {}),
 		...(authors.length ? { authors } : {}),
 		...(orcids.length ? { authorOrcids: orcids } : {}),
-		...(metaValue(html, "citation_journal_title") ? { journal: metaValue(html, "citation_journal_title") } : {}),
-		...(metaValue(html, "citation_journal_abbrev") ? { journalAbbrev: metaValue(html, "citation_journal_abbrev") } : {}),
-		...(metaValue(html, "citation_publisher") ? { publisher: metaValue(html, "citation_publisher") } : {}),
+		...(journal ? { journal } : {}),
+		...(journalAbbrev ? { journalAbbrev } : {}),
+		...(publisher ? { publisher } : {}),
 		...(date ? { publicationDate: date } : {}),
 		...(yearMatch ? { year: Number(yearMatch[0]) } : {}),
-		...(metaValue(html, "citation_volume") ? { volume: metaValue(html, "citation_volume") } : {}),
-		...(metaValue(html, "citation_issue") ? { issue: metaValue(html, "citation_issue") } : {}),
+		...(volume ? { volume } : {}),
+		...(issue ? { issue } : {}),
 		...(firstPage ? { pages: lastPage ? `${firstPage}-${lastPage}` : firstPage } : {}),
-		...(metaValue(html, "citation_issn") ? { issn: metaValue(html, "citation_issn") } : {}),
-		...(metaValue(html, "citation_article_type") ? { articleType: metaValue(html, "citation_article_type") } : {}),
-		...(metaValue(html, "citation_language") ? { language: metaValue(html, "citation_language") } : {}),
+		...(issn ? { issn } : {}),
+		...(articleType ? { articleType } : {}),
+		...(language ? { language } : {}),
 		...(keywords.length ? { keywords: [...new Set(keywords)].slice(0, 8) } : {}),
 		...(truncatedAbstract ? { abstract: truncatedAbstract } : {}),
 		...(references.length ? { references, referenceCount: references.length } : {}),
@@ -481,20 +500,9 @@ function parseDergiParkQuery(raw: string): { query: string; yearFrom?: string; y
 	return { query: query.replace(/\s+/g, " ").trim(), ...(yearFrom ? { yearFrom } : {}), ...(yearTo ? { yearTo } : {}) };
 }
 
-// OpenAlex returns abstracts as an inverted index (word → positions) to keep the
-// payload small. Rebuilding it is the only way to show a Turkish abstract without
-// fetching every article page.
 function abstractFromInvertedIndex(value: unknown, maxChars = ABSTRACT_CHARS): string | undefined {
 	if (maxChars <= 0) return undefined;
-	const index = recordValue(value);
-	const pairs = new Map<number, string>();
-	for (const [word, slots] of Object.entries(index)) {
-		for (const slot of arrayValue(slots)) {
-			const position = typeof slot === "number" ? slot : typeof slot === "string" && /^\d+$/.test(slot.trim()) ? Number(slot) : -1;
-			if (Number.isInteger(position) && position >= 0 && position <= 50_000) pairs.set(position, word);
-		}
-	}
-	const text = [...pairs.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]).join(" ").replace(/\s+/g, " ").trim();
+	const text = reconstructInvertedAbstract(value, { maxPosition: 50_000, dedupeLast: true })?.replace(/\s+/g, " ").trim();
 	return text ? truncate(text, maxChars) || undefined : undefined;
 }
 
@@ -594,7 +602,7 @@ async function crossrefFallback(doi: string, signal?: AbortSignal): Promise<Reco
 	const url = new URL(`${CROSSREF_WORKS}/${doi.split("/").map((segment) => encodeURIComponent(segment)).join("/")}`);
 	let payload: Record<string, unknown>;
 	try {
-		payload = await fetchJson(url, { signal });
+		payload = await fetchJson(url, { pacer: crossrefFallbackPacer, minGapMs: CROSSREF_FALLBACK_MIN_GAP_MS, signal });
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		return undefined;
@@ -622,12 +630,8 @@ async function dergiParkDoiRecords(dois: string[], abstractChars: number, signal
 	results: Record<string, unknown>[];
 	endpoints: string[];
 }> {
-	const results: Record<string, unknown>[] = [];
-	const notFound: string[] = [];
-	const endpoints: string[] = [];
-	for (const doi of dois) {
+	const items = await mapWithConcurrency(dois, 3, async (doi) => {
 		const requested = `${DERGIPARK_DOI_BASE}${doi.split("/").map((segment) => encodeURIComponent(segment)).join("/")}`;
-		endpoints.push(requested);
 		const page = await fetchDergiParkPage(requested);
 		if (isChallengePage(page.body, page.url)) {
 			throw new DergiParkRequestError(
@@ -639,13 +643,17 @@ async function dergiParkDoiRecords(dois: string[], abstractChars: number, signal
 			throw new DergiParkRequestError(`DergiPark isteği başarısız: HTTP ${page.status} (${page.url}).`, page.status);
 		}
 		const record = page.status === 404 ? {} : parseDergiParkArticle(page.body, page.url, doi, abstractChars);
-		if (record.title) {
-			results.push(record);
-			continue;
-		}
+		if (record.title) return { endpoint: requested, record };
 		const fallback = await crossrefFallback(doi, signal);
-		if (fallback) results.push(fallback);
-		else notFound.push(doi);
+		return fallback ? { endpoint: requested, record: fallback } : { endpoint: requested, missing: doi };
+	});
+	const results: Record<string, unknown>[] = [];
+	const notFound: string[] = [];
+	const endpoints: string[] = [];
+	for (const item of items) {
+		endpoints.push(item.endpoint);
+		if (item.record) results.push(item.record);
+		else if (item.missing) notFound.push(item.missing);
 	}
 	return { notFound, results, endpoints };
 }
@@ -748,10 +756,9 @@ export async function searchDergiPark(params: DergiParkSearchParams): Promise<Re
 	const rows = arrayValue(payload.results).map((work) => parseOpenAlexWork(recordValue(work), abstractChars));
 	// Sayfa offset'ten başlar; okuyucunun gerçekten göreceği ilk satırlar zenginleştirilir.
 	const offset = Math.max(0, Math.floor(params.offset ?? 0) || 0);
-	const hydrated: Record<string, unknown>[] = [];
-	for (const [index, row] of rows.entries()) {
-		hydrated.push(index >= offset && index < offset + HYDRATE_MAX ? await hydrateDergiParkRecord(row, abstractChars, params.signal) : row);
-	}
+	const hydrated = await mapWithConcurrency(rows, 3, (row, index) =>
+		index >= offset && index < offset + HYDRATE_MAX ? hydrateDergiParkRecord(row, abstractChars, params.signal) : Promise.resolve(row),
+	);
 	const total = typeof meta.count === "number" ? meta.count : hydrated.length;
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",

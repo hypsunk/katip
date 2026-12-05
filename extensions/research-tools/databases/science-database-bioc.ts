@@ -2,6 +2,7 @@ import { XMLParser } from "fast-xml-parser";
 
 import { normalizeDoi, normalizePmcid, normalizePmid } from "../../../scripts/lib/research/identity.mjs";
 import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
+import { mapWithConcurrency } from "./database-utils.js";
 import { withNcbiRateLimit } from "./ncbi-rate-limit.js";
 import { parseRetryAfterMs, ScienceDatabaseRequestError } from "./science-database-http.js";
 
@@ -408,41 +409,12 @@ function isBiocHtmlOrNotFound(body: string, contentType: string): "not_found" | 
 	return undefined;
 }
 
-function isRefPassage(passage: NormalizedPassage): boolean {
-	return (passage.infons.section_type ?? "").toUpperCase() === "REF"
-		|| (passage.infons.type ?? "").toLowerCase() === "ref";
-}
-
 function formatBiocNameInfon(raw: string): string {
 	return raw.replace(/^surname:([^;]+);given-names:([^;]+)(?:;.*)?$/i, "$2 $1").trim();
 }
 
-function extractAuthors(passages: NormalizedPassage[], docInfons: Record<string, string>): string[] {
-	const seen = new Set<string>();
-	const authors: string[] = [];
-	const pushAuthor = (name: string | undefined): void => {
-		if (!name) return;
-		const clean = name.replace(/\s+/g, " ").trim();
-		if (clean && !seen.has(clean)) {
-			seen.add(clean);
-			authors.push(clean);
-		}
-	};
-	for (const [k, v] of Object.entries(docInfons)) {
-		if (/^name_\d+$/i.test(k)) {
-			pushAuthor(formatBiocNameInfon(v));
-		} else if (k === "authors") {
-			for (const part of v.split(";")) pushAuthor(part);
-		}
-	}
-	for (const passage of passages) {
-		if (isRefPassage(passage)) continue;
-		for (const [k, v] of Object.entries(passage.infons)) {
-			if (/^name_\d+$/i.test(k)) pushAuthor(formatBiocNameInfon(v));
-		}
-	}
-	return authors.slice(0, 12);
-}
+const NAME_INFON_RE = /^name_\d+$/i;
+const MAX_BIOC_AUTHORS = 12;
 
 function normalizeBiocRecord(
 	doc: NormalizedDocument,
@@ -450,12 +422,69 @@ function normalizeBiocRecord(
 	requestedTypes?: ReadonlyMap<string, "pmcid" | "pmid">,
 ): Record<string, unknown> {
 	const mergedInfons: Record<string, string> = { ...doc.infons };
-	for (const passage of doc.passages) {
-		if (isRefPassage(passage)) continue;
-		for (const [key, val] of Object.entries(passage.infons)) {
-			if (!(key in mergedInfons) && val) mergedInfons[key] = val;
+	const seenAuthors = new Set<string>();
+	const authors: string[] = [];
+	const pushAuthor = (name: string | undefined): void => {
+		if (!name || authors.length >= MAX_BIOC_AUTHORS) return;
+		const clean = name.replace(/\s+/g, " ").trim();
+		if (clean && !seenAuthors.has(clean)) {
+			seenAuthors.add(clean);
+			authors.push(clean);
+		}
+	};
+	for (const [k, v] of Object.entries(doc.infons)) {
+		if (authors.length >= MAX_BIOC_AUTHORS) break;
+		if (NAME_INFON_RE.test(k)) pushAuthor(formatBiocNameInfon(v));
+		else if (k === "authors") {
+			for (const part of v.split(";")) {
+				pushAuthor(part);
+				if (authors.length >= MAX_BIOC_AUTHORS) break;
+			}
 		}
 	}
+
+	let titlePassageText: string | undefined;
+	const abstractTexts: string[] = [];
+	const sectionInventory = new Array<{ index: number; sectionType: string; charCount: number }>(doc.passages.length);
+	const sections: Array<{ index: number; sectionType: string; type: string | undefined; charCount: number; textSnippet: string }> = [];
+
+	for (let index = 0; index < doc.passages.length; index += 1) {
+		const passage = doc.passages[index]!;
+		const secTypeRaw = passage.infons.section_type;
+		const typeRaw = passage.infons.type;
+		const secUpper = (secTypeRaw ?? "").toUpperCase();
+		const typeLower = (typeRaw ?? "").toLowerCase();
+		const isRef = secUpper === "REF" || typeLower === "ref";
+		if (!isRef) {
+			const needAuthors = authors.length < MAX_BIOC_AUTHORS;
+			for (const [key, val] of Object.entries(passage.infons)) {
+				if (!(key in mergedInfons) && val) mergedInfons[key] = val;
+				if (needAuthors && authors.length < MAX_BIOC_AUTHORS && NAME_INFON_RE.test(key)) {
+					pushAuthor(formatBiocNameInfon(val));
+				}
+			}
+		}
+		if (titlePassageText === undefined && (secUpper === "TITLE" || typeLower === "front" || typeLower === "title")) {
+			titlePassageText = passage.text.trim();
+		}
+		if (secUpper === "ABSTRACT") {
+			const trimmedAbs = passage.text.trim();
+			if (trimmedAbs) abstractTexts.push(trimmedAbs);
+		}
+		const sectionType = secTypeRaw ?? typeRaw ?? "UNKNOWN";
+		const charCount = passage.text.length;
+		sectionInventory[index] = { index, sectionType, charCount };
+		if (index < MAX_SECTIONS_RETURNED) {
+			sections.push({
+				index,
+				sectionType,
+				type: typeRaw,
+				charCount,
+				textSnippet: truncateText(passage.text, SECTION_SNIPPET_CHARS) ?? "",
+			});
+		}
+	}
+
 	const explicitPmcid = normalizePmcIdFlexible(mergedInfons["article-id_pmc"] ?? "") ?? normalizePmcid(doc.id);
 	const explicitPmid = normalizePmid(mergedInfons["article-id_pmid"]);
 	const bareDocDigits = /^\d+$/.test(doc.id) ? doc.id : undefined;
@@ -467,30 +496,8 @@ function normalizeBiocRecord(
 	const yearRaw = mergedInfons.year ? Number.parseInt(mergedInfons.year, 10) : undefined;
 	const year = yearRaw && Number.isFinite(yearRaw) && yearRaw >= 1500 && yearRaw <= 3000 ? yearRaw : undefined;
 
-	const titlePassage = doc.passages.find((p) => {
-		const sectionType = (p.infons.section_type ?? "").toUpperCase();
-		const type = (p.infons.type ?? "").toLowerCase();
-		return sectionType === "TITLE" || type === "front" || type === "title";
-	});
-	const title = titlePassage?.text.trim() || mergedInfons.title || doc.id;
-
-	const abstractTexts = doc.passages
-		.filter((p) => (p.infons.section_type ?? "").toUpperCase() === "ABSTRACT" && p.text.trim())
-		.map((p) => p.text.trim());
+	const title = titlePassageText || mergedInfons.title || doc.id;
 	const abstract = truncateText(abstractTexts.join(" "), abstractChars);
-
-	const sectionInventory = doc.passages.map((p, index) => ({
-		index,
-		sectionType: p.infons.section_type ?? p.infons.type ?? "UNKNOWN",
-		charCount: p.text.length,
-	}));
-	const sections = doc.passages.slice(0, MAX_SECTIONS_RETURNED).map((p, index) => ({
-		index,
-		sectionType: p.infons.section_type ?? p.infons.type ?? "UNKNOWN",
-		type: p.infons.type,
-		charCount: p.text.length,
-		textSnippet: truncateText(p.text, SECTION_SNIPPET_CHARS) ?? "",
-	}));
 
 	const fullTextLinks = pmcid ? buildPmcFullTextLinks(pmcid) : undefined;
 	return {
@@ -499,7 +506,7 @@ function normalizeBiocRecord(
 		...(pmid ? { pmid } : {}),
 		...(doi ? { doi, doiUrl: `https://doi.org/${doi}` } : {}),
 		title,
-		authors: extractAuthors(doc.passages, doc.infons),
+		authors,
 		...(year !== undefined ? { year } : {}),
 		...(license ? { license } : {}),
 		...(abstract ? { abstract } : {}),
@@ -572,19 +579,28 @@ export async function searchBioc(params: BiocSearchParams): Promise<Record<strin
 	const parsed = parseQuery(params.query);
 	const endpoints: string[] = [];
 
-	const { notFoundDois, resolved } = await resolveDoisViaIdConv(parsed.dois, endpoints);
+	const { notFoundDois, resolved } = parsed.ids.length >= limit || parsed.dois.length === 0
+		? { notFoundDois: [] as string[], resolved: [] as RequestedId[] }
+		: await resolveDoisViaIdConv(parsed.dois, endpoints);
 	const allTargets = [...parsed.ids, ...resolved].slice(0, limit);
 	const requestedTypes = new Map<string, "pmcid" | "pmid">();
 	for (const target of allTargets) {
 		const digits = target.id.replace(/^PMC/i, "");
 		if (!requestedTypes.has(digits)) requestedTypes.set(digits, target.type);
 	}
+	const chunks: RequestedId[][] = [];
+	for (let i = 0; i < allTargets.length; i += BATCH_CHUNK_SIZE) {
+		chunks.push(allTargets.slice(i, i + BATCH_CHUNK_SIZE));
+	}
+	const batchResults = await mapWithConcurrency(chunks, 3, async (chunk) => {
+		const chunkEndpoints: string[] = [];
+		const batch = await fetchBiocBatch(chunk, parsed.format, parsed.explicitFormat, parsed.encoding, chunkEndpoints);
+		return { batch, chunkEndpoints };
+	});
 	const allDocs: NormalizedDocument[] = [];
 	let usedXmlFallback = false;
-
-	for (let i = 0; i < allTargets.length; i += BATCH_CHUNK_SIZE) {
-		const chunk = allTargets.slice(i, i + BATCH_CHUNK_SIZE);
-		const batch = await fetchBiocBatch(chunk, parsed.format, parsed.explicitFormat, parsed.encoding, endpoints);
+	for (const { batch, chunkEndpoints } of batchResults) {
+		endpoints.push(...chunkEndpoints);
 		allDocs.push(...batch.docs);
 		if (batch.usedXmlFallback) usedXmlFallback = true;
 	}

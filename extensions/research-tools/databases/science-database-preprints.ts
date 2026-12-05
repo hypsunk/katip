@@ -172,8 +172,19 @@ function recentDateRange(days: number): { end: string; start: string } {
 	};
 }
 
+const OPTION_RE_CACHE = new Map<string, RegExp>();
+const DATE_RANGE_RE = /(\d{4}-\d{2}-\d{2})\s*(?:\.\.|\/|:)\s*(\d{4}-\d{2}-\d{2})/;
+const DATE_RANGE_GLOBAL_RE = /\d{4}-\d{2}-\d{2}\s*(?:\.\.|\/|:)\s*\d{4}-\d{2}-\d{2}/g;
+const LOOKS_LIKE_RANGE_RE = /\d{4}-\d{2}-\d{2}\s*(?:\.\.|\/|:)/;
+const OPTION_STRIP_RE = /\b(?:date_from|date_to|year_from|year_to|from|to|category|cursor|recent_days|recent_count|interval|through|publisher|funder|ror|abstracts)=("[^"]+"|'[^']+'|[^\s;]+)/gi;
+const MODE_PREFIX_STRIP_RE = /^(?:published|pubs|funder|ror|content-stats|content statistics|stats:content|usage-stats|usage statistics|stats:usage|categories)\s*:?\s*/i;
+
 function optionValue(query: string, key: string): string | undefined {
-	const pattern = new RegExp(`(?:^|[\\s;])${key}=("[^"]+"|'[^']+'|[^\\s;]+)`, "i");
+	let pattern = OPTION_RE_CACHE.get(key);
+	if (!pattern) {
+		pattern = new RegExp(`(?:^|[\\s;])${key}=("[^"]+"|'[^']+'|[^\\s;]+)`, "i");
+		OPTION_RE_CACHE.set(key, pattern);
+	}
 	const match = pattern.exec(query);
 	const raw = match?.[1]?.trim();
 	if (!raw) return undefined;
@@ -193,45 +204,37 @@ function normalizeYearBoundary(value: string | undefined, boundary: "from" | "to
 	return /^\d{4}$/.test(trimmed) ? (boundary === "from" ? `${trimmed}-01-01` : `${trimmed}-12-31`) : trimmed;
 }
 
-function parseDateWindow(query: string): { dateFrom?: string; dateTo?: string } {
+function parseQueryOptions(query: string): QueryOptions {
 	const explicitFrom = optionValue(query, "date_from") ?? optionValue(query, "from") ?? normalizeYearBoundary(optionValue(query, "year_from"), "from");
 	const explicitTo = optionValue(query, "date_to") ?? optionValue(query, "to") ?? normalizeYearBoundary(optionValue(query, "year_to"), "to");
+	const range = DATE_RANGE_RE.exec(query);
+	const looksLikeRange = range !== null || LOOKS_LIKE_RANGE_RE.test(query);
+	let dateFrom: string | undefined;
+	let dateTo: string | undefined;
 	if (isDate(explicitFrom) && isDate(explicitTo)) {
-		return { dateFrom: explicitFrom, dateTo: explicitTo };
+		dateFrom = explicitFrom;
+		dateTo = explicitTo;
+	} else if (range && isDate(range[1]) && isDate(range[2])) {
+		dateFrom = range[1];
+		dateTo = range[2];
 	}
-	const range = /(\d{4}-\d{2}-\d{2})\s*(?:\.\.|\/|:)\s*(\d{4}-\d{2}-\d{2})/.exec(query);
-	if (range && isDate(range[1]) && isDate(range[2])) return { dateFrom: range[1], dateTo: range[2] };
-	return {};
-}
-
-// Doğrulanmamış ham metni korur: konu yolu tek sınırı veya bozuk aralığı
-// tarihsiz aramaya düşürmeden reddetmek zorunda.
-function parseDateInput(query: string): { from?: string; to?: string; malformedRange: boolean } {
-	const explicitFrom = optionValue(query, "date_from") ?? optionValue(query, "from") ?? normalizeYearBoundary(optionValue(query, "year_from"), "from");
-	const explicitTo = optionValue(query, "date_to") ?? optionValue(query, "to") ?? normalizeYearBoundary(optionValue(query, "year_to"), "to");
-	const range = /(\d{4}-\d{2}-\d{2})\s*(?:\.\.|\/|:)\s*(\d{4}-\d{2}-\d{2})/.exec(query);
-	const looksLikeRange = /\d{4}-\d{2}-\d{2}\s*(?:\.\.|\/|:)/.test(query);
-	return {
+	const dateInput = {
 		from: explicitFrom ?? range?.[1],
 		to: explicitTo ?? range?.[2],
 		malformedRange: looksLikeRange && !range,
 	};
-}
-
-function parseQueryOptions(query: string): QueryOptions {
-	const { dateFrom, dateTo } = parseDateWindow(query);
 	const intervalRaw = (optionValue(query, "interval") ?? "").toLowerCase();
 	const category = optionValue(query, "category");
 	const searchText = query
-		.replace(/\b(?:date_from|date_to|year_from|year_to|from|to|category|cursor|recent_days|recent_count|interval|through|publisher|funder|ror|abstracts)=("[^"]+"|'[^']+'|[^\s;]+)/gi, "")
-		.replace(/\d{4}-\d{2}-\d{2}\s*(?:\.\.|\/|:)\s*\d{4}-\d{2}-\d{2}/g, "")
-		.replace(/^(?:published|pubs|funder|ror|content-stats|content statistics|stats:content|usage-stats|usage statistics|stats:usage|categories)\s*:?\s*/i, "")
+		.replace(OPTION_STRIP_RE, "")
+		.replace(DATE_RANGE_GLOBAL_RE, "")
+		.replace(MODE_PREFIX_STRIP_RE, "")
 		.trim();
 	const abstractsRaw = optionValue(query, "abstracts");
 	return {
 		category,
 		cursor: parseNumberOption(query, "cursor") ?? 0,
-		dateInput: parseDateInput(query),
+		dateInput,
 		dateFrom,
 		dateTo,
 		funderRorId: optionValue(query, "funder") ?? optionValue(query, "ror"),
@@ -489,6 +492,13 @@ async function fetchPreprintCollection(server: PreprintServer, doi: string | und
 		const firstCollection = arrayValue(firstPayload.collection);
 		const total = totalFromMessage(messageValue(firstPayload), firstCollection.length);
 		const cursor = Math.max(total - options.recentCount, 0) + options.cursor;
+		if (cursor === 0) {
+			return {
+				collection: firstCollection,
+				endpoint: firstUrl.toString(),
+				total,
+			};
+		}
 		url = preprintEndpoint(`/details/${server}/${range.dateFrom}/${range.dateTo}/${cursor}/json${categorySuffix(options.category)}`);
 	}
 	const payload = recordValue(await fetchJson(url, signal));
@@ -517,10 +527,11 @@ async function searchFunderPreprints(params: SearchParams, server: PreprintServe
 	const url = preprintEndpoint(`/funder/${server}/${range.dateFrom}/${range.dateTo}/${rorId}/${options.cursor}/json${categorySuffix(options.category)}`);
 	const payload = recordValue(await fetchJson(url, params.signal));
 	const collection = arrayValue(payload.collection);
-	const results = collection.flatMap((item) => {
-		const normalized = normalizePreprintRecord(item, server);
-		return normalized ? [normalized] : [];
-	}).slice(0, limit);
+	const results: Array<Record<string, unknown>> = [];
+	for (let i = 0; i < collection.length && results.length < limit; i += 1) {
+		const normalized = normalizePreprintRecord(collection[i], server);
+		if (normalized) results.push(normalized);
+	}
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: server,
@@ -551,7 +562,7 @@ async function searchPublishedPreprints(params: SearchParams, server: PreprintSe
 	}
 	const payload = recordValue(await fetchJson(url, params.signal));
 	const collection = arrayValue(payload.collection);
-	const results = collection.map(normalizePublishedRecord).slice(0, limit);
+	const results = collection.slice(0, limit).map(normalizePublishedRecord);
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: server,
@@ -665,12 +676,24 @@ export async function searchPreprints(params: SearchParams, server: PreprintServ
 		return searchEuropePmcTopic(params, server, query, { ...options, searchText: rawTopicText || options.searchText });
 	}
 	const fetched = await fetchPreprintCollection(server, doi, options, params.signal);
-	const normalized = fetched.collection.flatMap((item) => {
-		const record = normalizePreprintRecord(item, server);
-		return record ? [record] : [];
-	});
 	const locallyFiltered = !doi && Boolean(options.searchText);
-	const results = filterBySearchText(normalized, options.searchText, Boolean(doi)).slice(0, limit);
+	const results: Array<Record<string, unknown>> = [];
+	if (locallyFiltered) {
+		const queryLower = options.searchText!.toLowerCase();
+		for (let i = 0; i < fetched.collection.length && results.length < limit; i += 1) {
+			const record = normalizePreprintRecord(fetched.collection[i], server);
+			if (!record) continue;
+			if ([record.title, record.abstract, record.authors, record.category, record.doi]
+				.some((value) => String(value ?? "").toLowerCase().includes(queryLower))) {
+				results.push(record);
+			}
+		}
+	} else {
+		for (let i = 0; i < fetched.collection.length && results.length < limit; i += 1) {
+			const record = normalizePreprintRecord(fetched.collection[i], server);
+			if (record) results.push(record);
+		}
+	}
 	const range = resolveWindow(options);
 	const nativeNote = `Native ${PREPRINT_PUBLISHERS[server]} aralığı ${range.dateFrom} – ${range.dateTo}; imleç ${options.cursor}; API ${fetched.collection.length} kayıt döndürdü, native toplam ${fetched.total}.`;
 	return {

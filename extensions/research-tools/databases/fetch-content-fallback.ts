@@ -14,6 +14,7 @@ import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-cod
 import { findWindowsPython } from "../../../dist/pi/runtime.js";
 import { KATIP_RECOMMENDED_FETCH_USER_AGENT } from "../../../dist/pi/web-access.js";
 import { readDatabaseEnv } from "./database-env.js";
+import { mapWithConcurrency, reconstructInvertedAbstract } from "./database-utils.js";
 import {
 	ARXIV_TABLE_ENRICHMENT_HEADING,
 	collectInputUrls,
@@ -41,13 +42,10 @@ import {
 	shouldTryBrowserFallback,
 } from "./fetch-content-browser-gate.js";
 import { pmcIdFromUrl } from "./fetch-content-pubmed.js";
-import {
-	fetchBrowserEnabled,
-	fetchViaRealBrowser,
-	type BrowserFetcher,
-	type BrowserFetchOutcome,
-} from "./fetch-web-browser.js";
+import type { BrowserFetcher, BrowserFetchOutcome } from "./fetch-web-browser.js";
 import { fetchSemanticScholar } from "./science-database-http.js";
+let browserModulePromise: Promise<typeof import("./fetch-web-browser.js")> | undefined;
+const loadBrowserModule = () => (browserModulePromise ??= import("./fetch-web-browser.js"));
 
 export { validateFallbackUrl, type DnsLookupFn };
 
@@ -163,17 +161,18 @@ function numberField(record: Record<string, unknown> | undefined, key: string): 
 	return undefined;
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+	amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", ndash: "-", mdash: "—", copy: "©",
+	rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", hellip: "…", times: "×", plusmn: "±",
+	le: "≤", ge: "≥", minus: "−", deg: "°",
+	uuml: "ü", ouml: "ö", ccedil: "ç", Uuml: "Ü", Ouml: "Ö", Ccedil: "Ç",
+};
 function decodeHtmlEntities(text: string): string {
-	const named: Record<string, string> = {
-		amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", ndash: "-", mdash: "—", copy: "©",
-		rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", hellip: "…", times: "×", plusmn: "±",
-		le: "≤", ge: "≥", minus: "−", deg: "°",
-		uuml: "ü", ouml: "ö", ccedil: "ç", Uuml: "Ü", Ouml: "Ö", Ccedil: "Ç",
-	};
+	if (!text.includes("&")) return text;
 	return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, entity: string) => {
-		if (Object.hasOwn(named, entity)) return named[entity]!;
+		if (Object.hasOwn(NAMED_HTML_ENTITIES, entity)) return NAMED_HTML_ENTITIES[entity]!;
 		const lower = entity.toLowerCase();
-		if (Object.hasOwn(named, lower)) return named[lower]!;
+		if (Object.hasOwn(NAMED_HTML_ENTITIES, lower)) return NAMED_HTML_ENTITIES[lower]!;
 		if (lower.startsWith("#x")) return safeFromCodePoint(Number.parseInt(lower.slice(2), 16), full);
 		if (lower.startsWith("#")) return safeFromCodePoint(Number.parseInt(lower.slice(1), 10), full);
 		return full;
@@ -197,25 +196,21 @@ export function detectWafOrCaptcha(response: { status?: number; cfMitigated?: st
 	if ((response.cfMitigated ?? "").toLowerCase().includes("challenge")) return "Cloudflare challenge (cf-mitigated: challenge)";
 	const body = response.body ?? "";
 	const lower = body.toLowerCase();
-	const allowWeakWidgetMatch = response.status !== 200 || stripHtmlToText(body).length < 1_500;
+	let cachedTextLen: number | undefined;
+	const textLen = (): number => (cachedTextLen ??= stripHtmlToText(body).length);
+	const allowWeak = (): boolean => response.status !== 200 || textLen() < 1_500;
 	if (
 		lower.includes("cf-browser-verification") || lower.includes("cdn-cgi/challenge-platform") ||
 		lower.includes("<title>just a moment") ||
-		(allowWeakWidgetMatch && (lower.includes("challenges.cloudflare.com/turnstile") || (body.length < 25_000 && lower.includes("just a moment..."))))
+		((lower.includes("challenges.cloudflare.com/turnstile") || (body.length < 25_000 && lower.includes("just a moment..."))) && allowWeak())
 	) return "Cloudflare Turnstile/challenge";
 	if (lower.includes("?bm-verify") || lower.includes("_bm/verify") || lower.includes("akamai-bm")) return "Akamai Bot Manager (?bm-verify)";
-	if (allowWeakWidgetMatch && (lower.includes("g-recaptcha") || lower.includes("recaptcha/api.js") || lower.includes("google.com/recaptcha") || (body.length < 30_000 && lower.includes("recaptcha")))) {
-		return "reCAPTCHA challenge";
-	}
-	if (allowWeakWidgetMatch && (lower.includes("hcaptcha.com/1/api.js") || lower.includes("h-captcha"))) return "hCaptcha challenge";
-	if (lower.includes("<title>client challenge") || (allowWeakWidgetMatch && body.length < 15_000 && lower.includes("client challenge"))) return "Client Challenge";
-	if (lower.includes("anubis_challenge") || (allowWeakWidgetMatch && (lower.includes("making sure you're not a bot") || lower.includes("making sure you&#39;re not a bot")))) {
-		return "Anubis/PoW bot challenge";
-	}
-	if (lower.includes("px-captcha") || lower.includes("captcha-delivery.com") || (allowWeakWidgetMatch && lower.includes("ddos-guard"))) return "WAF/CAPTCHA challenge";
-	if (response.status === 202 && (stripHtmlToText(body).length < MIN_HEALTHY_HTML_CHARS || lower.includes("awswaf") || lower.includes("challenge.js"))) {
-		return "WAF challenge (HTTP 202)";
-	}
+	if ((lower.includes("g-recaptcha") || lower.includes("recaptcha/api.js") || lower.includes("google.com/recaptcha") || (body.length < 30_000 && lower.includes("recaptcha"))) && allowWeak()) return "reCAPTCHA challenge";
+	if ((lower.includes("hcaptcha.com/1/api.js") || lower.includes("h-captcha")) && allowWeak()) return "hCaptcha challenge";
+	if (lower.includes("<title>client challenge") || (body.length < 15_000 && lower.includes("client challenge") && allowWeak())) return "Client Challenge";
+	if (lower.includes("anubis_challenge") || ((lower.includes("making sure you're not a bot") || lower.includes("making sure you&#39;re not a bot")) && allowWeak())) return "Anubis/PoW bot challenge";
+	if (lower.includes("px-captcha") || lower.includes("captcha-delivery.com") || (lower.includes("ddos-guard") && allowWeak())) return "WAF/CAPTCHA challenge";
+	if (response.status === 202 && (lower.includes("awswaf") || lower.includes("challenge.js") || textLen() < MIN_HEALTHY_HTML_CHARS)) return "WAF challenge (HTTP 202)";
 	return undefined;
 }
 
@@ -346,15 +341,16 @@ async function runScraplingValidated(
 	signal?: AbortSignal,
 ): Promise<{ ok: true; res: ScraplingFetchResponse; finalUrl: string } | { ok: false; ssrfReason?: string }> {
 	let currentUrl = startUrl;
+	let validatedCurrent = false;
 	for (let hop = 0; hop <= MAX_SCRAPLING_REDIRECT_HOPS; hop += 1) {
 		if (signal?.aborted) return { ok: false };
-		const pre = await validateFallbackUrl(currentUrl, lookup);
-		if (!pre.ok) return { ok: false, ssrfReason: pre.reason };
-		const res = await runner(currentUrl, signal);
-		if (!res?.ok) {
-			safeUnlink(res?.tempPdfPath);
-			return { ok: false };
+		if (!validatedCurrent) {
+			const pre = await validateFallbackUrl(currentUrl, lookup);
+			if (!pre.ok) return { ok: false, ssrfReason: pre.reason };
 		}
+		validatedCurrent = false;
+		const res = await runner(currentUrl, signal);
+		if (!res?.ok) { safeUnlink(res?.tempPdfPath); return { ok: false }; }
 		if (res.status && SCRAPLING_REDIRECT_STATUSES.has(res.status) && res.location?.trim()) {
 			safeUnlink(res.tempPdfPath);
 			if (hop >= MAX_SCRAPLING_REDIRECT_HOPS) return { ok: false };
@@ -363,13 +359,13 @@ async function runScraplingValidated(
 			const nextCheck = await validateFallbackUrl(nextUrl, lookup);
 			if (!nextCheck.ok) return { ok: false, ssrfReason: nextCheck.reason };
 			currentUrl = nextUrl;
+			validatedCurrent = true;
 			continue;
 		}
 		const finalUrl = res.finalUrl || currentUrl;
-		const post = await validateFallbackUrl(finalUrl, lookup);
-		if (!post.ok) {
-			safeUnlink(res.tempPdfPath);
-			return { ok: false, ssrfReason: post.reason };
+		if (finalUrl !== currentUrl) {
+			const post = await validateFallbackUrl(finalUrl, lookup);
+			if (!post.ok) { safeUnlink(res.tempPdfPath); return { ok: false, ssrfReason: post.reason }; }
 		}
 		return { ok: true, res, finalUrl };
 	}
@@ -430,19 +426,6 @@ export function extractAcademicIdentifier(rawUrl: string): AcademicIdentifier | 
 		if (/^10\.\d{4,9}\/\S+$/.test(doi)) return { kind: "doi", doi };
 	}
 	return ACADEMIC_HOSTS.has(host) ? { kind: "url", url: `${parsed.origin}${parsed.pathname}${parsed.search}` } : undefined;
-}
-
-function reconstructInvertedAbstract(index: unknown): string | undefined {
-	const rec = asRecord(index);
-	if (!rec) return undefined;
-	const positions: Array<[number, string]> = [];
-	for (const [word, offsets] of Object.entries(rec)) {
-		if (!Array.isArray(offsets)) continue;
-		for (const pos of offsets) if (typeof pos === "number" && Number.isInteger(pos) && pos >= 0) positions.push([pos, word]);
-	}
-	if (positions.length === 0) return undefined;
-	positions.sort((a, b) => a[0] - b[0]);
-	return positions.map(([, word]) => word).join(" ").trim() || undefined;
 }
 
 async function fetchJsonWithTimeout(url: string, fetchApi: typeof fetch, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
@@ -621,45 +604,38 @@ export async function fetchAcademicApiMetadata(
 	}
 
 	const activeDoi = merged?.doi ?? initialDoi;
-	if (activeDoi && (!merged || !merged.abstract)) {
-		const mailto = readEnv("CROSSREF_MAILTO") ?? readEnv("UNPAYWALL_EMAIL");
-		const ua = mailto ? `KATIP/0.6 (mailto:${mailto})` : "KATIP/0.6 (https://github.com/hypsunk/katip)";
-		const crUrl = `https://api.crossref.org/works/${encodeURIComponent(activeDoi)}`;
-		const msg = asRecord((await fetchJsonWithTimeout(crUrl, fetchApi, { "user-agent": ua }, options.signal))?.message);
-		if (msg) {
-			addEndpoint(crUrl);
-			const titles = Array.isArray(msg.title) ? msg.title : [];
-			const crTitle = typeof titles[0] === "string" && titles[0].trim() ? titles[0].trim() : undefined;
-			const crAuthors = (Array.isArray(msg.author) ? msg.author : [])
-				.map((a) => [stringField(asRecord(a), "given"), stringField(asRecord(a), "family")].filter(Boolean).join(" ").trim())
-				.filter(Boolean).slice(0, 12);
-			const rawAbs = stringField(msg, "abstract");
-			const crAbstract = rawAbs ? stripHtmlToText(rawAbs) : undefined;
-			const container = Array.isArray(msg["container-title"]) ? msg["container-title"] : [];
-			const crVenue = typeof container[0] === "string" && container[0].trim() ? container[0].trim() : undefined;
-			const dateParts = Array.isArray(asRecord(msg.issued)?.["date-parts"]) ? (asRecord(msg.issued)!["date-parts"] as unknown[])[0] : undefined;
-			const crYear = Array.isArray(dateParts) && typeof dateParts[0] === "number" ? dateParts[0] : undefined;
-			if (merged) {
-				merged = { ...merged, abstract: merged.abstract ?? crAbstract, venue: merged.venue ?? crVenue, year: merged.year ?? crYear, authors: merged.authors.length ? merged.authors : crAuthors, endpoints };
-			} else if (crTitle) {
-				merged = { title: crTitle, authors: crAuthors, venue: crVenue, year: crYear, doi: activeDoi, abstract: crAbstract, endpoints };
-			}
-		}
+	const unpaywallEmail = activeDoi ? readEnv("UNPAYWALL_EMAIL") : undefined;
+	const crUrl = activeDoi && (!merged || !merged.abstract) ? `https://api.crossref.org/works/${encodeURIComponent(activeDoi)}` : undefined;
+	const upUrl = activeDoi && unpaywallEmail && (!merged || !merged.oaPdfUrl) ? `https://api.unpaywall.org/v2/${encodeURIComponent(activeDoi)}?email=${encodeURIComponent(unpaywallEmail)}` : undefined;
+	const crMailto = crUrl ? (readEnv("CROSSREF_MAILTO") ?? unpaywallEmail) : undefined;
+	const crUa = crMailto ? `KATIP/0.6 (mailto:${crMailto})` : "KATIP/0.6 (https://github.com/hypsunk/katip)";
+	const [crPayload, up] = await Promise.all([
+		crUrl ? fetchJsonWithTimeout(crUrl, fetchApi, { "user-agent": crUa }, options.signal) : Promise.resolve(undefined),
+		upUrl ? fetchJsonWithTimeout(upUrl, fetchApi, {}, options.signal) : Promise.resolve(undefined),
+	]);
+	const msg = asRecord(crPayload?.message);
+	if (msg && crUrl && activeDoi) {
+		addEndpoint(crUrl);
+		const titles = Array.isArray(msg.title) ? msg.title : [];
+		const crTitle = typeof titles[0] === "string" && titles[0].trim() ? titles[0].trim() : undefined;
+		const crAuthors = (Array.isArray(msg.author) ? msg.author : [])
+			.map((a) => [stringField(asRecord(a), "given"), stringField(asRecord(a), "family")].filter(Boolean).join(" ").trim())
+			.filter(Boolean).slice(0, 12);
+		const rawAbs = stringField(msg, "abstract");
+		const crAbstract = rawAbs ? stripHtmlToText(rawAbs) : undefined;
+		const container = Array.isArray(msg["container-title"]) ? msg["container-title"] : [];
+		const crVenue = typeof container[0] === "string" && container[0].trim() ? container[0].trim() : undefined;
+		const dateParts = Array.isArray(asRecord(msg.issued)?.["date-parts"]) ? (asRecord(msg.issued)!["date-parts"] as unknown[])[0] : undefined;
+		const crYear = Array.isArray(dateParts) && typeof dateParts[0] === "number" ? dateParts[0] : undefined;
+		if (merged) merged = { ...merged, abstract: merged.abstract ?? crAbstract, venue: merged.venue ?? crVenue, year: merged.year ?? crYear, authors: merged.authors.length ? merged.authors : crAuthors, endpoints };
+		else if (crTitle) merged = { title: crTitle, authors: crAuthors, venue: crVenue, year: crYear, doi: activeDoi, abstract: crAbstract, endpoints };
 	}
-
-	const unpaywallEmail = readEnv("UNPAYWALL_EMAIL");
-	if (activeDoi && unpaywallEmail && (!merged || !merged.oaPdfUrl)) {
-		const upUrl = `https://api.unpaywall.org/v2/${encodeURIComponent(activeDoi)}?email=${encodeURIComponent(unpaywallEmail)}`;
-		const up = await fetchJsonWithTimeout(upUrl, fetchApi, {}, options.signal);
-		if (up) {
-			addEndpoint(upUrl);
-			const bestOa = asRecord(up.best_oa_location);
-			const oaPdf = stringField(bestOa, "url_for_pdf") ?? stringField(bestOa, "url_for_landing_page");
-			if (merged) merged = { ...merged, oaPdfUrl: merged.oaPdfUrl ?? oaPdf, endpoints };
-			else if (stringField(up, "title")) {
-				merged = { title: stringField(up, "title")!, authors: [], venue: stringField(up, "journal_name"), year: numberField(up, "year"), doi: activeDoi, oaPdfUrl: oaPdf, endpoints };
-			}
-		}
+	if (up && upUrl && activeDoi) {
+		addEndpoint(upUrl);
+		const bestOa = asRecord(up.best_oa_location);
+		const oaPdf = stringField(bestOa, "url_for_pdf") ?? stringField(bestOa, "url_for_landing_page");
+		if (merged) merged = { ...merged, oaPdfUrl: merged.oaPdfUrl ?? oaPdf, endpoints };
+		else if (stringField(up, "title")) merged = { title: stringField(up, "title")!, authors: [], venue: stringField(up, "journal_name"), year: numberField(up, "year"), doi: activeDoi, oaPdfUrl: oaPdf, endpoints };
 	}
 
 	if (activeDoi && (!merged || !merged.abstract)) {
@@ -691,9 +667,10 @@ export async function fetchAcademicApiMetadata(
 	if (activeDoi && (!merged || !merged.abstract)) {
 		const s2Url = `https://api.semanticscholar.org/graph/v1/paper/DOI:${encodeURIComponent(activeDoi)}?fields=title,abstract,year,venue,authors,openAccessPdf`;
 		const useSharedS2 = !options.fetchApi || options.fetchApi === globalThis.fetch;
+		const s2Key = useSharedS2 ? undefined : readEnv("SEMANTIC_SCHOLAR_API_KEY");
 		const s2 = useSharedS2
 			? await fetchSemanticScholar(new URL(s2Url), options.signal).then(asRecord).catch(() => undefined)
-			: await fetchJsonWithTimeout(s2Url, fetchApi, readEnv("SEMANTIC_SCHOLAR_API_KEY") ? { "x-api-key": readEnv("SEMANTIC_SCHOLAR_API_KEY")! } : {}, options.signal);
+			: await fetchJsonWithTimeout(s2Url, fetchApi, s2Key ? { "x-api-key": s2Key } : {}, options.signal);
 		if (s2 && (stringField(s2, "title") || stringField(s2, "abstract"))) {
 			addEndpoint(s2Url);
 			const s2Abs = stringField(s2, "abstract");
@@ -746,29 +723,25 @@ function formatAcademicRecord(record: AcademicMetadataRecord, gateReason?: strin
 	return lines.join("\n");
 }
 
-function shouldAttemptFallback(entry: FetchEntry, mode?: string): boolean {
+function classifyFallbackCandidate(entry: FetchEntry, mode?: string): { attempt: boolean; wafReason?: string; wafChecked?: boolean } {
 	const url = stringField(entry, "url");
-	if (!url) return false;
-	try {
-		if (new URL(url).hostname.toLowerCase() === PUBMED_HOST || pmcIdFromUrl(url)) return false;
-	} catch { return false; }
+	if (!url) return { attempt: false };
+	try { if (new URL(url).hostname.toLowerCase() === PUBMED_HOST || pmcIdFromUrl(url)) return { attempt: false }; } catch { return { attempt: false }; }
 	const error = stringField(entry, "error");
 	const status = numberField(entry, "status");
-	if (status === 404 || status === 410) return false;
+	if (status === 404 || status === 410) return { attempt: false };
 	if (error) {
-		if (isRecoverableOctetStream(url, error, ACADEMIC_HOSTS)) return true;
-		if (NON_RECOVERABLE_ERRORS.some((p) => p.test(error))) return false;
-		if (RECOVERABLE_ERRORS.some((p) => p.test(error))) return true;
-		return stripPiWebFallbackOptions(error).stripped;
+		if (isRecoverableOctetStream(url, error, ACADEMIC_HOSTS)) return { attempt: true };
+		if (NON_RECOVERABLE_ERRORS.some((p) => p.test(error))) return { attempt: false };
+		return { attempt: RECOVERABLE_ERRORS.some((p) => p.test(error)) || stripPiWebFallbackOptions(error).stripped };
 	}
 	const content = typeof entry.content === "string" ? entry.content : "";
-	if (mode !== "answer" && needsArxivTableEnrichment(url, content)) return true;
+	if (mode !== "answer" && needsArxivTableEnrichment(url, content)) return { attempt: true };
 	const scope = stringField(entry, "contentScope");
-	if (PDF_STUB_PATTERNS.some((p) => p.test(content)) || scope === "abstract" || scope === "fulltext") return false;
-	if (mode === "answer") {
-		return Boolean(detectWafOrCaptcha({ status, body: content })) || isBoilerplateShell(content);
-	}
-	return Boolean(detectWafOrCaptcha({ status, body: content })) || content.trim().length < SHORT_SHELL_THRESHOLD || isBoilerplateShell(content);
+	if (PDF_STUB_PATTERNS.some((p) => p.test(content)) || scope === "abstract" || scope === "fulltext") return { attempt: false };
+	const wafReason = detectWafOrCaptcha({ status, body: content });
+	const attempt = Boolean(wafReason) || (mode !== "answer" && content.trim().length < SHORT_SHELL_THRESHOLD) || isBoilerplateShell(content);
+	return { attempt, wafReason, wafChecked: true };
 }
 
 function rebuildText(entries: FetchEntry[]): string {
@@ -812,30 +785,45 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 		}
 		if (entries.length === 0) return undefined;
 
-		const candidateIndexes: number[] = [];
-		entries.forEach((entry, index) => {
-			if (candidateIndexes.length < MAX_FALLBACK_URLS && shouldAttemptFallback(entry, mode)) candidateIndexes.push(index);
-		});
-		if (candidateIndexes.length === 0) return undefined;
+		const candidates: Array<{ index: number; wafReason?: string; wafChecked?: boolean }> = [];
+		for (let index = 0; index < entries.length && candidates.length < MAX_FALLBACK_URLS; index += 1) {
+			const v = classifyFallbackCandidate(entries[index]!, mode);
+			if (v.attempt) candidates.push({ index, wafReason: v.wafReason, wafChecked: v.wafChecked });
+		}
+		if (candidates.length === 0) return undefined;
 
 		const signal = (ctx as { signal?: AbortSignal } | undefined)?.signal;
 		const fetchApi = options.fetchApi ?? globalThis.fetch;
-		const probe = options.runScrapling ? { available: true, pythonCommand: "injected" } : (options.probeScrapling ?? probeScraplingAvailable)();
-		const runScrapling: ScraplingRunner | undefined = options.runScrapling
-			?? (probe.available && probe.pythonCommand ? (u, s) => runScraplingPython(probe.pythonCommand!, u, s) : undefined);
-		const browserReadEnv = options.readEnv
-			? (key: string) => options.readEnv!(key) ?? (key === "NODE_TEST_CONTEXT" ? process.env.NODE_TEST_CONTEXT : undefined)
-			: undefined;
-		const runBrowser: BrowserFetcher | undefined = options.runBrowser ?? (fetchBrowserEnabled(browserReadEnv) ? fetchViaRealBrowser : undefined);
-
+		let scraplingInit = false;
+		let scraplingRunner: ScraplingRunner | undefined;
+		const getScrapling = (): ScraplingRunner | undefined => {
+			if (!scraplingInit) {
+				scraplingInit = true;
+				const p = options.runScrapling ? undefined : (options.probeScrapling ?? probeScraplingAvailable)();
+				scraplingRunner = options.runScrapling ?? (p?.available && p.pythonCommand ? (u, s) => runScraplingPython(p.pythonCommand!, u, s) : undefined);
+			}
+			return scraplingRunner;
+		};
+		const browserReadEnv = options.readEnv ? (key: string) => options.readEnv!(key) ?? (key === "NODE_TEST_CONTEXT" ? process.env.NODE_TEST_CONTEXT : undefined) : undefined;
+		let browserInit = false;
+		let browserRunner: BrowserFetcher | undefined;
+		const getBrowser = async (): Promise<BrowserFetcher | undefined> => {
+			if (!browserInit) {
+				browserInit = true;
+				if (options.runBrowser) browserRunner = options.runBrowser;
+				else { const m = await loadBrowserModule(); if (m.fetchBrowserEnabled(browserReadEnv)) browserRunner = m.fetchViaRealBrowser; }
+			}
+			return browserRunner;
+		};
+		let browserChain: Promise<unknown> = Promise.resolve();
 		let mutated = false;
-		for (const index of candidateIndexes) {
-			if (signal?.aborted) break;
+		await mapWithConcurrency(candidates, 3, async ({ index, wafReason: preWaf, wafChecked }) => {
+			if (signal?.aborted) return;
 			const entry = entries[index]!;
 			const url = stringField(entry, "url") ?? "";
 			const previousError = stringField(entry, "error");
 			const preflight = await validateFallbackUrl(url, options.lookup);
-			if (!preflight.ok) continue;
+			if (!preflight.ok) return;
 
 			const rawContent = typeof entry.content === "string" ? entry.content : "";
 			if (!previousError && mode !== "answer" && needsArxivTableEnrichment(url, rawContent)) {
@@ -862,10 +850,10 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 						mutated = true;
 					}
 				}
-				continue;
+				return;
 			}
 
-			let wafReason = detectWafOrCaptcha({ status: numberField(entry, "status"), body: rawContent });
+			let wafReason = wafChecked ? preWaf : detectWafOrCaptcha({ status: numberField(entry, "status"), body: rawContent });
 			let tier1Repaired = false;
 
 			const htmlAltUrl = deriveAcademicHtmlFallbackUrl(url);
@@ -902,10 +890,10 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 				} else if (htmlRes.ssrfReason) {
 					entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${htmlRes.ssrfReason}).` };
 					mutated = true;
-					continue;
+					return;
 				}
 			}
-			if (tier1Repaired) continue;
+			if (tier1Repaired) return;
 
 			if (previousError && isRecoverableOctetStream(url, previousError, ACADEMIC_HOSTS)) {
 				const pdfRes = await fetchPdfByMagicBytes(url, {
@@ -937,17 +925,18 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 				} else if (pdfRes.ssrfReason) {
 					entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${pdfRes.ssrfReason}).` };
 					mutated = true;
-					continue;
+					return;
 				}
 			}
-			if (tier1Repaired) continue;
+			if (tier1Repaired) return;
 
+			const runScrapling = getScrapling();
 			if (runScrapling) {
 				const outcome = await runScraplingValidated(htmlAltUrl ?? url, runScrapling, options.lookup, signal);
 				if (!outcome.ok && outcome.ssrfReason) {
 					entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${outcome.ssrfReason}).` };
 					mutated = true;
-					continue;
+					return;
 				}
 				if (outcome.ok) {
 					const { res, finalUrl } = outcome;
@@ -985,22 +974,22 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 					}
 				}
 			}
-			if (tier1Repaired) continue;
+			if (tier1Repaired) return;
 
 			let browserFailure: string | undefined;
-			if (shouldTryBrowserFallback({ url, wafReason, previousError, enabled: Boolean(runBrowser) })) {
+			const runBrowser = shouldTryBrowserFallback({ url, wafReason, previousError, enabled: true }) ? await getBrowser() : undefined;
+			if (runBrowser) {
 				const browserPreflight = await validateFallbackUrl(url, options.lookup);
 				if (!browserPreflight.ok) {
 					entries[index] = { ...entry, url, content: "", error: `Tarayıcı yedeği SSRF engeli (${browserPreflight.reason}).` };
 					mutated = true;
-					continue;
+					return;
 				}
 				let outcome: BrowserFetchOutcome;
 				try {
-					outcome = await runBrowser!(url, {
-						signal,
-						validateUrl: (u) => validateFallbackUrl(u, options.lookup),
-					});
+					const task = browserChain.then(() => runBrowser(url, { signal, validateUrl: (u) => validateFallbackUrl(u, options.lookup) }));
+					browserChain = task.catch(() => {});
+					outcome = await task;
 				} catch (error) {
 					outcome = { ok: false, reason: error instanceof Error ? error.message : String(error), challengeDetected: false };
 				}
@@ -1009,7 +998,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 					if (!finalCheck.ok) {
 						entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${finalCheck.reason}).` };
 						mutated = true;
-						continue;
+						return;
 					}
 					let tempPdfPath: string | undefined;
 					let writeError: string | undefined;
@@ -1044,7 +1033,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 					if (!finalCheck.ok) {
 						entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${finalCheck.reason}).` };
 						mutated = true;
-						continue;
+						return;
 					}
 					const rawWaf = detectWafOrCaptcha({ status: outcome.status, contentType: outcome.contentType, body: outcome.html });
 					const non2xx = typeof outcome.status === "number" && (outcome.status < 200 || outcome.status >= 300);
@@ -1086,7 +1075,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 					if (outcome.challengeDetected && !wafReason) wafReason = "Cloudflare Turnstile/challenge";
 				}
 			}
-			if (tier1Repaired) continue;
+			if (tier1Repaired) return;
 
 			const instTitle = isBoilerplateShell(rawContent) || previousError ? extractInstitutionalTitleQuery(url) : undefined;
 			const academicId = extractAcademicIdentifier(url) ?? (instTitle ? { kind: "title" as const, title: instTitle } : undefined);
@@ -1100,7 +1089,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 						provenance: { endpoints: metadata.endpoints, note: "Yayıncı sayfası doğrudan açılamadı; özet ve üstveri resmî akademik API'lerden alındı (tam metin değil)." },
 					};
 					mutated = true;
-					continue;
+					return;
 				}
 			}
 
@@ -1110,7 +1099,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 				const browserNote = browserFailure ? ` Tarayıcı yedeği: ${browserFailure}` : "";
 				entries[index] = { ...entry, url, content: "", error: `${cleanPrev ? `${reason} Önceki hata: ${cleanPrev}` : reason}${browserNote}` };
 				mutated = true;
-				continue;
+				return;
 			}
 
 			if (previousError && browserFailure) {
@@ -1124,7 +1113,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 					error: `${pdfTarget ? "PDF içeriği alınamadı" : "Sayfa içeriği alınamadı"}; gerçek Chrome tarayıcı yedeği de başarısız oldu (${browserFailure}). Önceki hata: ${cleanPrev}`,
 				};
 				mutated = true;
-				continue;
+				return;
 			}
 
 			if (previousError) {
@@ -1140,7 +1129,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 				};
 				mutated = true;
 			}
-		}
+		});
 
 		if (!mutated) return undefined;
 

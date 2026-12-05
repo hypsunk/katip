@@ -7,7 +7,7 @@
 // tekrarlanmaz, ortak HTTP katmanından gelir.
 
 import { combineAdapterSignal } from "./adapter-signal.js";
-import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { dbFetch, parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 import { pacingDisabled } from "./request-pacer.js";
 
 const NEVER_ABORTED = new AbortController().signal;
@@ -50,7 +50,8 @@ type Failure = { error: unknown; retryable: boolean; waitMs: number };
 type Outcome<T> = { failure: Failure } | { value: T };
 
 let inFlight = 0;
-const slotWaiters: Array<() => void> = [];
+const slotWaiters: Array<(() => void) | undefined> = [];
+let slotHead = 0;
 let dispatchChain: Promise<void> = Promise.resolve();
 let lastDispatchedAt = Number.NEGATIVE_INFINITY;
 
@@ -93,8 +94,8 @@ async function acquireSlot(signal?: AbortSignal): Promise<void> {
 		const onAbort = (): void => {
 			if (settled) return;
 			settled = true;
-			const idx = slotWaiters.indexOf(wake);
-			if (idx >= 0) slotWaiters.splice(idx, 1);
+			const idx = slotWaiters.indexOf(wake, slotHead);
+			if (idx >= slotHead) slotWaiters[idx] = undefined;
 			reject(abortErrorFor(signal!));
 		};
 		slotWaiters.push(wake);
@@ -104,9 +105,16 @@ async function acquireSlot(signal?: AbortSignal): Promise<void> {
 
 function releaseSlot(): void {
 	inFlight = Math.max(0, inFlight - 1);
-	while (inFlight < maxConcurrent && slotWaiters.length > 0) {
-		const next = slotWaiters.shift();
+	while (inFlight < maxConcurrent && slotHead < slotWaiters.length) {
+		const next = slotWaiters[slotHead];
+		slotWaiters[slotHead] = undefined;
+		slotHead += 1;
 		next?.();
+	}
+	if (slotHead > 0 && (slotHead === slotWaiters.length || slotHead >= 64)) {
+		if (slotHead === slotWaiters.length) slotWaiters.length = 0;
+		else slotWaiters.splice(0, slotHead);
+		slotHead = 0;
 	}
 }
 
@@ -166,22 +174,22 @@ async function attempt<T>(
 	read: (response: Response) => Promise<T>,
 	init: { method?: "GET" | "POST"; contentType?: string; body?: string; signal?: AbortSignal } = {},
 ): Promise<Outcome<T>> {
-	// İstek bitince (başarı ya da hata) yerel denetleyici kapatılır; bu, yedek
-	// setTimeout yolundaki zaman aşımı timer'ını da temizler.
-	const done = new AbortController();
-	const caller = init.signal;
-	if (caller?.aborted) done.abort(caller.reason);
-	// Dinleyici done.signal'a bağlı: istek bitince (finally → done.abort) kendiliğinden kalkar,
-	// uzun ömürlü çağıran sinyalinde birikmez.
-	else caller?.addEventListener("abort", () => done.abort(caller.reason), { once: true, signal: done.signal });
+	const hasNativeTimeout = typeof (AbortSignal as unknown as { timeout?: unknown }).timeout === "function";
+	let done: AbortController | undefined;
+	if (!hasNativeTimeout) {
+		done = new AbortController();
+		const caller = init.signal;
+		if (caller?.aborted) done.abort(caller.reason);
+		else caller?.addEventListener("abort", () => done!.abort(caller.reason), { once: true, signal: done.signal });
+	}
 	try {
 		const headers: Record<string, string> = { accept, "user-agent": USER_AGENT };
 		if (init.contentType) headers["content-type"] = init.contentType;
-		const response = await fetch(url, {
+		const response = await dbFetch(url, {
 			method: init.method ?? "GET",
 			headers,
 			...(init.body !== undefined ? { body: init.body } : {}),
-			signal: requestSignal(done.signal, timeoutMs),
+			signal: requestSignal(done ? done.signal : init.signal, timeoutMs),
 		});
 		if (response.ok || acceptStatuses.has(response.status)) return { value: await read(response) };
 		await response.body?.cancel();
@@ -189,7 +197,7 @@ async function attempt<T>(
 	} catch (error) {
 		return { failure: failureFor(error) };
 	} finally {
-		done.abort();
+		done?.abort();
 	}
 }
 
@@ -238,24 +246,28 @@ function assertNoErrorEnvelope(payload: Record<string, unknown>): void {
 	throw new ScienceDatabaseRequestError(`Europe PMC isteği reddedildi (errCode: ${code}): ${message}`, 400);
 }
 
-function decodeSafeEntity(match: string): string {
-	const hex = /^&#x([0-9a-f]+);$/i.exec(match);
-	if (hex?.[1]) {
-		const cp = Number.parseInt(hex[1], 16);
+const XML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const XML_BLOCK_TAG_RE = /<\/?(?:h[1-6]|p|div|sec|title|br|break|li|list-item|tr|td|th)(?:\s[^<>]*)?\/?>/gi;
+const XML_INLINE_TAG_RE = /<\/?[a-zA-Z!?][a-zA-Z0-9:_-]*(?:\s[^<>]*)?\/?>/g;
+const SAFE_ENTITY_RE = /&#x([0-9a-f]+);|&#(\d+);|&(lt|gt|amp|quot|apos|nbsp);/gi;
+const WHITESPACE_RE = /\s+/g;
+
+function decodeSafeEntity(match: string, hex?: string, dec?: string, named?: string): string {
+	if (hex) {
+		const cp = Number.parseInt(hex, 16);
 		return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : match;
 	}
-	const dec = /^&#(\d+);$/.exec(match);
-	if (dec?.[1]) {
-		const cp = Number.parseInt(dec[1], 10);
+	if (dec) {
+		const cp = Number.parseInt(dec, 10);
 		return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : match;
 	}
-	switch (match.toLowerCase()) {
-		case "&lt;": return "<";
-		case "&gt;": return ">";
-		case "&amp;": return "&";
-		case "&quot;": return '"';
-		case "&apos;": return "'";
-		case "&nbsp;": return " ";
+	switch (named?.toLowerCase()) {
+		case "lt": return "<";
+		case "gt": return ">";
+		case "amp": return "&";
+		case "quot": return '"';
+		case "apos": return "'";
+		case "nbsp": return " ";
 		default: return match;
 	}
 }
@@ -265,13 +277,15 @@ function decodeSafeEntity(match: string): string {
  * matematiksel eşitsizlikleri korur.
  */
 export function stripXmlTagsPreservingInequalities(raw: string): string {
-	return raw
-		.replace(/<!--[\s\S]*?-->/g, " ")
-		.replace(/<\/?(?:h[1-6]|p|div|sec|title|br|break|li|list-item|tr|td|th)(?:\s[^<>]*)?\/?>/gi, " ")
-		.replace(/<\/?[a-zA-Z!?][a-zA-Z0-9:_-]*(?:\s[^<>]*)?\/?>/g, "")
-		.replace(/&#x[0-9a-f]+;|&#\d+;|&(?:lt|gt|amp|quot|apos|nbsp);/gi, decodeSafeEntity)
-		.replace(/\s+/g, " ")
-		.trim();
+	let text = raw;
+	if (text.includes("<")) {
+		if (text.includes("<!--")) text = text.replace(XML_COMMENT_RE, " ");
+		text = text.replace(XML_BLOCK_TAG_RE, " ").replace(XML_INLINE_TAG_RE, "");
+	}
+	if (text.includes("&")) {
+		text = text.replace(SAFE_ENTITY_RE, decodeSafeEntity);
+	}
+	return text.replace(WHITESPACE_RE, " ").trim();
 }
 
 async function readEuropePmcJson(response: Response): Promise<Record<string, unknown>> {

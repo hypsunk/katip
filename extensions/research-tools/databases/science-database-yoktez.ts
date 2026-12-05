@@ -1,4 +1,5 @@
 import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
+import { mapWithConcurrency } from "./database-utils.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 
@@ -189,34 +190,50 @@ export function parseReferenceData(html: string): Record<string, Record<string, 
 // The page writes its object with a comma after the last entry, which strict JSON
 // rejects. Only commas outside strings followed by a closing bracket are dropped.
 function stripTrailingCommas(json: string): string {
-	let out = "";
+	let parts: string[] | undefined;
+	let last = 0;
 	let inString = false;
 	let escaped = false;
-	for (let index = 0; index < json.length; index += 1) {
-		const char = json[index]!;
+	const len = json.length;
+	for (let index = 0; index < len; index += 1) {
+		const code = json.charCodeAt(index);
 		if (inString) {
-			out += char;
 			if (escaped) escaped = false;
-			else if (char === "\\") escaped = true;
-			else if (char === "\"") inString = false;
+			else if (code === 92) escaped = true; // '\'
+			else if (code === 34) inString = false; // '"'
 			continue;
 		}
-		if (char === "\"") { inString = true; out += char; continue; }
-		if (char === ",") {
+		if (code === 34) { inString = true; continue; }
+		if (code === 44) { // ','
 			let next = index + 1;
-			while (next < json.length && /\s/.test(json[next]!)) next += 1;
-			if (json[next] === "}" || json[next] === "]") continue;
+			while (next < len) {
+				const nc = json.charCodeAt(next);
+				if (nc === 32 || nc === 9 || nc === 10 || nc === 13 || nc === 160 || nc === 0xfeff) next += 1;
+				else break;
+			}
+			const endCode = next < len ? json.charCodeAt(next) : 0;
+			if (endCode === 125 || endCode === 93) { // '}' or ']'
+				if (!parts) parts = [];
+				parts.push(json.slice(last, index));
+				last = index + 1;
+			}
 		}
-		out += char;
 	}
-	return out;
+	if (!parts) return json;
+	parts.push(json.slice(last));
+	return parts.join("");
 }
 
 export function parseCards(html: string): YokTezCard[] {
 	const meta = parseReferenceData(html);
 	const cards: YokTezCard[] = [];
 	const segments = html.split(/<div\b(?=[^>]*\bclass=["'][^"']*\bresult-card\b[^"']*["'])/i).slice(1);
-	for (const segment of segments) {
+	for (let si = 0; si < segments.length; si += 1) {
+		let segment = segments[si]!;
+		if (si === segments.length - 1) {
+			const scriptIdx = segment.search(/<script\b/i);
+			if (scriptIdx >= 0) segment = segment.slice(0, scriptIdx);
+		}
 		const index = segment.match(/\bdata-index=["'](\d+)["']/i)?.[1];
 		const kayitNo = segment.match(/\bdata-kayitno=["']([^"']+)["']/i)?.[1];
 		const tezNoKey = segment.match(/\bdata-tezno=["']([^"']+)["']/i)?.[1];
@@ -232,18 +249,23 @@ export function parseCards(html: string): YokTezCard[] {
 		}
 		const entry = meta[index] ?? {};
 		const rawYear = typeof entry.year === "number" && Number.isFinite(entry.year) ? entry.year : Number(cleanFragment(entry.year));
+		const author = cleanFragment(entry.author);
+		const type = cleanFragment(entry.type);
+		const subject = cleanFragment(entry.subject);
+		const language = cleanFragment(entry.lang);
+		const institution = cleanFragment(entry.yer)?.replace(/\s*\/\s*$/u, "").trim();
 		cards.push({
 			kayitNo,
 			tezNoKey,
 			...(tezNo ? { tezNo } : {}),
 			...(title ? { title } : {}),
 			...(titleTr && titleTr !== title ? { titleTr } : {}),
-			...(cleanFragment(entry.author) ? { author: cleanFragment(entry.author) } : {}),
+			...(author ? { author } : {}),
 			...(Number.isFinite(rawYear) && rawYear > 0 ? { year: rawYear } : {}),
-			...(cleanFragment(entry.type) ? { type: cleanFragment(entry.type) } : {}),
-			...(cleanFragment(entry.subject) ? { subject: cleanFragment(entry.subject) } : {}),
-			...(cleanFragment(entry.lang) ? { language: cleanFragment(entry.lang) } : {}),
-			...(cleanFragment(entry.yer)?.replace(/\s*\/\s*$/u, "").trim() ? { institution: cleanFragment(entry.yer)!.replace(/\s*\/\s*$/u, "").trim() } : {}),
+			...(type ? { type } : {}),
+			...(subject ? { subject } : {}),
+			...(language ? { language } : {}),
+			...(institution ? { institution } : {}),
 		});
 	}
 	return cards;
@@ -291,25 +313,42 @@ const SCORE_TITLE = 3;
 const SCORE_SUBJECT = 1;
 const MIN_PREFIX = 4;
 
+const WORD_SPLIT_RE = /[^\p{L}\p{N}]+/u;
+
 export function rankYokTezCards(cards: YokTezCard[], query: string): YokTezCard[] {
 	const terms = query.normalize("NFC").toLocaleLowerCase("tr").split(/\s+/).map((term) => term.replace(/[^\p{L}\p{N}]/gu, "")).filter((term) => term.length > 1);
-	if (!terms.length) return cards;
+	if (!terms.length || cards.length <= 1) return cards;
 	const score = (text: string | undefined, weight: number): number => {
 		if (!text) return 0;
-		const words = text.normalize("NFC").toLocaleLowerCase("tr").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+		const words = text.normalize("NFC").toLocaleLowerCase("tr").split(WORD_SPLIT_RE);
 		let total = 0;
-		for (const term of terms) {
-			const hit = words.some((word) => word.startsWith(term) || (term.length >= MIN_PREFIX && term.startsWith(word) && word.length >= MIN_PREFIX));
-			if (hit) total += weight;
+		for (let ti = 0; ti < terms.length; ti += 1) {
+			const term = terms[ti]!;
+			const termLong = term.length >= MIN_PREFIX;
+			for (let wi = 0; wi < words.length; wi += 1) {
+				const word = words[wi]!;
+				if (!word) continue;
+				if (word.startsWith(term) || (termLong && word.length >= MIN_PREFIX && term.startsWith(word))) {
+					total += weight;
+					break;
+				}
+			}
 		}
 		return total;
 	};
-	// Array.prototype.sort is stable, so equally relevant cards keep the site's order.
-	return [...cards].sort((a, b) => {
-		const scoreOf = (card: YokTezCard): number =>
-			score(card.title, SCORE_TITLE) + score(card.titleTr, SCORE_TITLE) + score(card.subject, SCORE_SUBJECT);
-		return scoreOf(b) - scoreOf(a);
-	});
+	// Schwartzian transform: precompute each card's score once and preserve site tie order.
+	const count = cards.length;
+	const scores = new Float64Array(count);
+	const indices = new Array<number>(count);
+	for (let i = 0; i < count; i += 1) {
+		const card = cards[i]!;
+		scores[i] = score(card.title, SCORE_TITLE) + score(card.titleTr, SCORE_TITLE) + score(card.subject, SCORE_SUBJECT);
+		indices[i] = i;
+	}
+	indices.sort((a, b) => (scores[b]! - scores[a]!) || (a - b));
+	const ranked = new Array<YokTezCard>(count);
+	for (let i = 0; i < count; i += 1) ranked[i] = cards[indices[i]!]!;
+	return ranked;
 }
 
 const YOKTEZ_STOPWORDS = new Set([
@@ -431,32 +470,35 @@ export async function searchYokTez(params: YokTezSearchParams): Promise<Record<s
 	const withAbstracts = params.withAbstracts !== false;
 	// Özet isteği pahalı: yalnızca okuyucunun göreceği sayfayı (offset'ten sonrası) zenginleştir.
 	const offset = Math.max(0, Math.floor(params.offset ?? 0) || 0);
-	const rows: Record<string, unknown>[] = [];
-	for (const [index, card] of cards.entries()) {
+	const fetchedDetails = await mapWithConcurrency(cards, 3, async (card, index) => {
 		let detail: Record<string, unknown> = {};
+		let endpoint: string | undefined;
 		if (withAbstracts && index >= offset) {
 			const detailUrl = new URL(YOKTEZ_DETAIL);
 			detailUrl.searchParams.set("kayitNo", card.kayitNo);
 			detailUrl.searchParams.set("tezNo", card.tezNoKey);
-			endpoints.push(detailUrl.toString());
+			endpoint = detailUrl.toString();
 			try {
-				detail = parseDetail((await fetchYokTezPage(jar, detailUrl.toString())).body);
+				detail = parseDetail((await fetchYokTezPage(jar, endpoint)).body);
 			} catch (error) {
 				if (params.signal?.aborted) throw error;
 			}
 		}
-		rows.push({
-			...card,
-			...(detail.advisor ? { advisor: detail.advisor } : {}),
-			...(detail.institutionDetail ? { institutionDetail: detail.institutionDetail } : {}),
-			...(detail.abstractTr ? { abstractTr: detail.abstractTr } : {}),
-			...(detail.abstractEn ? { abstractEn: detail.abstractEn } : {}),
-			// YÖK has no per-thesis URL: tezBilgiDetay.jsp answers 500 without the
-			// session's opaque ids, and tezSorguSonucYeni.jsp?tezNo= reopens an
-			// unrelated search page. Emitting one would show a "Kayıt" link that
-			// opens the wrong thing; the thesis number is the identifier instead.
-		});
-	}
+		return {
+			endpoint,
+			row: {
+				...card,
+				...(detail.advisor ? { advisor: detail.advisor } : {}),
+				...(detail.institutionDetail ? { institutionDetail: detail.institutionDetail } : {}),
+				...(detail.abstractTr ? { abstractTr: detail.abstractTr } : {}),
+				...(detail.abstractEn ? { abstractEn: detail.abstractEn } : {}),
+			} as Record<string, unknown>,
+		};
+	});
+	const rows = fetchedDetails.map((item) => {
+		if (item.endpoint) endpoints.push(item.endpoint);
+		return item.row;
+	});
 
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",

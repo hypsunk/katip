@@ -12,6 +12,7 @@ import {
 	type IntegrityStatus,
 } from "../../../scripts/lib/research/doi-integrity.mjs";
 import { readDatabaseEnv } from "./database-env.js";
+import { mapWithConcurrency } from "./database-utils.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { fetchEuropePmcJson, fetchEuropePmcPostJson } from "./science-database-europepmc-http.js";
 
@@ -144,8 +145,7 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 	if (selected.length < dois.length) {
 		notes.push(`En fazla ${limit} DOI denetlendi; ${dois.length - selected.length} DOI yok sayıldı.`);
 	}
-	const rw = await loadRetractionWatch({ requireOptIn: true, allowDownload: true });
-	if (rw.note) notes.push(rw.note);
+	const rwPromise = loadRetractionWatch({ requireOptIn: true, allowDownload: true });
 
 	const endpoints: string[] = [];
 	const mailto = resolveCrossrefMailto();
@@ -256,15 +256,20 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 				: runWithEuropePmcSoftTimeout(
 						epmcTimeoutMs,
 						async (signal) => {
-							const merged = new Map<string, Record<string, unknown>>();
+							const chunks: string[][] = [];
 							for (let i = 0; i < epmcDois.length; i += EUROPE_PMC_BATCH_CHUNK_SIZE) {
-								const chunk = epmcDois.slice(i, i + EUROPE_PMC_BATCH_CHUNK_SIZE);
-								const part = await fetchEuropePmcBatch(chunk, {
+								chunks.push(epmcDois.slice(i, i + EUROPE_PMC_BATCH_CHUNK_SIZE));
+							}
+							const parts = await mapWithConcurrency(chunks, 3, (chunk) =>
+								fetchEuropePmcBatch(chunk, {
 									endpoints,
 									fetchPostJsonFn: (url, formParams) => fetchEuropePmcPostJson(url, { ...formParams, synonym: "FALSE" }, signal),
 									signal,
 									timeoutMs: epmcTimeoutMs,
-								});
+								}),
+							);
+							const merged = new Map<string, Record<string, unknown>>();
+							for (const part of parts) {
 								for (const [k, v] of part) merged.set(k, v);
 							}
 							return merged;
@@ -276,7 +281,8 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 						extSignal,
 					);
 
-	const [crossrefMap, nonCrossrefMap, europePmcMap] = await Promise.all([crossrefPromise, nonCrossrefPromise, epmcPromise]);
+	const [rw, crossrefMap, nonCrossrefMap, europePmcMap] = await Promise.all([rwPromise, crossrefPromise, nonCrossrefPromise, epmcPromise]);
+	if (rw.note) notes.unshift(rw.note);
 	if (epmcTimedOut) {
 		notes.push("Europe PMC bütünlük sorgusu zaman aşımına uğradı; Crossref/OpenAlex/Retraction Watch sonucu kullanıldı.");
 	}

@@ -4,6 +4,7 @@
 // dönüşümü kullanılır; web paketi yamalanmaz ve ikinci bir araç kaydedilmez.
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
+import { mapWithConcurrency } from "./database-utils.js";
 import { collectInputUrls, DOMAIN_POLICY_ERROR_PATTERNS, PDF_STUB_PATTERNS, stripPiWebFallbackOptions } from "./fetch-content-helpers.js";
 
 const PUBMED_HOST = "pubmed.ncbi.nlm.nih.gov";
@@ -133,28 +134,34 @@ async function fetchRecords(pmids: string[], signal?: AbortSignal): Promise<{ re
 	const records = new Map<string, Record<string, unknown>>();
 	const endpoints: string[] = [];
 	const failedPmids = new Map<string, string>();
+	const { searchPubMed } = pmids.length > 0 ? await import("./science-database-pubmed.js") : { searchPubMed: undefined };
+	const batches: string[][] = [];
 	for (let index = 0; index < pmids.length; index += PMID_BATCH_SIZE) {
-		const batch = pmids.slice(index, index + PMID_BATCH_SIZE);
-		if (signal?.aborted) {
-			for (const id of batch) failedPmids.set(id, "İstek iptal edildi");
+		batches.push(pmids.slice(index, index + PMID_BATCH_SIZE));
+	}
+	const batchOutcomes = await mapWithConcurrency(batches, 3, async (batch) => {
+		if (signal?.aborted) return { batch, error: "İstek iptal edildi" as string };
+		try {
+			const payload = await searchPubMed!({ query: `pmid:${batch.join(",")}`, limit: batch.length, signal });
+			return { batch, payload };
+		} catch (error) {
+			return { batch, error: error instanceof Error ? error.message : String(error) };
+		}
+	});
+	for (const outcome of batchOutcomes) {
+		if ("error" in outcome) {
+			for (const id of outcome.batch) failedPmids.set(id, outcome.error!);
 			continue;
 		}
-		try {
-			const { searchPubMed } = await import("./science-database-pubmed.js");
-			const payload = await searchPubMed({ query: `pmid:${batch.join(",")}`, limit: batch.length, signal });
-			const results = Array.isArray(payload.results) ? payload.results : [];
-			for (const item of results) {
-				const record = asRecord(item);
-				const pmid = stringField(record, "pmid");
-				if (record && pmid) records.set(pmid, record);
-			}
-			const provenance = asRecord(payload.provenance);
-			for (const endpoint of Array.isArray(provenance?.endpoints) ? provenance.endpoints : []) {
-				if (typeof endpoint === "string" && !endpoints.includes(endpoint)) endpoints.push(endpoint);
-			}
-		} catch (error) {
-			const msg = error instanceof Error ? error.message : String(error);
-			for (const id of batch) failedPmids.set(id, msg);
+		const results = Array.isArray(outcome.payload.results) ? outcome.payload.results : [];
+		for (const item of results) {
+			const record = asRecord(item);
+			const pmid = stringField(record, "pmid");
+			if (record && pmid) records.set(pmid, record);
+		}
+		const provenance = asRecord(outcome.payload.provenance);
+		for (const endpoint of Array.isArray(provenance?.endpoints) ? provenance.endpoints : []) {
+			if (typeof endpoint === "string" && !endpoints.includes(endpoint)) endpoints.push(endpoint);
 		}
 	}
 	return { records, endpoints, failedPmids };
@@ -228,7 +235,7 @@ async function fetchPmcArticle(
 
 	try {
 		const { searchEuropePmcFullText } = await import("./science-database-europepmc-fulltext.js");
-		const payload = await searchEuropePmcFullText({ query: `fulltext:${pmcid}`, limit: 1 });
+		const payload = await searchEuropePmcFullText({ query: `fulltext:${pmcid}`, limit: 1, signal });
 		const prov = asRecord(payload.provenance);
 		for (const ep of Array.isArray(prov?.endpoints) ? prov.endpoints : []) {
 			if (typeof ep === "string" && !endpoints.includes(ep)) endpoints.push(ep);
@@ -395,9 +402,13 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
 			}
 			const overLimitPmc = new Set(uniquePmcids.slice(MAX_REPAIR_PMCIDS));
 			const pmcResults = new Map<string, Awaited<ReturnType<typeof fetchPmcArticle>>>();
-			for (const pmcid of uniquePmcids.slice(0, MAX_REPAIR_PMCIDS)) {
-				if (signal?.aborted) break;
-				pmcResults.set(pmcid, await fetchPmcArticle(pmcid, signal));
+			const targetPmcids = uniquePmcids.slice(0, MAX_REPAIR_PMCIDS);
+			const fetchedPmc = await mapWithConcurrency(targetPmcids, 3, async (pmcid) => {
+				if (signal?.aborted) return undefined;
+				return { pmcid, outcome: await fetchPmcArticle(pmcid, signal) };
+			});
+			for (const item of fetchedPmc) {
+				if (item) pmcResults.set(item.pmcid, item.outcome);
 			}
 			for (const item of repairPmcItems) {
 				const entry = entries[item.index]!;

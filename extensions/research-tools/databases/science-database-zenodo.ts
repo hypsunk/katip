@@ -1,9 +1,10 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { combineAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
-import { createRequestPacer } from "./request-pacer.js";
+import { mapWithConcurrency } from "./database-utils.js";
+import { createStartPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
-import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { dbFetch, parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
 
 // Zenodo REST API: açık veri kümeleri, araştırma yazılımları, teknik raporlar,
 // ön baskılar ve makaleler. Anonim çağrılarda `size` tavanı 25, token ile 100'dür.
@@ -31,7 +32,7 @@ const MAX_AUTHORS = 12;
 const DEFAULT_RETRY_MS = 1_500;
 const MAX_RETRY_MS = 5_000;
 
-const zenodoPacer = createRequestPacer();
+const zenodoPacer = createStartPacer();
 
 function abortError(signal: AbortSignal): Error {
 	if (signal.reason instanceof Error) return signal.reason;
@@ -250,9 +251,10 @@ async function fetchZenodoJson(
 	url: URL,
 	allowNotFound: boolean,
 	signal?: AbortSignal,
+	prefetchedToken?: string | null,
 ): Promise<{ status: number; payload?: Record<string, unknown> }> {
 	if (signal?.aborted) throw abortError(signal);
-	const token = readDatabaseEnv("ZENODO_TOKEN");
+	const token = prefetchedToken === undefined ? readDatabaseEnv("ZENODO_TOKEN") : (prefetchedToken ?? undefined);
 	const headers: Record<string, string> = {
 		accept: "application/json",
 		"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
@@ -261,40 +263,40 @@ async function fetchZenodoJson(
 
 	for (let attempt = 0; ; attempt += 1) {
 		if (signal?.aborted) throw abortError(signal);
-		const controller = new AbortController();
-		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 		let retryMs: number | undefined;
-		try {
-			const response = await zenodoPacer(ZENODO_MIN_GAP_MS, () => fetch(url, {
-				headers,
-				signal: combineAdapterSignal(controller.signal, signal),
-			}));
-			if (allowNotFound && response.status === 404) {
-				await response.body?.cancel();
-				return { status: 404 };
-			}
-			if (!response.ok) {
-				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-				await response.body?.cancel();
-				if (response.status === 429 && attempt === 0) {
-					const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
-					if (wait <= MAX_RETRY_MS) {
-						retryMs = wait;
-					} else {
+		const outcome = await zenodoPacer(ZENODO_MIN_GAP_MS, async () => {
+			const controller = new AbortController();
+			const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+			try {
+				const response = await dbFetch(url, {
+					headers,
+					signal: combineAdapterSignal(controller.signal, signal),
+				});
+				if (allowNotFound && response.status === 404) {
+					await response.body?.cancel();
+					return { status: 404 } as { status: number; payload?: Record<string, unknown> };
+				}
+				if (!response.ok) {
+					const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+					await response.body?.cancel();
+					if (response.status === 429 && attempt === 0) {
+						const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
+						if (wait <= MAX_RETRY_MS) {
+							retryMs = wait;
+							return undefined;
+						}
 						throw new ScienceDatabaseRequestError(
 							`Zenodo hız sınırı aşıldı (HTTP 429); yaklaşık ${Math.ceil(wait / 1000)} saniye sonra yeniden deneyin.`,
 							429,
 							wait,
 						);
 					}
-				} else {
 					throw new ScienceDatabaseRequestError(
 						`Zenodo isteği başarısız: ${response.status} ${response.statusText}`,
 						response.status,
 						retryAfterMs,
 					);
 				}
-			} else {
 				const text = await response.text();
 				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 				const trimmed = text.trimStart();
@@ -311,10 +313,11 @@ async function fetchZenodoJson(
 					throw new ScienceDatabaseRequestError("Zenodo geçerli JSON döndürmedi.", response.status);
 				}
 				return { status: response.status, payload: recordValue(parsed) };
+			} finally {
+				clearTimeout(timeout);
 			}
-		} finally {
-			clearTimeout(timeout);
-		}
+		});
+		if (outcome !== undefined) return outcome;
 		if (retryMs !== undefined) await sleep(retryMs, signal);
 	}
 }
@@ -394,7 +397,8 @@ export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<s
 
 	const parsed = parseZenodoQuery(raw);
 	if (!parsed.query) throw new Error("Zenodo araması için aranacak bir konu, başlık veya anahtar sözcük girin.");
-	const hasToken = Boolean(readDatabaseEnv("ZENODO_TOKEN"));
+	const token = readDatabaseEnv("ZENODO_TOKEN") ?? null;
+	const hasToken = Boolean(token);
 	const pageSize = Math.min(limit, hasToken ? MAX_AUTH_PAGE_SIZE : MAX_ANON_PAGE_SIZE);
 	const maxPages = Math.min(4, Math.ceil(limit / pageSize));
 	const hasDateFilter = Boolean(parsed.yearFrom || parsed.yearTo);
@@ -405,29 +409,47 @@ export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<s
 	const upstreamQuery = `${baseQuery}${dateFilter}`;
 	const upstreamSort = sort === "pub_date" ? "newest" : "bestmatch";
 
-	const endpoints: string[] = [];
-	const results: Record<string, unknown>[] = [];
-	let totalCount: number | undefined;
-
-	for (let page = 1; page <= maxPages && results.length < limit; page += 1) {
+	const buildPageUrl = (page: number): URL => {
 		const url = new URL(ZENODO_RECORDS_URL);
 		url.searchParams.set("q", upstreamQuery);
 		url.searchParams.set("sort", upstreamSort);
 		url.searchParams.set("size", String(pageSize));
 		url.searchParams.set("page", String(page));
 		if (parsed.resourceType) url.searchParams.set("type", parsed.resourceType);
+		return url;
+	};
 
-		const fetched = await fetchZenodoJson(url, false, params.signal);
-		endpoints.push(url.toString());
-		const hits = recordValue(fetched.payload?.hits);
-		totalCount ??= numberValue(hits.total) ?? numberValue(recordValue(hits.total).value);
-		const pageHits = arrayValue(hits.hits);
-		for (const item of pageHits) {
-			const normalized = normalizeZenodoRecord(item, abstractChars);
-			if (Object.keys(normalized).length > 0) results.push(normalized);
-			if (results.length >= limit) break;
+	const endpoints: string[] = [];
+	const results: Record<string, unknown>[] = [];
+	const firstUrl = buildPageUrl(1);
+	const firstFetched = await fetchZenodoJson(firstUrl, false, params.signal, token);
+	endpoints.push(firstUrl.toString());
+	const firstHits = recordValue(firstFetched.payload?.hits);
+	const totalCount = numberValue(firstHits.total) ?? numberValue(recordValue(firstHits.total).value);
+	const firstPageHits = arrayValue(firstHits.hits);
+	for (const item of firstPageHits) {
+		const normalized = normalizeZenodoRecord(item, abstractChars);
+		if (Object.keys(normalized).length > 0) results.push(normalized);
+		if (results.length >= limit) break;
+	}
+	if (results.length < limit && firstPageHits.length >= pageSize && maxPages > 1) {
+		const maxAvailable = totalCount !== undefined ? Math.min(maxPages, Math.ceil(totalCount / pageSize)) : maxPages;
+		const extraPages: number[] = [];
+		for (let p = 2; p <= maxAvailable; p += 1) extraPages.push(p);
+		const extraFetched = await mapWithConcurrency(extraPages, 3, async (page) => {
+			const url = buildPageUrl(page);
+			const fetched = await fetchZenodoJson(url, false, params.signal, token);
+			return { url: url.toString(), hits: arrayValue(recordValue(fetched.payload?.hits).hits) };
+		});
+		for (const pageData of extraFetched) {
+			endpoints.push(pageData.url);
+			for (const item of pageData.hits) {
+				const normalized = normalizeZenodoRecord(item, abstractChars);
+				if (Object.keys(normalized).length > 0) results.push(normalized);
+				if (results.length >= limit) break;
+			}
+			if (results.length >= limit || pageData.hits.length < pageSize) break;
 		}
-		if (pageHits.length < pageSize) break;
 	}
 
 	const finalResults = results.slice(0, limit);

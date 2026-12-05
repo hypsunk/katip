@@ -2,6 +2,7 @@ export type EuropePmcFullTextSearchParams = { limit?: number; query: string; sig
 
 import { XMLParser } from "fast-xml-parser";
 
+import { mapWithConcurrency } from "./database-utils.js";
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, fetchEuropePmcText } from "./science-database-europepmc-http.js";
 import { ScienceDatabaseRequestError } from "./science-database-http.js";
 
@@ -243,39 +244,53 @@ function findFirst(value: unknown, key: string): unknown {
 	return undefined;
 }
 
-function collectNodes(value: unknown, key: string, out: unknown[] = []): unknown[] {
-	const record = recordValue(value);
-	for (const [childKey, childValue] of Object.entries(record)) {
-		if (childKey === key) out.push(...arrayValue(childValue));
-		if (Array.isArray(childValue)) childValue.forEach((item) => collectNodes(item, key, out));
-		else if (childValue && typeof childValue === "object") collectNodes(childValue, key, out);
+const SECTION_BY_TYPE: Record<string, string> = {
+	conclusion: "conclusion",
+	conclusions: "conclusion",
+	discussion: "discussion",
+	intro: "introduction",
+	introduction: "introduction",
+	methods: "methods",
+	results: "results",
+};
+
+const TAG_TOKEN_RE_CACHE = new Map<string, RegExp>();
+const EXCLUDED_JATS_TAGS = ["fig", "table-wrap", "ref-list"] as const;
+const EXCLUDED_JATS_TAG_SET = new Set<string>(EXCLUDED_JATS_TAGS);
+
+function getTagTokenRe(tagName: string): RegExp {
+	let re = TAG_TOKEN_RE_CACHE.get(tagName);
+	if (!re) {
+		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}\\b[^>]*?(\\/?)>`, "gi");
+		TAG_TOKEN_RE_CACHE.set(tagName, re);
 	}
-	return out;
+	re.lastIndex = 0;
+	return re;
 }
 
-function countRefs(value: unknown, parentKey?: string): number {
-	const record = recordValue(value);
-	let total = 0;
-	for (const [key, childValue] of Object.entries(record)) {
-		if (key === "ref" && parentKey === "ref-list") total += arrayValue(childValue).length;
-		for (const child of arrayValue(childValue)) {
-			if (child && typeof child === "object") total += countRefs(child, key);
+function countJatsElements(root: unknown): { nFigures: number; nTables: number; nReferences: number } {
+	let nFigures = 0;
+	let nTables = 0;
+	let nReferences = 0;
+	const walk = (value: unknown, parentKey?: string): void => {
+		if (!value || typeof value !== "object") return;
+		if (Array.isArray(value)) {
+			for (let i = 0; i < value.length; i += 1) walk(value[i], parentKey);
+			return;
 		}
-	}
-	return total;
+		for (const [key, childValue] of Object.entries(value as Record<string, unknown>)) {
+			if (key === "fig") nFigures += Array.isArray(childValue) ? childValue.length : 1;
+			else if (key === "table-wrap") nTables += Array.isArray(childValue) ? childValue.length : 1;
+			else if (key === "ref" && parentKey === "ref-list") nReferences += Array.isArray(childValue) ? childValue.length : 1;
+			if (childValue && typeof childValue === "object") walk(childValue, key);
+		}
+	};
+	walk(root);
+	return { nFigures, nTables, nReferences };
 }
 
 function classifySection(title: string | undefined, secType: string | undefined): string {
-	const byType: Record<string, string> = {
-		conclusion: "conclusion",
-		conclusions: "conclusion",
-		discussion: "discussion",
-		intro: "introduction",
-		introduction: "introduction",
-		methods: "methods",
-		results: "results",
-	};
-	const typeMatch = secType ? byType[secType.trim().toLowerCase()] : undefined;
+	const typeMatch = secType ? SECTION_BY_TYPE[secType.trim().toLowerCase()] : undefined;
 	if (typeMatch) return typeMatch;
 	const normalized = (title ?? "").trim().toLowerCase().replace(/^[0-9ivx]+[.):\s]+/, "");
 	if (/^(introduction|background)\b/.test(normalized)) return "introduction";
@@ -288,6 +303,7 @@ function classifySection(title: string | undefined, secType: string | undefined)
 }
 
 function decodeXmlEntities(text: string): string {
+	if (!text.includes("&")) return text;
 	return text.replace(/&#x([0-9a-f]+);|&#(\d+);|&(nbsp|quot|apos|lt|gt|amp);/gi, (m, hex?: string, dec?: string, named?: string) => {
 		if (hex) {
 			const cp = Number.parseInt(hex, 16);
@@ -310,26 +326,31 @@ function decodeXmlEntities(text: string): string {
 }
 
 function removeXmlTagBlocks(fragment: string, tagName: string): string {
-	const tokenRe = new RegExp(`<!--([\\s\\S]*?)-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}\\b([^>]*?)(\\/?)>`, "gi");
+	if (!fragment.includes("<")) return fragment;
+	const tokenRe = getTagTokenRe(tagName);
 	let out = "";
 	let last = 0;
 	let depth = 0;
-	for (const m of fragment.matchAll(tokenRe)) {
-		const idx = m.index ?? 0;
+	let changed = false;
+	let m: RegExpExecArray | null;
+	while ((m = tokenRe.exec(fragment)) !== null) {
+		const idx = m.index;
 		const full = m[0];
-		if (full.startsWith("<!--") || full.startsWith("<![CDATA[")) continue;
-		const isClose = m[2] === "/";
-		const isSelfClosing = m[4] === "/";
+		if (full.charCodeAt(1) === 33) continue;
+		const isClose = m[1] === "/";
+		const isSelfClosing = m[2] === "/";
 		if (isSelfClosing) {
 			if (depth === 0) {
 				out += `${fragment.slice(last, idx)} `;
 				last = idx + full.length;
+				changed = true;
 			}
 			continue;
 		}
 		if (!isClose) {
 			if (depth === 0) out += fragment.slice(last, idx);
 			depth += 1;
+			changed = true;
 		} else if (depth > 0) {
 			depth -= 1;
 			if (depth === 0) {
@@ -338,6 +359,7 @@ function removeXmlTagBlocks(fragment: string, tagName: string): string {
 			}
 		}
 	}
+	if (!changed) return fragment;
 	if (depth === 0) out += fragment.slice(last);
 	return out;
 }
@@ -365,28 +387,38 @@ function stripJatsMarkup(fragment: string, excludedTags: readonly string[] = [])
 		.trim();
 }
 
-function extractTopLevelXmlBlocks(xml: string, tagName: string): string[] {
+function extractTopLevelXmlBlocks(
+	xml: string,
+	tagName: string,
+	maxBlocks = Number.POSITIVE_INFINITY,
+	keepSelfClosing = false,
+): string[] {
 	const blocks: string[] = [];
-	const tokenRe = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}\\b([^>]*?)(\\/?)>`, "gi");
+	const tokenRe = getTagTokenRe(tagName);
 	let depth = 0;
 	let start = -1;
-	for (const m of xml.matchAll(tokenRe)) {
+	let m: RegExpExecArray | null;
+	while ((m = tokenRe.exec(xml)) !== null) {
 		const full = m[0];
-		if (full.startsWith("<!--") || full.startsWith("<![CDATA[")) continue;
+		if (full.charCodeAt(1) === 33) continue;
 		const isClose = m[1] === "/";
-		const isSelfClosing = m[3] === "/";
+		const isSelfClosing = m[2] === "/";
 		if (isSelfClosing) {
-			if (depth === 0) blocks.push("");
+			if (depth === 0) {
+				blocks.push(keepSelfClosing ? full : "");
+				if (blocks.length >= maxBlocks) break;
+			}
 			continue;
 		}
 		if (!isClose) {
-			if (depth === 0) start = m.index ?? 0;
+			if (depth === 0) start = m.index;
 			depth += 1;
 		} else if (depth > 0) {
 			depth -= 1;
 			if (depth === 0 && start >= 0) {
-				blocks.push(xml.slice(start, (m.index ?? 0) + full.length));
+				blocks.push(xml.slice(start, m.index + full.length));
 				start = -1;
+				if (blocks.length >= maxBlocks) break;
 			}
 		}
 	}
@@ -408,22 +440,24 @@ function orderedNodeText(value: unknown): string {
 function collectOrderedCaptions(orderedRoot: unknown, tag: "fig" | "table-wrap"): Array<{ caption?: string; id?: string; label?: string }> {
 	const out: Array<{ caption?: string; id?: string; label?: string }> = [];
 	const walk = (nodes: unknown): void => {
+		if (out.length >= MAX_CAPTIONS_RETURNED) return;
 		for (const item of arrayValue(nodes)) {
+			if (out.length >= MAX_CAPTIONS_RETURNED) return;
 			const rec = recordValue(item);
 			for (const [key, children] of Object.entries(rec)) {
+				if (out.length >= MAX_CAPTIONS_RETURNED) return;
 				if (key === ":@" || key.startsWith("?")) continue;
 				if (key === tag) {
-					if (out.length < MAX_CAPTIONS_RETURNED) {
-						const attrs = recordValue(rec[":@"]);
-						const childList = arrayValue(children);
-						const labelNode = childList.find((c) => Object.prototype.hasOwnProperty.call(recordValue(c), "label"));
-						const capNode = childList.find((c) => Object.prototype.hasOwnProperty.call(recordValue(c), "caption"));
-						out.push({
-							id: stringValue(attrs["@_id"]),
-							label: labelNode ? truncateText(orderedNodeText(recordValue(labelNode).label), 80) : undefined,
-							caption: capNode ? truncateText(orderedNodeText(recordValue(capNode).caption), 600) : undefined,
-						});
-					}
+					const attrs = recordValue(rec[":@"]);
+					const childList = arrayValue(children);
+					const labelNode = childList.find((c) => Object.prototype.hasOwnProperty.call(recordValue(c), "label"));
+					const capNode = childList.find((c) => Object.prototype.hasOwnProperty.call(recordValue(c), "caption"));
+					out.push({
+						id: stringValue(attrs["@_id"]),
+						label: labelNode ? truncateText(orderedNodeText(recordValue(labelNode).label), 80) : undefined,
+						caption: capNode ? truncateText(orderedNodeText(recordValue(capNode).caption), 600) : undefined,
+					});
+					if (out.length >= MAX_CAPTIONS_RETURNED) return;
 				}
 				walk(children);
 			}
@@ -431,6 +465,13 @@ function collectOrderedCaptions(orderedRoot: unknown, tag: "fig" | "table-wrap")
 	};
 	walk(orderedRoot);
 	return out;
+}
+
+function extractOrderedCaptions(xml: string, tag: "fig" | "table-wrap", totalInArticle: number): Array<{ caption?: string; id?: string; label?: string }> {
+	if (totalInArticle === 0) return [];
+	const fragments = extractTopLevelXmlBlocks(xml, tag, MAX_CAPTIONS_RETURNED, true);
+	if (!fragments.length) return [];
+	return collectOrderedCaptions(orderedXmlParser.parse(`<r>${fragments.join("")}</r>`), tag);
 }
 
 function parseJats(xml: string): Record<string, unknown> {
@@ -443,9 +484,9 @@ function parseJats(xml: string): Record<string, unknown> {
 	if (!Object.keys(article).length) {
 		throw new ScienceDatabaseRequestError("Europe PMC fullTextXML beklenen article yapısını içermiyor.", 200);
 	}
-	const orderedDoc = orderedXmlParser.parse(trimmed);
+	const counts = countJatsElements(article);
 	const body = recordValue(findFirst(article, "body"));
-	const bodyXml = extractTopLevelXmlBlocks(trimmed, "body")[0] ?? "";
+	const bodyXml = extractTopLevelXmlBlocks(trimmed, "body", 1)[0] ?? "";
 	const rawSecBlocks = bodyXml ? extractTopLevelXmlBlocks(bodyXml, "sec") : [];
 	const sectionNodes = arrayValue(body.sec);
 	const sections = sectionNodes.length
@@ -461,8 +502,8 @@ function parseJats(xml: string): Record<string, unknown> {
 				240,
 			);
 			const text = rawBlock !== undefined
-				? (rawBlock ? stripJatsMarkup(rawBlock, ["fig", "table-wrap", "ref-list"]) : "")
-				: nodeText(record, new Set(["fig", "table-wrap", "ref-list"]));
+				? (rawBlock ? stripJatsMarkup(rawBlock, EXCLUDED_JATS_TAGS) : "")
+				: nodeText(record, EXCLUDED_JATS_TAG_SET);
 			return {
 				index,
 				title,
@@ -473,7 +514,7 @@ function parseJats(xml: string): Record<string, unknown> {
 			};
 		})
 		: (() => {
-			const bodyText = bodyXml ? stripJatsMarkup(bodyXml, ["fig", "table-wrap", "ref-list"]) : nodeText(body, new Set(["fig", "table-wrap", "ref-list"]));
+			const bodyText = bodyXml ? stripJatsMarkup(bodyXml, EXCLUDED_JATS_TAGS) : nodeText(body, EXCLUDED_JATS_TAG_SET);
 			if (!bodyText) return [];
 			return [{
 				index: 0,
@@ -484,10 +525,10 @@ function parseJats(xml: string): Record<string, unknown> {
 				textSnippet: truncateText(bodyText, SECTION_TEXT_SNIPPET_CHARS),
 			}];
 		})();
-	const figureCaptions = collectOrderedCaptions(orderedDoc, "fig");
-	const tableCaptions = collectOrderedCaptions(orderedDoc, "table-wrap");
-	const frontXml = extractTopLevelXmlBlocks(trimmed, "front")[0] ?? "";
-	const rawAbstractBlock = frontXml ? extractTopLevelXmlBlocks(frontXml, "abstract")[0] : undefined;
+	const figureCaptions = extractOrderedCaptions(trimmed, "fig", counts.nFigures);
+	const tableCaptions = extractOrderedCaptions(trimmed, "table-wrap", counts.nTables);
+	const frontXml = extractTopLevelXmlBlocks(trimmed, "front", 1)[0] ?? "";
+	const rawAbstractBlock = frontXml ? extractTopLevelXmlBlocks(frontXml, "abstract", 1)[0] : undefined;
 	const abstractCandidates = arrayValue(findFirst(article.front, "abstract"));
 	const abstract = truncateText(
 		rawAbstractBlock ? stripJatsMarkup(rawAbstractBlock) : nodeText(abstractCandidates[0]),
@@ -507,9 +548,9 @@ function parseJats(xml: string): Record<string, unknown> {
 		sections: sections.slice(0, MAX_SECTIONS_RETURNED),
 		figureCaptions,
 		tableCaptions,
-		nFigures: collectNodes(article, "fig").length,
-		nTables: collectNodes(article, "table-wrap").length,
-		nReferences: countRefs(article),
+		nFigures: counts.nFigures,
+		nTables: counts.nTables,
+		nReferences: counts.nReferences,
 	};
 }
 
@@ -605,11 +646,8 @@ export async function searchEuropePmcFullText(params: EuropePmcFullTextSearchPar
 	if (!query) throw new Error("Europe PMC tam metin sorgusu için boş olmayan bir sorgu gerekir.");
 	const limit = safeLimit(params.limit);
 	const inputs = parseInputIds(query, limit);
-	const fetched: Array<{ endpoints: string[]; result: Record<string, unknown> }> = [];
 	const deadlineMs = Date.now() + DEADLINE_MS;
-	for (const input of inputs) {
-		fetched.push(await fetchArticle(input, deadlineMs, params.signal));
-	}
+	const fetched = await mapWithConcurrency(inputs, 3, (input) => fetchArticle(input, deadlineMs, params.signal));
 	const results = fetched.map((item) => item.result);
 	const endpoints = fetched.flatMap((item) => item.endpoints);
 	return {

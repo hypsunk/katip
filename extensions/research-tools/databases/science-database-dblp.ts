@@ -1,7 +1,7 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
-import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { dbFetch, parseRetryAfterMs, REQUEST_TIMEOUT_MS, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 
 // DBLP bilgisayar bilimleri bibliyografyası: anahtar sözcük aramalarında hızlı
 // REST JSON API (dblp.org/search/publ/api) birincil yoldur; DOI ve yapısal
@@ -34,7 +34,8 @@ const RETRY_STATUSES = new Set([429, 503]);
 const SPARQL_FALLBACK_STATUSES = new Set([404, 405, 500, 501, 502, 503, 504]);
 const ANUBIS_RE = /anubis|making sure you['’]?re not a bot|proof[- ]of[- ]work|anubis_challenge|within\.website|techaro\.lol/i;
 
-const dblpPacer = createRequestPacer();
+const dblpRestPacer = createRequestPacer();
+const dblpSparqlPacer = createRequestPacer();
 let timeoutMs = REQUEST_TIMEOUT_MS;
 let retryDelayMs = DEFAULT_RETRY_DELAY_MS;
 
@@ -395,13 +396,16 @@ function sortByYearDesc(rows: Record<string, unknown>[]): Record<string, unknown
 
 async function fetchDblpJson(url: URL, accept: string, maxAttempts = MAX_ATTEMPTS, signal?: AbortSignal): Promise<DblpFetchResult> {
 	if (signal?.aborted) throw abortError(signal);
-	return dblpPacer(DBLP_MIN_GAP_MS, async () => {
-		let lastError: unknown;
-		for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+	const pacer = url.hostname === "sparql.dblp.org" ? dblpSparqlPacer : dblpRestPacer;
+	let lastError: unknown;
+	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+		if (signal?.aborted) throw abortError(signal);
+		const step = await pacer(DBLP_MIN_GAP_MS, async (): Promise<
+			| { done: true; value: DblpFetchResult }
+			| { done: false; error: unknown; retryable: boolean; waitMs: number }
+		> => {
 			if (signal?.aborted) throw abortError(signal);
-			let retryable = false;
-			let waitMs = retryDelayMs;
-			const response = await fetch(url, {
+			const response = await dbFetch(url, {
 				headers: { accept, "user-agent": USER_AGENT },
 				signal: requestSignal(signal, timeoutMs),
 			});
@@ -409,42 +413,44 @@ async function fetchDblpJson(url: URL, accept: string, maxAttempts = MAX_ATTEMPT
 			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
 			if (!response.ok) {
 				await response.body?.cancel();
-				lastError = new ScienceDatabaseRequestError(
+				const error = new ScienceDatabaseRequestError(
 					`DBLP isteği başarısız: ${response.status} ${response.statusText}`.trim(),
 					response.status,
 					retryAfterMs,
 				);
-				waitMs = retryAfterMs ?? retryDelayMs;
-				retryable = !signal?.aborted && RETRY_STATUSES.has(response.status) && attempt < maxAttempts && waitMs <= MAX_SERVER_RETRY_MS;
-			} else {
-				const text = await response.text();
-				if (isAnubisInterstitial(response.status, contentType, text)) {
-					return { kind: "blocked", reason: `HTTP ${response.status} Anubis proof-of-work anti-bot engeli` };
-				}
-				if (response.status === 202) {
-					throw new ScienceDatabaseRequestError("DBLP beklenmeyen HTTP 202 yanıtı döndürdü.", 202);
-				}
-				const trimmed = text.trimStart();
-				if (contentType.includes("html") || trimmed.startsWith("<")) {
-					throw new ScienceDatabaseRequestError("DBLP JSON yerine HTML yanıtı döndürdü.", response.status);
-				}
-				if (!trimmed) throw new ScienceDatabaseRequestError("DBLP boş yanıt döndürdü.", response.status);
-				let parsed: unknown;
-				try {
-					parsed = JSON.parse(trimmed);
-				} catch {
-					throw new ScienceDatabaseRequestError("DBLP yanıtı geçerli JSON değil.", response.status);
-				}
-				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-					throw new ScienceDatabaseRequestError("DBLP beklenmeyen JSON kök yapısı döndürdü.", response.status);
-				}
-				return { kind: "ok", payload: parsed as Record<string, unknown> };
+				const waitMs = retryAfterMs ?? retryDelayMs;
+				const retryable = !signal?.aborted && RETRY_STATUSES.has(response.status) && attempt < maxAttempts && waitMs <= MAX_SERVER_RETRY_MS;
+				return { done: false, error, retryable, waitMs };
 			}
-			if (!retryable) break;
-			await sleep(waitMs, signal);
-		}
-		throw lastError;
-	});
+			const text = await response.text();
+			if (isAnubisInterstitial(response.status, contentType, text)) {
+				return { done: true, value: { kind: "blocked", reason: `HTTP ${response.status} Anubis proof-of-work anti-bot engeli` } };
+			}
+			if (response.status === 202) {
+				throw new ScienceDatabaseRequestError("DBLP beklenmeyen HTTP 202 yanıtı döndürdü.", 202);
+			}
+			const trimmed = text.trimStart();
+			if (contentType.includes("html") || trimmed.startsWith("<")) {
+				throw new ScienceDatabaseRequestError("DBLP JSON yerine HTML yanıtı döndürdü.", response.status);
+			}
+			if (!trimmed) throw new ScienceDatabaseRequestError("DBLP boş yanıt döndürdü.", response.status);
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(trimmed);
+			} catch {
+				throw new ScienceDatabaseRequestError("DBLP yanıtı geçerli JSON değil.", response.status);
+			}
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				throw new ScienceDatabaseRequestError("DBLP beklenmeyen JSON kök yapısı döndürdü.", response.status);
+			}
+			return { done: true, value: { kind: "ok", payload: parsed as Record<string, unknown> } };
+		});
+		if (step.done) return step.value;
+		lastError = step.error;
+		if (!step.retryable) break;
+		await sleep(step.waitMs, signal);
+	}
+	throw lastError;
 }
 
 export function isDblpScienceDatabaseSource(source: string): source is DblpScienceDatabaseSource {

@@ -112,23 +112,20 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	return promise;
 }
 
-// `AbortSignal.any`/`timeout` Node 18'in eski sürümlerinde yok; tip tanımı
-// varlığını varsaydığı için çalışma zamanı kontrolü adlandırılmış geçişte durur.
 const abortSignalStatics = AbortSignal as unknown as {
 	any?: (signals: AbortSignal[]) => AbortSignal;
 	timeout?: (ms: number) => AbortSignal;
 };
 
-// Çağıranın iptali (kullanıcı Escape) ile istek zaman aşımı aynı sinyalde
-// birleşir; böylece iptal, isteğin REQUEST_TIMEOUT_MS kadar beklemesini
-// engeller. `AbortSignal.any` olmayan Node sürümlerinde elle köprü kurulur.
+// Native AbortSignal.timeout / AbortSignal.any on Node >=22.22; keeps timer
+// fallback for fake-timer test suites that stub `AbortSignal.timeout`.
 export function requestSignal(signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS): AbortSignal {
 	let timeout: AbortSignal;
-	if (typeof abortSignalStatics.timeout === "function") timeout = abortSignalStatics.timeout(timeoutMs);
-	else {
+	if (typeof abortSignalStatics.timeout === "function") {
+		timeout = abortSignalStatics.timeout(timeoutMs);
+	} else {
 		const timerController = new AbortController();
 		const timer = setTimeout(() => timerController.abort(new Error("istek zaman aşımı")), timeoutMs);
-		// Zamanlayıcı süreci ayakta tutmasın; çağıran iptal ederse hemen temizlensin.
 		(timer as { unref?: () => void }).unref?.();
 		signal?.addEventListener("abort", () => clearTimeout(timer), { once: true, signal: timerController.signal });
 		timeout = timerController.signal;
@@ -136,12 +133,10 @@ export function requestSignal(signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_
 	if (!signal) return timeout;
 	if (typeof abortSignalStatics.any === "function") return abortSignalStatics.any([signal, timeout]);
 	const controller = new AbortController();
-	// İki kaynak da aynı işleyiciyi kullanır: kazanan sinyalin nedeni korunur.
 	const forward = (event: Event) => {
 		const source = event.target;
 		controller.abort(source instanceof AbortSignal ? source.reason : undefined);
 	};
-	// Dinleyiciler birleşik sinyal tetiklenince kalkar; uzun ömürlü çağıran sinyalinde birikmez.
 	const cleanup = { once: true, signal: controller.signal } as const;
 	if (signal.aborted) controller.abort(signal.reason);
 	else signal.addEventListener("abort", forward, cleanup);
@@ -150,11 +145,84 @@ export function requestSignal(signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_
 	return controller.signal;
 }
 
+const ORIGINAL_FETCH = globalThis.fetch;
+const AGENT_POOL_OPTIONS = {
+	connections: 16,
+	keepAliveTimeout: 30_000,
+	pipelining: 1,
+	allowH2: false,
+	maxOrigins: 256,
+	connectTimeout: 10_000,
+} as const;
+
+type UndiciRuntime = {
+	Agent: new (opts: Record<string, unknown>) => unknown;
+	EnvHttpProxyAgent: new (opts: Record<string, unknown>) => unknown;
+	fetch: (input: unknown, init?: Record<string, unknown>) => Promise<unknown>;
+};
+
+let undiciRuntimePromise: Promise<UndiciRuntime | undefined> | undefined;
+let cachedDirectAgent: unknown;
+let cachedProxyKey = "";
+let cachedProxyAgent: unknown;
+
+function currentProxyEnvKey(): string {
+	const e = process.env;
+	const hp = e.HTTP_PROXY || e.http_proxy || "";
+	const hsp = e.HTTPS_PROXY || e.https_proxy || "";
+	if (!hp && !hsp) return "";
+	const np = e.NO_PROXY || e.no_proxy || "";
+	return `${hp}\0${hsp}\0${np}`;
+}
+
+function loadUndiciRuntime(): Promise<UndiciRuntime | undefined> {
+	if (!undiciRuntimePromise) {
+		undiciRuntimePromise = import("undici")
+			.then((mod) => ({
+				Agent: mod.Agent as unknown as UndiciRuntime["Agent"],
+				EnvHttpProxyAgent: mod.EnvHttpProxyAgent as unknown as UndiciRuntime["EnvHttpProxyAgent"],
+				fetch: mod.fetch as unknown as UndiciRuntime["fetch"],
+			}))
+			.catch(() => undefined);
+	}
+	return undiciRuntimePromise;
+}
+
+/**
+ * Pooled HTTP fetch backed by a lazy undici v8 Agent (30s keep-alive,
+ * `pipelining: 1`, `allowH2: false`, proxy-aware) whenever `globalThis.fetch`
+ * is unmodified. Falls straight through to `globalThis.fetch` if a caller or
+ * test has stubbed/mocked it.
+ */
+export async function dbFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+	const activeFetch = globalThis.fetch;
+	if (activeFetch !== ORIGINAL_FETCH || activeFetch.name !== "fetch" || "mock" in activeFetch) {
+		return activeFetch(input, init);
+	}
+	const runtime = await loadUndiciRuntime();
+	if (!runtime) return activeFetch(input, init);
+	const proxyKey = currentProxyEnvKey();
+	let dispatcher: unknown;
+	if (proxyKey) {
+		if (cachedProxyKey !== proxyKey || !cachedProxyAgent) {
+			cachedProxyKey = proxyKey;
+			cachedProxyAgent = new runtime.EnvHttpProxyAgent({ ...AGENT_POOL_OPTIONS });
+		}
+		dispatcher = cachedProxyAgent;
+	} else {
+		cachedDirectAgent ??= new runtime.Agent({ ...AGENT_POOL_OPTIONS });
+		dispatcher = cachedDirectAgent;
+	}
+	const target = input instanceof URL ? input.href : input;
+	const requestInit = init ? { ...(init as Record<string, unknown>), dispatcher } : { dispatcher };
+	return (await runtime.fetch(target, requestInit)) as Response;
+}
+
 // Her istek REQUEST_TIMEOUT_MS sonunda iptal edilir; fetch bunu çıplak
 // "This operation was aborted" olarak bildirir. Gövde zaman aşımı penceresi
 // içinde okunur, yoksa yavaş bir yanıt gövdesi süresiz asılı kalır.
 export async function fetchJson(url: URL, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<unknown> {
-	const response = await fetch(url, {
+	const response = await dbFetch(url, {
 		headers: { accept: "application/json", ...headers },
 		signal: requestSignal(signal),
 	});
@@ -170,7 +238,7 @@ export async function fetchJson(url: URL, headers: Record<string, string> = {}, 
 }
 
 export async function postJson(url: URL, body: unknown, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<unknown> {
-	const response = await fetch(url, {
+	const response = await dbFetch(url, {
 		method: "POST",
 		headers: { accept: "application/json", "content-type": "application/json", ...headers },
 		body: JSON.stringify(body),
@@ -191,10 +259,23 @@ export async function postJson(url: URL, body: unknown, headers: Record<string, 
 // dosya adına da içeriğe de yazılmaz; ad, anahtarın SHA-256 özetidir.
 type QuotaState = { lastStartedAt: number; cooldownUntil: number };
 
-type QuotaGate = { statePath: string; compromised: () => Error | undefined };
+type QuotaGate = {
+	statePath: string;
+	state?: QuotaState;
+	compromised: () => Error | undefined;
+};
+
+const quotaBucketCache = new Map<string, string>();
+const ensuredQuotaDirs = new Set<string>();
+let cachedLockFn: ((file: string, options: Record<string, unknown>) => Promise<() => Promise<void>>) | undefined;
 
 function quotaStatePath(apiKey: string | undefined): string {
-	const bucket = createHash("sha256").update(apiKey ?? "anonymous").digest("hex");
+	const key = apiKey ?? "anonymous";
+	let bucket = quotaBucketCache.get(key);
+	if (!bucket) {
+		bucket = createHash("sha256").update(key).digest("hex");
+		if (quotaBucketCache.size < 32) quotaBucketCache.set(key, bucket);
+	}
 	return join(tmpdir(), QUOTA_DIRECTORY, `${bucket}.json`);
 }
 
@@ -235,10 +316,15 @@ function writeQuotaState(statePath: string, state: QuotaState): void {
 // Durum dosyası yoksa sıfır durumla oluşturulur; kilit dosyanın kendisini
 // kilitlediği için dosya önceden var olmalıdır.
 function prepareQuotaState(statePath: string): void {
-	try {
-		mkdirSync(dirname(statePath), { recursive: true });
-	} catch (error) {
-		throw new Error(`Semantic Scholar kota dizini kullanılamıyor (${dirname(statePath)}): ${errorText(error)}. İstek gönderilmedi.`);
+	const dir = dirname(statePath);
+	if (!ensuredQuotaDirs.has(dir) || !existsSync(dir)) {
+		try {
+			mkdirSync(dir, { recursive: true });
+			if (ensuredQuotaDirs.size < 16) ensuredQuotaDirs.add(dir);
+		} catch (error) {
+			ensuredQuotaDirs.delete(dir);
+			throw new Error(`Semantic Scholar kota dizini kullanılamıyor (${dir}): ${errorText(error)}. İstek gönderilmedi.`);
+		}
 	}
 	if (existsSync(statePath)) return;
 	try {
@@ -258,8 +344,11 @@ function assertNotCompromised(gate: QuotaGate): void {
 // aynı anda aynı kotayı hesaplayamaz.
 async function acquireQuotaLock(statePath: string, onCompromised: (error: Error) => void): Promise<() => Promise<void>> {
 	try {
-		const { lock } = await import("proper-lockfile");
-		return await lock(statePath, {
+		if (!cachedLockFn) {
+			const mod = await import("proper-lockfile");
+			cachedLockFn = mod.lock as unknown as typeof cachedLockFn;
+		}
+		return await cachedLockFn!(statePath, {
 			realpath: false,
 			stale: 30_000,
 			update: 5_000,
@@ -319,8 +408,20 @@ function resolveRetryConfig(options?: SemanticScholarRetryOptions): { maxAttempt
 	return { maxAttempts, baseRetryDelayMs, maxRetryWaitMs };
 }
 
+function loadGateState(gate: QuotaGate): QuotaState {
+	if (!gate.state) gate.state = readQuotaState(gate.statePath);
+	return gate.state;
+}
+
+function persistGateState(gate: QuotaGate, next: QuotaState): void {
+	writeQuotaState(gate.statePath, next);
+	gate.state = next;
+}
+
 // Bekleme süresi kilit altında, gerçek başlangıç anı yazılmadan önce hesaplanır:
 // kuyrukta bekleyen kardeş çağrı eski durumu okuyup cooldown'u atlayamaz.
+// Kilit tekil olduğu için durum kilit boyunca bellekte tutulur ve ön-istek
+// atomik yazımı gerçek `runRequest()` çağrısıyla tek yazımda birleştirilir.
 async function waitForQuotaSlot(
 	gate: QuotaGate,
 	apiKey: string | undefined,
@@ -329,7 +430,7 @@ async function waitForQuotaSlot(
 ): Promise<void> {
 	if (signal?.aborted) throw abortError(signal);
 	assertNotCompromised(gate);
-	const state = readQuotaState(gate.statePath);
+	const state = loadGateState(gate);
 	const targetAt = Math.max(state.lastStartedAt + SEMANTIC_SCHOLAR_MIN_GAP_MS, state.cooldownUntil);
 	const initialWait = targetAt - Date.now();
 	if (initialWait > maxRetryWaitMs) throw new ScienceDatabaseRequestError(cooldownMessage(initialWait, apiKey), 429, initialWait);
@@ -340,13 +441,12 @@ async function waitForQuotaSlot(
 		await sleep(remaining, signal);
 		assertNotCompromised(gate);
 	}
-	writeQuotaState(gate.statePath, { lastStartedAt: Date.now(), cooldownUntil: state.cooldownUntil });
 }
 
 function refreshQuotaStartedAt(gate: QuotaGate, startedAt: number): void {
-	const state = readQuotaState(gate.statePath);
+	const state = loadGateState(gate);
 	if (startedAt <= state.lastStartedAt) return;
-	writeQuotaState(gate.statePath, {
+	persistGateState(gate, {
 		lastStartedAt: startedAt,
 		cooldownUntil: state.cooldownUntil,
 	});
@@ -355,10 +455,12 @@ function refreshQuotaStartedAt(gate: QuotaGate, startedAt: number): void {
 function publishCooldown(gate: QuotaGate, waitMs: number): void {
 	if (!Number.isFinite(waitMs) || waitMs <= 0) return;
 	const boundedWait = Math.min(waitMs, MAX_PERSISTED_COOLDOWN_MS);
-	const state = readQuotaState(gate.statePath);
-	writeQuotaState(gate.statePath, {
+	const state = loadGateState(gate);
+	const nextCooldown = Math.max(state.cooldownUntil, Date.now() + boundedWait);
+	if (nextCooldown === state.cooldownUntil) return;
+	persistGateState(gate, {
 		lastStartedAt: state.lastStartedAt,
-		cooldownUntil: Math.max(state.cooldownUntil, Date.now() + boundedWait),
+		cooldownUntil: nextCooldown,
 	});
 }
 
@@ -378,10 +480,10 @@ async function semanticScholarAttempts(
 		}
 		try {
 			const startedAt = Date.now();
-			const requestPromise = runRequest();
-			// İstek başlangıç zamanını gerçek fetch çağrısından hemen sonra yenile:
-			// önceki atomik yazım veya zamanlayıcı gecikmesi sonraki sürecin aralığını kısaltmasın.
+			// Tek ön-istek atomik yazımı: `waitForQuotaSlot` içindeki çift yazım kalkar,
+			// hata durumunda ağ isteği ateşlenmeden durur.
 			if (gate) refreshQuotaStartedAt(gate, startedAt);
+			const requestPromise = runRequest();
 			let payload: unknown;
 			let requestFailed = false;
 			try {
@@ -429,11 +531,10 @@ export async function fetchSemanticScholar(url: URL, signal?: AbortSignal, optio
 	if (signal?.aborted) throw abortError(signal);
 	const apiKey = readDatabaseEnv("SEMANTIC_SCHOLAR_API_KEY");
 	const headers: Record<string, string> = apiKey ? { "x-api-key": apiKey } : {};
-	// Kuyruk 0 ms aralıkla yalnız süreç içi sırayı korur; gerçek aralık dosya
-	// durumundadır. KATIP_NO_REQUEST_PACING=1 ise kuyruk da dosya da devre dışıdır.
+	// KATIP_NO_REQUEST_PACING=1 ise tek env okumasıyla kuyruk ve dosya kilidi atlanır.
+	if (pacingDisabled()) return semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, undefined, signal, options);
 	return semanticScholarPacer(0, () => {
 		if (signal?.aborted) throw abortError(signal);
-		if (pacingDisabled()) return semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, undefined, signal, options);
 		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, gate, signal, options));
 	});
 }
@@ -442,9 +543,9 @@ export async function postSemanticScholar(url: URL, body: unknown, signal?: Abor
 	if (signal?.aborted) throw abortError(signal);
 	const apiKey = readDatabaseEnv("SEMANTIC_SCHOLAR_API_KEY");
 	const headers: Record<string, string> = apiKey ? { "x-api-key": apiKey } : {};
+	if (pacingDisabled()) return semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, undefined, signal, options);
 	return semanticScholarPacer(0, () => {
 		if (signal?.aborted) throw abortError(signal);
-		if (pacingDisabled()) return semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, undefined, signal, options);
 		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, gate, signal, options));
 	});
 }
