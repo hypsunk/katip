@@ -331,11 +331,20 @@ export function extractCanonicalRow(raw, source, effectiveIndex) {
 	};
 }
 
+function parseRecordIdNum(value) {
+	const match = typeof value === "string" ? /^R([1-9]\d*)$/u.exec(value.trim()) : null;
+	const num = match ? Number.parseInt(match[1], 10) : NaN;
+	return Number.isSafeInteger(num) && num < Number.MAX_SAFE_INTEGER ? num : null;
+}
+function pickLowerRecordId(left, right) {
+	const a = parseRecordIdNum(left), b = parseRecordIdNum(right);
+	return a === null ? (b === null ? "" : `R${b}`) : `R${b === null ? a : Math.min(a, b)}`;
+}
 /**
  * Kayıtları çoklu kimlik haritasıyla (DOI, arXiv, PMID, PMCID, başlık+yazar+yıl)
  * birleştirir; varsayılan olarak eşleşen ön baskıları hakemli sürüme indirger
- * (`collapsePreprints: false` ile ayrı tutulabilir) ve külliyat yazar adlarını
- * ORCID/baş harf eşleşmesiyle kanonikleştirir. Deterministik sıralama sonrası R1..Rn atar.
+ * (`collapsePreprints: false` ile ayrı tutulabilir) ve yazarları kanonikleştirir.
+ * Geçerli mevcut `R<n>` kimliklerini korur; yeni/çakışan kayıtlara sıralı `R<n>` atar.
  */
 export function dedupeCanonicalRecords(rows, options = {}) {
 	const collapsePreprints = options?.collapsePreprints !== false;
@@ -343,7 +352,7 @@ export function dedupeCanonicalRecords(rows, options = {}) {
 	const byStrongKey = new Map();
 	const byTitleYear = new Map();
 	const byBareTitle = new Map();
-	let duplicates = 0;
+	let duplicates = 0, maxExisting = 0;
 
 	const registerKeys = (record) => {
 		if (record.doi) byStrongKey.set(`doi:${record.doi}`, record);
@@ -402,10 +411,13 @@ export function dedupeCanonicalRecords(rows, options = {}) {
 
 	for (const rawRow of rows) {
 		const incoming = cloneRecord(rawRow);
+		const inNum = parseRecordIdNum(incoming.recordId);
+		if (inNum !== null && inNum > maxExisting) maxExisting = inNum;
 		const { target } = findMatch(incoming);
 		if (target) {
 			duplicates += 1;
 			mergeRecordInto(target, incoming);
+			target.recordId = pickLowerRecordId(target.recordId, incoming.recordId);
 			registerKeys(target);
 		} else {
 			records.push(incoming);
@@ -415,7 +427,7 @@ export function dedupeCanonicalRecords(rows, options = {}) {
 
 	let preprintsCollapsed = 0;
 	if (collapsePreprints) {
-		const collapsed = collapsePreprintPairs(records, mergePreprintIntoPublishedRecord);
+		const collapsed = collapsePreprintPairs(records, (pub, pre) => { mergePreprintIntoPublishedRecord(pub, pre); pub.recordId = pickLowerRecordId(pub.recordId, pre.recordId); });
 		records = collapsed.records;
 		preprintsCollapsed = collapsed.collapsedCount;
 		duplicates += preprintsCollapsed;
@@ -433,9 +445,15 @@ export function dedupeCanonicalRecords(rows, options = {}) {
 		return TR_COLLATOR.compare(left.title, right.title);
 	});
 
-	records.forEach((record, index) => {
-		record.recordId = `R${index + 1}`;
-	});
+	const usedIds = new Set();
+	let nextId = maxExisting + 1;
+	for (const record of records) {
+		const num = parseRecordIdNum(record.recordId);
+		const assigned = num !== null && !usedIds.has(num) ? num : nextId++;
+		usedIds.add(assigned);
+		record.recordId = `R${assigned}`;
+	}
+	if (maxExisting > 0) records.sort((left, right) => parseRecordIdNum(left.recordId) - parseRecordIdNum(right.recordId));
 
 	return { records, duplicates, preprintsCollapsed };
 }

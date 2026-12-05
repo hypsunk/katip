@@ -49,6 +49,7 @@ export declare function renderQuickScanReport(input: {
 	provenance: string;
 	digest: string;
 	verificationStatus: "PASS WITH NOTES" | "BLOCKED";
+	verificationNotes: string[];
 	lint: LintResult;
 	stats: {
 		rawCount: number;
