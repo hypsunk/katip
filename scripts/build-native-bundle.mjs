@@ -136,7 +136,8 @@ function moveDirectory(source, destination) {
 	try {
 		renameSync(source, destination);
 	} catch (error) {
-		if (error && error.code === "EXDEV") {
+		const code = error && error.code;
+		if (code === "EXDEV" || code === "EPERM" || code === "EBUSY") {
 			// Keep npm's relative .bin links; cpSync otherwise rewrites them to absolute
 			// staging paths that dangle once the bundle is unpacked elsewhere.
 			cpSync(source, destination, { recursive: true, verbatimSymlinks: true });
@@ -288,15 +289,31 @@ async function extractTarball(archivePath, destination, compressionFlag) {
 	await runAsync("tar", [compressionFlag, archivePath, "-C", destination]);
 }
 
+function resetExtractDir(destination) {
+	rmSync(destination, { recursive: true, force: true });
+	mkdirSync(destination, { recursive: true });
+}
+
 async function extractZip(archivePath, destination) {
 	if (process.platform === "win32") {
-		if (commandExists("tar.exe")) {
-			await runAsync("tar.exe", ["-xf", archivePath, "-C", destination]);
-			return;
+		const systemTar = join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+		const tarCommand = existsSync(systemTar) ? systemTar : commandExists("tar.exe") ? "tar.exe" : null;
+		if (tarCommand) {
+			try {
+				await runAsync(tarCommand, ["-xf", archivePath, "-C", destination]);
+				return;
+			} catch {
+				// Fall through (e.g. GNU tar from Git/MSYS2 cannot extract .zip archives).
+				resetExtractDir(destination);
+			}
 		}
 		if (commandExists("7z")) {
-			await runAsync("7z", ["x", "-y", "-bd", `-o${destination}`, archivePath]);
-			return;
+			try {
+				await runAsync("7z", ["x", "-y", "-bd", `-o${destination}`, archivePath]);
+				return;
+			} catch {
+				resetExtractDir(destination);
+			}
 		}
 		await runAsync("powershell", [
 			"-NoProfile",

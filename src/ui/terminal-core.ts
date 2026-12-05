@@ -110,8 +110,8 @@ export function printAsciiHeader(subtitleLines: string[] = []): void {
 	console.log("");
 }
 
-// Single-column BMP printable ASCII + Latin/Turkish letters + common punctuation (no ANSI/combining/wide glyphs).
-const SIMPLE_SINGLE_WIDTH_RE = /^[\x20-\x7e\u00a0-\u024f\u2013\u2014\u2026\u2500-\u257f]*$/;
+// Single-column BMP printable ASCII + Latin/Turkish letters (excl. U+00AD soft hyphen) + common punctuation.
+const SIMPLE_SINGLE_WIDTH_RE = /^[\x20-\x7e\u00a0-\u00ac\u00ae-\u024f\u2013\u2014\u2026\u2500-\u257f]*$/;
 
 /** Fast zero-dep panel renderer for plain single-width Turkish/Latin lines; returns false if full pi-tui width logic is needed. */
 export function tryPrintSimplePanel(title: string, subtitleLines: string[] = []): boolean {

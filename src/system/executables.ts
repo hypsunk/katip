@@ -177,10 +177,10 @@ function resolvePosixExecutableOnPath(name: string, env: NodeJS.ProcessEnv = pro
 	if (trimmed.includes("/")) {
 		return isExecutableFilePosixSync(trimmed) ? trimmed : undefined;
 	}
-	const rawPath = env.PATH ?? "";
+	const rawPath = env.PATH;
+	if (!rawPath) return undefined;
 	for (const rawDir of rawPath.split(":")) {
-		const dir = rawDir.trim() || ".";
-		const candidate = posix.join(dir, trimmed);
+		const candidate = rawDir === "" ? `./${trimmed}` : posix.join(rawDir, trimmed);
 		if (isExecutableFilePosixSync(candidate)) return candidate;
 	}
 	return undefined;

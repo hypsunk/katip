@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseJsonText } from "../config/json-file.js";
 import { getKatipStateDir } from "../config/paths.js";
 import { PI_PROVIDER_ENV_HINTS } from "../model/api-key-providers.js";
-import { magpieBaseUrl } from "../model/magpie.js";
+import { MAGPIE_FALLBACK_MODELS, MAGPIE_PROVIDER_ID, magpieBaseUrl } from "../model/magpie.js";
 import { migrateBareEnvApiKeys } from "../model/models-json.js";
 import {
 	BUNDLED_PI_PACKAGES,
@@ -142,6 +142,7 @@ function readManifestCached(manifestPath: string): ManifestCacheEntry | undefine
 		manifestCache.set(manifestPath, entry);
 		return entry;
 	} catch {
+		manifestCache.delete(manifestPath);
 		return undefined;
 	}
 }
@@ -560,12 +561,60 @@ function hasValidAuthEntry(entry: unknown): boolean {
 	return false;
 }
 
+// Pi 1.4.0 built-in providers shipping >=1 model (plus KATIP-registered `magpie`).
+// Unknown/deleted custom providers without an explicit `models[]` entry in `models.json`
+// must fall back to full `ModelRuntime` validation instead of skipping fail-closed gates.
+const KNOWN_BUILTIN_MODEL_PROVIDERS = new Set<string>([
+	"amazon-bedrock",
+	"ant-ling",
+	"anthropic",
+	"azure",
+	"baseten",
+	"cerebras",
+	"cloudflare-ai-gateway",
+	"cloudflare-workers-ai",
+	"deepseek",
+	"fireworks",
+	"github-copilot",
+	"google",
+	"google-vertex",
+	"groq",
+	"huggingface",
+	"kimi-coding",
+	"meta",
+	"minimax",
+	"minimax-cn",
+	"mistral",
+	"moonshotai",
+	"moonshotai-cn",
+	"nvidia",
+	"openai",
+	"openai-codex",
+	"opencode",
+	"opencode-go",
+	"openrouter",
+	"qwen-token-plan",
+	"qwen-token-plan-cn",
+	"qwen-token-plan-individual",
+	"radius",
+	"together",
+	"vercel-ai-gateway",
+	"xai",
+	"xiaomi",
+	"xiaomi-token-plan-ams",
+	"xiaomi-token-plan-cn",
+	"xiaomi-token-plan-sgp",
+	"zai",
+	"zai-coding-cn",
+	...(MAGPIE_FALLBACK_MODELS.length > 0 ? [MAGPIE_PROVIDER_ID] : []),
+]);
+
 /**
- * Lightweight JSON check for warm interactive launches: returns true only when
- * setup has already been completed, `currentModelSpec` is non-Pro, `auth.json`
- * is valid JSON, and the configured provider has valid credentials (and if
- * defined in `models.json`, lists the model ID). Any uncertainty returns false
- * so callers fall back to full `ModelRuntime` validation.
+ * Lightweight JSON check for warm launches: returns true only when setup has
+ * already been completed, `currentModelSpec` is non-Pro, `auth.json` is valid
+ * JSON, the configured provider is either listed with `modelId` in `models.json`
+ * or a known built-in provider, and it has valid credentials. Any uncertainty
+ * returns false so callers fall back to full `ModelRuntime` validation.
  */
 export function canSkipModelRuntimeValidationFast(
 	currentModelSpec: string | undefined,
@@ -607,9 +656,13 @@ export function canSkipModelRuntimeValidationFast(
 		}
 	}
 
+	let listedInModelsJson = false;
 	if (modelsProvider && Array.isArray(modelsProvider.models)) {
-		const listed = modelsProvider.models.some((entry) => isRecord(entry) && entry.id === modelId);
-		if (!listed) return false;
+		listedInModelsJson = modelsProvider.models.some((entry) => isRecord(entry) && entry.id === modelId);
+		if (!listedInModelsJson) return false;
+	}
+	if (!listedInModelsJson && !KNOWN_BUILTIN_MODEL_PROVIDERS.has(provider)) {
+		return false;
 	}
 
 	if (hasValidAuthEntry(authData[provider])) return true;

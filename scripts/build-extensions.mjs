@@ -3,7 +3,7 @@
 // Böylece Pi'nin jiti/static yükleyicisi çalışma zamanında 136 ham .ts dosyasını
 // tek tek çözümlemek ve dönüştürmek zorunda kalmaz.
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { posix, relative, resolve, sep } from "node:path";
 
 import { build } from "esbuild";
@@ -68,7 +68,9 @@ export async function buildExtensions() {
 }
 
 function runTscBuild() {
-	const tscBin = resolve(appRoot, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+	const binName = process.platform === "win32" ? "tsc.cmd" : "tsc";
+	const localTscBin = resolve(appRoot, "node_modules", ".bin", binName);
+	const tscBin = existsSync(localTscBin) ? localTscBin : binName;
 	const invocation = resolveChildProcessCommand(tscBin, ["-p", "tsconfig.build.json"]);
 	return new Promise((resolvePromise, rejectPromise) => {
 		const child = spawn(invocation.command, invocation.args, {
@@ -92,11 +94,16 @@ function runTscBuild() {
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
 	const withTsc = process.argv.includes("--with-tsc");
-	if (withTsc) {
-		const [, summary] = await Promise.all([runTscBuild(), buildExtensions()]);
-		console.log(`[katip] extensions derlendi: ${summary.fileCount} dosya (${(summary.totalBytes / 1024).toFixed(1)} KB) -> dist/extensions/`);
-	} else {
-		const summary = await buildExtensions();
-		console.log(`[katip] extensions derlendi: ${summary.fileCount} dosya (${(summary.totalBytes / 1024).toFixed(1)} KB) -> dist/extensions/`);
+	try {
+		if (withTsc) {
+			const [, summary] = await Promise.all([runTscBuild(), buildExtensions()]);
+			console.log(`[katip] extensions derlendi: ${summary.fileCount} dosya (${(summary.totalBytes / 1024).toFixed(1)} KB) -> dist/extensions/`);
+		} else {
+			const summary = await buildExtensions();
+			console.log(`[katip] extensions derlendi: ${summary.fileCount} dosya (${(summary.totalBytes / 1024).toFixed(1)} KB) -> dist/extensions/`);
+		}
+	} catch (error) {
+		console.error(`[katip] derleme başarısız: ${error instanceof Error ? error.message : String(error)}`);
+		process.exitCode = typeof error?.exitCode === "number" ? error.exitCode : 1;
 	}
 }

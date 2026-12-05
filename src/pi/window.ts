@@ -380,6 +380,7 @@ const CACHE_FILE_SUFFIX = ".exe";
 
 let cachedHelperHash: string | undefined;
 let cachedEncodedLoader: string | undefined;
+let cacheTmpSeq = 0;
 
 function getWindowHelperHash(): string {
 	if (!cachedHelperHash) {
@@ -575,12 +576,22 @@ export async function maximizeTerminalWindow(): Promise<void> {
 
 	if (exitCode === null) {
 		const psEnv: NodeJS.ProcessEnv = { ...baseEnv };
+		for (const key of Object.keys(psEnv)) {
+			const upper = key.toUpperCase();
+			if (upper === "KATIP_WINDOW_CACHE_DST" || upper === "KATIP_WINDOW_CACHE_TMP") {
+				delete psEnv[key];
+			}
+		}
 		if (allowCacheWrite) {
 			try {
 				mkdirSync(stateDir, { recursive: true });
 				pruneStaleWindowHelpers(stateDir, fileName);
+				cacheTmpSeq += 1;
 				psEnv.KATIP_WINDOW_CACHE_DST = cachePath;
-				psEnv.KATIP_WINDOW_CACHE_TMP = join(stateDir, `.${CACHE_FILE_PREFIX}${getWindowHelperHash()}.${process.pid}.tmp${CACHE_FILE_SUFFIX}`);
+				psEnv.KATIP_WINDOW_CACHE_TMP = join(
+					stateDir,
+					`.${CACHE_FILE_PREFIX}${getWindowHelperHash()}.${process.pid}.${cacheTmpSeq}.tmp${CACHE_FILE_SUFFIX}`,
+				);
 			} catch {
 				// State dir unavailable; PowerShell will execute in-memory without caching.
 			}
