@@ -440,23 +440,21 @@ export const SITE_ALIASES: Record<string, string> = {
 	merge: "merge",
 };
 
+const TR_SITE_FOLD_MAP: Record<string, string> = { ı: "i", ş: "s", ğ: "g", ü: "u", ö: "o", ç: "c" };
+const TR_SITE_FOLD_RE = /[ışğüöç]/g;
+const SITE_BY_ID = new Map<string, SearchSite>(SEARCH_SITES.map((site) => [site.id, site]));
+
 // Turkish casing folds İ→i, I→ı, so a lower-case compare alone would miss "YÖK".
 export function foldSiteText(value: string): string {
-	return value
-		.trim()
-		.toLocaleLowerCase("tr")
-		.replace(/ı/g, "i")
-		.replace(/[ş]/g, "s")
-		.replace(/[ğ]/g, "g")
-		.replace(/[ü]/g, "u")
-		.replace(/[ö]/g, "o")
-		.replace(/[ç]/g, "c");
+	const trimmed = value.trim();
+	if (/^[\x00-\x7f]*$/.test(trimmed)) return trimmed.toLowerCase();
+	return trimmed.toLocaleLowerCase("tr").replace(TR_SITE_FOLD_RE, (ch) => TR_SITE_FOLD_MAP[ch] ?? ch);
 }
 
 export function resolveSite(raw: string): SearchSite | undefined {
 	const folded = foldSiteText(raw);
 	const id = SITE_ALIASES[folded] ?? SITE_ALIASES[raw.trim().toLowerCase()] ?? folded;
-	return SEARCH_SITES.find((site) => site.id === id);
+	return SITE_BY_ID.get(id);
 }
 
 const SITE_CATEGORIES: Readonly<Record<string, string>> = {

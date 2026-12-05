@@ -25,11 +25,9 @@ import {
 	validateEvidenceBundleSync,
 	writeEvidenceArtifacts,
 } from "../../../scripts/lib/research/index.mjs";
-import { handleRenderAuxiliaryDoc } from "./research-auxiliary-tool.js";
 import {
 	captureReceipts,
 	formatPreparedSourcesSummary,
-	handleQuickScanPublish,
 	locateQuote,
 	materializeSnapshots,
 	type WebCoverageInput,
@@ -42,11 +40,6 @@ import {
 	resolveInlineOrPathPayload,
 } from "./research-engine-helpers.js";
 import {
-	handleBuildEvidenceBundle,
-	handleRenderReport,
-	handleSaveReview,
-} from "./research-report-tool.js";
-import {
 	AUX_PAYLOAD_PARAM_SCHEMA,
 	EVIDENCE_JUDGMENT_PARAM_SCHEMA,
 	QUICK_SCAN_PARAM_SCHEMA,
@@ -56,8 +49,6 @@ import {
 } from "./research-engine-schemas.js";
 import { WorkspaceReceiptStore, resolveReceiptFilter, resolveRecordingScope } from "./research-receipt-store.js";
 import { getSessionResearchBinding } from "./research-session-state.js";
-import { handlePublishRun, handleReviseRun, handleStageBefore, handleStageCommit } from "./research-stage-tool.js";
-import { handleChunkDocument, handleRecordExperiment } from "./research-utility-tools.js";
 import { RESEARCH_RESOURCE_NAME, validateResearchWorkflowArgs } from "./research-workflow.js";
 import { createToolProgressReporter } from "../ui/tool-progress.js";
 
@@ -104,9 +95,11 @@ export function requestWorkflowSpawn(
 	const timeoutMs = options.timeoutMs ?? 30_000;
 	return new Promise((resolve) => {
 		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		const unsubscribe = events.on(`subagents:rpc:v1:reply:${request.requestId}`, (reply) => {
 			if (settled) return;
 			settled = true;
+			if (timer !== undefined) clearTimeout(timer);
 			unsubscribe();
 			const record = typeof reply === "object" && reply !== null ? (reply as Record<string, unknown>) : {};
 			if (record.success === true || record.ok === true) {
@@ -119,7 +112,7 @@ export function requestWorkflowSpawn(
 			const message = typeof error.message === "string" ? error.message : typeof record.error === "string" ? record.error : "Workflow başlatılamadı.";
 			resolve({ status: "unknown", reason: message });
 		});
-		const timer = setTimeout(() => {
+		timer = setTimeout(() => {
 			if (settled) return;
 			settled = true;
 			unsubscribe();
@@ -140,9 +133,11 @@ export function correlateSpawn(
 		const correlationId = `rpc-spawn-${requestId}`;
 		const replyChannel = `subagents:rpc:v1:reply:${correlationId}`;
 		let settled = false;
+		let corrTimer: ReturnType<typeof setTimeout> | undefined;
 		const unsubscribe = events.on(replyChannel, (reply) => {
 			if (settled) return;
 			settled = true;
+			if (corrTimer !== undefined) clearTimeout(corrTimer);
 			unsubscribe();
 			const record = typeof reply === "object" && reply !== null ? (reply as Record<string, unknown>) : {};
 			const data = typeof record.data === "object" && record.data !== null ? (record.data as Record<string, unknown>) : {};
@@ -150,13 +145,13 @@ export function correlateSpawn(
 			const runId = typeof details.runId === "string" ? details.runId : typeof data.runId === "string" ? data.runId : null;
 			resolve(runId);
 		});
-		const timer = setTimeout(() => {
+		corrTimer = setTimeout(() => {
 			if (settled) return;
 			settled = true;
 			unsubscribe();
 			resolve(null);
 		}, options.timeoutMs ?? 10_000);
-		timer.unref?.();
+		corrTimer.unref?.();
 		events.emit("subagents:rpc:v1:request", {
 			version: 1,
 			requestId: correlationId,
@@ -166,10 +161,20 @@ export function correlateSpawn(
 	});
 }
 
+const CAPTURABLE_RECEIPT_TOOLS = new Set([
+	"source_check",
+	"fetch_content",
+	"document_parse",
+	"katip_science_database_search",
+	"alpha_get_paper",
+	"read",
+]);
+
 export function registerResearchEngine(pi: ExtensionAPI): void {
 	const receiptStore = new WorkspaceReceiptStore();
 
 	pi.on("tool_result", (event, ctx) => {
+		if (event.isError || !CAPTURABLE_RECEIPT_TOOLS.has(event.toolName)) return undefined;
 		try {
 			const workspaceRoot = resolveWorkspaceRoot(ctx.cwd);
 			const receipts = captureReceipts(event, { workspaceRoot });
@@ -330,8 +335,10 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				const needSubagents = !(Array.isArray(activeTools) && activeTools.includes("subagent")) && (!allToolNames || allToolNames.includes("subagents_enable"));
 				if (needWeb || needSubagents) {
 					progress.update({ phase: "Araç erişimleri hazırlanıyor" }, { force: true });
-					if (needWeb) await ctx.executeTool("web_enable", {}).catch(() => undefined);
-					if (needSubagents) await ctx.executeTool("subagents_enable", {}).catch(() => undefined);
+					const jobs: Promise<unknown>[] = [];
+					if (needWeb) jobs.push(ctx.executeTool("web_enable", {}).catch(() => undefined));
+					if (needSubagents) jobs.push(ctx.executeTool("subagents_enable", {}).catch(() => undefined));
+					await Promise.all(jobs);
 				}
 			}
 			if (params.islem === "kanal_durum") {
@@ -493,6 +500,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					return { isError: true, content: [{ type: "text", text: resolvedJudgment.text }], details: { error: resolvedJudgment.error } };
 				}
 				progress.update({ phase: "Hızlı tarama raporu ve kaynak kökeni üretiliyor", detail: resolvedSlug }, { force: true });
+				const { handleQuickScanPublish } = await import("./research-quickscan-publish.js");
 				const outcome = handleQuickScanPublish({
 					workspaceRoot,
 					workspace: ctx.cwd,
@@ -531,6 +539,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				}
 				progress.update({ phase: "Kanıt paketi kuruluyor ve alıntılar konumlandırılıyor", detail: params.documentPath }, { force: true });
 				const receiptFilter = resolveReceiptFilter({ workspaceRoot, slug: params.slug, documentPath: params.documentPath, ctx });
+				const { handleBuildEvidenceBundle } = await import("./research-report-tool.js");
 				const outcome = handleBuildEvidenceBundle({
 					workspaceRoot,
 					workspace: ctx.cwd,
@@ -563,6 +572,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					return { isError: true, content: [{ type: "text", text: resolvedSynthesis.text }], details: { error: resolvedSynthesis.error } };
 				}
 				progress.update({ phase: "Atıflı araştırma raporu üretiliyor", detail: params.slug }, { force: true });
+				const { handleRenderReport } = await import("./research-report-tool.js");
 				const outcome = handleRenderReport({
 					workspaceRoot,
 					workspace: ctx.cwd,
@@ -587,6 +597,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					return { isError: true, content: [{ type: "text", text: "inceleme_kaydet için review JSON nesnesi zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
 				}
 				progress.update({ phase: "Doğrulama incelemesi kaydediliyor", detail: params.slug }, { force: true });
+				const { handleSaveReview } = await import("./research-report-tool.js");
 				const outcome = handleSaveReview({
 					workspaceRoot,
 					slug: params.slug,
@@ -600,10 +611,12 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				};
 			}
 			if (params.islem === "asama_once") {
+				const { handleStageBefore } = await import("./research-stage-tool.js");
 				const outcome = handleStageBefore({ workspace: ctx.cwd, slug: params.slug, stage: params.stage, attempt: params.attempt });
 				return { ...(outcome.ok ? {} : { isError: true }), content: [{ type: "text", text: outcome.text }], details: outcome.details };
 			}
 			if (params.islem === "asama_kaydet") {
+				const { handleStageCommit } = await import("./research-stage-tool.js");
 				const outcome = await handleStageCommit({
 					workspace: ctx.cwd,
 					slug: params.slug,
@@ -616,6 +629,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				return { ...(outcome.ok ? {} : { isError: true }), content: [{ type: "text", text: outcome.text }], details: outcome.details };
 			}
 			if (params.islem === "teslim") {
+				const { handlePublishRun } = await import("./research-stage-tool.js");
 				const outcome = await handlePublishRun({
 					workspace: ctx.cwd,
 					slug: params.slug,
@@ -633,10 +647,12 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				return { ...(outcome.ok ? {} : { isError: true }), content: [{ type: "text", text: outcome.text }], details: outcome.details };
 			}
 			if (params.islem === "revize") {
+				const { handleReviseRun } = await import("./research-stage-tool.js");
 				const outcome = await handleReviseRun({ workspace: ctx.cwd, slug: params.slug, reviewDigest: params.reviewDigest, reason: params.reason });
 				return { ...(outcome.ok ? {} : { isError: true }), content: [{ type: "text", text: outcome.text }], details: outcome.details };
 			}
 			if (params.islem === "belge_parcala") {
+				const { handleChunkDocument } = await import("./research-utility-tools.js");
 				const outcome = handleChunkDocument({
 					workspaceRoot,
 					slug: params.slug,
@@ -647,6 +663,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 				return { ...(outcome.ok ? {} : { isError: true }), content: [{ type: "text", text: outcome.text }], details: outcome.details };
 			}
 			if (params.islem === "deney_kaydet") {
+				const { handleRecordExperiment } = await import("./research-utility-tools.js");
 				const outcome = handleRecordExperiment({
 					workspaceRoot,
 					experiment: params.experiment,
@@ -659,6 +676,7 @@ export function registerResearchEngine(pi: ExtensionAPI): void {
 					return { isError: true, content: [{ type: "text", text: "belge_uret için slug, docKind ve payload zorunlu." }], details: { error: "E_ARGUMENT_MISSING" } };
 				}
 				progress.update({ phase: `Yardımcı belge (${params.docKind}) üretiliyor`, detail: params.slug }, { force: true });
+				const { handleRenderAuxiliaryDoc } = await import("./research-auxiliary-tool.js");
 				const outcome = handleRenderAuxiliaryDoc({
 					workspaceRoot,
 					slug: params.slug,

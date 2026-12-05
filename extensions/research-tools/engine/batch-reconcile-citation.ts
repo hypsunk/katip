@@ -139,8 +139,8 @@ export async function resolveMissingDoisByCitation(input: {
 				break;
 			}
 			const record = citationCandidates[cursor++]! as ReconcileRecord;
-			const titleWords = record.title.trim().split(/\s+/u).filter(Boolean);
-			if (record.title.trim().length < 12 || titleWords.length < 2) {
+			const trimmedTitle = record.title.trim();
+			if (trimmedTitle.length < 12 || !/\s/u.test(trimmedTitle)) {
 				record.doiResolution = "unresolved";
 				record.citationAttempted = true;
 				input.queryLog.push({

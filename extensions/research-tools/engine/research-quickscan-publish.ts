@@ -48,18 +48,8 @@ const asRecord = (v: unknown): Record<string, unknown> | undefined =>
 	typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
 const stringField = (rec: Record<string, unknown> | undefined, key: string): string | undefined =>
 	typeof rec?.[key] === "string" && (rec[key] as string).length > 0 ? (rec[key] as string) : undefined;
-const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-
 function normalizeUrlForMatch(raw: string): string {
 	return raw.trim().toLowerCase().replace(/^https?:\/\/(?:www\.)?/u, "").replace(/#.*$/u, "").replace(/\/+$/u, "");
-}
-
-function urlsMatch(left: string, right: string): boolean {
-	if (!left || !right) return false;
-	if (left === right) return true;
-	const hasPath = (u: string) => { const s = u.indexOf("/"); return s > 0 && s < u.length - 1; };
-	return (hasPath(right) && (left.startsWith(`${right}/`) || left.startsWith(`${right}?`))) ||
-		(hasPath(left) && (right.startsWith(`${left}/`) || right.startsWith(`${left}?`)));
 }
 
 function normalizeMatchText(raw: string): string {
@@ -109,106 +99,407 @@ function isOpaqueReceiptTitle(rawTitle: string | null | undefined, localLabel: s
 	return false;
 }
 
-function scoreReceiptMatch(rec: CanonicalRecord, r: CapturedReceipt): number {
+const isAsciiDigitCode = (c: number): boolean => c >= 48 && c <= 57;
+const isAsciiAlnumCode = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 97 && c <= 122);
+const STD_PMCID_RE = /^pmc\d+$/;
+const STD_PMID_RE = /^\d+$/;
+const STD_DOI_RE = /^10\.\d+\/[\x21-\x7e]+$/;
+const STD_ARXIV_RE = /^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?\/\d{7})$/;
+const EXTRACT_PMCID_RE = /(?<![a-z0-9])pmc\d+(?!\d)/g;
+const EXTRACT_PMID_META_RE = /(?<![a-z0-9.])\d+(?!\d)/g;
+const EXTRACT_PMID_HEADER_RE = /\bpmid\s*[:#]?\s*(\d+)(?!\d)/g;
+const EXTRACT_DOI_SPAN_RE = /(?<![a-z0-9])10\.\d+\/\S+/g;
+const EXTRACT_ARXIV_RE = /(?<![a-z0-9])(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?\/\d{7})(?:v\d+)?(?!\d)/g;
+
+const hasUrlPath = (u: string): boolean => {
+	const s = u.indexOf("/");
+	return s > 0 && s < u.length - 1;
+};
+
+function hasBoundaryToken(hayLower: string, needle: string, forbidDotBefore: boolean, allowVersionSuffix: boolean): boolean {
+	if (!needle) return false;
+	let pos = hayLower.indexOf(needle);
+	while (pos !== -1) {
+		const beforeOk = pos === 0 || (!isAsciiAlnumCode(hayLower.charCodeAt(pos - 1)) && (!forbidDotBefore || hayLower.charCodeAt(pos - 1) !== 46));
+		if (beforeOk) {
+			let end = pos + needle.length;
+			if (allowVersionSuffix && end < hayLower.length && hayLower.charCodeAt(end) === 118 /* v */) {
+				let vEnd = end + 1;
+				while (vEnd < hayLower.length && isAsciiDigitCode(hayLower.charCodeAt(vEnd))) vEnd += 1;
+				if (vEnd > end + 1) end = vEnd;
+			}
+			if (end >= hayLower.length || !isAsciiDigitCode(hayLower.charCodeAt(end))) return true;
+		}
+		pos = hayLower.indexOf(needle, pos + 1);
+	}
+	return false;
+}
+
+function hasHeaderPmidFallback(headerLower: string, pmid: string): boolean {
+	let pos = headerLower.indexOf("pmid");
+	while (pos !== -1) {
+		const beforeOk = pos === 0 || (!isAsciiAlnumCode(headerLower.charCodeAt(pos - 1)) && headerLower.charCodeAt(pos - 1) !== 95);
+		if (beforeOk) {
+			let cur = pos + 4;
+			while (cur < headerLower.length && headerLower.charCodeAt(cur) <= 32) cur += 1;
+			if (cur < headerLower.length && (headerLower.charCodeAt(cur) === 58 || headerLower.charCodeAt(cur) === 35)) {
+				cur += 1;
+				while (cur < headerLower.length && headerLower.charCodeAt(cur) <= 32) cur += 1;
+			}
+			if (headerLower.startsWith(pmid, cur)) {
+				const end = cur + pmid.length;
+				if (end >= headerLower.length || !isAsciiDigitCode(headerLower.charCodeAt(end))) return true;
+			}
+		}
+		pos = headerLower.indexOf("pmid", pos + 4);
+	}
+	return false;
+}
+
+function pushMapBucket<K, V>(map: Map<K, V[]>, key: K, val: V): void {
+	const arr = map.get(key);
+	if (arr) arr.push(val);
+	else map.set(key, [val]);
+}
+
+function firstSpaceWord(normText: string): string {
+	const sp = normText.indexOf(" ");
+	return sp === -1 ? normText : normText.slice(0, sp);
+}
+
+interface PreparedRecord {
+	idx: number;
+	recordId: string;
+	pmcid?: string;
+	pmid?: string;
+	doi?: string;
+	arxivBase?: string;
+	normTitle: string;
+	titleTokens: string[];
+	longTitle: boolean;
+}
+
+interface RecordMatchIndex {
+	byExactUrl: Map<string, PreparedRecord[]>;
+	byUrlParentPrefix: Map<string, PreparedRecord[]>;
+	byPmcid: Map<string, PreparedRecord[]>;
+	byPmid: Map<string, PreparedRecord[]>;
+	byDoi: Map<string, PreparedRecord[]>;
+	byArxivBase: Map<string, PreparedRecord[]>;
+	minStdDoiLen: number;
+	maxStdDoiLen: number;
+	fallbackPmcid: PreparedRecord[];
+	fallbackPmid: PreparedRecord[];
+	fallbackDoi: PreparedRecord[];
+	fallbackArxiv: PreparedRecord[];
+	byExactNormTitle: Map<string, PreparedRecord[]>;
+	byLongTitleFirstWord: Map<string, PreparedRecord[]>;
+	byTitleToken: Map<string, PreparedRecord[]>;
+}
+
+function buildRecordMatchIndex(records: CanonicalRecord[]): RecordMatchIndex {
+	const idx: RecordMatchIndex = {
+		byExactUrl: new Map(),
+		byUrlParentPrefix: new Map(),
+		byPmcid: new Map(),
+		byPmid: new Map(),
+		byDoi: new Map(),
+		byArxivBase: new Map(),
+		minStdDoiLen: Number.POSITIVE_INFINITY,
+		maxStdDoiLen: 0,
+		fallbackPmcid: [],
+		fallbackPmid: [],
+		fallbackDoi: [],
+		fallbackArxiv: [],
+		byExactNormTitle: new Map(),
+		byLongTitleFirstWord: new Map(),
+		byTitleToken: new Map(),
+	};
+	for (let i = 0; i < records.length; i += 1) {
+		const rec = records[i]!;
+		const recExtra = rec as CanonicalRecord & { oaLandingUrl?: string | null; fullTextUrl?: string | null; scidbUrl?: string | null };
+		const pmcid = rec.pmcid?.trim().toLowerCase() || undefined;
+		const pmid = rec.pmid?.trim().toLowerCase() || undefined;
+		const doi = rec.doi?.trim().toLowerCase() || undefined;
+		const arxivRaw = rec.arxivId?.trim().toLowerCase() || undefined;
+		const arxivBase = arxivRaw ? arxivRaw.replace(/v\d+$/iu, "") : undefined;
+		const normTitle = normalizeMatchText(rec.title);
+		const titleTokens = normTitle ? meaningfulTokens(normTitle) : [];
+		const longTitle = titleTokens.length >= 4 && normTitle.length >= 28;
+		const prep: PreparedRecord = { idx: i, recordId: rec.recordId, pmcid, pmid, doi, arxivBase, normTitle, titleTokens, longTitle };
+
+		const seenUrls = new Set<string>();
+		const seenParents = new Set<string>();
+		const rawUrls = [rec.url, rec.doiUrl, rec.openAccessPdf, rec.scidbPdf, recExtra.oaLandingUrl, recExtra.fullTextUrl, recExtra.scidbUrl];
+		for (const u of rawUrls) {
+			if (typeof u !== "string" || u.length === 0) continue;
+			const nu = normalizeUrlForMatch(u);
+			if (!nu || seenUrls.has(nu)) continue;
+			seenUrls.add(nu);
+			pushMapBucket(idx.byExactUrl, nu, prep);
+			const firstSlash = nu.indexOf("/");
+			if (firstSlash > 0) {
+				for (let k = firstSlash + 1; k < nu.length; k += 1) {
+					const ch = nu.charCodeAt(k);
+					if (ch === 47 || ch === 63) {
+						const parent = nu.slice(0, k);
+						if (!seenParents.has(parent) && hasUrlPath(parent)) {
+							seenParents.add(parent);
+							pushMapBucket(idx.byUrlParentPrefix, parent, prep);
+						}
+					}
+				}
+			}
+		}
+
+		if (pmcid) {
+			pushMapBucket(idx.byPmcid, pmcid, prep);
+			if (!STD_PMCID_RE.test(pmcid)) idx.fallbackPmcid.push(prep);
+		}
+		if (pmid) {
+			pushMapBucket(idx.byPmid, pmid, prep);
+			if (!STD_PMID_RE.test(pmid)) idx.fallbackPmid.push(prep);
+		}
+		if (doi) {
+			pushMapBucket(idx.byDoi, doi, prep);
+			if (STD_DOI_RE.test(doi)) {
+				if (doi.length < idx.minStdDoiLen) idx.minStdDoiLen = doi.length;
+				if (doi.length > idx.maxStdDoiLen) idx.maxStdDoiLen = doi.length;
+			} else {
+				idx.fallbackDoi.push(prep);
+			}
+		}
+		if (arxivBase) {
+			pushMapBucket(idx.byArxivBase, arxivBase, prep);
+			if (!STD_ARXIV_RE.test(arxivBase)) idx.fallbackArxiv.push(prep);
+		}
+		if (normTitle && titleTokens.length >= 2) {
+			pushMapBucket(idx.byExactNormTitle, normTitle, prep);
+			if (longTitle) pushMapBucket(idx.byLongTitleFirstWord, firstSpaceWord(normTitle), prep);
+			for (const tok of titleTokens) pushMapBucket(idx.byTitleToken, tok, prep);
+		}
+	}
+	return idx;
+}
+
+function collectIdMatchesInTexts(
+	texts: readonly string[],
+	index: RecordMatchIndex,
+	isHeader: boolean,
+	out: Set<PreparedRecord>,
+): void {
+	const addAll = (list: PreparedRecord[] | undefined) => {
+		if (!list) return;
+		for (const item of list) out.add(item);
+	};
+	for (const lower of texts) {
+		if (!lower) continue;
+		if (index.byPmcid.size > 0 && lower.includes("pmc")) {
+			EXTRACT_PMCID_RE.lastIndex = 0;
+			let m: RegExpExecArray | null;
+			while ((m = EXTRACT_PMCID_RE.exec(lower)) !== null) addAll(index.byPmcid.get(m[0]));
+		}
+		if (index.byPmid.size > 0 && (!isHeader || lower.includes("pmid"))) {
+			const re = isHeader ? EXTRACT_PMID_HEADER_RE : EXTRACT_PMID_META_RE;
+			re.lastIndex = 0;
+			let m: RegExpExecArray | null;
+			while ((m = re.exec(lower)) !== null) addAll(index.byPmid.get(isHeader ? m[1]! : m[0]));
+		}
+		if (index.maxStdDoiLen > 0 && lower.includes("10.")) {
+			EXTRACT_DOI_SPAN_RE.lastIndex = 0;
+			let m: RegExpExecArray | null;
+			while ((m = EXTRACT_DOI_SPAN_RE.exec(lower)) !== null) {
+				const span = m[0];
+				const maxEnd = Math.min(span.length, index.maxStdDoiLen);
+				for (let end = Math.max(index.minStdDoiLen, 1); end <= maxEnd; end += 1) {
+					if (end === span.length || !isAsciiDigitCode(span.charCodeAt(end))) {
+						addAll(index.byDoi.get(span.slice(0, end)));
+					}
+				}
+				const nextOffset = span.indexOf("10.", 3);
+				if (nextOffset !== -1) EXTRACT_DOI_SPAN_RE.lastIndex = m.index + nextOffset;
+			}
+		}
+		if (index.byArxivBase.size > 0) {
+			EXTRACT_ARXIV_RE.lastIndex = 0;
+			let m: RegExpExecArray | null;
+			while ((m = EXTRACT_ARXIV_RE.exec(lower)) !== null) {
+				const id = m[1]!;
+				addAll(index.byArxivBase.get(id));
+				const slash = id.indexOf("/");
+				if (slash > 0) {
+					let dash = id.indexOf("-");
+					while (dash !== -1 && dash < slash) {
+						addAll(index.byArxivBase.get(id.slice(dash + 1)));
+						dash = id.indexOf("-", dash + 1);
+					}
+				}
+			}
+		}
+		for (const p of index.fallbackPmcid) if (p.pmcid && hasBoundaryToken(lower, p.pmcid, false, false)) out.add(p);
+		for (const p of index.fallbackPmid) {
+			if (!p.pmid) continue;
+			if (isHeader ? hasHeaderPmidFallback(lower, p.pmid) : hasBoundaryToken(lower, p.pmid, true, false)) out.add(p);
+		}
+		for (const p of index.fallbackDoi) if (p.doi && hasBoundaryToken(lower, p.doi, false, false)) out.add(p);
+		for (const p of index.fallbackArxiv) if (p.arxivBase && hasBoundaryToken(lower, p.arxivBase, false, true)) out.add(p);
+	}
+}
+
+function pickBestFromTier(candidates: Set<PreparedRecord>, allowTie: boolean): string | null {
+	if (candidates.size === 0) return null;
+	if (candidates.size > 1 && !allowTie) return null;
+	let best: PreparedRecord | undefined;
+	for (const c of candidates) {
+		if (!best || c.idx < best.idx) best = c;
+	}
+	return best?.recordId ?? null;
+}
+
+function matchReceiptToRecordId(r: CapturedReceipt, index: RecordMatchIndex): string | null {
 	const raw = asRecord(r.raw);
 	const rawUrl = stringField(raw, "url") ?? "";
 	const rawArxiv = (stringField(raw, "arxivId") ?? stringField(raw, "paperId"))?.toLowerCase();
-	const recExtra = rec as CanonicalRecord & { oaLandingUrl?: string | null; fullTextUrl?: string | null; scidbUrl?: string | null };
-	const recUrls = [rec.url, rec.doiUrl, rec.openAccessPdf, rec.scidbPdf, recExtra.oaLandingUrl, recExtra.fullTextUrl, recExtra.scidbUrl]
-		.filter((u): u is string => typeof u === "string" && u.length > 0).map(normalizeUrlForMatch).filter(Boolean);
+	const hits = new Set<PreparedRecord>();
+	const addAll = (list: PreparedRecord[] | undefined) => {
+		if (!list) return;
+		for (const item of list) hits.add(item);
+	};
+
+	// Tier 100: URL exact or path/query prefix match
 	const receiptUrls = [typeof r.url === "string" ? r.url : "", rawUrl].map(normalizeUrlForMatch).filter(Boolean);
-	if (receiptUrls.some((ru) => recUrls.some((recUrl) => urlsMatch(ru, recUrl)))) return 100;
-
-	const pmcid = rec.pmcid?.trim().toLowerCase();
-	const pmid = rec.pmid?.trim().toLowerCase();
-	const doi = rec.doi?.trim().toLowerCase();
-	const arxivId = rec.arxivId?.trim().toLowerCase();
-	const arxivBase = arxivId ? arxivId.replace(/v\d+$/iu, "") : undefined;
-
-	if (
-		(pmcid && stringField(raw, "pmcid")?.toLowerCase() === pmcid)
-		|| (pmid && stringField(raw, "pmid")?.toLowerCase() === pmid)
-		|| (doi && stringField(raw, "doi")?.toLowerCase() === doi)
-		|| (arxivBase && rawArxiv && rawArxiv.replace(/v\d+$/iu, "") === arxivBase)
-	) {
-		return 95;
+	for (const ru of receiptUrls) {
+		addAll(index.byExactUrl.get(ru));
+		if (hasUrlPath(ru)) addAll(index.byUrlParentPrefix.get(ru));
+		const firstSlash = ru.indexOf("/");
+		if (firstSlash > 0) {
+			for (let k = firstSlash + 1; k < ru.length; k += 1) {
+				const ch = ru.charCodeAt(k);
+				if (ch === 47 || ch === 63) {
+					const parent = ru.slice(0, k);
+					if (hasUrlPath(parent)) addAll(index.byExactUrl.get(parent));
+				}
+			}
+		}
 	}
+	if (hits.size > 0) return pickBestFromTier(hits, true);
 
-	const metaTexts = [r.url, r.title, r.localLabel, rawUrl, rawArxiv].filter((v): v is string => typeof v === "string" && v.length > 0);
-	const hasId = (texts: string[], re: RegExp) => texts.some((t) => re.test(t));
+	// Tier 95: structured raw IDs
+	const rawPmcid = stringField(raw, "pmcid")?.toLowerCase();
+	const rawPmid = stringField(raw, "pmid")?.toLowerCase();
+	const rawDoi = stringField(raw, "doi")?.toLowerCase();
+	const rawArxivBase = rawArxiv ? rawArxiv.replace(/v\d+$/iu, "") : undefined;
+	if (rawPmcid) addAll(index.byPmcid.get(rawPmcid));
+	if (rawPmid) addAll(index.byPmid.get(rawPmid));
+	if (rawDoi) addAll(index.byDoi.get(rawDoi));
+	if (rawArxivBase) addAll(index.byArxivBase.get(rawArxivBase));
+	if (hits.size > 0) return pickBestFromTier(hits, true);
 
-	if (pmcid && hasId(metaTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(pmcid)}(?!\\d)`, "iu"))) return 90;
-	if (pmid && hasId(metaTexts, new RegExp(`(?<![a-z0-9.])${escapeRegExp(pmid)}(?!\\d)`, "iu"))) return 90;
-	if (doi && hasId(metaTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(doi)}(?!\\d)`, "iu"))) return 90;
-	if (arxivBase && hasId(metaTexts, new RegExp(`(?<![a-z0-9])${escapeRegExp(arxivBase)}(?:v\\d+)?(?!\\d)`, "iu"))) return 90;
+	// Tier 90: boundary ID inside receipt metadata texts
+	const metaLower = [r.url, r.title, r.localLabel, rawUrl, rawArxiv]
+		.filter((v): v is string => typeof v === "string" && v.length > 0)
+		.map((v) => v.toLowerCase());
+	collectIdMatchesInTexts(metaLower, index, false, hits);
+	if (hits.size > 0) return pickBestFromTier(hits, true);
 
-	const rawArtifactHead = extractArtifactHeadText(r.artifact);
-	const primaryBody = stripSidebarAndReferences(rawArtifactHead);
-	const headerWindow = primaryBody.slice(0, 1200);
+	// Tier 85: boundary ID inside stripped artifact header window (≤1200 chars)
+	const headerWindow = stripSidebarAndReferences(extractArtifactHeadText(r.artifact)).slice(0, 1200);
 	if (headerWindow) {
-		if (pmcid && new RegExp(`(?<![a-z0-9])${escapeRegExp(pmcid)}(?!\\d)`, "iu").test(headerWindow)) return 85;
-		if (pmid && new RegExp(`\\bpmid\\s*[:#]?\\s*${escapeRegExp(pmid)}(?!\\d)`, "iu").test(headerWindow)) return 85;
-		if (doi && new RegExp(`(?<![a-z0-9])${escapeRegExp(doi)}(?!\\d)`, "iu").test(headerWindow)) return 85;
-		if (arxivBase && new RegExp(`(?<![a-z0-9])${escapeRegExp(arxivBase)}(?:v\\d+)?(?!\\d)`, "iu").test(headerWindow)) return 85;
+		collectIdMatchesInTexts([headerWindow.toLowerCase()], index, true, hits);
+		if (hits.size > 0) return pickBestFromTier(hits, true);
 	}
 
-	const normTitle = normalizeMatchText(rec.title);
-	if (!normTitle) return 0;
-	const titleTokens = meaningfulTokens(normTitle);
+	// Tier 80 & 78: normalized receipt title exact / prefix match
 	const normReceiptTitle = typeof r.title === "string" ? normalizeMatchText(stripPublisherTitleSuffix(r.title)) : "";
-	if (normReceiptTitle && titleTokens.length >= 2) {
-		if (normReceiptTitle === normTitle) return 80;
-		if (titleTokens.length >= 4 && normTitle.length >= 28 && normReceiptTitle.startsWith(normTitle)) return 78;
+	if (normReceiptTitle) {
+		addAll(index.byExactNormTitle.get(normReceiptTitle));
+		if (hits.size > 0) return pickBestFromTier(hits, false);
+		const longBucket = index.byLongTitleFirstWord.get(firstSpaceWord(normReceiptTitle));
+		if (longBucket) {
+			for (const p of longBucket) {
+				if (normReceiptTitle.startsWith(p.normTitle)) hits.add(p);
+			}
+			if (hits.size > 0) return pickBestFromTier(hits, false);
+		}
 	}
 
-	// Gövde içi kısa/jenerik başlık alt-dizisi eşleşmelerini (ör. "Muscular Strength And Endurance") engelle:
-	// yalnızca belgenin ilk başlık satırlarında (≤600 karakter, kenar çubuğu/kaynakça hariç) tam satır eşleşmesine izin ver.
-	if (headerWindow && titleTokens.length >= 4 && normTitle.length >= 28) {
-		const openingLines = headerWindow
+	// Tier 72 & 70: opening lines of header window (≤600 chars, first 5 non-empty lines)
+	if (headerWindow) {
+		const openingNormLines = headerWindow
 			.slice(0, 600)
 			.split(/\r?\n/u)
 			.map((line) => line.replace(/^#{1,6}\s+/u, "").trim())
 			.filter(Boolean)
-			.slice(0, 5);
-		const opaqueTitle = isOpaqueReceiptTitle(r.title, r.localLabel);
-		const receiptTitleTokens = normReceiptTitle ? new Set(meaningfulTokens(normReceiptTitle)) : new Set<string>();
-		const titleConsistentWithReceipt =
-			opaqueTitle
-			|| receiptTitleTokens.size < 3
-			|| titleTokens.filter((tok) => receiptTitleTokens.has(tok)).length / titleTokens.length >= 0.5;
-		if (titleConsistentWithReceipt) {
-			for (const line of openingLines) {
-				const normLine = normalizeMatchText(line);
-				if (normLine === normTitle) return 72;
-				if (opaqueTitle && normLine.startsWith(normTitle) && normLine.length <= normTitle.length + 24) return 70;
+			.slice(0, 5)
+			.map(normalizeMatchText)
+			.filter(Boolean);
+		if (openingNormLines.length > 0) {
+			const opaqueTitle = isOpaqueReceiptTitle(r.title, r.localLabel);
+			const receiptTitleTokens = normReceiptTitle ? new Set(meaningfulTokens(normReceiptTitle)) : new Set<string>();
+			const isConsistent = (p: PreparedRecord): boolean => {
+				if (opaqueTitle || receiptTitleTokens.size < 3) return true;
+				let overlap = 0;
+				for (const tok of p.titleTokens) if (receiptTitleTokens.has(tok)) overlap += 1;
+				return overlap / p.titleTokens.length >= 0.5;
+			};
+			for (const normLine of openingNormLines) {
+				const exact = index.byExactNormTitle.get(normLine);
+				if (exact) {
+					for (const p of exact) if (p.longTitle && isConsistent(p)) hits.add(p);
+				}
+			}
+			if (hits.size > 0) return pickBestFromTier(hits, false);
+			if (opaqueTitle) {
+				for (const normLine of openingNormLines) {
+					const bucket = index.byLongTitleFirstWord.get(firstSpaceWord(normLine));
+					if (!bucket) continue;
+					for (const p of bucket) {
+						if (normLine.startsWith(p.normTitle) && normLine.length <= p.normTitle.length + 24) hits.add(p);
+					}
+				}
+				if (hits.size > 0) return pickBestFromTier(hits, false);
 			}
 		}
 	}
 
+	// Tier 60: slug token overlap via inverted index
 	const slugParts = [r.title, r.localLabel ? extractSlugOrLabel(r.localLabel) : "", r.url ? extractSlugOrLabel(r.url) : "", rawArxiv ?? ""].filter(Boolean);
 	const slugTokens = new Set(meaningfulTokens(normalizeMatchText(slugParts.join(" "))).filter((t) => !/^\d+$/u.test(t)));
-	if (titleTokens.length >= 2 && slugTokens.size >= 2) {
-		const matched = titleTokens.filter((tok) => slugTokens.has(tok));
-		const titleCoverage = matched.length / titleTokens.length;
-		const slugCoverage = matched.length / slugTokens.size;
-		if (
-			(matched.length >= 4 && titleCoverage >= 0.7 && slugCoverage >= 0.65) ||
-			(titleTokens.length >= 2 &&
-				titleTokens.length <= 4 &&
-				matched.length >= 2 &&
-				matched.some((t) => t.length >= 6) &&
-				titleCoverage >= 0.75 &&
-				slugCoverage >= 0.75)
-		) {
-			return 60;
+	if (slugTokens.size >= 2) {
+		const counts = new Map<PreparedRecord, { n: number; hasLong: boolean }>();
+		for (const tok of slugTokens) {
+			const bucket = index.byTitleToken.get(tok);
+			if (!bucket) continue;
+			const isLong = tok.length >= 6;
+			for (const p of bucket) {
+				const prev = counts.get(p);
+				if (prev) {
+					prev.n += 1;
+					if (isLong) prev.hasLong = true;
+				} else {
+					counts.set(p, { n: 1, hasLong: isLong });
+				}
+			}
 		}
+		for (const [p, stat] of counts) {
+			if (stat.n < 2) continue;
+			const titleCov = stat.n / p.titleTokens.length;
+			const slugCov = stat.n / slugTokens.size;
+			if (
+				(stat.n >= 4 && titleCov >= 0.7 && slugCov >= 0.65) ||
+				(p.titleTokens.length >= 2 && p.titleTokens.length <= 4 && stat.hasLong && titleCov >= 0.75 && slugCov >= 0.75)
+			) {
+				hits.add(p);
+			}
+		}
+		if (hits.size > 0) return pickBestFromTier(hits, false);
 	}
-	return 0;
+	return null;
 }
 
 /** Oturum makbuzlarıyla tam metin okunduğu doğrulanan envanter kayıt kimliklerini saptar (makbuz başına en çok 1 en iyi eşleşme). */
 export function detectFullTextRecordIds(inventory: ResearchInventory, receipts: CapturedReceipt[] | undefined): string[] {
-	if (!Array.isArray(receipts) || receipts.length === 0 || !Array.isArray(inventory.records)) return [];
+	if (!Array.isArray(receipts) || receipts.length === 0 || !Array.isArray(inventory.records) || inventory.records.length === 0) return [];
 	const relevant = receipts.filter((r) => {
 		if (r.scope === "full_text") return true;
 		if (r.toolName === "katip_science_database_search" && r.scope === "selected_passages") {
@@ -219,25 +510,11 @@ export function detectFullTextRecordIds(inventory: ResearchInventory, receipts: 
 		return false;
 	});
 	if (relevant.length === 0) return [];
+	const index = buildRecordMatchIndex(inventory.records);
 	const matchedIds = new Set<string>();
 	for (const receipt of relevant) {
-		let bestScore = 0;
-		let bestRecords: CanonicalRecord[] = [];
-		for (const rec of inventory.records) {
-			const score = scoreReceiptMatch(rec, receipt);
-			if (score <= 0) continue;
-			if (score > bestScore) {
-				bestScore = score;
-				bestRecords = [rec];
-			} else if (score === bestScore) {
-				bestRecords.push(rec);
-			}
-		}
-		if (bestRecords.length === 1) {
-			matchedIds.add(bestRecords[0]!.recordId);
-		} else if (bestRecords.length > 1 && bestScore >= 85) {
-			matchedIds.add(bestRecords[0]!.recordId);
-		}
+		const id = matchReceiptToRecordId(receipt, index);
+		if (id) matchedIds.add(id);
 	}
 	return inventory.records.filter((rec) => matchedIds.has(rec.recordId)).map((rec) => rec.recordId);
 }
@@ -314,11 +591,16 @@ export function reconcileQuickScanFullTextClaims(
 }
 
 function allocateQuickScanTargets(workspaceRoot: string, slug: string, overwrite: boolean, wantBib: boolean, wantJson: boolean) {
+	const outputsDir = resolveWorkspacePath({ workspaceRoot, target: "outputs", label: "çıktı dizini" });
+	const makeTarget = (file: string) => ({
+		absolute: join(outputsDir.absolute, file),
+		relative: `outputs/${file}`,
+	});
 	const resolveSet = (suffix: string) => ({
-		finalTarget: resolveWorkspacePath({ workspaceRoot, target: join("outputs", `${slug}-hizli${suffix}.md`), label: "hızlı tarama raporu" }),
-		provenanceTarget: resolveWorkspacePath({ workspaceRoot, target: join("outputs", `${slug}-hizli${suffix}.provenance.md`), label: "hızlı tarama kaynak kökeni" }),
-		bibTarget: wantBib ? resolveWorkspacePath({ workspaceRoot, target: join("outputs", `${slug}-hizli${suffix}.bib`), label: "hızlı tarama BibTeX" }) : undefined,
-		jsonTarget: wantJson ? resolveWorkspacePath({ workspaceRoot, target: join("outputs", `${slug}-hizli${suffix}.json`), label: "hızlı tarama CSL-JSON" }) : undefined,
+		finalTarget: makeTarget(`${slug}-hizli${suffix}.md`),
+		provenanceTarget: makeTarget(`${slug}-hizli${suffix}.provenance.md`),
+		bibTarget: wantBib ? makeTarget(`${slug}-hizli${suffix}.bib`) : undefined,
+		jsonTarget: wantJson ? makeTarget(`${slug}-hizli${suffix}.json`) : undefined,
 	});
 	const anyExists = (t: ReturnType<typeof resolveSet>) =>
 		existsSync(t.finalTarget.absolute) || existsSync(t.provenanceTarget.absolute) ||

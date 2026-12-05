@@ -4,9 +4,21 @@ import { inflateRawSync } from "node:zlib";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+const ZIP_EOCD_SIG = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+const XML_ENTITY_RE = /&(?:#x([0-9a-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/gi;
+const XML_NAMED_ENTITIES: Readonly<Record<string, string>> = {
+	amp: "&",
+	lt: "<",
+	gt: ">",
+	quot: '"',
+	apos: "'",
+};
+const DOCX_RUN_TOKEN_RE = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:tab\/>|<w:br\/>/g;
+const DOCX_EXT_RE = /\.doc[xm]$/i;
+
 // Reads one stored or deflated entry through the zip central directory.
 function readZipEntry(zip: Buffer, name: string): Buffer | undefined {
-	const end = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+	const end = zip.lastIndexOf(ZIP_EOCD_SIG);
 	if (end < 0) return undefined;
 	let offset = zip.readUInt32LE(end + 16);
 	for (let index = zip.readUInt16LE(end + 10); index > 0; index -= 1) {
@@ -26,10 +38,11 @@ function readZipEntry(zip: Buffer, name: string): Buffer | undefined {
 }
 
 function decodeXml(text: string): string {
-	return text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/gi, (_match, hex: string, dec: string, named: string) => {
+	if (!text.includes("&")) return text;
+	return text.replace(XML_ENTITY_RE, (_match, hex: string, dec: string, named: string) => {
 		if (hex) return String.fromCodePoint(Number.parseInt(hex, 16));
 		if (dec) return String.fromCodePoint(Number(dec));
-		return { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }[named.toLowerCase()] ?? "";
+		return XML_NAMED_ENTITIES[named.toLowerCase()] ?? "";
 	});
 }
 
@@ -38,16 +51,24 @@ function decodeXml(text: string): string {
 export function docxText(file: Buffer): string | undefined {
 	const xml = readZipEntry(file, "word/document.xml")?.toString("utf8");
 	if (!xml) return undefined;
-	return xml
-		.split("</w:p>")
-		.map((paragraph) =>
-			[...paragraph.matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:tab\/>|<w:br\/>/g)]
-				.map((match) => (match[0] === "<w:tab/>" ? "\t" : match[0] === "<w:br/>" ? "\n" : decodeXml(match[1] ?? "")))
-				.join(""),
-		)
-		.join("\n")
-		.replace(/\n{3,}/g, "\n\n")
-		.trim();
+	const rawParagraphs = xml.split("</w:p>");
+	const out = new Array<string>(rawParagraphs.length);
+	for (let i = 0; i < rawParagraphs.length; i += 1) {
+		const paragraph = rawParagraphs[i]!;
+		if (!paragraph.includes("<w:")) {
+			out[i] = "";
+			continue;
+		}
+		DOCX_RUN_TOKEN_RE.lastIndex = 0;
+		let line = "";
+		let match: RegExpExecArray | null;
+		while ((match = DOCX_RUN_TOKEN_RE.exec(paragraph)) !== null) {
+			const full = match[0];
+			line += full === "<w:tab/>" ? "\t" : full === "<w:br/>" ? "\n" : decodeXml(match[1] ?? "");
+		}
+		out[i] = line;
+	}
+	return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 // document_parse needs LibreOffice for Word files, which most machines lack.
@@ -55,9 +76,12 @@ export function docxText(file: Buffer): string | undefined {
 export function registerDocxFallback(pi: ExtensionAPI): void {
 	pi.on("tool_result", (event, ctx) => {
 		if (event.toolName !== "document_parse" || !event.isError) return undefined;
-		const errorText = event.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
 		const path = typeof event.input.path === "string" ? event.input.path.replace(/^@/, "") : "";
-		if (!errorText.includes("LibreOffice is not installed") || !/\.doc[xm]$/i.test(path)) return undefined;
+		if (!DOCX_EXT_RE.test(path)) return undefined;
+		const hasLibreOfficeError = event.content.some(
+			(part) => part.type === "text" && part.text.includes("LibreOffice is not installed"),
+		);
+		if (!hasLibreOfficeError) return undefined;
 		let text: string | undefined;
 		try {
 			text = docxText(readFileSync(resolve(ctx.cwd, path)));

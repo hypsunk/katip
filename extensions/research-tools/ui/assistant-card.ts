@@ -17,23 +17,44 @@ const PATCH_SYM = Symbol.for("katip.assistantCardPatched");
 
 let activeThemeGetter: (() => Theme) | undefined;
 
+const SGR_RE = /\x1b\[([0-9;]*)m/g;
+
+function readSgrToken(params: string, start: number): { val: number; next: number } {
+	let end = start;
+	let val = -1;
+	while (end < params.length) {
+		const ch = params.charCodeAt(end);
+		if (ch === 59 /* ';' */) break;
+		val = val < 0 ? ch - 48 : val * 10 + (ch - 48);
+		end += 1;
+	}
+	return { val, next: end + 1 };
+}
+
 function containsBgReset(params: string): boolean {
-	if (params === "") return true;
-	const codes = params.split(";");
-	for (let i = 0; i < codes.length; i += 1) {
-		const code = codes[i]!;
-		if (code === "38" || code === "48") {
-			const mode = codes[i + 1];
-			if (mode === "2") {
-				i += 4;
-				continue;
+	const len = params.length;
+	if (len === 0) return true;
+	let pos = 0;
+	while (pos <= len) {
+		const tok = readSgrToken(params, pos);
+		pos = tok.next;
+		if (tok.val === 38 || tok.val === 48) {
+			if (pos <= len) {
+				const mode = readSgrToken(params, pos);
+				if (mode.val === 2 || mode.val === 5) {
+					let skip = mode.val === 2 ? 3 : 1;
+					pos = mode.next;
+					while (skip > 0 && pos <= len) {
+						const semi = params.indexOf(";", pos);
+						pos = semi === -1 ? len + 1 : semi + 1;
+						skip -= 1;
+					}
+					continue;
+				}
 			}
-			if (mode === "5") {
-				i += 2;
-				continue;
-			}
+			continue;
 		}
-		if (code === "" || code === "0" || code === "49") {
+		if (tok.val === -1 || tok.val === 0 || tok.val === 49) {
 			return true;
 		}
 	}
@@ -46,7 +67,7 @@ function containsBgReset(params: string): boolean {
  */
 export function reapplyBgAfterResets(text: string, bgAnsi: string): string {
 	if (!bgAnsi || !text.includes("\x1b[")) return text;
-	return text.replace(/\x1b\[([0-9;]*)m/g, (match, params: string) => {
+	return text.replace(SGR_RE, (match, params: string) => {
 		return containsBgReset(params) ? `${match}${bgAnsi}` : match;
 	});
 }
@@ -72,8 +93,17 @@ export function createFilledMarkdownCardComponent(
 	markdown: Markdown,
 	options: FilledMarkdownCardOptions,
 ): Component {
+	let cachedSafeW = -1;
+	let cachedTheme: Theme | undefined;
+	let cachedMdRef: string[] | undefined;
+	let cachedMdLen = -1;
+	let cachedStreaming: boolean | undefined;
+	let cachedOutput: string[] | undefined;
+
 	return {
 		invalidate(): void {
+			cachedOutput = undefined;
+			cachedMdRef = undefined;
 			markdown.invalidate();
 		},
 		render(width: number): string[] {
@@ -82,16 +112,33 @@ export function createFilledMarkdownCardComponent(
 			const outerPad = " ".repeat(padCount);
 			const cardW = Math.max(6, safeW - padCount * 2);
 			const innerW = Math.max(1, cardW - 3);
-
-			const mdLines = markdown.render(innerW).slice();
-			while (mdLines.length > 0 && visibleWidth(mdLines[mdLines.length - 1]!) === 0) {
-				mdLines.pop();
-			}
-			if (mdLines.length === 0) {
-				return [];
-			}
-
 			const theme = options.getTheme();
+			const isStreaming = Boolean(options.isStreaming);
+			const rawMdLines = markdown.render(innerW);
+
+			if (
+				cachedOutput &&
+				cachedSafeW === safeW &&
+				cachedTheme === theme &&
+				cachedMdRef === rawMdLines &&
+				cachedMdLen === rawMdLines.length &&
+				cachedStreaming === isStreaming
+			) {
+				return cachedOutput;
+			}
+
+			let end = rawMdLines.length;
+			while (end > 0 && visibleWidth(rawMdLines[end - 1]!) === 0) end -= 1;
+			if (end === 0) {
+				cachedSafeW = safeW;
+				cachedTheme = theme;
+				cachedMdRef = rawMdLines;
+				cachedMdLen = rawMdLines.length;
+				cachedStreaming = isStreaming;
+				cachedOutput = [];
+				return cachedOutput;
+			}
+
 			const bgToken = options.bgToken ?? "customMessageBg";
 			const railColor = options.railColor ?? "accent";
 			const rail = theme.fg(railColor, "▌");
@@ -101,15 +148,28 @@ export function createFilledMarkdownCardComponent(
 				if (isTerminalImageLine(content)) {
 					return content;
 				}
-				const fitted = visibleWidth(content) > innerW ? truncateToWidth(content, innerW, "") : content;
-				const padRight = " ".repeat(Math.max(0, innerW - visibleWidth(fitted)));
+				const cw = visibleWidth(content);
+				const fitted = cw > innerW ? truncateToWidth(content, innerW, "") : content;
+				const fw = cw > innerW ? visibleWidth(fitted) : cw;
+				const padRight = " ".repeat(Math.max(0, innerW - fw));
 				const body = reapplyBgAfterResets(`${rail} ${fitted}${padRight} `, bgAnsi);
 				const line = `${outerPad}${theme.bg(bgToken, body)}${outerPad}`;
 				return visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line;
 			};
 
-			const header = formatCardHeader(theme, railColor, innerW, Boolean(options.isStreaming));
-			return [wrapCardLine(header), wrapCardLine(""), ...mdLines.map(wrapCardLine)];
+			const header = formatCardHeader(theme, railColor, innerW, isStreaming);
+			const out = new Array<string>(end + 2);
+			out[0] = wrapCardLine(header);
+			out[1] = wrapCardLine("");
+			for (let i = 0; i < end; i += 1) out[i + 2] = wrapCardLine(rawMdLines[i]!);
+
+			cachedSafeW = safeW;
+			cachedTheme = theme;
+			cachedMdRef = rawMdLines;
+			cachedMdLen = rawMdLines.length;
+			cachedStreaming = isStreaming;
+			cachedOutput = out;
+			return out;
 		},
 	};
 }

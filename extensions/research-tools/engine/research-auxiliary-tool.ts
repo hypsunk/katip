@@ -110,12 +110,13 @@ function allocateAuxiliaryPaths(workspaceRoot: string, baseRel: string, baseProv
 		return { outRel: baseRel, provRel: baseProvRel };
 	}
 	for (let suffix = 2; suffix < 1000; suffix += 1) {
-		const candOut = baseRel.replace(/\.md$/u, `-${suffix}.md`);
-		const candProv = baseProvRel ? baseProvRel.replace(/\.provenance\.md$/u, `-${suffix}.provenance.md`) : null;
-		const absOut = resolveWorkspacePath({ workspaceRoot, target: candOut, label: "yardımcı çıktı" }).absolute;
-		const absProv = candProv ? resolveWorkspacePath({ workspaceRoot, target: candProv, label: "yardımcı kaynak kökeni" }).absolute : null;
+		const absOut = resolvedBase.absolute.replace(/\.md$/u, `-${suffix}.md`);
+		const absProv = resolvedProv ? resolvedProv.absolute.replace(/\.provenance\.md$/u, `-${suffix}.provenance.md`) : null;
 		if (!existsSync(absOut) && (!absProv || !existsSync(absProv))) {
-			return { outRel: candOut, provRel: candProv };
+			return {
+				outRel: baseRel.replace(/\.md$/u, `-${suffix}.md`),
+				provRel: baseProvRel ? baseProvRel.replace(/\.provenance\.md$/u, `-${suffix}.provenance.md`) : null,
+			};
 		}
 	}
 	return { outRel: baseRel, provRel: baseProvRel };

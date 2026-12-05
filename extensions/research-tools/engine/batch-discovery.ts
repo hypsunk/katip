@@ -270,7 +270,7 @@ function buildDiscoveryCalls(input: {
 	const seen = new Set<string>();
 	return calls.map((call) => {
 		if (call.skippedVariant) return call;
-		const key = JSON.stringify([call.channel, call.query]);
+		const key = `${call.channel}\0${call.query}`;
 		if (seen.has(key)) return { ...call, skippedVariant: true, reason: "n/a: aynı kanal ve sorgu zaten planlandı" };
 		seen.add(key);
 		return call;
@@ -412,7 +412,7 @@ async function runRelaxedCandidates(
 	for (const candidate of candidates) {
 		if (ctx.signal?.aborted) break;
 		const relaxedQuery = formatQueryForChannel(call.channel, candidate.base, ctx.yearFrom, ctx.yearTo, Boolean(call.isOpenAlexSemantic));
-		const key = JSON.stringify([call.channel, relaxedQuery]);
+		const key = `${call.channel}\0${relaxedQuery}`;
 		if (ctx.reservedQueries.has(key)) continue;
 		ctx.reservedQueries.add(key);
 		try {
@@ -596,7 +596,7 @@ export async function runBatchDiscovery(
 		{ force: true },
 	);
 
-	const reservedQueries = new Set(plannedCalls.filter((call) => !call.skippedVariant).map((call) => JSON.stringify([call.channel, call.query])));
+	const reservedQueries = new Set(plannedCalls.filter((call) => !call.skippedVariant).map((call) => `${call.channel}\0${call.query}`));
 	const sharedCtx: DiscoveryRuntimeContext = { searchFn, signal: deps.signal, timeoutMs, limitPerChannel, workspaceRoot, runSlug: slug, runId, reservedQueries, yearFrom, yearTo };
 	const settled: SettledCall[] = await runWithConcurrencyPool(
 		plannedCalls,
@@ -634,7 +634,7 @@ export async function runBatchDiscovery(
 				const result = await invokeSearchWithTimeout(searchFn, { source: call.channel, query: call.query, limit: limitPerChannel, offset: 0, ...sortParam }, deps.signal, timeoutMs);
 				const parsed = normalizeChannelResponse(result, call.channel, call.query, sharedCtx);
 				if (parsed.blocked) {
-					reservedQueries.delete(JSON.stringify([call.channel, call.query]));
+					reservedQueries.delete(`${call.channel}\0${call.query}`);
 					finishChannelCall(0, false, true);
 					return { call, channel: call.channel, status: "blocked", returned: 0, totalCount: parsed.totalCount, effectiveSource: parsed.effectiveSource, error: parsed.blockReason, rows: [] };
 				}
@@ -650,7 +650,7 @@ export async function runBatchDiscovery(
 				finishChannelCall(parsed.returned, false);
 				return { call, channel: call.channel, status: parsed.returned > 0 ? "ok" : "empty", returned: parsed.returned, rawReturned: parsed.rawReturned, totalCount: parsed.totalCount, effectiveSource: parsed.effectiveSource, filterNote: parsed.filterNote, rows: parsed.rows };
 			} catch (error) {
-				reservedQueries.delete(JSON.stringify([call.channel, call.query]));
+				reservedQueries.delete(`${call.channel}\0${call.query}`);
 				const message = error instanceof Error ? error.message : String(error);
 				emitDiscoveryReceipt(sharedCtx, call.channel, call.query, 0, "error", [call.channel], message);
 				finishChannelCall(0, true);

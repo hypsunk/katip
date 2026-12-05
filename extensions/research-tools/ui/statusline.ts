@@ -53,6 +53,7 @@ const MODEL_ACRONYMS: Record<string, string> = {
 	vl: "VL",
 	vlm: "VLM",
 };
+const MODEL_ACRONYM_VALUES = new Set(Object.values(MODEL_ACRONYMS));
 
 const VERSION_TOKEN = /^(?:[vo]\d+(?:\.\d+)*[a-z]?|\d+(?:\.\d+)*[a-z]?)$/;
 const SIZE_TOKEN = /^\d+x\d+[a-z]?$/;
@@ -113,10 +114,11 @@ export function formatModelLabel(id: string | undefined): string {
 	}
 
 	// `4`, `5` → `4.5`; `Qwen2`, `5` → `Qwen2.5`; `GPT`, `5.1` → `GPT-5.1`.
+	const acronymValues = MODEL_ACRONYM_VALUES;
 	const merged: string[] = [];
 	for (const word of words) {
 		const previous = merged[merged.length - 1];
-		if (previous && Object.values(MODEL_ACRONYMS).includes(previous) && /^\d/.test(word)) {
+		if (previous && acronymValues.has(previous) && /^\d/.test(word)) {
 			merged[merged.length - 1] = `${previous}-${word}`;
 			continue;
 		}
@@ -370,31 +372,55 @@ export function installKatipStatusLine(
 		footerState.footerData = footerData;
 
 		const cache = {
-			entryCount: -1,
+			entryCount: 0,
+			firstRef: undefined as unknown,
+			lastRef: undefined as unknown,
 			leafId: null as string | null,
 			totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } as UsageTotals,
+		};
+
+		const accumulateEntry = (totals: UsageTotals, entry: unknown): void => {
+			const record = entry as {
+				type?: string;
+				usage?: unknown;
+				message?: { role?: string; usage?: unknown };
+			};
+			if (record.type === "usage") addUsage(totals, record.usage);
+			else if (record.type === "message" && record.message?.usage) addUsage(totals, record.message.usage);
+			else if ((record.type === "branch_summary" || record.type === "compaction") && record.usage) {
+				addUsage(totals, record.usage);
+			}
 		};
 
 		const readUsage = (): UsageTotals => {
 			const entries = ctx.sessionManager.getEntries();
 			const entryCount = entries.length;
 			const leafId = ctx.sessionManager.getLeafId();
-			if (cache.entryCount === entryCount && cache.leafId === leafId) return cache.totals;
-
-			const totals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-			for (const entry of entries) {
-				const record = entry as {
-					type?: string;
-					usage?: unknown;
-					message?: { role?: string; usage?: unknown };
-				};
-				if (record.type === "usage") addUsage(totals, record.usage);
-				else if (record.type === "message" && record.message?.usage) addUsage(totals, record.message.usage);
-				else if ((record.type === "branch_summary" || record.type === "compaction") && record.usage) {
-					addUsage(totals, record.usage);
-				}
+			const firstRef = entryCount > 0 ? entries[0] : undefined;
+			const lastRef = entryCount > 0 ? entries[entryCount - 1] : undefined;
+			if (cache.entryCount === entryCount && cache.leafId === leafId && cache.firstRef === firstRef && cache.lastRef === lastRef) {
+				return cache.totals;
 			}
+			// Append-only fast path: O(Δ) instead of rescanning entire session history on every new entry.
+			if (
+				cache.entryCount > 0 &&
+				entryCount > cache.entryCount &&
+				firstRef === cache.firstRef &&
+				entries[cache.entryCount - 1] === cache.lastRef
+			) {
+				for (let i = cache.entryCount; i < entryCount; i += 1) {
+					accumulateEntry(cache.totals, entries[i]);
+				}
+				cache.entryCount = entryCount;
+				cache.lastRef = lastRef;
+				cache.leafId = leafId;
+				return cache.totals;
+			}
+			const totals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+			for (let i = 0; i < entryCount; i += 1) accumulateEntry(totals, entries[i]);
 			cache.entryCount = entryCount;
+			cache.firstRef = firstRef;
+			cache.lastRef = lastRef;
 			cache.leafId = leafId;
 			cache.totals = totals;
 			return totals;

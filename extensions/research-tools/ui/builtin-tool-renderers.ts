@@ -54,10 +54,16 @@ export function resolveCardStyle(
 }
 
 export function createFilledCardComponent(rows: CardRow[], options: FilledCardOptions): Component {
+	let cachedSafeW = -1;
+	let cachedLines: string[] | undefined;
 	return {
-		invalidate() {},
+		invalidate() {
+			cachedSafeW = -1;
+			cachedLines = undefined;
+		},
 		render(width: number): string[] {
 			const safeW = Math.max(4, Math.floor(width));
+			if (cachedLines && cachedSafeW === safeW) return cachedLines;
 			const padCount = Math.min(Math.max(0, options.outputPad ?? 1), Math.floor((safeW - 4) / 2));
 			const outerPad = " ".repeat(padCount);
 			const cardW = Math.max(4, safeW - padCount * 2);
@@ -65,21 +71,24 @@ export function createFilledCardComponent(rows: CardRow[], options: FilledCardOp
 			const rail = options.theme.fg(options.railColor, "▌");
 			const bgAnsi = typeof options.theme.getBgAnsi === "function" ? options.theme.getBgAnsi(options.bgToken) : "";
 
-			return rows.map((row) => {
+			const lines = rows.map((row) => {
 				const rawRight = row.right ?? "";
 				const rightText = rawRight
 					? truncateToWidth(rawRight, Math.max(0, Math.floor(innerW * 0.45)), "")
 					: "";
-				const rightW = visibleWidth(rightText);
+				const rightW = rightText ? visibleWidth(rightText) : 0;
 				const leftBudget = rightW > 0 ? Math.max(1, innerW - rightW - 2) : innerW;
-				const leftText = visibleWidth(row.left) > leftBudget
-					? truncateToWidth(row.left, leftBudget, "…")
-					: row.left;
-				const gap = " ".repeat(Math.max(0, innerW - visibleWidth(leftText) - rightW));
+				const rawLeftW = visibleWidth(row.left);
+				const leftText = rawLeftW > leftBudget ? truncateToWidth(row.left, leftBudget, "…") : row.left;
+				const leftW = rawLeftW > leftBudget ? visibleWidth(leftText) : rawLeftW;
+				const gap = " ".repeat(Math.max(0, innerW - leftW - rightW));
 				const body = reapplyBgAfterResets(`${rail} ${leftText}${gap}${rightText} `, bgAnsi);
 				const line = `${outerPad}${options.theme.bg(options.bgToken, body)}${outerPad}`;
 				return visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line;
 			});
+			cachedSafeW = safeW;
+			cachedLines = lines;
+			return lines;
 		},
 	};
 }

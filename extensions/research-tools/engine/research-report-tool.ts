@@ -1,6 +1,6 @@
 // `/derinarastir` ve `/literatur` için deterministik motor işlemleri:
 // `kanit_paketi_kur`, `rapor_uret` ve `inceleme_kaydet`.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -77,6 +77,7 @@ import {
 	materializeSnapshots,
 	normalizeSourceIntegrityValue,
 	pickStrongerIntegrity,
+	resolveEvidenceSourcesDir,
 	type CapturedReceipt,
 } from "./research-bundle-tool.js";
 import { clearPendingPayload, sanitizeEvidenceJudgment, savePendingPayload } from "./research-engine-helpers.js";
@@ -177,6 +178,7 @@ export function handleBuildEvidenceBundle(input: {
 			if (norm) inventoryByDoi.set(norm.toLowerCase(), rec);
 		}
 
+		let cachedSourcesLocation: { absolute: string; relative: string } | undefined;
 		const sources = enrichedSources.map((rawSrc) => {
 			const src = rawSrc as EvidenceSource & Record<string, unknown>;
 			const doi = sourceDoiKey(src);
@@ -193,6 +195,11 @@ export function handleBuildEvidenceBundle(input: {
 				resolvedRef = observed.snapshotId;
 			} else if (resolvedStatus && !resolvedRef && inventory) {
 				const invRec = doi ? inventoryByDoi.get(doi) : undefined;
+				if (!cachedSourcesLocation) {
+					const doc = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: input.documentPath, label: "belge", mustExist: true });
+					cachedSourcesLocation = resolveEvidenceSourcesDir(input.workspaceRoot, doc);
+					mkdirSync(cachedSourcesLocation.absolute, { recursive: true });
+				}
 				const invSnap = materializeInventoryIntegritySnapshot({
 					workspaceRoot: input.workspaceRoot,
 					documentPath: input.documentPath,
@@ -202,6 +209,7 @@ export function handleBuildEvidenceBundle(input: {
 					status: resolvedStatus,
 					notices: invRec?.integrityNotices ?? [],
 					capturedAt: inventory.updatedAt ?? inventory.createdAt,
+					resolvedSourcesLocation: cachedSourcesLocation,
 				});
 				if (!snapshotIdSet.has(invSnap.id)) {
 					snapshots.push(invSnap as unknown as EvidenceSnapshot);

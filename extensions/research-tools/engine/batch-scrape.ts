@@ -300,6 +300,20 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	const perDoiChannels: readonly string[] = useBatchedMatrix ? NON_BATCHED_DOI_CHANNELS : SCRAPE_DOI_MATRIX_CHANNELS;
 	const seenPair = new Set<string>();
 	const extraEnrichedRecords: ScrapeRecord[] = [];
+	const recordsByDoiIndex = new Map<string, ScrapeRecord[]>();
+	const indexRecordByDoi = (rec: ScrapeRecord): void => {
+		const key = rec.doi?.toLowerCase();
+		if (!key) return;
+		const bucket = recordsByDoiIndex.get(key);
+		if (bucket) bucket.push(rec);
+		else recordsByDoiIndex.set(key, [rec]);
+	};
+	for (const rec of records) indexRecordByDoi(rec);
+	const pushExtraEnriched = (rec: ScrapeRecord): void => {
+		extraEnrichedRecords.push(rec);
+		indexRecordByDoi(rec);
+	};
+	const lookupDoiTargets = (doiLower: string): ScrapeRecord[] => recordsByDoiIndex.get(doiLower)?.slice() ?? [];
 	let scidbInfraFailures = 0;
 	let scidbCircuitOpen = false;
 	let unpaywallMissingLogged = false;
@@ -313,24 +327,25 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		const hydrated = await runBatchedDoiHydration({ dois: batchDois, workspaceRoot, batchHydrators: deps.batchHydrators, signal: deps.signal, progress: deps.progress });
 		for (const row of hydrated.provenanceRows) provenanceRows.push(row);
 		for (const [doiLower, entries] of hydrated.recordsByDoi.entries()) {
-			const targets = [...records, ...extraEnrichedRecords].filter((r) => r.doi?.toLowerCase() === doiLower);
+			const targets = lookupDoiTargets(doiLower);
 			for (const entry of entries) {
 				const enriched = extractScrapeRecord(entry.raw, entry.source);
 				if (enriched.preprintOfDoi) enqueueDoi(enriched.preprintOfDoi);
 				if (enriched.publishedVersionDoi) enqueueDoi(enriched.publishedVersionDoi);
 				if (enriched.doi && enriched.doi.toLowerCase() !== doiLower) {
 					for (const t of targets) linkPreprintRelation(t, enriched);
-					extraEnrichedRecords.push(enriched);
+					pushExtraEnriched(enriched);
 					enqueueDoi(enriched.doi);
 				} else if (targets.length > 0) {
 					for (const t of targets) mergeScrapeInto(t, enriched);
 				} else {
-					extraEnrichedRecords.push(enriched);
+					pushExtraEnriched(enriched);
 				}
 			}
 		}
 		for (const [doiLower, arxivId] of hydrated.arxivIdsByDoi.entries()) {
-			for (const t of [...records, ...extraEnrichedRecords].filter((r) => r.doi?.toLowerCase() === doiLower)) t.arxivId ??= arxivId;
+			const bucket = recordsByDoiIndex.get(doiLower);
+			if (bucket) for (const t of bucket) t.arxivId ??= arxivId;
 		}
 	};
 
@@ -347,7 +362,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 				if (qIdx >= Math.min(maxQueueIdx, doiQueue.length)) return;
 				doiCursor += 1;
 				const doi = doiQueue[qIdx]!;
-				const targets = [...records, ...extraEnrichedRecords].filter((r) => r.doi?.toLowerCase() === doi.toLowerCase());
+				const targets = lookupDoiTargets(doi.toLowerCase());
 				deps.progress?.setStage("doi_matrix", { status: "running", completed: doiDone, total: doiQueue.length });
 				deps.progress?.update({
 					phase: useBatchedMatrix ? "DOI matrisi yürütülüyor" : "DOI matrisi yürütülüyor",
@@ -435,7 +450,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 							if (enriched.preprintOfDoi) enqueueDoi(enriched.preprintOfDoi);
 							if (enriched.publishedVersionDoi) enqueueDoi(enriched.publishedVersionDoi);
 							if (targets.length === 0 || (enriched.doi && enriched.doi.toLowerCase() !== doi.toLowerCase())) {
-								extraEnrichedRecords.push(enriched);
+								pushExtraEnriched(enriched);
 								if (enriched.doi) enqueueDoi(enriched.doi);
 							} else {
 								for (const t of targets) mergeScrapeInto(t, enriched);

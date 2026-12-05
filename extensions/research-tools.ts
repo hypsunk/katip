@@ -12,7 +12,6 @@ import { registerDocxFallback } from "./research-tools/providers/docx-fallback.j
 import { installKatipEditor, installKatipWorkingIndicator } from "./research-tools/ui/editor.js";
 import { registerPubMedFetchFallback } from "./research-tools/databases/fetch-content-pubmed.js";
 import { registerWebFetchFallback } from "./research-tools/databases/fetch-content-fallback.js";
-import { closeFetchBrowser } from "./research-tools/databases/fetch-web-browser.js";
 import { hideCommandsFromAutocomplete, hiddenCommandNames } from "./research-tools/ui/command-filter.js";
 import { createKatipCommandAutocomplete } from "./research-tools/ui/command-autocomplete.js";
 import { registerKatipCommandWizard } from "./research-tools/ui/command-wizard.js";
@@ -45,10 +44,25 @@ import { installKatipTitle } from "./research-tools/ui/title.js";
 import { registerKatipToolRenderers } from "./research-tools/ui/tool-renderers.js";
 import { APP_ROOT } from "./research-tools/shared.js";
 
+const FETCH_BROWSER_TRIGGER_TOOLS = new Set([
+	"fetch_content",
+	"katip_kimlik_uzlastir",
+	"katip_scrape",
+	"katip_science_database_search",
+	"katip_kesif",
+	"katip_arastirma",
+]);
+
 export default function researchTools(pi: ExtensionAPI): void {
 	const cache: { agentSummaryPromise?: Promise<{ agents: string[]; chains: string[] }> } = {};
 	// Pi keeps every wrapper added here, so a resumed or switched session must not add a second one.
 	let autocompleteFilterInstalled = false;
+	let fetchBrowserMaybeUsed = false;
+	const markFetchBrowserMaybeUsed = (event: { toolName: string }): void => {
+		if (!fetchBrowserMaybeUsed && FETCH_BROWSER_TRIGGER_TOOLS.has(event.toolName)) {
+			fetchBrowserMaybeUsed = true;
+		}
+	};
 
 	registerKatipToolRenderers(pi);
 	registerKatipMessageRenderers(pi);
@@ -72,9 +86,14 @@ export default function researchTools(pi: ExtensionAPI): void {
 		}
 		await installKatipHeader(pi, ctx, cache);
 	});
-	pi.on("session_shutdown", () => {
-		void closeScidbBrowserIfOpen();
-		void closeFetchBrowser();
+	pi.on("tool_call", markFetchBrowserMaybeUsed);
+	pi.on("tool_result", markFetchBrowserMaybeUsed);
+	pi.on("session_shutdown", async () => {
+		const tasks: Promise<unknown>[] = [Promise.resolve().then(() => closeScidbBrowserIfOpen())];
+		if (fetchBrowserMaybeUsed) {
+			tasks.push(import("./research-tools/databases/fetch-web-browser.js").then((m) => m.closeFetchBrowser()));
+		}
+		await Promise.allSettled(tasks);
 	});
 
 	registerAlphaTools(pi);

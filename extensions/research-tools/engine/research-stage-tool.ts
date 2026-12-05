@@ -164,8 +164,10 @@ export async function handlePublishRun(input: {
 			? publicationRuntime.resolvePublicationLibraryInput(input.workspace, state)
 			: undefined;
 
+		let cachedLibraryRecords: ReturnType<typeof collectPublishedLibraryRecords> | undefined;
 		if (input.dogrula) {
 			const records = collectPublishedLibraryRecords(input.workspace, state, libraryInput as never);
+			cachedLibraryRecords = records;
 			if (records.length > 0) {
 				const gate = await verifySourcesGate(records, {
 					strict: Boolean(input.kati),
@@ -193,7 +195,7 @@ export async function handlePublishRun(input: {
 		let libraryPath: string | undefined;
 		if (input.saveToLibrary !== false) {
 			try {
-				const records = collectPublishedLibraryRecords(input.workspace, state, libraryInput as never);
+				const records = cachedLibraryRecords ?? collectPublishedLibraryRecords(input.workspace, state, libraryInput as never);
 				if (records.length > 0) {
 					const libResult = upsertRecordsToLibrary({ workspace: input.workspace, records });
 					libraryAdded = libResult.added;

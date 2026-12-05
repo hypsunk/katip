@@ -28,6 +28,7 @@ import {
 import { parsePubmedArticles } from "../databases/science-database-pubmed-parsers.js";
 import { withCrossrefPacing, type ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 import type { ToolProgressReporter } from "../ui/tool-progress.js";
+import { runWithBoundedConcurrency } from "../shared.js";
 import {
 	attachPmcFullTextLinks,
 	buildPmcFullTextLinks,
@@ -252,7 +253,7 @@ async function hydrateEuropePmcBatch(
 	const requested = new Set(dois.map((d) => d.toLowerCase()));
 	const postUrl = new URL(`${EUROPE_PMC_REST_BASE}/searchPOST`);
 
-	for (const chunk of chunkArray(dois, EUROPE_PMC_BATCH_CHUNK)) {
+	await runWithBoundedConcurrency(chunkArray(dois, EUROPE_PMC_BATCH_CHUNK), 3, async (chunk) => {
 		checkAborted(ctx.signal);
 		const payload = await fetchEuropePmcPostJson(postUrl, {
 			query: chunk.map((d) => `DOI:"${d.replace(/"/g, '\\"')}"`).join(" OR "),
@@ -284,7 +285,7 @@ async function hydrateEuropePmcBatch(
 				url: src && id ? `https://europepmc.org/article/${encodeURIComponent(src)}/${encodeURIComponent(id)}` : `https://doi.org/${doi}`,
 			});
 		}
-	}
+	});
 	return out;
 }
 

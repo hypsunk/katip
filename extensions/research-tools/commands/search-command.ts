@@ -201,12 +201,16 @@ export function saveSingleSearchRecordToLibrary(
 	const normDoi = normalizeDoi(rawDoi);
 	const normTitle = normalizeTitle(collapse(String(row.title ?? row.titleTr ?? row.display_name ?? "")));
 	const rowUrl = typeof row.url === "string" && row.url.trim() ? row.url.trim() : (readTarget(row) ?? rowLinks(row)[0]?.url);
-	const matched = saved.entries.find((entry) => {
-		if (normDoi && normalizeDoi(entry.doi ?? "") === normDoi) return true;
-		if (normTitle && normalizeTitle(entry.title ?? "") === normTitle) return true;
-		if (rowUrl && entry.url === rowUrl) return true;
-		return false;
-	}) ?? (saved.added > 0 ? saved.entries.at(-1) : undefined);
+	let matched = normDoi
+		? saved.entries.find((entry) => entry.doi && normalizeDoi(entry.doi) === normDoi)
+		: undefined;
+	if (!matched && rowUrl) {
+		matched = saved.entries.find((entry) => entry.url === rowUrl);
+	}
+	if (!matched && normTitle) {
+		matched = saved.entries.find((entry) => entry.title && normalizeTitle(entry.title) === normTitle);
+	}
+	if (!matched && saved.added > 0) matched = saved.entries.at(-1);
 	return { ...saved, citekey: matched?.citekey };
 }
 
@@ -733,6 +737,12 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 		}
 	};
 
+	const indexedSiteCompletions = SEARCH_SITES.map((site) => ({
+		foldedId: fold(site.id),
+		foldedLabel: fold(site.label),
+		item: { value: site.id, label: site.id, description: `${site.label} — ${site.description}` },
+	}));
+
 	pi.registerCommand("arama", {
 		description:
 			"KATIP'in okuyabildiği kaynakları listeler, tek kaynakta sayfalı arama yapar ve bir sonucu okur: /arama <kaynak> [--sayfa <no>] [--oku <no>] [--kaydet] <sorgu>.",
@@ -740,8 +750,9 @@ export function registerSearchCommand(pi: ExtensionAPI, deps: SearchCommandDeps 
 			const trimmedStart = prefix.trimStart();
 			if (!/\s/u.test(trimmedStart)) {
 				const folded = fold(trimmedStart);
-				const matches = SEARCH_SITES.filter((site) => !folded || fold(site.id).startsWith(folded) || fold(site.label).includes(folded));
-				return matches.map((site) => ({ value: site.id, label: site.id, description: `${site.label} — ${site.description}` }));
+				return folded
+					? indexedSiteCompletions.filter((e) => e.foldedId.startsWith(folded) || e.foldedLabel.includes(folded)).map((e) => e.item)
+					: indexedSiteCompletions.map((e) => e.item);
 			}
 			if (/\s$/u.test(prefix)) return null;
 			const lastToken = trimmedStart.split(/\s+/u).at(-1) ?? "";

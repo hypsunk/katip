@@ -103,32 +103,28 @@ function isFenceClose(markdown: string, lineStart: number, fenceChar: "`" | "~",
 }
 
 function findClosingBackticks(markdown: string, start: number, tickLen: number): number {
-	let pos = start;
-	while (pos < markdown.length) {
-		if (markdown[pos] === "`") {
-			let run = 0;
-			while (pos + run < markdown.length && markdown[pos + run] === "`") {
-				run += 1;
-			}
-			if (run === tickLen) return pos + run;
-			pos += run;
-			continue;
+	let pos = markdown.indexOf("`", start);
+	while (pos !== -1) {
+		let run = 1;
+		while (pos + run < markdown.length && markdown[pos + run] === "`") {
+			run += 1;
 		}
-		pos += 1;
+		if (run === tickLen) return pos + run;
+		pos = markdown.indexOf("`", pos + run);
 	}
 	return -1;
 }
 
 function findClosingBlockMath(markdown: string, start: number): number {
-	let pos = start;
-	while (pos < markdown.length - 1) {
-		if (markdown[pos] === "$" && markdown[pos + 1] === "$" && !isEscapedAt(markdown, pos)) {
-			return pos;
-		}
-		pos += 1;
+	let pos = markdown.indexOf("$$", start);
+	while (pos !== -1) {
+		if (!isEscapedAt(markdown, pos)) return pos;
+		pos = markdown.indexOf("$$", pos + 1);
 	}
 	return -1;
 }
+
+const SPECIAL_MATH_SCAN_RE = /[`$\n]/g;
 
 /**
  * Markdown içindeki `$$...$$` ve `$...$` LaTeX formüllerini terminal uyumlu Unicode metne çevirir.
@@ -137,9 +133,17 @@ function findClosingBlockMath(markdown: string, start: number): number {
 export function renderMarkdownLatex(markdown: string): string {
 	if (!markdown.includes("$")) return markdown;
 
-	const out: string[] = [];
+	let out: string[] | undefined;
+	let chunkStart = 0;
 	let i = 0;
 	const len = markdown.length;
+
+	const replaceRange = (start: number, end: number, replacement: string) => {
+		out ??= [];
+		if (start > chunkStart) out.push(markdown.slice(chunkStart, start));
+		out.push(replacement);
+		chunkStart = end;
+	};
 
 	while (i < len) {
 		if (i === 0 || markdown[i - 1] === "\n") {
@@ -153,40 +157,32 @@ export function renderMarkdownLatex(markdown: string): string {
 					const nextNl = markdown.indexOf("\n", pos);
 					pos = nextNl === -1 ? len : nextNl + 1;
 				}
-				const end = closeEnd ?? len;
-				out.push(markdown.slice(i, end));
-				i = end;
+				i = closeEnd ?? len;
 				continue;
 			}
 		}
 
-		if (markdown[i] === "`" && !isEscapedAt(markdown, i)) {
-			let tickLen = 0;
+		const cur = markdown[i]!;
+		if (cur === "`" && !isEscapedAt(markdown, i)) {
+			let tickLen = 1;
 			while (i + tickLen < len && markdown[i + tickLen] === "`") {
 				tickLen += 1;
 			}
 			const closeEnd = findClosingBackticks(markdown, i + tickLen, tickLen);
-			if (closeEnd !== -1) {
-				out.push(markdown.slice(i, closeEnd));
-				i = closeEnd;
-			} else {
-				out.push(markdown.slice(i, i + tickLen));
-				i += tickLen;
-			}
+			i = closeEnd !== -1 ? closeEnd : i + tickLen;
 			continue;
 		}
 
-		if (markdown[i] === "$" && !isEscapedAt(markdown, i)) {
+		if (cur === "$" && !isEscapedAt(markdown, i)) {
 			if (markdown[i + 1] === "$") {
 				const closeIdx = findClosingBlockMath(markdown, i + 2);
 				if (closeIdx !== -1) {
 					const expr = markdown.slice(i + 2, closeIdx).trim();
 					const rendered = expr ? renderLatex(expr, { display: true }) : undefined;
-					out.push(rendered !== undefined ? rendered : markdown.slice(i, closeIdx + 2));
+					if (rendered !== undefined) replaceRange(i, closeIdx + 2, rendered);
 					i = closeIdx + 2;
 					continue;
 				}
-				out.push("$$");
 				i += 2;
 				continue;
 			}
@@ -217,17 +213,25 @@ export function renderMarkdownLatex(markdown: string): string {
 					}
 				}
 				if (matchedEnd !== -1) {
-					out.push(renderedInline !== undefined ? renderedInline : markdown.slice(i, matchedEnd));
+					if (renderedInline !== undefined) replaceRange(i, matchedEnd, renderedInline);
 					i = matchedEnd;
 					continue;
 				}
 			}
 		}
 
-		out.push(markdown[i]!);
-		i += 1;
+		if (cur === "\n") {
+			i += 1;
+			continue;
+		}
+		SPECIAL_MATH_SCAN_RE.lastIndex = i + 1;
+		const nextMatch = SPECIAL_MATH_SCAN_RE.exec(markdown);
+		if (!nextMatch) break;
+		i = nextMatch[0] === "\n" ? nextMatch.index + 1 : nextMatch.index;
 	}
 
+	if (!out) return markdown;
+	if (chunkStart < len) out.push(markdown.slice(chunkStart));
 	return out.join("");
 }
 

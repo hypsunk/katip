@@ -24,11 +24,17 @@ const IN_TEXT_EXAMPLES: Readonly<Record<CitationPreviewStyle, { tr: string; en: 
 	numeric: { tr: "[1]", en: "[1]", desc: "Genel sıralı numaralı biçim" },
 };
 
+const CITATION_PREVIEW_CACHE = new Map<string, readonly string[]>();
+
 export function renderCitationPreview(
 	style: string,
 	locale: CitationPreviewLocale = "tr-TR",
 ): string[] {
-	const key = (style.trim().toLowerCase() in IN_TEXT_EXAMPLES ? style.trim().toLowerCase() : "apa") as CitationPreviewStyle;
+	const lowered = style.trim().toLowerCase();
+	const key = (lowered in IN_TEXT_EXAMPLES ? lowered : "apa") as CitationPreviewStyle;
+	const cacheKey = `${key}:${locale}`;
+	const cached = CITATION_PREVIEW_CACHE.get(cacheKey);
+	if (cached) return [...cached];
 	const info = IN_TEXT_EXAMPLES[key];
 	const inText = locale === "en-US" ? info.en : info.tr;
 	let bibLine: string;
@@ -37,9 +43,11 @@ export function renderCitationPreview(
 	} catch {
 		bibLine = "Yılmaz, A., & Demir, A. (2024). Klinik Karar Destek Sistemlerinde Büyük Dil Modellerinin Doğruluğu.";
 	}
-	return [
+	const lines = [
 		`Stil: ${key.toUpperCase()} — ${info.desc}`,
 		`Metin içi örnek: Bulgular bunu desteklemektedir ${inText}.`,
 		`Kaynakça: ${bibLine}`,
 	];
+	CITATION_PREVIEW_CACHE.set(cacheKey, lines);
+	return [...lines];
 }

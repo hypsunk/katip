@@ -9,16 +9,29 @@ const SECTION_ALIASES: Record<string, string[]> = {
 	conclusion: ["conclusion", "conclusions", "closing"],
 };
 
+const ALIAS_TO_SECTION = new Map<string, string>();
+for (const [section, aliases] of Object.entries(SECTION_ALIASES)) {
+	for (const alias of aliases) ALIAS_TO_SECTION.set(alias, section);
+}
+const MAX_HEADING_TRIMMED_LEN = 80;
+const LEADING_HASH_RE = /^[#\s]+/;
+const LEADING_NUM_RE = /^[0-9]+(?:\.[0-9]+)*\s+/;
+const NON_ALPHA_RE = /[^a-z\s]/g;
+const MULTI_SPACE_RE = /\s+/g;
+const MD_HEADING_RE = /^\s*(#{1,6})\s+\S/;
+const NUM_CLOSING_RE = /^\s*[0-9]{1,2}\.?\s+[A-Z][A-Za-z\s\-/]{1,60}:?\s*$/;
+const CAPS_CLOSING_RE = /^[A-Z][A-Z\s\-/]{2,40}:?$/;
+
 type SectionMap = Record<string, unknown>;
 
 function normalizeToken(value: string): string {
 	return value
 		.trim()
 		.toLowerCase()
-		.replace(/^[#\s]+/, "")
-		.replace(/^[0-9]+(?:\.[0-9]+)*\s+/, "")
-		.replace(/[^a-z\s]/g, " ")
-		.replace(/\s+/g, " ")
+		.replace(LEADING_HASH_RE, "")
+		.replace(LEADING_NUM_RE, "")
+		.replace(NON_ALPHA_RE, " ")
+		.replace(MULTI_SPACE_RE, " ")
 		.trim();
 }
 
@@ -29,11 +42,7 @@ function toRecord(value: unknown): Record<string, unknown> | undefined {
 
 function canonicalizeSection(value: string): string | undefined {
 	const token = normalizeToken(value);
-	if (!token) return undefined;
-	for (const [section, aliases] of Object.entries(SECTION_ALIASES)) {
-		if (aliases.includes(token)) return section;
-	}
-	return undefined;
+	return token ? ALIAS_TO_SECTION.get(token) : undefined;
 }
 
 function buildSectionList(section?: string, sections?: string[]): string[] {
@@ -80,17 +89,19 @@ function pickObjectSections(content: unknown, requested: string[]): SectionMap {
 }
 
 function markdownHeadingLevel(line: string): number {
-	const match = line.match(/^\s*(#{1,6})\s+\S/);
+	const match = MD_HEADING_RE.exec(line);
 	return match?.[1] ? match[1].length : 0;
 }
 
-function isClosingSectionHeading(line: string, activeLevel: number, activeSection: string, maybeSection: string | undefined): boolean {
+function isClosingSectionHeading(line: string, trimmed: string, activeLevel: number, activeSection: string, maybeSection: string | undefined): boolean {
 	if (maybeSection && maybeSection !== activeSection) return true;
-	const level = markdownHeadingLevel(line);
-	if (level > 0) return activeLevel === 0 || level <= activeLevel;
-	if (/^\s*[0-9]{1,2}\.?\s+[A-Z][A-Za-z\s\-/]{1,60}:?\s*$/.test(line)) return true;
-	const trimmed = line.trim();
-	if (/^[A-Z][A-Z\s\-/]{2,40}:?$/.test(trimmed) && trimmed.split(/\s+/).length <= 5) return true;
+	const first = trimmed.charCodeAt(0);
+	if (first === 35 /* '#' */) {
+		const level = markdownHeadingLevel(line);
+		if (level > 0) return activeLevel === 0 || level <= activeLevel;
+	}
+	if (first >= 48 && first <= 57 && trimmed.length <= 68 && NUM_CLOSING_RE.test(line)) return true;
+	if (first >= 65 && first <= 90 && trimmed.length <= 42 && CAPS_CLOSING_RE.test(trimmed) && trimmed.split(/\s+/).length <= 5) return true;
 	return false;
 }
 
@@ -98,28 +109,41 @@ function pickTextSections(content: string, requested: string[]): SectionMap {
 	const selected: SectionMap = {};
 	if (!requested.length) return selected;
 
+	const requestedSet = new Set(requested);
 	const lines = content.split(/\r?\n/);
 	let activeSection: string | undefined;
+	let activeBuffer: string[] | undefined;
 	let activeLevel = 0;
 	const buffers = new Map<string, string[]>();
 
-	for (const line of lines) {
-		const maybeSection = canonicalizeSection(line);
-		if (maybeSection && requested.includes(maybeSection)) {
+	for (let i = 0; i < lines.length; i += 1) {
+		const line = lines[i]!;
+		const trimmed = line.trim();
+		const shortEnough = trimmed.length > 0 && trimmed.length <= MAX_HEADING_TRIMMED_LEN;
+		const maybeSection = shortEnough ? canonicalizeSection(trimmed) : undefined;
+		if (maybeSection && requestedSet.has(maybeSection)) {
 			activeSection = maybeSection;
-			activeLevel = markdownHeadingLevel(line);
-			if (!buffers.has(maybeSection)) buffers.set(maybeSection, []);
+			activeLevel = trimmed.charCodeAt(0) === 35 ? markdownHeadingLevel(line) : 0;
+			activeBuffer = buffers.get(maybeSection);
+			if (!activeBuffer) {
+				activeBuffer = [];
+				buffers.set(maybeSection, activeBuffer);
+			}
 			continue;
 		}
 
-		if (activeSection && isClosingSectionHeading(line, activeLevel, activeSection, maybeSection)) {
-			activeSection = undefined;
-			activeLevel = 0;
+		if (activeSection && trimmed.length > 0) {
+			const c0 = trimmed.charCodeAt(0);
+			if (maybeSection || c0 === 35 || (shortEnough && ((c0 >= 48 && c0 <= 57) || (c0 >= 65 && c0 <= 90)))) {
+				if (isClosingSectionHeading(line, trimmed, activeLevel, activeSection, maybeSection)) {
+					activeSection = undefined;
+					activeBuffer = undefined;
+					activeLevel = 0;
+				}
+			}
 		}
 
-		if (activeSection) {
-			buffers.get(activeSection)?.push(line);
-		}
+		if (activeBuffer) activeBuffer.push(line);
 	}
 
 	for (const section of requested) {

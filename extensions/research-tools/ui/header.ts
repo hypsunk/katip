@@ -6,14 +6,15 @@ import { join, resolve as resolvePath } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, type Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-import { resolveActiveDocxExport } from "../../../dist/docx/settings.js";
+import { getConfiguredDocxExport, normalizeDocxExportFormat } from "../../../dist/docx/settings.js";
 import { readPromptSpecs } from "../../../metadata/commands.mjs";
-import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library-store.mjs";
 import { labelDocxModeTr } from "./labels-tr.js";
+import { readCachedReferenceLibraryCount } from "./pipeline-widget.js";
 
 import {
 	APP_ROOT,
-	hasExecutableOnPath,
+	createStatFileCache,
+	hasExecutableOnPathAsync,
 	KATIP_AGENT_LOGO,
 	KATIP_VERSION,
 } from "../shared.js";
@@ -250,20 +251,25 @@ type SystemResources = {
 };
 
 let cachedResources: SystemResources | null = null;
+let pendingResources: Promise<SystemResources> | null = null;
+const HEADER_SETTINGS_CACHE = createStatFileCache<{ katipUi?: { animations?: boolean; compactHeader?: string }; docxFormat: ReturnType<typeof getConfiguredDocxExport>["format"] }>(4);
+const BOUND_SUMMARY_PI = new WeakSet<object>();
+const BOUND_ANIM_CTRL = new WeakMap<object, { onStart: () => void; onSettled: () => void; onShutdown: () => void }>();
 
-function detectSystemResources(): SystemResources {
-	if (cachedResources) return cachedResources;
-	const cpuList = cpus();
-	const ramTotal = `${Math.round(totalmem() / (1024 ** 3))}GB`;
-	cachedResources = {
-		cpu: cpuList[0]?.model?.trim() ?? "",
-		cores: cpuList.length,
-		ramTotal,
-		ramFree: "",
-		gpu: null,
-		docker: hasExecutableOnPath("docker"),
-	};
-	return cachedResources;
+function detectSystemResourcesAsync(): Promise<SystemResources> {
+	if (cachedResources) return Promise.resolve(cachedResources);
+	return (pendingResources ??= hasExecutableOnPathAsync("docker").then((docker) => {
+		const cpuList = cpus();
+		cachedResources = {
+			cpu: cpuList[0]?.model?.trim() ?? "",
+			cores: cpuList.length,
+			ramTotal: `${Math.round(totalmem() / (1024 ** 3))}GB`,
+			ramFree: "",
+			gpu: null,
+			docker,
+		};
+		return cachedResources;
+	}));
 }
 
 const AGENT_ROLE_LABELS: Record<string, string> = {
@@ -465,18 +471,23 @@ function equalizeCardPair(
 	return combined;
 }
 
+function readCachedHeaderSettings(): { katipUi?: { animations?: boolean; compactHeader?: string }; docxLabel: string } {
+	const settingsPath = resolvePath(getAgentDir(), "settings.json");
+	const raw = HEADER_SETTINGS_CACHE.get(settingsPath, () => {
+		let katipUi: { animations?: boolean; compactHeader?: string } | undefined;
+		try { katipUi = (JSON.parse(readFileSync(settingsPath, "utf8")) as { katipUi?: { animations?: boolean; compactHeader?: string } }).katipUi; } catch {}
+		let docxFormat: ReturnType<typeof getConfiguredDocxExport>["format"] = "kaeu";
+		try { docxFormat = getConfiguredDocxExport(settingsPath).format; } catch {}
+		return { katipUi, docxFormat };
+	});
+	const activeFormat = normalizeDocxExportFormat(process.env.KATIP_DOCX_FORMAT) ?? raw.docxFormat;
+	return { katipUi: raw.katipUi, docxLabel: labelDocxModeTr(activeFormat) };
+}
+
 function readHeaderUiPrefs(): { animations: boolean; compactHeader: "auto" | "always" | "never" } {
-	try {
-		const raw = JSON.parse(readFileSync(resolvePath(getAgentDir(), "settings.json"), "utf8")) as {
-			katipUi?: { animations?: boolean; compactHeader?: string };
-		};
-		const animations = raw.katipUi?.animations !== false && process.env.KATIP_NO_ANIM !== "1";
-		const mode = raw.katipUi?.compactHeader;
-		const compactHeader = mode === "always" || mode === "never" ? mode : "auto";
-		return { animations, compactHeader };
-	} catch {
-		return { animations: process.env.KATIP_NO_ANIM !== "1", compactHeader: "auto" };
-	}
+	const { katipUi } = readCachedHeaderSettings();
+	const mode = katipUi?.compactHeader;
+	return { animations: katipUi?.animations !== false && process.env.KATIP_NO_ANIM !== "1", compactHeader: mode === "always" || mode === "never" ? mode : "auto" };
 }
 
 type WorkspaceSummary = {
@@ -488,7 +499,7 @@ type WorkspaceSummary = {
 };
 
 const WORKSPACE_SUMMARY_TTL_MS = 2_000;
-let cachedWorkspaceSummary: { cwd: string; at: number; value: WorkspaceSummary } | null = null;
+let cachedWorkspaceSummary: { cwd: string; at: number; docxEnv: string | undefined; value: WorkspaceSummary } | null = null;
 
 function invalidateWorkspaceSummaryCache(): void {
 	cachedWorkspaceSummary = null;
@@ -496,7 +507,8 @@ function invalidateWorkspaceSummaryCache(): void {
 
 function summarizeWorkspaceLive(cwd: string): WorkspaceSummary {
 	const now = Date.now();
-	if (cachedWorkspaceSummary && cachedWorkspaceSummary.cwd === cwd && now - cachedWorkspaceSummary.at < WORKSPACE_SUMMARY_TTL_MS) {
+	const docxEnv = process.env.KATIP_DOCX_FORMAT;
+	if (cachedWorkspaceSummary && cachedWorkspaceSummary.cwd === cwd && cachedWorkspaceSummary.docxEnv === docxEnv && now - cachedWorkspaceSummary.at < WORKSPACE_SUMMARY_TTL_MS) {
 		return cachedWorkspaceSummary.value;
 	}
 	let resumableRuns = 0;
@@ -511,15 +523,11 @@ function summarizeWorkspaceLive(cwd: string): WorkspaceSummary {
 		if (existsSync(outDir)) {
 			outputFiles = readdirSync(outDir, { withFileTypes: true }).filter((e) => e.isFile() && !e.name.startsWith(".")).length;
 		}
-		libraryCount = readReferenceLibrary(cwd).entries.length;
+		libraryCount = readCachedReferenceLibraryCount(cwd);
 	} catch {}
-	let docxLabel = "KAEÜ Tez";
-	try {
-		const active = resolveActiveDocxExport(resolvePath(getAgentDir(), "settings.json"));
-		docxLabel = labelDocxModeTr(active.format);
-	} catch {}
+	const docxLabel = readCachedHeaderSettings().docxLabel;
 	const value: WorkspaceSummary = { resumableRuns, outputFiles, libraryCount, docxLabel, isEmpty: resumableRuns === 0 && outputFiles === 0 && libraryCount === 0 };
-	cachedWorkspaceSummary = { cwd, at: now, value };
+	cachedWorkspaceSummary = { cwd, at: now, docxEnv, value };
 	return value;
 }
 
@@ -532,8 +540,7 @@ export function installKatipHeader(
 
 	cache.agentSummaryPromise ??= buildAgentCatalogSummary();
 
-	return cache.agentSummaryPromise.then((agentData) => {
-		const resources = detectSystemResources();
+	return Promise.all([cache.agentSummaryPromise, detectSystemResourcesAsync()]).then(([agentData, resources]) => {
 		const allCommands = pi.getCommands();
 		const loadedCommandNames = new Set(allCommands.map((cmd) => cmd.name));
 		const workflows = getResearchWorkflows(pi);
@@ -614,26 +621,27 @@ export function installKatipHeader(
 				timer.unref?.();
 
 				if (typeof pi.on === "function") {
-					pi.on("agent_start", () => {
-						if (!paused) {
-							pausedElapsed = Math.max(0, Date.now() - startAt);
-							paused = true;
-						}
+					const prevCtrl = BOUND_ANIM_CTRL.get(pi);
+					prevCtrl?.onShutdown();
+					BOUND_ANIM_CTRL.set(pi, {
+						onStart: () => { if (!paused) { pausedElapsed = Math.max(0, Date.now() - startAt); paused = true; } },
+						onSettled: () => { if (paused) { paused = false; startAt = Date.now() - Math.max(pausedElapsed, HEADER_ENTRANCE_MS); clearAnimTimer(); } },
+						onShutdown: () => clearAnimTimer(),
 					});
-					pi.on("agent_settled", () => {
-						if (paused) {
-							paused = false;
-							startAt = Date.now() - Math.max(pausedElapsed, HEADER_ENTRANCE_MS);
-							clearAnimTimer();
-						}
-					});
-					pi.on("session_shutdown", () => clearAnimTimer());
+					if (!prevCtrl) {
+						pi.on("agent_start", () => BOUND_ANIM_CTRL.get(pi)?.onStart());
+						pi.on("agent_settled", () => BOUND_ANIM_CTRL.get(pi)?.onSettled());
+						pi.on("session_shutdown", () => BOUND_ANIM_CTRL.get(pi)?.onShutdown());
+					}
 				}
 			}
-			if (typeof pi.on === "function") {
+			if (typeof pi.on === "function" && !BOUND_SUMMARY_PI.has(pi)) {
+				BOUND_SUMMARY_PI.add(pi);
 				pi.on("tool_result", invalidateWorkspaceSummaryCache);
 				pi.on("agent_end", invalidateWorkspaceSummaryCache);
 			}
+			let cachedIdleKey = "";
+			let cachedIdleLines: string[] | null = null;
 
 			const render = (width: number): string[] => {
 				const safeW = Math.max(1, Math.floor(width));
@@ -662,12 +670,14 @@ export function installKatipHeader(
 
 				const modelLabel = getCurrentModelLabel(ctx);
 				const sessionId = ctx.sessionManager.getSessionName()?.trim() || ctx.sessionManager.getSessionId();
+				const ws = summarizeWorkspaceLive(ctx.cwd);
+				const idleKey = !isEntrance ? `${safeW}\0${heightMode}\0${modelLabel}\0${sessionId}\0${ctx.cwd}\0${ws.resumableRuns}:${ws.outputFiles}:${ws.libraryCount}:${ws.docxLabel}` : "";
+				if (!isEntrance && cachedIdleLines && cachedIdleKey === idleKey) return cachedIdleLines;
 				const dirLabel = formatHeaderPath(ctx.cwd);
 				const sysParts = [`${resources.cores} çekirdek`, resources.ramTotal];
 				if (resources.docker) sysParts.push("docker");
 				const sysSummary = sysParts.join(" · ");
 				const agentsSummary = agentLabels.length > 0 ? agentLabels.join(" · ") : "Araştırmacı · Hakem · Doğrulayıcı";
-				const ws = summarizeWorkspaceLive(ctx.cwd);
 				const starterCommands = resolveStarterCommands(loadedCommandNames);
 				const wsSummary = ws.isEmpty
 					? formatStarterSentence(starterCommands)
@@ -682,6 +692,7 @@ export function installKatipHeader(
 					push(renderBentoCardLine(theme, gridW, "userMessageBg", "mdLink", theme.fg(ws.isEmpty ? "accent" : "dim", wsSummary)));
 					push(theme.fg("dim", centerText(truncateVisible(FOOTER_HINT, gridW), gridW)));
 					push("");
+					if (!isEntrance) { cachedIdleKey = idleKey; cachedIdleLines = lines; }
 					return lines;
 				}
 
@@ -765,12 +776,13 @@ export function installKatipHeader(
 				if (isWide) push("");
 				push(theme.fg("dim", centerText(truncateVisible(FOOTER_HINT, gridW), gridW)));
 				push("");
+				if (!isEntrance) { cachedIdleKey = idleKey; cachedIdleLines = lines; }
 				return lines;
 			};
 
 			return {
 				render,
-				invalidate() {},
+				invalidate() { cachedIdleLines = null; },
 				dispose() {
 					clearAnimTimer();
 				},

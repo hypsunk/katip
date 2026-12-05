@@ -12,14 +12,92 @@ import {
 } from "../../../scripts/lib/research/preprint-linker.mjs";
 import type { CanonicalRecord } from "../../../scripts/lib/research/index.mjs";
 
+const HYDRATED_FP = new WeakMap<CanonicalRecord, string>();
+const RAW_HINT_KEYS = [
+	"published", "relation", "vor", "publishedDoi", "journalDoi", "vorDoi", "preprintDoi",
+	"DOI", "doi_url", "arxiv_id", "journal", "server",
+	"authorships", "author", "creators", "authorList", "contributors",
+	"authorString", "firstAuthor", "first_author", "leadSponsor", "organization",
+] as const;
+const TYPE_KEYS = [
+	"type", "type_crossref", "pubType", "publicationType", "publicationTypes", "articleTypes", "studyDesign",
+] as const;
+
+function encodeOptStr(v: unknown): string | null {
+	if (v === undefined || v === null) return "-";
+	if (typeof v !== "string") return null;
+	return `${v.length}:${v}`;
+}
+
+function encodeOptStrList(v: unknown, allowSingleString: boolean): string | null {
+	if (v === undefined || v === null) return "-";
+	if (typeof v === "string") return allowSingleString ? `s${v.length}:${v}` : null;
+	if (!Array.isArray(v)) return null;
+	let out = `[${v.length}`;
+	for (let i = 0; i < v.length; i += 1) {
+		const item = v[i];
+		if (typeof item !== "string") return null;
+		out += `,${item.length}:${item}`;
+	}
+	return `${out}]`;
+}
+
+function encodeAuthorProfiles(v: unknown): string | null {
+	if (v === undefined || v === null) return "-";
+	if (!Array.isArray(v)) return null;
+	let out = `[${v.length}`;
+	for (let i = 0; i < v.length; i += 1) {
+		const item = v[i];
+		if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+		const rec = item as Record<string, unknown>;
+		for (const key in rec) {
+			if (Object.hasOwn(rec, key) && key !== "canonicalName" && key !== "orcid" && key !== "aliases") return null;
+		}
+		const name = encodeOptStr(rec.canonicalName);
+		const orcid = encodeOptStr(rec.orcid);
+		const aliases = encodeOptStrList(rec.aliases, false);
+		if (name === null || orcid === null || aliases === null) return null;
+		out += `{${name}|${orcid}|${aliases}}`;
+	}
+	return `${out}]`;
+}
+
+function hydrationFingerprint(record: CanonicalRecord): string | null {
+	const raw = record as CanonicalRecord & Record<string, unknown>;
+	for (let i = 0; i < RAW_HINT_KEYS.length; i += 1) {
+		if (raw[RAW_HINT_KEYS[i]!] !== undefined) return null;
+	}
+	const parts: string[] = [raw.isPreprint === true ? "1" : "0"];
+	for (const field of [raw.doi, raw.doiUrl, raw.url, raw.arxivId, raw.venue, raw.preprintOfDoi, raw.publishedVersionDoi, raw.source]) {
+		const enc = encodeOptStr(field);
+		if (enc === null) return null;
+		parts.push(enc);
+	}
+	for (let i = 0; i < TYPE_KEYS.length; i += 1) {
+		const enc = encodeOptStrList(raw[TYPE_KEYS[i]!], true);
+		if (enc === null) return null;
+		parts.push(enc);
+	}
+	const sourcesEnc = encodeOptStrList(raw.sources, false);
+	const authorsEnc = encodeOptStrList(raw.authors, false);
+	const profilesEnc = encodeAuthorProfiles(raw.authorProfiles);
+	if (sourcesEnc === null || authorsEnc === null || profilesEnc === null) return null;
+	parts.push(sourcesEnc, authorsEnc, profilesEnc);
+	return parts.join("|");
+}
+
 /**
  * Eski envanter kayıtları veya ham `extraRecords` üzerinde eksik kalmış ön baskı
  * bağlantısı (`published`, `relation["is-preprint-of"]`, `vor.vorDoi`) ve
- * `authorProfiles` alanlarını tamamlar.
+ * `authorProfiles` alanlarını tamamlar. Değişmeyen kayıtları yeniden ayrıştırmaz.
  */
 export function hydratePreprintAndAuthorMetadata(records: CanonicalRecord[]): CanonicalRecord[] {
 	return records.map((record) => {
 		const raw = record as CanonicalRecord & Record<string, unknown>;
+		const fp = hydrationFingerprint(record);
+		if (fp !== null && HYDRATED_FP.get(record) === fp) {
+			return record;
+		}
 		const links = extractPreprintLinks(raw);
 		const profiles = extractAuthorProfiles(raw);
 		const next: CanonicalRecord = {
@@ -29,6 +107,8 @@ export function hydratePreprintAndAuthorMetadata(records: CanonicalRecord[]): Ca
 			publishedVersionDoi: record.publishedVersionDoi ?? links.publishedVersionDoi ?? null,
 			isPreprint: Boolean(record.isPreprint || links.isPreprint),
 		};
+		const nextFp = fp !== null ? hydrationFingerprint(next) : null;
+		if (nextFp !== null) HYDRATED_FP.set(next, nextFp);
 		return next;
 	});
 }

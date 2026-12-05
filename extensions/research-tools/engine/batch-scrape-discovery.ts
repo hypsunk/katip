@@ -170,7 +170,7 @@ export async function runScrapeDiscoveryJobs(input: {
 	const timeoutMs = input.timeoutMs ?? DEFAULT_CHANNEL_TIMEOUT_MS;
 	const concurrency = input.concurrency ?? SCRAPE_DISCOVERY_CONCURRENCY;
 	const reservedQueries = new Set<string>(
-		plannedJobs.map(({ channel, variant }) => JSON.stringify([channel, formatScrapeQuery(channel, variant.text, yearFrom, yearTo)])),
+		plannedJobs.map(({ channel, variant }) => `${channel}\0${formatScrapeQuery(channel, variant.text, yearFrom, yearTo)}`),
 	);
 	const discoveryTotal = plannedJobs.length;
 	let discoveryDone = 0;
@@ -238,7 +238,7 @@ export async function runScrapeDiscoveryJobs(input: {
 		let activeVariantText = variant.text;
 		const bucket = scopeByChannel.get(channel)!;
 		if (!bucket.queries.includes(activeQuery)) bucket.queries.push(activeQuery);
-		reservedQueries.add(JSON.stringify([channel, activeQuery]));
+		reservedQueries.add(`${channel}\0${activeQuery}`);
 		const sortParam = sort ? { sort } : channel === "semanticscholar" ? { sort: "relevance" as const } : {};
 
 		for (let page = 0; page < maxPages; page += 1) {
@@ -273,7 +273,7 @@ export async function runScrapeDiscoveryJobs(input: {
 					for (const cand of relaxCandidates) {
 						if (signal?.aborted) break;
 						const relaxedQuery = formatScrapeQuery(channel, cand.base, yearFrom, yearTo);
-						const rKey = JSON.stringify([channel, relaxedQuery]);
+						const rKey = `${channel}\0${relaxedQuery}`;
 						if (reservedQueries.has(rKey)) continue;
 						reservedQueries.add(rKey);
 						if (!bucket.queries.includes(relaxedQuery)) bucket.queries.push(relaxedQuery);
