@@ -562,6 +562,7 @@ function scanCsvRow(text, startPos, wantedCols, outCells) {
 		let quoted = false;
 		let segStart = i;
 		let fieldHasChars = false;
+		let endedOnComma = false;
 		while (i < len) {
 			const code = text.charCodeAt(i);
 			if (quoted) {
@@ -595,6 +596,7 @@ function scanCsvRow(text, startPos, wantedCols, outCells) {
 				if (wantedCols === null) outCells.push(value);
 				else if (capture) outCells[colIdx] = value;
 				hasAny = true;
+				endedOnComma = true;
 				colIdx += 1;
 				i += 1;
 				segStart = i;
@@ -616,6 +618,11 @@ function scanCsvRow(text, startPos, wantedCols, outCells) {
 			i += 1;
 		}
 		if (i >= len) {
+			if (endedOnComma) {
+				if (wantedCols === null) outCells.push("");
+				else if (wantedCols.has(colIdx)) outCells[colIdx] = "";
+				return { nextPos: i, hasRow: true };
+			}
 			if (capture && i > segStart) value += text.slice(segStart, i);
 			if (fieldHasChars || hasAny) {
 				if (wantedCols === null) outCells.push(value);

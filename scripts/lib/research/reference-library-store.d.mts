@@ -6,6 +6,7 @@ export declare function updateReferenceLibraryCache(
 	absolutePath: string,
 	updatedAt: string | null,
 	entries: readonly ReferenceLibraryEntry[],
+	rawText?: string,
 ): void;
 
 export declare function readReferenceLibrary(workspace: string, libraryPath?: string): ReferenceLibraryDocument;

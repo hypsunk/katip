@@ -65,6 +65,7 @@ const REF_LINK_DEF_RE = /^\s{0,3}\[[^\]]+\]:\s/u;
 const SIMPLE_AUTHOR_OBJ_RICH_KEYS = [
 	"orcid", "ORCID", "orcidId", "orcid_id", "author", "authorId", "nameIdentifiers",
 	"canonicalName", "aliases", "fullName", "display_name", "inPublicationName", "raw_author_name",
+	"givenName", "firstName", "familyName", "lastName",
 ];
 
 function cleanString(value) {
@@ -144,9 +145,7 @@ function isPlainSimpleAuthor(entry) {
 	for (let i = 0; i < SIMPLE_AUTHOR_OBJ_RICH_KEYS.length; i += 1) {
 		if (entry[SIMPLE_AUTHOR_OBJ_RICH_KEYS[i]] !== undefined) return false;
 	}
-	const hasGivenFamily =
-		entry.given !== undefined || entry.givenName !== undefined || entry.firstName !== undefined ||
-		entry.family !== undefined || entry.familyName !== undefined || entry.lastName !== undefined;
+	const hasGivenFamily = entry.given !== undefined || entry.family !== undefined;
 	const forms = (hasGivenFamily ? 1 : 0) + (entry.literal !== undefined ? 1 : 0) + (entry.name !== undefined ? 1 : 0);
 	return forms <= 1;
 }
@@ -155,8 +154,10 @@ function canSkipAuthorProfileExtraction(raw, authors) {
 	if (raw.authorships || raw.creators || raw.authorList || raw.contributors || raw.authorString || raw.firstAuthor || raw.first_author || raw.leadSponsor || raw.organization) {
 		return false;
 	}
-	const rawList = Array.isArray(raw.author) ? raw.author : Array.isArray(raw.authors) ? raw.authors : null;
-	if (!rawList) return false;
+	const rawList = Array.isArray(raw.author) && raw.author.length > 0
+		? raw.author
+		: Array.isArray(raw.authors) ? raw.authors : null;
+	if (!rawList || rawList.length !== authors.length) return false;
 	for (let i = 0; i < rawList.length; i += 1) {
 		if (!isPlainSimpleAuthor(rawList[i])) return false;
 	}
@@ -191,8 +192,8 @@ function buildEntry(raw) {
 	const filteredAuthors = hasAuthorsArr ? raw.authors.filter(Boolean) : null;
 	let extractedProfiles = null;
 	if (explicitProfiles || !hasAuthorsArr || !canSkipAuthorProfileExtraction(raw, filteredAuthors)) {
-		// `author` mevcutsa aynı listeyi `authors` üzerinden ikinci kez yutma.
-		const profileSource = Array.isArray(raw.author) && hasAuthorsArr
+		// `author` doluysa aynı listeyi `authors` üzerinden ikinci kez yutma.
+		const profileSource = Array.isArray(raw.author) && raw.author.length > 0 && hasAuthorsArr
 			? { author: raw.author, authorProfiles: raw.authorProfiles }
 			: raw;
 		extractedProfiles = extractAuthorProfiles(profileSource);
@@ -458,11 +459,13 @@ function normalizeLibraryUrl(raw) {
 }
 
 function extractEntryMeta(entry) {
+	const isObj = Boolean(entry && typeof entry === "object");
 	const doi = normalizeDoi(entry?.doi);
-	const isZenodo = Boolean(doi && isZenodoDoi(doi));
-	const directArxiv = entry && typeof entry === "object" ? normalizeArxivId(entry.arxivId ?? entry.arxiv_id) : undefined;
+	const zenodoDoi = doi ?? (isObj ? (normalizeDoi(entry.doiUrl) ?? normalizeDoi(entry.DOI)) : undefined);
+	const isZenodo = Boolean(zenodoDoi && isZenodoDoi(zenodoDoi));
+	const directArxiv = isObj ? normalizeArxivId(entry.arxivId ?? entry.arxiv_id) : undefined;
 	const doiArxiv = !directArxiv && doi?.startsWith("10.48550/arxiv.") ? normalizeArxivId(doi.slice("10.48550/arxiv.".length)) : undefined;
-	const arxiv = directArxiv ?? doiArxiv ?? (entry && typeof entry === "object" ? normalizeArxivId(entry.url) : undefined);
+	const arxiv = directArxiv ?? doiArxiv ?? (isObj ? normalizeArxivId(entry.url) : undefined);
 	return {
 		doi,
 		isZenodo,
@@ -738,8 +741,9 @@ function upsertEntriesIntoLibrary(workspaceRoot, libraryPath, items) {
 		}
 		return entry;
 	});
-	writeFileAtomicSync(resolvedLibrary.absolute, `${JSON.stringify({ schemaVersion: 1, updatedAt: now, entries: unifiedEntries }, null, 2)}\n`);
-	updateReferenceLibraryCache(resolvedLibrary.absolute, now, unifiedEntries);
+	const serialized = `${JSON.stringify({ schemaVersion: 1, updatedAt: now, entries: unifiedEntries }, null, 2)}\n`;
+	writeFileAtomicSync(resolvedLibrary.absolute, serialized);
+	updateReferenceLibraryCache(resolvedLibrary.absolute, now, unifiedEntries, serialized);
 	return { libraryPath: resolvedLibrary.relative, added, updated, total: unifiedEntries.length, entries: unifiedEntries };
 }
 
