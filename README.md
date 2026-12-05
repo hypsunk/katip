@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.1-f59e0b?style=flat-square" alt="Sürüm 1.0.1" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.2"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.2-f59e0b?style=flat-square" alt="Sürüm 1.0.2" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v101-yenilikleri">Yenilikler</a> ·
+  <a href="#v102-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,20 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.1 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.2 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v1.0.1 Yenilikleri
+## v1.0.2 Yenilikleri
 
-Kararlı bakım sürümü **v1.0.1**, tüm `v1.0.0` performans optimizasyonlarını koruyarak **TUI `stderr` izolasyonu**, **6 güvenlik sertleştirmesi** ve 5 alanda (`cli-launch`, `tui-ui`, `engine`, `db`, `docx-scripts` — `80` dosya, `+5.952 / -746` satır, `6` yeni regresyon test paketi) kapsamlı regresyon düzeltmeleri getirir (**1.696 / 1.696** test geçti, `3` atlandı, **0 TypeScript / mimari ihlal**):
+Kararlı bakım sürümü **v1.0.2**, gerçek uçtan uca `/arastir` oturum denetiminde (`01a24723`) tespit edilen **17 araştırma boru hattı bulgusunu (`ISS-01..17`)** ve eski sürüm test korumasını kapatır (`23` dosya, `+3.383 / -604` satır, `4` yeni regresyon test paketi):
 
-- **TUI `stderr` İzolasyonu &amp; CLI Başlatma (`cli-launch`):** `BUG-CLI-1` kök nedeni çift katmanlı kapatıldı — TUI modunda `stderr: "pipe"` ile 64 KB UTF-8 güvenli halka tampon (`<stateDir>/pi-stderr.log`, `/kurulum` `StringDecoder` canlı aktarımı, `KATIP_STDERR_PASSTHROUGH=1` kaçışı) ve yalnızca ölü/eski boş veya `%100` `0x00` (all-NUL) `.active-runs` işaretçilerini serbest bırakan `subagents-cleanup.ts` eklendi. `check-pi-rpc.mjs` `TEMP` izolasyonu, UTF-8 BOM toleransı, erken promise `.catch` ve `scripts/scidb-cookie.mjs` paketlemesi sağlandı.
-- **Güvenlik Sertleştirmeleri:** `<!DOCTYPE>` üstel **ReDoS** lineer ayrık tarayıcıyla giderildi (`10k` `[]` = `0.24 ms`); `subagents-cleanup.ts` `lstatSync` symlink/NTFS junction geçişini engeller; `fetch-content-fallback.ts` koşulsuz post-fetch DNS rebinding **SSRF** doğrulamasını geri getirir; güvenilmez makbuzların `integrity: "clean"` taklidi ve disk `retracted` kaydını bastırması kapatıldı; `settings-fast.ts` `!command` ve tanımsız `$VAR`/`${VAR}` kayıtlarında fail-closed `ModelRuntime`'a düşer; `resolveWorkspacePath` ile çıkış hedeflerinde `E_WORKSPACE_ESCAPE` geri getirildi.
-- **TUI Render &amp; Araştırma Motoru (`tui-ui`, `engine`):** Daraltılmış kartlarda `"Ctrl+O"` / `"… +N satır daha"`, `header.ts` `phase === "idle"` önbellek koşulu (donan decode karesi düzeltmesi), `statusline.ts` taze `usage` kopyası, `pipeline-widget.ts` `WeakMap` yaşam döngüsü, `runWithBoundedConcurrency` doğrulaması, `--devam` kaçışlı `\"integrity\"` yedeği, eski arXiv DOI dilimleme ve `research-receipt-store.ts` JSONL/`finally` flush düzeltildi.
-- **Veritabanları, DOCX &amp; Betikler (`db`, `docx-scripts`):** `dbFetch` `Request` yerel geçişi ve `EnvHttpProxyAgent` kapatma sırası (`UND_ERR_CLOSED` giderimi), `mapWithConcurrency`, `mergeSourceResults` yazar eşleştirme, PubMed/JATS/DergiPark/YÖK Tez ayrıştırıcıları, KAEÜ siyah Times New Roman başlık kilitleri (`explicitStyle`), `dergipark` `prisma.png` sıralı dalgası, `ooxml.ts` maskeleme/`</w:instrText >`, `zip-fast.ts` EOCD/32-bit sınırları ve `scripts/lib/**` racy-mtime, `channel-ledger` kaçışları ile `bundle-builder` surrogate pair hizalaması düzeltildi.
+- **Kimlik &amp; Erişim Uzlaştırma (`ISS-01..03`, `05`, `06`, `10`, `14`, `15`):** SciDB soğuk ilk-DOI zaman aşımı (`40 sn`) yalnızca ilk denemeye sınırlandı (`coldAttemptUsed`, sonraki DOI'ler `15 sn`; 3 ardışık zaman aşımında devre kesici ~70 sn'de tetiklenir ve son DOI kaydı düşülmez). OpenAlex toplu DOI zenginleştirme `select=` alan daraltması (`14` alan), `mailto` / `User-Agent`, gizli bilgi maskeleme (`api_key` + `mailto`), eşzamanlılık `2`, `20 sn` zaman aşımı, sınırlı yeniden deneme ve Wave A/delta hata raporlamasıyla sertleştirildi. Tekrarlı `semanticscholar-batch` hataları tek `queryLog` satırında toplanıp `arxiv.detail` + özet metninde açıkça ilişkilendirilir. `firstAuthorForLookup` soyadı ayrıştırması, `pmc > open_access_pdf > arxiv_html > scidb` önceliği, kırpılmış TUI `details.records` yükü, ayrıştırılmış delta süreölçerleri (`deltaOpenAlexBatchMs`/`deltaArxivDoiMs`/`deltaIntegrityMs`), `arastir` hızlı kip tespiti ve oturum durumuna bağlı `alpha_*` araç ipuçları eklendi.
+- **Tam Metin Getirme &amp; JATS (`ISS-04`, `07..09`):** Onarılan `fetch_content` çıktıları paylaşılan `rebuildBoundedFetchText` (`30.000` karakter / `40.000` bayt, water-filling bütçe, UTF-8 / surrogate-çift güvenliği) ile sınırlandırılır; taşan tam içerik `tmpdir()/katip-fetch-cache/` altına güvenli izinlerle (`0o700`/`0o600`, `wx`, symlink kontrolü) yazılır. Europe PMC JATS ayrıştırıcısı yinelenen `<label>`/`<title>` başlıklarını lineer tarayıcıyla temizler, kelime sınırında kısaltır ve `truncated`/`charCount` notlarını gösterir. Açık erişim iniş sayfaları PDF olarak etiketlenmez (`is_oa: false` atlanır), yazar listeleri tekilleştirilir, geçersiz OpenAlex `locations.pdf_url` filtresi kaldırıldı, DOI içermeyen OUP PDF bağlantıları Europe PMC + sertleştirilmiş Crossref doğrulamasıyla (topluluk önekleri dâhil) çözülür, `User-Agent` dinamik `KATIP_VERSION` kullanır ve özet kipinde kaydedilen PDF `.md` yolları ile genel dosya adı çakışma uyarıları satır içi gösterilir.
+- **Envanter Kimlikleri, Hızlı Tarama Raporu &amp; Yayınlama (`ISS-11`, `12`, `16`, `17`):** `dedupeCanonicalRecords` mevcut `R<n>` kimliklerini korur, birleştirmelerde düşük kimliği tutar ve emilen kimlikleri yeniden kullanmaz. Hızlı tarama tabloları/özetleri `".; "` çift noktalamasını temizler; kaynak kökeninde `puanlanmadı` / `alaka 0` / `geri çekilmiş` ayrımı ile `>25` için `(+N daha)` gösterilir; tam metin satır numaraları sayısal sıralanır; `## Sınırlamalar` tüm başarısız kanalları (kelime sınırı tekilleştirmeli) içerir ve `hizli_yayinla` `verificationNotes`, eşik altı tam metin bilgi notu ile düzenli yönlendirme sırası sunar.
+- **Keşif, Ön Baskılar, İstemler &amp; Test Hijyeni (`ISS-13`, `15`, `BUG-E2E-3`):** Keşif önizleme başlığı `1500` bayt sınırında gerçek yazdırılan satır sayısını verir; kısmi kanal hata/engelleri sayı ve birincil nedenle (`kısmi hata` / `kısmi engel`) raporlanır; ön baskı `REQUEST_TIMEOUT_MS` `18 sn` (`< 22 sn`) olarak hizalanıp deterministik `AbortSignal`/zamanlayıcı temizliği eklendi; `.katip/SYSTEM.md` ve `prompts/arastir.md` (`overwrite: true`, isteğe bağlı `readFullTextIds`) güncellendi; `BUG-E2E-3` sabit `"1.0.0"` sürüm kontrolü kararlı SemVer desenine çekildi.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -465,4 +465,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.1`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.2`

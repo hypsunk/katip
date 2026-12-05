@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/version-1.0.1-f59e0b?style=flat-square" alt="Version 1.0.1" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.2"><img src="https://img.shields.io/badge/version-1.0.2-f59e0b?style=flat-square" alt="Version 1.0.2" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v101">What's New</a> ·
+  <a href="#whats-new-in-v102">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,20 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.1 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.2 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v1.0.1
+## What's New in v1.0.2
 
-Patch release **v1.0.1** preserves every `v1.0.0` performance optimization while delivering **TUI `stderr` isolation**, **6 security hardenings**, and comprehensive regression fixes across 5 domains (`cli-launch`, `tui-ui`, `engine`, `db`, `docx-scripts` — `80` files, `+5,952 / -746` lines, `6` new regression test suites; verified with **1,696 / 1,696 passed tests**, `3` skipped, and **0 TypeScript / architecture violations**):
+Patch release **v1.0.2** resolves **17 research-pipeline defects (`ISS-01..17`)** identified in an end-to-end `/arastir` session audit (`01a24723`) plus a stale release-guard test (`23` files, `+3,383 / -604` lines, `4` new regression test suites):
 
-- **TUI `stderr` Isolation &amp; CLI Startup (`cli-launch`):** Eliminates `BUG-CLI-1` startup editor corruption with a two-layer fix — TUI-mode `stderr: "pipe"` buffered into a 64 KB UTF-8-safe ring buffer (`<stateDir>/pi-stderr.log`, live `StringDecoder` streaming during `/kurulum`, `KATIP_STDERR_PASSTHROUGH=1` opt-out) plus fail-soft `subagents-cleanup.ts` that releases only dead/stale empty or all-NUL (`0x00`) `.active-runs` markers without touching run artifacts. Also adds `check-pi-rpc.mjs` `TEMP` isolation, UTF-8 BOM tolerance, early promise `.catch` guards, and `scripts/scidb-cookie.mjs` packaging.
-- **Security Hardening:** Replaces exponential `<!DOCTYPE>` **ReDoS** with linear disjoint scanning (`10k` `[]` = `0.24 ms`); enforces `lstatSync` symlink/NTFS junction traversal guards in `subagents-cleanup.ts`; restores unconditional post-fetch DNS rebinding **SSRF** checks in `fetch-content-fallback.ts`; blocks untrusted receipt `integrity: "clean"` spoofing and suppression of official on-disk `retracted` records; falls back fail-closed to `ModelRuntime` on `!command` or unset `$VAR`/`${VAR}` auth entries in `settings-fast.ts`; and restores `E_WORKSPACE_ESCAPE` enforcement on output paths via `resolveWorkspacePath`.
-- **TUI Rendering &amp; Research Engine (`tui-ui`, `engine`):** Restores `"Ctrl+O"` / `"… +N"` line indicators on collapsed cards, fixes frozen `header.ts` decode frames (`phase === "idle"` caching), fixes `statusline.ts` `usage` snapshots and `pipeline-widget.ts` `WeakMap` lifecycle, hardens `runWithBoundedConcurrency`, recovers `--devam` escaped `\"integrity\"` disk fallback, fixes legacy arXiv DOI slicing, and guarantees valid JSONL / `finally` flush in `research-receipt-store.ts`.
-- **Databases, DOCX &amp; Scripts (`db`, `docx-scripts`):** Fixes `dbFetch` `Request` forwarding and `EnvHttpProxyAgent` swap order (`UND_ERR_CLOSED`), `mapWithConcurrency`, `mergeSourceResults` author matching, PubMed/JATS/DergiPark/YÖK Tez parsers, KAEÜ black Times New Roman heading styles (`explicitStyle`), sequential `dergipark` `prisma.png` wave ordering, `ooxml.ts` masking/`</w:instrText >`, `zip-fast.ts` EOCD/32-bit bounds, and `scripts/lib/**` racy-mtime, `channel-ledger` escapes, and `bundle-builder` surrogate-pair alignment.
+- **Reconcile Engine (`ISS-01..03`, `05`, `06`, `10`, `14`, `15`):** Caps SciDB's cold first-DOI timeout (`40s`) to the first attempt only (`coldAttemptUsed`, subsequent DOIs `15s`) so the 3-strike circuit breaker trips around ~70s instead of starving at 120s and preserves final-DOI timeout logging. Hardens OpenAlex batch DOI enrichment with `14`-field `select=` projection, polite-pool `mailto` / `User-Agent`, raw + URL-encoded `api_key`/`mailto` redaction, concurrency `2`, `20s` timeout, bounded retry, parent `AbortSignal` propagation, and Wave A/delta error reporting. Rolls up identical `semanticscholar-batch` errors into one `queryLog` row with explicit `(semanticscholar-batch)` attribution; fixes `firstAuthorForLookup` surname extraction; prioritizes `pmc > open_access_pdf > arxiv_html > scidb`; slims TUI `details.records` payload; isolates delta sub-stage timings (`deltaOpenAlexBatchMs`/`deltaArxivDoiMs`/`deltaIntegrityMs`); recognizes `arastir` as quick mode; and gates `alpha_*` hints/status on alphaXiv sign-in state.
+- **Fetch Fallbacks &amp; JATS (`ISS-04`, `07..09`):** Bounds repaired `fetch_content` inline text via shared `rebuildBoundedFetchText` (`30,000` chars / `40,000` bytes, water-filling budget, unified char+UTF-8 byte cap, trailing lone-surrogate stripping) while persisting full text safely to `tmpdir()/katip-fetch-cache/` (`0o700`/`0o600`, `wx`, non-symlink guard). Cleans duplicate `<label>`/`<title>` text from Europe PMC JATS snippets with a linear scanner, word-boundary truncation, and `truncated`/`charCount` notices. Distinguishes OA landing links from direct PDFs (skipping `is_oa: false`), deduplicates authors across providers, drops invalid OpenAlex `locations.pdf_url` filter calls, resolves non-DOI OUP PDF URLs (including society prefixes) via Europe PMC + hardened Crossref matching, uses dynamic `KATIP_VERSION` in `User-Agent`, and surfaces saved summary-mode PDF `.md` paths with generic-filename collision warnings.
+- **Inventory IDs, Quick-Scan Renderer &amp; Publish (`ISS-11`, `12`, `16`, `17`):** Preserves existing `R<n>` IDs in `dedupeCanonicalRecords`, keeps the lower numeric ID on duplicate/preprint merges, and never recycles absorbed IDs. Strips `".; "` double punctuation in `keyFindings`, distinguishes `puanlanmadı` / `alaka 0` / `geri çekilmiş` with `(+N daha)` overflow past 25 in provenance, numerically sorts full-text `#rowNum` lists, emits auto-limits for all failing channels with Unicode word-boundary deduplication, and exposes `verificationNotes` + below-threshold full-text info notes with cleaner guidance placement in `hizli_yayinla`.
+- **Discovery, Preprints, Prompts &amp; Test Hygiene (`ISS-13`, `15`, `BUG-E2E-3`):** Matches discovery preview headers to the exact emitted row count under the `1500`-byte UTF-8 cap, reports partial error/block counts and concise primary reasons independently, lowers preprint `REQUEST_TIMEOUT_MS` to `18s` (`< 22s`) with deterministic `AbortSignal`/timer cleanup, updates `.katip/SYSTEM.md` and `prompts/arastir.md` (`overwrite: true`, optional `readFullTextIds`), and replaces the hardcoded `"1.0.0"` check in `BUG-E2E-3` with stable SemVer validation.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -468,4 +468,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.1`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.2`
