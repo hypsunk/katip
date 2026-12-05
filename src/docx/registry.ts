@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import {
@@ -320,26 +319,34 @@ export async function exportLiteraturDocx(
 		}
 	};
 
-	const dergiIdx = options.formats.indexOf("dergipark");
+	const hasDergipark = options.formats.includes("dergipark");
 	const mustIsolateDergiparkPrisma =
-		dergiIdx !== -1 &&
+		hasDergipark &&
 		options.formats.length > 1 &&
-		hasAnyPrismaCount(ir.prisma) &&
-		!existsSync(prismaImgPath) &&
-		!existsSync(join(workspaceRoot, "outputs", `${ir.slug}-prisma.png`));
+		hasAnyPrismaCount(ir.prisma);
 
 	let outcomes: SlotOutcome[];
 	if (options.formats.length === 1) {
 		outcomes = [await runPlugin(options.formats[0])];
 	} else if (mustIsolateDergiparkPrisma) {
-		// Isolate dergipark when generating a missing `<slug>-prisma.png` so sibling plugins never race
-		// against PNG creation (deterministic ordering before vs after dergipark, no partial/EBUSY reads).
-		const before = options.formats.slice(0, dergiIdx);
-		const after = options.formats.slice(dergiIdx + 1);
-		const beforeOutcomes = before.length > 0 ? await Promise.all(before.map(runPlugin)) : [];
-		const dergiOutcome = await runPlugin("dergipark");
-		const afterOutcomes = after.length > 0 ? await Promise.all(after.map(runPlugin)) : [];
-		outcomes = [...beforeOutcomes, dergiOutcome, ...afterOutcomes];
+		// Always isolate each `dergipark` invocation when PRISMA counts exist so sibling plugins
+		// never read a stale/partially replaced `<slug>-prisma.png` (and duplicate `dergipark` runs never collide).
+		outcomes = [];
+		let batch: DocxPluginId[] = [];
+		for (const fmt of options.formats) {
+			if (fmt === "dergipark") {
+				if (batch.length > 0) {
+					outcomes.push(...(await Promise.all(batch.map(runPlugin))));
+					batch = [];
+				}
+				outcomes.push(await runPlugin("dergipark"));
+			} else {
+				batch.push(fmt);
+			}
+		}
+		if (batch.length > 0) {
+			outcomes.push(...(await Promise.all(batch.map(runPlugin))));
+		}
 	} else {
 		outcomes = await Promise.all(options.formats.map(runPlugin));
 	}

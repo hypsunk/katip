@@ -247,8 +247,10 @@ function normalizeWithIndexMap(text) {
 			.replace(SMART_DASH_RE, "-");
 		for (const outCh of mapped) {
 			parts.push(outCh);
-			origStart.push(i);
-			origEnd.push(i + step);
+			for (let u = 0; u < outCh.length; u += 1) {
+				origStart.push(i);
+				origEnd.push(i + step);
+			}
 		}
 		i += step;
 	}

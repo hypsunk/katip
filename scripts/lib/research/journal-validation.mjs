@@ -562,12 +562,33 @@ export async function lookupJournalMetadata(query, options = {}) {
 	const cacheKey = options.lookupCache instanceof Map
 		? (normalizedIssn ? `issn:${normalizedIssn}` : claimedTitle ? `title:${claimedTitle.toLowerCase()}` : null)
 		: null;
-	let rawPromise = cacheKey ? options.lookupCache.get(cacheKey) : undefined;
+	const callerAborted = Boolean(options.signal?.aborted);
+	let rawPromise = cacheKey && !callerAborted ? options.lookupCache.get(cacheKey) : undefined;
+	let ownsCacheEntry = false;
 	if (!rawPromise) {
 		rawPromise = fetchRawJournal();
-		if (cacheKey) options.lookupCache.set(cacheKey, rawPromise);
+		if (cacheKey && !callerAborted) {
+			options.lookupCache.set(cacheKey, rawPromise);
+			ownsCacheEntry = true;
+		}
 	}
-	const raw = await rawPromise;
+	let raw;
+	try {
+		raw = await rawPromise;
+	} catch (error) {
+		if (ownsCacheEntry && cacheKey && options.lookupCache.get(cacheKey) === rawPromise) {
+			options.lookupCache.delete(cacheKey);
+		}
+		throw error;
+	}
+	if (
+		ownsCacheEntry &&
+		cacheKey &&
+		options.lookupCache.get(cacheKey) === rawPromise &&
+		(options.signal?.aborted || (raw.rawSourcesChecked.length === 0 && raw.rawErrors.length > 0))
+	) {
+		options.lookupCache.delete(cacheKey);
+	}
 	crossrefJournal = raw.crJournal;
 	openAlexSource = raw.oaSource;
 	sourcesChecked.push(...raw.rawSourcesChecked);

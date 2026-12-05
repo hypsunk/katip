@@ -532,6 +532,17 @@ export function createBlindReviewIr(ir: DocxIr): BlindReviewRedactionResult {
 	const cloned: DocxIr = {
 		...ir,
 		metadata,
+		...(ir.thesisMeta ? { thesisMeta: { ...ir.thesisMeta } } : {}),
+		...(ir.integrityReport
+			? {
+					integrityReport: {
+						...ir.integrityReport,
+						...(ir.integrityReport.summary ? { summary: { ...ir.integrityReport.summary } } : {}),
+						...(ir.integrityReport.results ? { results: ir.integrityReport.results.map((r) => ({ ...r })) } : {}),
+						...(ir.integrityReport.notes ? { notes: [...ir.integrityReport.notes] } : {}),
+					},
+				}
+			: {}),
 		title,
 		abstractTr,
 		abstractEn,
@@ -540,6 +551,11 @@ export function createBlindReviewIr(ir: DocxIr): BlindReviewRedactionResult {
 		sections,
 		figures,
 		tables,
+		prisma: ir.prisma ? { ...ir.prisma } : ir.prisma,
+		sources: ir.sources ? ir.sources.map((s) => ({ ...s, authors: Array.isArray(s.authors) ? [...s.authors] : s.authors })) : ir.sources,
+		cslJson: ir.cslJson ? structuredClone(ir.cslJson) : ir.cslJson,
+		...(ir.formattedBibliography ? { formattedBibliography: ir.formattedBibliography.map((b) => ({ ...b })) } : {}),
+		paths: ir.paths ? { ...ir.paths } : ir.paths,
 	};
 
 	return { ir: cloned, redactionCount, redactedFields: [...redactedFields] };

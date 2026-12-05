@@ -194,7 +194,7 @@ function buildEntry(raw) {
 	if (explicitProfiles || !hasAuthorsArr || !canSkipAuthorProfileExtraction(raw, filteredAuthors)) {
 		// `author` doluysa aynı listeyi `authors` üzerinden ikinci kez yutma.
 		const profileSource = Array.isArray(raw.author) && raw.author.length > 0 && hasAuthorsArr
-			? { author: raw.author, authorProfiles: raw.authorProfiles }
+			? { ...raw, authors: undefined }
 			: raw;
 		extractedProfiles = extractAuthorProfiles(profileSource);
 	}
@@ -1053,7 +1053,8 @@ function replaceCitekeysInLine(line, resolveKey, formatOpts) {
 /** Markdown içindeki `[@citekey]` atıflarını seçili CSL stiline (`numeric` | `apa` | `isnad` | `ieee` | `vancouver`) ve kaynakçaya çözer. */
 export function resolveCitekeysInMarkdown(markdown, entries, options = {}) {
 	const probeOnly = options.probeOnly === true;
-	const appendBibliography = !probeOnly && options.appendBibliography !== false;
+	const skipBibSection = options.appendBibliography !== false;
+	const appendBibliography = !probeOnly && skipBibSection;
 	const skipSourceCitations = probeOnly || (options.skipSourceCitations === true && !appendBibliography);
 	const startingIndex = Number.isInteger(options.startingIndex) && options.startingIndex >= 1 ? options.startingIndex : 1;
 	const style = normalizeCitationStyle(options.style, "numeric");
@@ -1087,14 +1088,14 @@ export function resolveCitekeysInMarkdown(markdown, entries, options = {}) {
 
 	const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
 	const lines = markdown.split(/\r?\n/u);
-	const bibBounds = appendBibliography ? findBibSectionBounds(lines) : null;
+	const bibBounds = skipBibSection ? findBibSectionBounds(lines) : null;
 	const formatOpts = { style, locale, citekeyToIndex, probeOnly };
 	let fence = null;
 	const rewritten = probeOnly ? null : new Array(lines.length);
 	for (let idx = 0; idx < lines.length; idx += 1) {
 		const line = lines[idx];
 		if (bibBounds && idx >= bibBounds.start && idx < bibBounds.end) {
-			rewritten[idx] = line;
+			if (rewritten) rewritten[idx] = line;
 			continue;
 		}
 		const s = stepFence(line, fence);
