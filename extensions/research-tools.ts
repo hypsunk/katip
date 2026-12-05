@@ -9,6 +9,7 @@ import { registerChannelLedger } from "./research-tools/engine/channel-ledger.js
 import { registerCurrentDateResearchContext } from "./research-tools/ui/current-date.js";
 import { registerDiscoveryCommands } from "./research-tools/providers/discovery.js";
 import { registerDocxFallback } from "./research-tools/providers/docx-fallback.js";
+import { registerPdfLayoutFallback } from "./research-tools/providers/pdf-layout-fallback.js";
 import { installKatipEditor, installKatipWorkingIndicator } from "./research-tools/ui/editor.js";
 import { registerPubMedFetchFallback } from "./research-tools/databases/fetch-content-pubmed.js";
 import { registerWebFetchFallback } from "./research-tools/databases/fetch-content-fallback.js";
@@ -115,7 +116,8 @@ export default function researchTools(pi: ExtensionAPI): void {
 	registerOutputsCommand(pi);
 	registerServiceTierControls(pi);
 	registerSetupCommand(pi);
-	// PubMed ve genel web yedekleri gözlemciden önce kurulur; motor onarılmış sonucu görür.
+	// PubMed, genel web ve PDF düzen yedekleri gözlemciden önce kurulur; motor onarılmış sonucu görür.
+	registerPdfLayoutFallback(pi);
 	registerPubMedFetchFallback(pi);
 	registerWebFetchFallback(pi);
 	registerReferenceThesisTools(pi);
