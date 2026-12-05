@@ -157,17 +157,85 @@ export type MergedRecord = Record<string, unknown> & {
 	preprintVersions?: PreprintVersionEntry[];
 };
 
-function mergeAuthorsOnRecord(target: MergedRecord, incoming: Record<string, unknown>): void {
-	const targetProfiles = extractAuthorProfiles(target);
-	const incomingProfiles = extractAuthorProfiles(incoming);
+const TR_COLLATOR = new Intl.Collator("tr");
+
+function surnameTokensOf(profile: AuthorProfile): string[] {
+	const out: string[] = [];
+	const pushToken = (rawToken: string, minLen = 1): void => {
+		const key = rawToken
+			.replace(/[.,;]+$/g, "")
+			.normalize("NFKD")
+			.replace(/[\u0300-\u036f]/g, "")
+			.replace(/ı/g, "i")
+			.replace(/İ/g, "i")
+			.toLowerCase();
+		if (key.length >= minLen && !out.includes(key)) out.push(key);
+	};
+	const addName = (raw: string | undefined): void => {
+		const trimmed = (raw ?? "").trim();
+		if (!trimmed) return;
+		if (trimmed.includes(",")) { pushToken(trimmed.split(",")[0]!.trim(), 1); return; }
+		const firstSpace = trimmed.indexOf(" ");
+		if (firstSpace < 0) { pushToken(trimmed, 1); return; }
+		pushToken(trimmed.slice(0, firstSpace), 1);
+		pushToken(trimmed.slice(trimmed.lastIndexOf(" ") + 1), 1);
+	};
+	addName(profile.canonicalName);
+	for (const alias of profile.aliases ?? []) addName(alias);
+	return out;
+}
+
+function mergeAuthorsOnRecord(
+	target: MergedRecord,
+	incoming: Record<string, unknown>,
+	precomputedIncoming?: AuthorProfile[],
+): void {
+	const targetProfiles = Array.isArray(target.authorProfiles) ? target.authorProfiles : extractAuthorProfiles(target);
+	const incomingProfiles = precomputedIncoming ?? extractAuthorProfiles(incoming);
 	if (incomingProfiles.length === 0) return;
 	if (targetProfiles.length === 0) {
 		target.authors = incomingProfiles.map((p) => p.canonicalName);
 		target.authorProfiles = incomingProfiles;
 		return;
 	}
+	const useIndex = targetProfiles.length * incomingProfiles.length > 36;
+	let byOrcid: Map<string, AuthorProfile> | undefined;
+	let byFamily: Map<string, AuthorProfile[]> | undefined;
+	if (useIndex) {
+		byOrcid = new Map();
+		byFamily = new Map();
+		for (const iProf of incomingProfiles) {
+			if (iProf.orcid && !byOrcid.has(iProf.orcid)) byOrcid.set(iProf.orcid, iProf);
+			for (const key of surnameTokensOf(iProf)) {
+				const bucket = byFamily.get(key);
+				if (bucket) bucket.push(iProf);
+				else byFamily.set(key, [iProf]);
+			}
+		}
+	}
 	const enriched = targetProfiles.map((tProf) => {
-		const match = incomingProfiles.find((iProf) => authorsMatch(tProf, iProf));
+		let match: AuthorProfile | undefined;
+		if (useIndex) {
+			if (tProf.orcid) {
+				const oHit = byOrcid!.get(tProf.orcid);
+				if (oHit && authorsMatch(tProf, oHit)) match = oHit;
+			}
+			if (!match) {
+				const seen = new Set<AuthorProfile>();
+				for (const key of surnameTokensOf(tProf)) {
+					const bucket = byFamily!.get(key);
+					if (!bucket) continue;
+					for (const iProf of bucket) {
+						if (seen.has(iProf)) continue;
+						seen.add(iProf);
+						if (authorsMatch(tProf, iProf)) { match = iProf; break; }
+					}
+					if (match) break;
+				}
+			}
+		} else {
+			match = incomingProfiles.find((iProf) => authorsMatch(tProf, iProf));
+		}
 		return match ? (unifyAuthors([tProf, match]).authorProfiles[0] ?? tProf) : tProf;
 	});
 	target.authors = enriched.map((p) => p.canonicalName);
@@ -187,6 +255,7 @@ export function mergeSourceResults(
 	totalCounts: Record<string, number | undefined>;
 } {
 	const byFingerprint = new Map<string, MergedRecord>();
+	const strongKeysByFingerprint = new Map<string, string[]>();
 	const keyToPrimary = new Map<string, string>();
 	const byFullTitle = new Map<string, MergedRecord[]>();
 	// Channel labels are what the model asked for; the index behind a channel is what
@@ -218,20 +287,29 @@ export function mergeSourceResults(
 				const pk = keyToPrimary.get(k);
 				if (pk) { existing = byFingerprint.get(pk); break; }
 			}
+			let cachedProfiles: AuthorProfile[] | undefined;
+			const getProfiles = (): AuthorProfile[] => {
+				if (cachedProfiles === undefined) cachedProfiles = extractAuthorProfiles(rowObj);
+				return cachedProfiles;
+			};
 			if (!existing && fullTitle && isStrongTitle) {
-				const incYear = rowYear(rowObj);
-				const incFirst = extractAuthorProfiles(rowObj)[0];
-				const incNative = nativeRowId(rowObj);
-				for (const cand of byFullTitle.get(fullTitle) ?? []) {
-					if (hasConflictingStrongKeys(strongKeys, extractStrongKeys(cand))) continue;
-					const cYear = rowYear(cand);
-					if (incYear !== undefined && cYear !== undefined && incYear !== cYear) continue;
-					const cFirst = cand.authorProfiles?.[0];
-					if (incFirst && cFirst && !authorsMatch(incFirst, cFirst, { allowSurnameOnly: true })) continue;
-					const cNative = nativeRowId(cand);
-					if (cand.sources.includes(source.source) && incNative && cNative && incNative !== cNative) continue;
-					existing = cand;
-					break;
+				const candidates = byFullTitle.get(fullTitle);
+				if (candidates && candidates.length > 0) {
+					const incYear = rowYear(rowObj);
+					const incFirst = getProfiles()[0];
+					const incNative = nativeRowId(rowObj);
+					for (const cand of candidates) {
+						const candKeys = strongKeysByFingerprint.get(cand.fingerprint) ?? extractStrongKeys(cand);
+						if (hasConflictingStrongKeys(strongKeys, candKeys)) continue;
+						const cYear = rowYear(cand);
+						if (incYear !== undefined && cYear !== undefined && incYear !== cYear) continue;
+						const cFirst = cand.authorProfiles?.[0];
+						if (incFirst && cFirst && !authorsMatch(incFirst, cFirst, { allowSurnameOnly: true })) continue;
+						const cNative = nativeRowId(cand);
+						if (cand.sources.includes(source.source) && incNative && cNative && incNative !== cNative) continue;
+						existing = cand;
+						break;
+					}
 				}
 			}
 
@@ -246,11 +324,12 @@ export function mergeSourceResults(
 					else if (!bucket.includes(existing)) bucket.push(existing);
 				}
 				backfillFields(existing, rowObj);
-				mergeAuthorsOnRecord(existing, rowObj);
+				strongKeysByFingerprint.set(existing.fingerprint, extractStrongKeys(existing));
+				mergeAuthorsOnRecord(existing, rowObj, cachedProfiles);
 				continue;
 			}
 			const fingerprint = byFingerprint.has(baseFingerprint) ? `${baseFingerprint}#${++collisionSeq}` : baseFingerprint;
-			const profiles = extractAuthorProfiles(rowObj);
+			const profiles = getProfiles();
 			const merged: MergedRecord = {
 				...rowObj,
 				...(profiles.length > 0 ? { authors: profiles.map((p) => p.canonicalName), authorProfiles: profiles } : {}),
@@ -259,6 +338,7 @@ export function mergeSourceResults(
 				alsoIn: [],
 			};
 			byFingerprint.set(fingerprint, merged);
+			strongKeysByFingerprint.set(fingerprint, strongKeys);
 			for (const k of strongKeys) keyToPrimary.set(k, fingerprint);
 			if (fullTitle) {
 				const bucket = byFullTitle.get(fullTitle);
@@ -282,22 +362,31 @@ export function mergeSourceResults(
 	duplicates += preprintsCollapsed;
 
 	const merged = canonicalizeCorpusAuthors(collapsed.records) as MergedRecord[];
-	for (const record of merged) {
+	const sortEntries = new Array<{ record: MergedRecord; coverage: number; citations: number; year: number; title: string }>(merged.length);
+	for (let i = 0; i < merged.length; i += 1) {
+		const record = merged[i]!;
 		record.alsoIn = record.sources.slice(1);
+		sortEntries[i] = {
+			record,
+			coverage: indexIdsByFingerprint.get(record.fingerprint)?.size ?? 0,
+			citations: rowCitations(record),
+			year: rowYear(record) ?? 0,
+			title: String(record.title ?? ""),
+		};
 	}
 
-	// Deterministic order: papers carried by more indexes first (that is evidence
-	// the record is well established), then by citation count, then newest, then
-	// title. No model call, so the same inputs always give the same list.
-	merged.sort((left, right) => {
-		const coverage = (indexIdsByFingerprint.get(right.fingerprint)?.size ?? 0) - (indexIdsByFingerprint.get(left.fingerprint)?.size ?? 0);
+	// Deterministic order: papers carried by more indexes first, then citations,
+	// then newest, then Turkish-collated title.
+	sortEntries.sort((left, right) => {
+		const coverage = right.coverage - left.coverage;
 		if (coverage !== 0) return coverage;
-		const citations = rowCitations(right) - rowCitations(left);
+		const citations = right.citations - left.citations;
 		if (citations !== 0) return citations;
-		const year = (rowYear(right) ?? 0) - (rowYear(left) ?? 0);
+		const year = right.year - left.year;
 		if (year !== 0) return year;
-		return String(left.title ?? "").localeCompare(String(right.title ?? ""), "tr");
+		return TR_COLLATOR.compare(left.title, right.title);
 	});
+	for (let i = 0; i < sortEntries.length; i += 1) merged[i] = sortEntries[i]!.record;
 
 	const hasFiniteLimit = options.limit !== undefined && Number.isFinite(options.limit);
 	const results = hasFiniteLimit

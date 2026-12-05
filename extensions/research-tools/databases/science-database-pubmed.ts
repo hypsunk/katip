@@ -1,6 +1,7 @@
 import { readDatabaseEnv } from "./database-env.js";
-import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
-import { copyrightFromPubmedXml, parseFullTextXml, parsePubmedArticles } from "./science-database-pubmed-parsers.js";
+import { mapWithConcurrency } from "./database-utils.js";
+import { dbFetch, parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { copyrightOnlyFromPubmedXml, parseFullTextXml, parseJatsPermissionsXml, parsePubmedArticles } from "./science-database-pubmed-parsers.js";
 import { withNcbiRateLimit } from "./ncbi-rate-limit.js";
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, fetchEuropePmcText } from "./science-database-europepmc-http.js";
 
@@ -134,7 +135,7 @@ async function send<T>(url: URL, accept: string, read: (response: Response) => P
 	for (let attempt = 0; ; attempt += 1) {
 		if (signal?.aborted) break;
 		const result = await withNcbiRateLimit(url, async (): Promise<{ retry: true; waitMs: number } | { value: T }> => {
-			const response = await fetch(url, {
+			const response = await dbFetch(url, {
 				headers: {
 					accept,
 					"user-agent": "katip-pubmed-tools/1.0 (https://github.com/hypsunk/katip)",
@@ -480,64 +481,72 @@ async function relatedArticles(params: PubMedSearchParams): Promise<Record<strin
 async function fullTextArticles(params: PubMedSearchParams): Promise<Record<string, unknown>> {
 	const ids = parseIdList(params.query, ["fulltext", "full-text", "pmc"], ["pmcids", "ids"]);
 	if (!ids.length) throw new Error("PubMed tam metin sorgusu için PMCID gerekir; örneğin fulltext:PMC5815332.");
-	const endpoints: string[] = [];
-	const results: Record<string, unknown>[] = [];
-	for (const raw of ids.slice(0, Math.min(safeLimit(params.limit), 5))) {
+	const targets = ids.slice(0, Math.min(safeLimit(params.limit), 5));
+	const fetchedItems = await mapWithConcurrency(targets, 3, async (raw) => {
+		const itemEndpoints: string[] = [];
 		const pmcid = normalizePmcid(raw);
 		const availabilityUrl = new URL(`${EUROPE_PMC_REST_BASE}/search`);
 		availabilityUrl.searchParams.set("query", `PMCID:${pmcid}`);
 		availabilityUrl.searchParams.set("format", "json");
 		availabilityUrl.searchParams.set("resultType", "core");
 		availabilityUrl.searchParams.set("pageSize", "1");
-		endpoints.push(availabilityUrl.toString());
+		itemEndpoints.push(availabilityUrl.toString());
 		const availability = await fetchEuropePmcJson(availabilityUrl, params.signal);
 		const hit = recordValue(listValue(recordValue(availability.resultList).result)[0]);
 		const hitPmid = stringValue(hit.pmid) ?? (stringValue(hit.source)?.toUpperCase() === "MED" && /^\d+$/.test(stringValue(hit.id) ?? "") ? stringValue(hit.id) : undefined);
 		const resolvedPmcid = stringValue(hit.pmcid)?.toUpperCase();
 		if (resolvedPmcid !== pmcid) {
-			results.push({
-				inputId: raw,
-				pmcid,
-				found: false,
-				fullTextAvailable: false,
-				fullTextStatus: "not_found",
-				detail: "PMCID, Europe PMC üzerinden çözümlenemedi.",
-			});
-			continue;
+			return {
+				endpoints: itemEndpoints,
+				result: {
+					inputId: raw,
+					pmcid,
+					found: false,
+					fullTextAvailable: false,
+					fullTextStatus: "not_found",
+					detail: "PMCID, Europe PMC üzerinden çözümlenemedi.",
+				},
+			};
 		}
 		if (String(hit.isOpenAccess ?? "").toUpperCase() !== "Y") {
-			results.push(prune({
-				inputId: raw,
-				pmcid,
-				pmid: hitPmid,
-				doi: stringValue(hit.doi),
-				title: stringValue(hit.title),
-				found: true,
-				fullTextAvailable: false,
-				fullTextStatus: "not_open_access",
-				url: `https://pmc.ncbi.nlm.nih.gov/articles/${pmcid}/`,
-			}));
-			continue;
+			return {
+				endpoints: itemEndpoints,
+				result: prune({
+					inputId: raw,
+					pmcid,
+					pmid: hitPmid,
+					doi: stringValue(hit.doi),
+					title: stringValue(hit.title),
+					found: true,
+					fullTextAvailable: false,
+					fullTextStatus: "not_open_access",
+					url: `https://pmc.ncbi.nlm.nih.gov/articles/${pmcid}/`,
+				}),
+			};
 		}
 		const fullTextUrl = new URL(`${EUROPE_PMC_REST_BASE}/${encodeURIComponent(pmcid)}/fullTextXML`);
-		endpoints.push(fullTextUrl.toString());
+		itemEndpoints.push(fullTextUrl.toString());
 		const fetched = await fetchEuropePmcText(fullTextUrl, params.signal);
 		if (!fetched.text) {
-			results.push(prune({
-				inputId: raw,
-				pmcid,
-				pmid: hitPmid,
-				doi: stringValue(hit.doi),
-				title: stringValue(hit.title),
-				found: true,
-				fullTextAvailable: false,
-				fullTextStatus: fetched.status === 404 ? "xml_not_available" : "not_retrieved",
-				url: `https://pmc.ncbi.nlm.nih.gov/articles/${pmcid}/`,
-			}));
-			continue;
+			return {
+				endpoints: itemEndpoints,
+				result: prune({
+					inputId: raw,
+					pmcid,
+					pmid: hitPmid,
+					doi: stringValue(hit.doi),
+					title: stringValue(hit.title),
+					found: true,
+					fullTextAvailable: false,
+					fullTextStatus: fetched.status === 404 ? "xml_not_available" : "not_retrieved",
+					url: `https://pmc.ncbi.nlm.nih.gov/articles/${pmcid}/`,
+				}),
+			};
 		}
-		results.push(parseFullTextXml(fetched.text, pmcid, hit));
-	}
+		return { endpoints: itemEndpoints, result: parseFullTextXml(fetched.text, pmcid, hit) };
+	});
+	const results = fetchedItems.map((item) => item.result);
+	const endpoints = fetchedItems.flatMap((item) => item.endpoints);
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
 		source: "pubmed",
@@ -554,75 +563,96 @@ async function fullTextArticles(params: PubMedSearchParams): Promise<Record<stri
 async function copyrightStatus(params: PubMedSearchParams): Promise<Record<string, unknown>> {
 	const pmids = parseIdList(params.query, ["copyright", "license"], ["pmids", "ids"]);
 	if (!pmids.length) throw new Error("PubMed telif hakkı sorgusu için en az bir PMID gerekir.");
-	const endpoints: string[] = [];
+	const boundedPmids = pmids.slice(0, MAX_LIMIT);
+	const idParam = boundedPmids.join(",");
 	const idconvUrl = new URL(PMC_IDCONV_URL);
 	idconvUrl.search = new URLSearchParams({
-		ids: pmids.slice(0, MAX_LIMIT).join(","),
+		ids: idParam,
 		format: "json",
 		idtype: "pmid",
 		...pmcIdentityParams(),
 	}).toString();
-	endpoints.push(scrubEndpoint(idconvUrl.toString()));
-	const idconv = await fetchJson(idconvUrl, params.signal);
+	const efetchUrl = new URL(`${NCBI_EUTILS_BASE}/efetch.fcgi`);
+	efetchUrl.search = new URLSearchParams({
+		db: "pubmed",
+		id: idParam,
+		retmode: "xml",
+		...ncbiIdentityParams(),
+	}).toString();
+	const endpoints: string[] = [scrubEndpoint(idconvUrl.toString()), scrubEndpoint(efetchUrl.toString())];
+	const [idconv, pubmedXml] = await Promise.all([
+		fetchJson(idconvUrl, params.signal),
+		fetchText(efetchUrl, undefined, params.signal),
+	]);
 	const idMap = new Map<string, Record<string, unknown>>();
 	for (const item of listValue(idconv.records)) {
 		const record = recordValue(item);
 		const pmid = stringValue(record.pmid) ?? stringValue(record["requested-id"]);
 		if (pmid) idMap.set(pmid, record);
 	}
-	const efetchUrl = new URL(`${NCBI_EUTILS_BASE}/efetch.fcgi`);
-	efetchUrl.search = new URLSearchParams({
-		db: "pubmed",
-		id: pmids.slice(0, MAX_LIMIT).join(","),
-		retmode: "xml",
-		...ncbiIdentityParams(),
-	}).toString();
-	endpoints.push(scrubEndpoint(efetchUrl.toString()));
-	const pubmedXml = await fetchText(efetchUrl, undefined, params.signal);
-	const pubmedCopyright = copyrightFromPubmedXml(pubmedXml);
-	const results: Record<string, unknown>[] = [];
-	for (const pmid of pmids.slice(0, MAX_LIMIT)) {
+	const pubmedCopyright = copyrightOnlyFromPubmedXml(pubmedXml);
+	const items = await mapWithConcurrency(boundedPmids, 3, async (pmid) => {
 		const mapped = idMap.get(pmid) ?? {};
 		const pmcid = stringValue(mapped.pmcid);
 		const doi = stringValue(mapped.doi);
-		const pubmed = pubmedCopyright.get(pmid) ?? {};
+		const pubmedStatement = stringValue(pubmedCopyright.get(pmid));
 		let pmcLicense: Record<string, unknown> | undefined;
 		let pmcCopyright: Record<string, unknown> | undefined;
+		let endpoint: string | undefined;
 		if (pmcid) {
 			if (params.signal?.aborted) throw new DOMException("PubMed isteği iptal edildi.", "AbortError");
 			const fullTextUrl = new URL(`${EUROPE_PMC_REST_BASE}/${encodeURIComponent(pmcid.toUpperCase())}/fullTextXML`);
-			endpoints.push(fullTextUrl.toString());
+			endpoint = fullTextUrl.toString();
 			const fetched = await fetchEuropePmcText(fullTextUrl, params.signal);
 			if (fetched.text) {
-				const full = parseFullTextXml(fetched.text, pmcid.toUpperCase(), { pmid, doi });
-				pmcLicense = recordValue(full.license);
-				pmcCopyright = recordValue(full.copyright);
+				const rights = parseJatsPermissionsXml(fetched.text);
+				pmcLicense = rights.license;
+				pmcCopyright = rights.copyright;
 			}
 		}
 		const hasPmcRights = Boolean(stringValue(pmcLicense?.type) || stringValue(pmcLicense?.url) || stringValue(pmcCopyright?.statement));
-		const source = hasPmcRights ? "pmc" : stringValue(pubmed.copyright) ? "pubmed" : "not_available";
-		const isOpenAccess = Boolean(recordValue(pmcLicense).isOpenAccess);
-		results.push(prune({
-			pmid,
-			pmcid,
-			doi,
-			copyright: prune({
-				statement: stringValue(pmcCopyright?.statement) ?? stringValue(pubmed.copyright),
-				year: numberValue(pmcCopyright?.year),
-			}),
-			license: prune({
-				type: stringValue(pmcLicense?.type),
-				url: stringValue(pmcLicense?.url),
-				isOpenAccess,
-			}),
+		const source = hasPmcRights ? "pmc" : pubmedStatement ? "pubmed" : "not_available";
+		const isOpenAccess = Boolean(pmcLicense?.isOpenAccess);
+		return {
+			endpoint,
 			source,
-			checkedSources: ["pubmed", ...(pmcid ? ["pmc"] : [])],
-			availableAt: prune({
-				pubmedUrl: `https://pubmed.ncbi.nlm.nih.gov/${pmid}/`,
-				pmcUrl: pmcid ? `https://pmc.ncbi.nlm.nih.gov/articles/${pmcid}/` : undefined,
-				doiUrl: doi ? `https://doi.org/${doi}` : undefined,
+			isOpenAccess,
+			result: prune({
+				pmid,
+				pmcid,
+				doi,
+				copyright: prune({
+					statement: stringValue(pmcCopyright?.statement) ?? pubmedStatement,
+					year: numberValue(pmcCopyright?.year),
+				}),
+				license: prune({
+					type: stringValue(pmcLicense?.type),
+					url: stringValue(pmcLicense?.url),
+					isOpenAccess,
+				}),
+				source,
+				checkedSources: ["pubmed", ...(pmcid ? ["pmc"] : [])],
+				availableAt: prune({
+					pubmedUrl: `https://pubmed.ncbi.nlm.nih.gov/${pmid}/`,
+					pmcUrl: pmcid ? `https://pmc.ncbi.nlm.nih.gov/articles/${pmcid}/` : undefined,
+					doiUrl: doi ? `https://doi.org/${doi}` : undefined,
+				}),
 			}),
-		}));
+		};
+	});
+	const results = new Array<Record<string, unknown>>(items.length);
+	let foundInPubmed = 0;
+	let foundInPmc = 0;
+	let notFound = 0;
+	let openAccessCount = 0;
+	for (let i = 0; i < items.length; i += 1) {
+		const item = items[i]!;
+		results[i] = item.result;
+		if (item.endpoint) endpoints.push(item.endpoint);
+		if (item.source === "pubmed") foundInPubmed += 1;
+		else if (item.source === "pmc") foundInPmc += 1;
+		else notFound += 1;
+		if (item.isOpenAccess) openAccessCount += 1;
 	}
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",
@@ -633,10 +663,10 @@ async function copyrightStatus(params: PubMedSearchParams): Promise<Record<strin
 		results,
 		summary: {
 			totalChecked: results.length,
-			foundInPubmed: results.filter((result) => result.source === "pubmed").length,
-			foundInPmc: results.filter((result) => result.source === "pmc").length,
-			notFound: results.filter((result) => result.source === "not_available").length,
-			openAccessCount: results.filter((result) => recordValue(result.license).isOpenAccess === true).length,
+			foundInPubmed,
+			foundInPmc,
+			notFound,
+			openAccessCount,
 		},
 		provenance: { docs: [NCBI_EUTILS_DOCS, PMC_IDCONV_DOCS, EUROPE_PMC_DOCS], endpoints },
 	};

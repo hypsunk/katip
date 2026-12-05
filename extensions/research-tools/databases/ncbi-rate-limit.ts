@@ -45,9 +45,9 @@ function minGapMs(url: URL): number {
 }
 
 export function withNcbiRateLimit<T>(url: URL, start: () => Promise<T>): Promise<T> {
-	if (pacingDisabled() || (!NCBI_HOSTS.has(url.hostname) && !isBiocUrl(url))) return start();
+	if (!NCBI_HOSTS.has(url.hostname) && !isBiocUrl(url)) return start();
+	if (pacingDisabled()) return start();
 	const slot = chain.then(async () => {
-		if (pacingDisabled()) return;
 		const wait = lastStartedAt + minGapMs(url) - performance.now();
 		if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
 		lastStartedAt = performance.now();

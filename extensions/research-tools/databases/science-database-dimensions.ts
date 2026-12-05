@@ -4,12 +4,13 @@ import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import {
+	dbFetch,
 	parseRetryAfterMs,
 	REQUEST_TIMEOUT_MS,
 	requestSignal,
 	ScienceDatabaseRequestError,
 } from "./science-database-http.js";
-import { normalizeOrcidId } from "./science-database-orcid.js";
+import { normalizeOrcidId } from "./orcid-id.js";
 
 // Dimensions API çift kipli bağdaştırıcı:
 // 1) DOI sorguları anahtarsız Dimensions Metrics API (`metrics-api.dimensions.ai/doi/<doi>`)
@@ -65,8 +66,16 @@ const DSL_RETURN_FIELDS = [
 	"abstract",
 ].join("+");
 
-const dimensionsPacer = createRequestPacer();
+type InFlightJwt = {
+	controller: AbortController;
+	promise: Promise<string>;
+	waiters: number;
+};
+
+const metricsPacer = createRequestPacer();
+const appPacer = createRequestPacer();
 const jwtCache = new Map<string, { expiresAt: number; token: string }>();
+const jwtInFlight = new Map<string, InFlightJwt>();
 
 let timeoutMs = REQUEST_TIMEOUT_MS;
 let retryDelayMs = DEFAULT_RETRY_DELAY_MS;
@@ -78,6 +87,7 @@ export function setDimensionsTransportForTests(options: { retryDelayMs?: number;
 
 export function clearDimensionsAuthCacheForTests(): void {
 	jwtCache.clear();
+	jwtInFlight.clear();
 }
 
 export function isDimensionsScienceDatabaseSource(source: string): source is DimensionsScienceDatabaseSource {
@@ -240,11 +250,12 @@ async function runDimensionsRequest(
 	init: RequestInit,
 	options: { allowNotFound?: boolean; label: string; signal?: AbortSignal },
 ): Promise<{ notFound: boolean; payload: Record<string, unknown> }> {
+	const pacer = url.hostname === "metrics-api.dimensions.ai" ? metricsPacer : appPacer;
 	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-		const outcome = await dimensionsPacer(DIMENSIONS_MIN_GAP_MS, async () => {
+		const outcome = await pacer(DIMENSIONS_MIN_GAP_MS, async () => {
 			if (options.signal?.aborted) throw abortError(options.signal);
 			try {
-				const response = await fetch(url, {
+				const response = await dbFetch(url, {
 					...init,
 					signal: requestSignal(options.signal, timeoutMs),
 				});
@@ -324,30 +335,82 @@ async function runDimensionsRequest(
 }
 
 async function getDimensionsJwt(apiKey: string, signal?: AbortSignal, forceRefresh = false): Promise<string> {
+	if (signal?.aborted) throw abortError(signal);
 	const cacheId = apiKeyCacheId(apiKey);
 	const cached = !forceRefresh ? jwtCache.get(cacheId) : undefined;
 	if (cached && cached.expiresAt > Date.now()) {
 		return cached.token;
 	}
-	const fetched = await runDimensionsRequest(
-		new URL(DIMENSIONS_AUTH_URL),
-		{
-			method: "POST",
-			headers: {
-				accept: "application/json",
-				"content-type": "application/json",
-				"user-agent": USER_AGENT,
-			},
-			body: JSON.stringify({ key: apiKey }),
-		},
-		{ label: "Dimensions Auth", signal },
-	);
-	const token = stringValue(fetched.payload.token);
-	if (!token) {
-		throw new ScienceDatabaseRequestError("Dimensions Auth yanıtında JWT belirteci bulunamadı.", 502);
+	let entry = !forceRefresh ? jwtInFlight.get(cacheId) : undefined;
+	if (entry?.controller.signal.aborted) entry = undefined;
+	if (!entry) {
+		const controller = new AbortController();
+		const created: InFlightJwt = {
+			controller,
+			waiters: 0,
+			promise: (async () => {
+				const fetched = await runDimensionsRequest(
+					new URL(DIMENSIONS_AUTH_URL),
+					{
+						method: "POST",
+						headers: {
+							accept: "application/json",
+							"content-type": "application/json",
+							"user-agent": USER_AGENT,
+						},
+						body: JSON.stringify({ key: apiKey }),
+					},
+					{ label: "Dimensions Auth", signal: controller.signal },
+				);
+				const token = stringValue(fetched.payload.token);
+				if (!token) {
+					throw new ScienceDatabaseRequestError("Dimensions Auth yanıtında JWT belirteci bulunamadı.", 502);
+				}
+				jwtCache.set(cacheId, { token, expiresAt: Date.now() + JWT_CACHE_TTL_MS });
+				return token;
+			})().finally(() => {
+				if (jwtInFlight.get(cacheId) === created) jwtInFlight.delete(cacheId);
+			}),
+		};
+		// Avoid unhandledRejection if all waiters abort before the shared fetch settles.
+		created.promise.catch(() => {});
+		jwtInFlight.set(cacheId, created);
+		entry = created;
 	}
-	jwtCache.set(cacheId, { token, expiresAt: Date.now() + JWT_CACHE_TTL_MS });
-	return token;
+	entry.waiters += 1;
+	if (!signal) {
+		try {
+			return await entry.promise;
+		} finally {
+			entry.waiters -= 1;
+		}
+	}
+	return await new Promise<string>((resolve, reject) => {
+		let settled = false;
+		const release = (): void => {
+			if (settled) return;
+			settled = true;
+			signal.removeEventListener("abort", onAbort);
+			entry!.waiters -= 1;
+		};
+		const onAbort = (): void => {
+			release();
+			if (entry!.waiters <= 0) {
+				if (jwtInFlight.get(cacheId) === entry) jwtInFlight.delete(cacheId);
+				entry!.controller.abort(signal.reason);
+			}
+			reject(abortError(signal));
+		};
+		if (signal.aborted) {
+			onAbort();
+			return;
+		}
+		signal.addEventListener("abort", onAbort, { once: true });
+		entry!.promise.then(
+			(token) => { if (!settled) { release(); resolve(token); } },
+			(error) => { if (!settled) { release(); reject(error); } },
+		);
+	});
 }
 
 function normalizeMetricsRow(doi: string, payload: Record<string, unknown>): Record<string, unknown> {

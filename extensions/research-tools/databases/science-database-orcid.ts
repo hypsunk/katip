@@ -1,5 +1,7 @@
 import { normalizeDoi, normalizePmid } from "../../../scripts/lib/research/identity.mjs";
+import { isValidOrcidChecksum, normalizeOrcidId } from "./orcid-id.js";
 import { createRequestPacer } from "./request-pacer.js";
+export { isValidOrcidChecksum, normalizeOrcidId };
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import {
 	parseRetryAfterMs,
@@ -51,35 +53,6 @@ export function setOrcidTransportForTests(options: { retryDelayMs?: number; time
 
 export function isOrcidScienceDatabaseSource(source: string): source is OrcidScienceDatabaseSource {
 	return source === "orcid";
-}
-
-/** ISO/IEC 7064 MOD 11-2 sağlama toplamı doğrulaması. */
-export function isValidOrcidChecksum(orcid: string): boolean {
-	const compact = orcid.replace(/-/g, "").toUpperCase();
-	if (!/^\d{15}[\dX]$/.test(compact)) return false;
-	let total = 0;
-	for (let i = 0; i < 15; i += 1) {
-		total = (total + Number.parseInt(compact[i]!, 10)) * 2;
-	}
-	const remainder = total % 11;
-	const result = (12 - remainder) % 11;
-	const expected = result === 10 ? "X" : String(result);
-	return compact[15] === expected;
-}
-
-/** ORCID kimliğini `0000-0002-1825-0097` biçimine çevirir ve sağlama toplamını doğrular. */
-export function normalizeOrcidId(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
-	const cleaned = value
-		.trim()
-		.replace(ORCID_URL_PREFIX_RE, "")
-		.replace(ORCID_SCHEME_PREFIX_RE, "")
-		.replace(/\/+$/, "")
-		.trim();
-	const match = cleaned.match(ORCID_SHAPE_RE);
-	if (!match) return undefined;
-	const formatted = `${match[1]}-${match[2]}-${match[3]}-${match[4]!.toUpperCase()}`;
-	return isValidOrcidChecksum(formatted) ? formatted : undefined;
 }
 
 function looksLikeExplicitOrcidAttempt(raw: string): boolean {
@@ -295,39 +268,69 @@ function extractWorkExternalIds(group: Record<string, unknown>, summary: Record<
 	return { ...(doi ? { doi } : {}), ...(pmid ? { pmid } : {}) };
 }
 
-function extractWorks(activities: Record<string, unknown>): OrcidWork[] {
+function extractWorksPage(
+	activities: Record<string, unknown>,
+	offset: number,
+	limit: number,
+): { totalWorks: number; recentWorks: OrcidWork[] } {
 	const groups = arrayValue(recordValue(activities.works).group);
-	const works: OrcidWork[] = [];
-	for (const rawGroup of groups) {
-		const group = recordValue(rawGroup);
+	type WorkCandidate = {
+		date: string;
+		doi?: string;
+		group: Record<string, unknown>;
+		index: number;
+		summary: Record<string, unknown>;
+		title?: string;
+		year?: number;
+	};
+	const candidates: WorkCandidate[] = [];
+	for (let i = 0; i < groups.length; i += 1) {
+		const group = recordValue(groups[i]);
 		const summary = recordValue(arrayValue(group["work-summary"])[0]);
-		const title = cleanText(orcidValueField(recordValue(summary.title).title));
-		const ext = extractWorkExternalIds(group, summary);
-		if (!title && !ext.doi) continue;
+		const rawTitle = orcidValueField(recordValue(summary.title).title);
+		const title = rawTitle ? cleanText(rawTitle) : undefined;
+		let doi: string | undefined;
+		if (!title) {
+			doi = extractWorkExternalIds(group, summary).doi;
+			if (!doi) continue;
+		}
 		const pubDate = parseOrcidDate(summary["publication-date"]);
-		const venue = cleanText(orcidValueField(summary["journal-title"]));
-		const type = stringValue(summary.type);
+		candidates.push({
+			index: i,
+			group,
+			summary,
+			title,
+			doi,
+			date: pubDate.date ?? "",
+			year: pubDate.year,
+		});
+	}
+	candidates.sort((a, b) => {
+		if (a.date !== b.date) return b.date < a.date ? -1 : 1;
+		const yr = (b.year ?? 0) - (a.year ?? 0);
+		return yr !== 0 ? yr : a.index - b.index;
+	});
+	const page = candidates.slice(offset, offset + limit);
+	const recentWorks: OrcidWork[] = page.map((cand) => {
+		const ext = extractWorkExternalIds(cand.group, cand.summary);
+		const venue = cleanText(orcidValueField(cand.summary["journal-title"]));
+		const type = stringValue(cand.summary.type);
 		const doiUrl = ext.doi ? `https://doi.org/${ext.doi}` : undefined;
-		const url = httpUrl(orcidValueField(summary.url)) ?? doiUrl;
-		const putCode = numberValue(summary["put-code"]);
-		works.push({
-			...(title ? { title } : {}),
-			...(pubDate.year !== undefined ? { year: pubDate.year } : {}),
-			...(pubDate.date ? { publicationDate: pubDate.date } : {}),
+		const url = httpUrl(orcidValueField(cand.summary.url)) ?? doiUrl;
+		const putCode = numberValue(cand.summary["put-code"]);
+		return {
+			...(cand.title ? { title: cand.title } : {}),
+			...(cand.year !== undefined ? { year: cand.year } : {}),
+			...(cand.date ? { publicationDate: cand.date } : {}),
 			...(venue ? { venue } : {}),
 			...(type ? { type } : {}),
 			...(ext.doi ? { doi: ext.doi, doiUrl } : {}),
 			...(ext.pmid ? { pmid: ext.pmid } : {}),
 			...(url ? { url } : {}),
 			...(putCode !== undefined ? { putCode } : {}),
-		});
-	}
-	works.sort((a, b) => {
-		const dateCompare = (b.publicationDate ?? "").localeCompare(a.publicationDate ?? "");
-		if (dateCompare !== 0) return dateCompare;
-		return (b.year ?? 0) - (a.year ?? 0);
+		};
 	});
-	return works;
+	return { totalWorks: candidates.length, recentWorks };
 }
 
 function normalizeOrcidProfile(
@@ -364,8 +367,7 @@ function normalizeOrcidProfile(
 	const institutions: string[] = [];
 	for (const aff of affiliations) addUnique(institutions, aff.organization);
 
-	const allWorks = extractWorks(activities);
-	const recentWorks = allWorks.slice(offset, offset + limit);
+	const { totalWorks, recentWorks } = extractWorksPage(activities, offset, limit);
 
 	return {
 		id: `orcid:${orcid}`,
@@ -381,7 +383,7 @@ function normalizeOrcidProfile(
 		institutions,
 		...(biography ? { biography } : {}),
 		...(keywords.length ? { keywords } : {}),
-		worksCount: allWorks.length,
+		worksCount: totalWorks,
 		recentWorks,
 	};
 }

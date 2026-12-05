@@ -1,7 +1,8 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { readDatabaseEnv } from "./database-env.js";
+import { reconstructInvertedAbstract } from "./database-utils.js";
 import { createRequestPacer } from "./request-pacer.js";
-import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { dbFetch, parseRetryAfterMs, REQUEST_TIMEOUT_MS, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 
 // EarthArXiv — yer bilimleri ön baskı sunucusu (California Digital Library / eScholarship).
 // DOI öneki `10.31223/` üzerinden Crossref REST API ile sorgulanır; Crossref
@@ -46,7 +47,8 @@ const ABSTRACT_CHARS = 700;
 const MAX_AUTHORS = 25;
 const ORCID_RE = /^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/;
 
-const earthArxivPacer = createRequestPacer();
+const crossrefPacer = createRequestPacer();
+const openAlexPacer = createRequestPacer();
 
 function abortError(signal: AbortSignal): Error {
 	if (signal.reason instanceof Error) return signal.reason;
@@ -329,19 +331,6 @@ function normalizeCrossrefEarthArxiv(raw: unknown, abstractChars: number): Recor
 	};
 }
 
-function reconstructInvertedAbstract(index: unknown): string | undefined {
-	const inverted = recordValue(index);
-	const positions: Array<{ position: number; word: string }> = [];
-	for (const [word, rawPositions] of Object.entries(inverted)) {
-		for (const pos of arrayValue(rawPositions)) {
-			const numeric = numberValue(pos);
-			if (numeric !== undefined) positions.push({ position: numeric, word });
-		}
-	}
-	if (!positions.length) return undefined;
-	return positions.sort((a, b) => a.position - b.position).map((p) => p.word).join(" ");
-}
-
 function shortOpenAlexId(value: unknown): string | undefined {
 	const raw = stringValue(value);
 	if (!raw) return undefined;
@@ -408,7 +397,8 @@ async function fetchJsonEndpoint(
 	signal?: AbortSignal,
 ): Promise<{ payload?: Record<string, unknown>; status: number }> {
 	if (signal?.aborted) throw abortError(signal);
-	const response = await earthArxivPacer(gapMs, () => fetch(url, {
+	const pacer = url.hostname === "api.openalex.org" ? openAlexPacer : crossrefPacer;
+	const response = await pacer(gapMs, () => dbFetch(url, {
 		headers: {
 			accept: "application/json",
 			"user-agent": userAgent(mailto),

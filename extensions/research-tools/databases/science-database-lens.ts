@@ -8,7 +8,7 @@ import {
 	requestSignal,
 	ScienceDatabaseRequestError,
 } from "./science-database-http.js";
-import { normalizeOrcidId } from "./science-database-orcid.js";
+import { normalizeOrcidId } from "./orcid-id.js";
 
 // Lens.org Scholarly API (`POST https://api.lens.org/scholarly/search`):
 // akademik yayınlar, patent atıf sayıları (`patent_citations_count`) ve

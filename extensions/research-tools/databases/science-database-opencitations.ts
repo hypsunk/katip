@@ -1,8 +1,8 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
 import { combineAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
-import { createRequestPacer } from "./request-pacer.js";
-import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { createStartPacer } from "./request-pacer.js";
+import { dbFetch, parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
 
 // OpenCitations (Index v2 + Meta v1): DOI tabanlı açık atıf grafiği ve künye
 // üstverisi. Serbest metin araması desteklenmez; yalnız geçerli DOI sorguları
@@ -29,7 +29,7 @@ const DEFAULT_RETRY_MS = 1_500;
 const MAX_RETRY_MS = 5_000;
 const OC_DOI_REGEX = /\bdoi:([^\s]+)/i;
 
-const openCitationsPacer = createRequestPacer();
+const openCitationsPacer = createStartPacer();
 
 function abortError(signal: AbortSignal): Error {
 	return signal.reason instanceof Error ? signal.reason : Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
@@ -203,11 +203,86 @@ function normalizeMetaRow(item: unknown): Record<string, unknown> {
 	};
 }
 
+function isValidEdgeItem(item: unknown): boolean {
+	if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+	const row = item as Record<string, unknown>;
+	if (typeof row.oci === "string" && row.oci.trim().length > 0) return true;
+	return Boolean(extractOcDoi(row.citing) || extractOcDoi(row.cited));
+}
+
+function compareIsoDesc(a: string, b: string): number {
+	return a === b ? 0 : b < a ? -1 : 1;
+}
+
+function selectEdgeRows(
+	rows: unknown[],
+	mode: "citations" | "references",
+	sort: "pub_date" | "relevance",
+	limit: number,
+): { totalCount: number; sliced: Record<string, unknown>[] } {
+	if (sort !== "pub_date") {
+		let totalCount = 0;
+		const sliced: Record<string, unknown>[] = [];
+		for (let i = 0; i < rows.length; i += 1) {
+			const item = rows[i];
+			if (sliced.length < limit) {
+				const normalized = normalizeEdgeRow(item, mode);
+				if (Object.keys(normalized).length > 0) {
+					totalCount += 1;
+					sliced.push(normalized);
+				}
+			} else if (isValidEdgeItem(item)) {
+				totalCount += 1;
+			}
+		}
+		return { totalCount, sliced };
+	}
+
+	// Maintain a small sorted top-`limit` buffer (limit <= 100) comparing ISO
+	// `creation` strings descending (stable by original index), avoiding full
+	// O(N log N) sorting and normalizing only the `limit` kept rows.
+	type EdgeCand = { date: string; year: number; index: number; item: unknown };
+	const top: EdgeCand[] = [];
+	const beats = (candDate: string, candYear: number, candIndex: number, other: EdgeCand): boolean => {
+		if (candDate || other.date) {
+			const cmp = compareIsoDesc(candDate, other.date);
+			if (cmp !== 0) return cmp < 0;
+		} else if (candYear !== other.year) {
+			return candYear > other.year;
+		}
+		return candIndex < other.index;
+	};
+	let totalCount = 0;
+	for (let i = 0; i < rows.length; i += 1) {
+		const item = rows[i];
+		if (!isValidEdgeItem(item)) continue;
+		totalCount += 1;
+		const rawCreation = (item as Record<string, unknown>).creation;
+		const date = typeof rawCreation === "string" ? rawCreation.trim() : "";
+		if (top.length === limit) {
+			const worst = top[limit - 1]!;
+			if (date && worst.date && date < worst.date) continue;
+			if (!date && worst.date) continue;
+		}
+		const year = date ? (yearFromPubDate(date) ?? -1) : -1;
+		if (top.length === limit && !beats(date, year, i, top[limit - 1]!)) continue;
+		const cand: EdgeCand = { date, year, index: i, item };
+		let pos = top.length;
+		while (pos > 0 && beats(date, year, i, top[pos - 1]!)) pos -= 1;
+		top.splice(pos, 0, cand);
+		if (top.length > limit) top.pop();
+	}
+	return {
+		totalCount,
+		sliced: top.map((cand) => normalizeEdgeRow(cand.item, mode)),
+	};
+}
+
 function sortByPubDateDesc(rows: Record<string, unknown>[]): Record<string, unknown>[] {
 	return [...rows].sort((a, b) => {
 		const dateA = typeof a.publicationDate === "string" ? a.publicationDate : "";
 		const dateB = typeof b.publicationDate === "string" ? b.publicationDate : "";
-		if (dateA || dateB) return dateB.localeCompare(dateA);
+		if (dateA || dateB) return compareIsoDesc(dateA, dateB);
 		const yearA = typeof a.year === "number" ? a.year : -1;
 		const yearB = typeof b.year === "number" ? b.year : -1;
 		return yearB - yearA;
@@ -220,36 +295,36 @@ async function fetchOpenCitationsArray(url: URL, signal?: AbortSignal): Promise<
 	if (token) headers.authorization = token;
 
 	for (let attempt = 0; ; attempt += 1) {
-		const controller = new AbortController();
-		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 		let retryMs: number | undefined;
-		try {
-			const response = await openCitationsPacer(OPENCITATIONS_MIN_GAP_MS, () => fetch(url, {
-				headers,
-				signal: combineAdapterSignal(controller.signal, signal),
-			}));
-			if (!response.ok) {
-				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-				await response.body?.cancel();
-				if (response.status === 429 && attempt === 0) {
-					const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
-					if (wait <= MAX_RETRY_MS) {
-						retryMs = wait;
-					} else {
+		const result = await openCitationsPacer(OPENCITATIONS_MIN_GAP_MS, async () => {
+			const controller = new AbortController();
+			const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+			try {
+				const response = await dbFetch(url, {
+					headers,
+					signal: combineAdapterSignal(controller.signal, signal),
+				});
+				if (!response.ok) {
+					const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+					await response.body?.cancel();
+					if (response.status === 429 && attempt === 0) {
+						const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
+						if (wait <= MAX_RETRY_MS) {
+							retryMs = wait;
+							return undefined;
+						}
 						throw new ScienceDatabaseRequestError(
 							`OpenCitations hız sınırı aşıldı (HTTP 429); yaklaşık ${Math.ceil(wait / 1000)} saniye sonra yeniden deneyin.`,
 							429,
 							wait,
 						);
 					}
-				} else {
 					throw new ScienceDatabaseRequestError(
 						`OpenCitations isteği başarısız: ${response.status} ${response.statusText}`,
 						response.status,
 						retryAfterMs,
 					);
 				}
-			} else {
 				const text = await response.text();
 				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 				const trimmed = text.trimStart();
@@ -269,10 +344,11 @@ async function fetchOpenCitationsArray(url: URL, signal?: AbortSignal): Promise<
 					throw new ScienceDatabaseRequestError("OpenCitations yanıtı beklenen JSON dizisi değil.", response.status);
 				}
 				return parsed;
+			} finally {
+				clearTimeout(timeout);
 			}
-		} finally {
-			clearTimeout(timeout);
-		}
+		});
+		if (result !== undefined) return result;
 		if (retryMs !== undefined) await sleep(retryMs, signal);
 	}
 }
@@ -289,8 +365,10 @@ export async function searchOpenCitations(params: OpenCitationsSearchParams): Pr
 	if (parsed.mode === "count") {
 		const citUrl = new URL(`${OPENCITATIONS_INDEX_BASE}/citation-count/doi:${doiPath(parsed.doi)}`);
 		const refUrl = new URL(`${OPENCITATIONS_INDEX_BASE}/reference-count/doi:${doiPath(parsed.doi)}`);
-		const citRows = await fetchOpenCitationsArray(citUrl, params.signal);
-		const refRows = await fetchOpenCitationsArray(refUrl, params.signal);
+		const [citRows, refRows] = await Promise.all([
+			fetchOpenCitationsArray(citUrl, params.signal),
+			fetchOpenCitationsArray(refUrl, params.signal),
+		]);
 		if (!citRows.length && !refRows.length) {
 			return {
 				schema: "katip.scienceDatabaseSearch.v1",
@@ -356,10 +434,7 @@ export async function searchOpenCitations(params: OpenCitationsSearchParams): Pr
 	const mode: "citations" | "references" = parsed.mode;
 	const url = new URL(`${OPENCITATIONS_INDEX_BASE}/${mode}/doi:${doiPath(parsed.doi)}`);
 	const rows = await fetchOpenCitationsArray(url, params.signal);
-	let results = rows.map((item) => normalizeEdgeRow(item, mode)).filter((row) => Object.keys(row).length > 0);
-	if (sort === "pub_date") results = sortByPubDateDesc(results);
-	const totalCount = results.length;
-	const sliced = results.slice(0, limit);
+	const { totalCount, sliced } = selectEdgeRows(rows, mode, sort, limit);
 
 	return {
 		schema: "katip.scienceDatabaseSearch.v1",

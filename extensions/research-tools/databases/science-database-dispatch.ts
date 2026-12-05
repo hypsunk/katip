@@ -300,9 +300,26 @@ export function formatScienceDatabaseToolText(result: Record<string, unknown>, c
 
 	if (rawRows) {
 		const trimmedRows = rawRows.map(compactInlineRow);
-		const candidate = { ...base, inlineTruncated: true, inlineNote, results: trimmedRows };
-		const candidateText = JSON.stringify(candidate);
-		if (Buffer.byteLength(candidateText, "utf8") <= MAX_SCIENCE_DATABASE_INLINE_BYTES) return candidateText;
+		const candidateBase = { ...base, inlineTruncated: true, inlineNote, results: [] as unknown[] };
+		const candidateBaseBytes = Buffer.byteLength(JSON.stringify(candidateBase), "utf8");
+		const rowBytes = new Array<number>(trimmedRows.length);
+		let totalRowBytes = 0;
+		let allFit = candidateBaseBytes <= MAX_SCIENCE_DATABASE_INLINE_BYTES;
+		for (let i = 0; i < trimmedRows.length; i += 1) {
+			const serialized = JSON.stringify(trimmedRows[i]) ?? "null";
+			const rb = Buffer.byteLength(serialized, "utf8") + (i > 0 ? 1 : 0);
+			rowBytes[i] = rb;
+			totalRowBytes += rb;
+			if (candidateBaseBytes + totalRowBytes > MAX_SCIENCE_DATABASE_INLINE_BYTES) {
+				allFit = false;
+				break;
+			}
+		}
+		if (allFit) {
+			candidateBase.results = trimmedRows;
+			const candidateText = JSON.stringify(candidateBase);
+			if (Buffer.byteLength(candidateText, "utf8") <= MAX_SCIENCE_DATABASE_INLINE_BYTES) return candidateText;
+		}
 
 		const kept: unknown[] = [];
 		const envelope = {
@@ -313,17 +330,31 @@ export function formatScienceDatabaseToolText(result: Record<string, unknown>, c
 			inlineNote,
 			results: kept,
 		};
-		for (const row of trimmedRows) {
-			kept.push(row);
+		const emptyEnvelopeBytes = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+		if (emptyEnvelopeBytes <= MAX_SCIENCE_DATABASE_INLINE_BYTES) {
+			// `inlineReturned` grows from "0" (1 digit) to `String(n).length` digits.
+			let usedBytes = emptyEnvelopeBytes;
+			for (let i = 0; i < trimmedRows.length; i += 1) {
+				let rb = rowBytes[i];
+				if (rb === undefined) {
+					const serialized = JSON.stringify(trimmedRows[i]) ?? "null";
+					rb = Buffer.byteLength(serialized, "utf8") + (i > 0 ? 1 : 0);
+				}
+				const nextCount = i + 1;
+				const digitDelta = nextCount < 10 ? 0 : String(nextCount).length - 1;
+				if (usedBytes + rb + digitDelta > MAX_SCIENCE_DATABASE_INLINE_BYTES) break;
+				kept.push(trimmedRows[i]);
+				usedBytes += rb;
+			}
 			envelope.inlineReturned = kept.length;
-			if (Buffer.byteLength(JSON.stringify(envelope), "utf8") > MAX_SCIENCE_DATABASE_INLINE_BYTES) {
+			let bounded = JSON.stringify(envelope);
+			while (Buffer.byteLength(bounded, "utf8") > MAX_SCIENCE_DATABASE_INLINE_BYTES && kept.length > 0) {
 				kept.pop();
 				envelope.inlineReturned = kept.length;
-				break;
+				bounded = JSON.stringify(envelope);
 			}
+			if (Buffer.byteLength(bounded, "utf8") <= MAX_SCIENCE_DATABASE_INLINE_BYTES) return bounded;
 		}
-		const bounded = JSON.stringify(envelope);
-		if (Buffer.byteLength(bounded, "utf8") <= MAX_SCIENCE_DATABASE_INLINE_BYTES) return bounded;
 	}
 
 	const buildSummary = (queryVal: unknown): string => JSON.stringify({

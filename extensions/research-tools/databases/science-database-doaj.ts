@@ -76,44 +76,46 @@ function truncate(text: string | undefined, max: number): string | undefined {
 }
 
 async function fetchDoajJson(url: URL): Promise<Record<string, unknown>> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-	try {
-		const response = await doajPacer(DOAJ_MIN_GAP_MS, () => fetch(url, {
-			headers: { accept: "application/json" },
-			signal: combineAdapterSignal(controller.signal),
-		}));
-		if (!response.ok) {
-			await response.body?.cancel().catch(() => {});
-			throw new DoajRequestError(
-				`DOAJ isteği başarısız: ${response.status} ${response.statusText}. Sorguyu sadeleştirip yeniden deneyin.`,
-				response.status,
-			);
-		}
-		const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-		const text = await response.text();
-		const trimmed = text.trimStart();
-		if (contentType.includes("html") || trimmed.startsWith("<")) {
-			throw new DoajRequestError("DOAJ JSON yerine HTML yanıtı döndürdü.", response.status);
-		}
-		let payload: unknown;
+	return doajPacer(DOAJ_MIN_GAP_MS, async () => {
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 		try {
-			payload = JSON.parse(trimmed);
-		} catch {
-			throw new DoajRequestError("DOAJ geçerli JSON döndürmedi.", response.status);
+			const response = await fetch(url, {
+				headers: { accept: "application/json" },
+				signal: combineAdapterSignal(controller.signal),
+			});
+			if (!response.ok) {
+				await response.body?.cancel().catch(() => {});
+				throw new DoajRequestError(
+					`DOAJ isteği başarısız: ${response.status} ${response.statusText}. Sorguyu sadeleştirip yeniden deneyin.`,
+					response.status,
+				);
+			}
+			const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+			const text = await response.text();
+			const trimmed = text.trimStart();
+			if (contentType.includes("html") || trimmed.startsWith("<")) {
+				throw new DoajRequestError("DOAJ JSON yerine HTML yanıtı döndürdü.", response.status);
+			}
+			let payload: unknown;
+			try {
+				payload = JSON.parse(trimmed);
+			} catch {
+				throw new DoajRequestError("DOAJ geçerli JSON döndürmedi.", response.status);
+			}
+			if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+				throw new DoajRequestError("DOAJ beklenen JSON nesnesini döndürmedi.", response.status);
+			}
+			return recordValue(payload);
+		} catch (error) {
+			if (controller.signal.aborted) {
+				throw new DoajRequestError("DOAJ isteği 25 saniyede yanıt vermedi; hizmet yavaş veya ağ kesintili olabilir.", 0);
+			}
+			throw error;
+		} finally {
+			clearTimeout(timeout);
 		}
-		if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-			throw new DoajRequestError("DOAJ beklenen JSON nesnesini döndürmedi.", response.status);
-		}
-		return recordValue(payload);
-	} catch (error) {
-		if (controller.signal.aborted) {
-			throw new DoajRequestError("DOAJ isteği 25 saniyede yanıt vermedi; hizmet yavaş veya ağ kesintili olabilir.", 0);
-		}
-		throw error;
-	} finally {
-		clearTimeout(timeout);
-	}
+	});
 }
 
 // DOI, DOI URL'si ve `doi:` öneki normalizeDoi ile çözülür; çözülemeyen metin konu sorgusudur.

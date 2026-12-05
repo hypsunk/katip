@@ -1,7 +1,10 @@
 import { readDatabaseEnv } from "./database-env.js";
-import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
-import { OPENALEX_API_KEY_HINT, openAlexRequestFailure, searchExactOpenAlex } from "./science-database-openalex-exact.js";
+import { reconstructInvertedAbstract } from "./database-utils.js";
+import { dbFetch, parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 import { createRequestPacer } from "./request-pacer.js";
+
+const OPENALEX_API_KEY_HINT = "https://openalex.org/settings/api adresinden ücretsiz OpenAlex API anahtarı alıp OPENALEX_API_KEY ayarlayın; anonim istekler küçük bir günlük kotayı paylaşır.";
+const EXACT_OPENALEX_PREFIX_RE = /^openalex_(?:search_works|get_work|citations|references|search_authors|get_author|venue_info)\b/i;
 
 export type OpenAlexScienceDatabaseSource = "openalex";
 
@@ -131,7 +134,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 
 async function requestOnce(url: URL, signal?: AbortSignal): Promise<OpenAlexResponse> {
 	if (signal?.aborted) throw abortError(signal);
-	const response = await fetch(url, {
+	const response = await dbFetch(url, {
 		headers: {
 			accept: "application/json",
 			"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
@@ -176,6 +179,7 @@ async function fetchJson(url: URL, signal?: AbortSignal): Promise<{ credentialSt
 	}
 	if (!response.ok) {
 		const snippet = scrubOpenAlexText(response.body, url).slice(0, 240);
+		const { openAlexRequestFailure } = await import("./science-database-openalex-exact.js");
 		throw openAlexRequestFailure(response.status, response.statusText, snippet, auth.usingApiKey, url);
 	}
 	return { ...auth, endpoint, payload: response.payload };
@@ -202,19 +206,7 @@ function externalId(value: unknown): string | undefined {
 }
 
 function reconstructAbstract(index: unknown): string | undefined {
-	const inverted = recordValue(index);
-	const positions: Array<{ position: number; word: string }> = [];
-	for (const [word, rawPositions] of Object.entries(inverted)) {
-		if (!word) continue;
-		for (const position of arrayValue(rawPositions)) {
-			const numeric = numberValue(position);
-			if (numeric !== undefined && Number.isInteger(numeric) && numeric >= 0) {
-				positions.push({ position: numeric, word });
-			}
-		}
-	}
-	if (!positions.length) return undefined;
-	return positions.sort((a, b) => a.position - b.position).map((item) => item.word).join(" ");
+	return reconstructInvertedAbstract(index);
 }
 
 function normalizeLicenseCode(raw: string): string {
@@ -278,7 +270,7 @@ function normalizeOpenAlexWork(work: Record<string, unknown>, includeAbstract: b
 		type: stringValue(work.type),
 		language: stringValue(work.language),
 		isRetracted: work.is_retracted === true,
-		authors: arrayValue(work.authorships).map(normalizeAuthorship).slice(0, 12),
+		authors: arrayValue(work.authorships).slice(0, 12).map(normalizeAuthorship),
 		source: source.id || source.display_name ? {
 			sourceId: shortOpenAlexId(source.id),
 			displayName: stringValue(source.display_name),
@@ -478,8 +470,11 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 	const query = cleanQuery(params.query);
 	const limit = safeLimit(params.limit);
 	const signal = params.signal;
-	const exact = await searchExactOpenAlex(query, limit, params.sort, signal);
-	if (exact) return exact;
+	if (EXACT_OPENALEX_PREFIX_RE.test(query)) {
+		const { searchExactOpenAlex } = await import("./science-database-openalex-exact.js");
+		const exact = await searchExactOpenAlex(query, limit, params.sort, signal);
+		if (exact) return exact;
+	}
 	if (/^rate-limit$/i.test(query)) {
 		if (!openAlexApiKey()) {
 			return withMeta({
@@ -682,7 +677,7 @@ export async function searchOpenAlex(params: SearchParams): Promise<Record<strin
 		totalCount: numberValue(recordValue(payload.meta).count) ?? rows.length,
 		returned: rows.length,
 		recordsTruncated: (numberValue(recordValue(payload.meta).count) ?? rows.length) > rows.length,
-		anonymousBudgetWarning: openAlexApiKey() ? undefined : OPENALEX_API_KEY_HINT,
+		anonymousBudgetWarning: result.usingApiKey ? undefined : OPENALEX_API_KEY_HINT,
 		results: rows,
 	}, semantic ? "work-semantic-search" : "work-search", query, [result.endpoint], result.credentialStatus);
 }

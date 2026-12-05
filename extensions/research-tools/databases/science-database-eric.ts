@@ -300,27 +300,29 @@ function normalizeEricDoc(rawDoc: unknown, abstractChars: number): Record<string
 async function fetchEricJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-		const controller = new AbortController();
-		const effectiveSignal = combineAdapterSignal(controller.signal, signal);
-		const timer = setTimeout(() => controller.abort(), timeoutMs);
 		let retryable = false;
 		let waitMs = retryDelayMs;
-		try {
-			const response = await ericPacer(ERIC_MIN_GAP_MS, () => fetch(url, {
-				headers: { accept: "application/json", "user-agent": USER_AGENT },
-				signal: effectiveSignal,
-			}));
-			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-			if (!response.ok) {
-				await response.body?.cancel().catch(() => {});
-				lastError = new ScienceDatabaseRequestError(
-					`ERIC isteği başarısız: ${response.status} ${response.statusText}`.trim(),
-					response.status,
-					retryAfterMs,
-				);
-				waitMs = retryAfterMs ?? retryDelayMs;
-				retryable = !signal?.aborted && RETRY_STATUSES.has(response.status) && attempt < MAX_ATTEMPTS && waitMs <= MAX_SERVER_RETRY_MS;
-			} else {
+		const parsed = await ericPacer(ERIC_MIN_GAP_MS, async () => {
+			const controller = new AbortController();
+			const effectiveSignal = combineAdapterSignal(controller.signal, signal);
+			const timer = setTimeout(() => controller.abort(), timeoutMs);
+			try {
+				const response = await fetch(url, {
+					headers: { accept: "application/json", "user-agent": USER_AGENT },
+					signal: effectiveSignal,
+				});
+				const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+				if (!response.ok) {
+					await response.body?.cancel().catch(() => {});
+					lastError = new ScienceDatabaseRequestError(
+						`ERIC isteği başarısız: ${response.status} ${response.statusText}`.trim(),
+						response.status,
+						retryAfterMs,
+					);
+					waitMs = retryAfterMs ?? retryDelayMs;
+					retryable = !signal?.aborted && RETRY_STATUSES.has(response.status) && attempt < MAX_ATTEMPTS && waitMs <= MAX_SERVER_RETRY_MS;
+					return undefined;
+				}
 				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 				const text = await response.text();
 				const trimmed = text.trimStart();
@@ -330,20 +332,21 @@ async function fetchEricJson(url: URL, signal?: AbortSignal): Promise<Record<str
 				if (!trimmed) {
 					throw new ScienceDatabaseRequestError("ERIC boş yanıt döndürdü.", response.status);
 				}
-				let parsed: unknown;
+				let body: unknown;
 				try {
-					parsed = JSON.parse(trimmed);
+					body = JSON.parse(trimmed);
 				} catch {
 					throw new ScienceDatabaseRequestError("ERIC yanıtı geçerli JSON değil.", response.status);
 				}
-				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				if (!body || typeof body !== "object" || Array.isArray(body)) {
 					throw new ScienceDatabaseRequestError("ERIC beklenmeyen JSON kök yapısı döndürdü.", response.status);
 				}
-				return parsed as Record<string, unknown>;
+				return body as Record<string, unknown>;
+			} finally {
+				clearTimeout(timer);
 			}
-		} finally {
-			clearTimeout(timer);
-		}
+		});
+		if (parsed !== undefined) return parsed;
 		if (!retryable) break;
 		await sleep(waitMs, signal);
 	}

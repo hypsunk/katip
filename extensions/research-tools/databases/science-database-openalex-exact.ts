@@ -1,4 +1,5 @@
 import { readDatabaseEnv } from "./database-env.js";
+import { reconstructInvertedAbstract } from "./database-utils.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 
@@ -155,20 +156,6 @@ function externalId(value: unknown): string | undefined {
 	return raw ? raw.split("/").pop() || raw : undefined;
 }
 
-function reconstructAbstract(index: unknown): string | undefined {
-	const inverted = recordValue(index);
-	const positions: Array<{ position: number; word: string }> = [];
-	for (const [word, rawPositions] of Object.entries(inverted)) {
-		if (!word) continue;
-		for (const position of arrayValue(rawPositions)) {
-			const numeric = numberValue(position);
-			if (numeric !== undefined && Number.isInteger(numeric) && numeric >= 0) positions.push({ position: numeric, word });
-		}
-	}
-	if (!positions.length) return undefined;
-	return positions.sort((a, b) => a.position - b.position).map((item) => item.word).join(" ");
-}
-
 function workLicense(work: Record<string, unknown>): string | undefined {
 	let first: string | undefined;
 	for (const locationKey of ["primary_location", "best_oa_location"]) {
@@ -196,7 +183,7 @@ function normalizeAuthorship(value: unknown): Record<string, unknown> {
 	};
 }
 
-function normalizeOpenAlexWork(work: Record<string, unknown>, includeAbstract: boolean): Record<string, unknown> {
+function normalizeOpenAlexWork(work: Record<string, unknown>, includeAbstract: boolean, includeAuthors = true): Record<string, unknown> {
 	const id = shortOpenAlexId(work.id);
 	const ids = recordValue(work.ids);
 	const primary = recordValue(work.primary_location);
@@ -206,7 +193,7 @@ function normalizeOpenAlexWork(work: Record<string, unknown>, includeAbstract: b
 	const topic = recordValue(work.primary_topic);
 	const license = workLicense(work);
 	const abstract = includeAbstract && license && OPEN_ABSTRACT_LICENSES.has(license)
-		? reconstructAbstract(work.abstract_inverted_index)
+		? reconstructInvertedAbstract(work.abstract_inverted_index)
 		: undefined;
 	return {
 		openalexId: id,
@@ -220,7 +207,7 @@ function normalizeOpenAlexWork(work: Record<string, unknown>, includeAbstract: b
 		type: stringValue(work.type),
 		language: stringValue(work.language),
 		isRetracted: work.is_retracted === true,
-		authors: arrayValue(work.authorships).map(normalizeAuthorship).slice(0, 12),
+		authors: includeAuthors ? arrayValue(work.authorships).slice(0, 12).map(normalizeAuthorship) : [],
 		source: source.id || source.display_name ? {
 			sourceId: shortOpenAlexId(source.id),
 			displayName: stringValue(source.display_name),
@@ -258,7 +245,7 @@ function exactAuthorship(value: unknown): Record<string, unknown> {
 }
 
 function exactOpenAlexWork(work: Record<string, unknown>, includeAbstract: boolean): Record<string, unknown> {
-	const normalized = normalizeOpenAlexWork(work, includeAbstract);
+	const normalized = normalizeOpenAlexWork(work, includeAbstract, false);
 	const source = recordValue(normalized.source);
 	const openAccess = recordValue(normalized.openAccess);
 	return {
@@ -273,7 +260,7 @@ function exactOpenAlexWork(work: Record<string, unknown>, includeAbstract: boole
 		type: normalized.type,
 		language: normalized.language,
 		is_retracted: normalized.isRetracted,
-		authors: arrayValue(work.authorships).map(exactAuthorship).slice(0, 12),
+		authors: arrayValue(work.authorships).slice(0, 12).map(exactAuthorship),
 		source: source.sourceId || source.displayName ? {
 			source_id: source.sourceId,
 			display_name: source.displayName,
@@ -709,12 +696,13 @@ async function exactGetAuthor(query: string, commandQuery: string, signal?: Abor
 	worksUrl.searchParams.set("per-page", String(Math.min(worksSample, 200)));
 	const works = await fetchJson(worksUrl, signal);
 	const workRows = arrayValue(recordValue(works.payload).results).map((item) => exactOpenAlexWork(recordValue(item), false));
+	const authorProfile = exactAuthor(rawAuthor);
 	return exactOpenAlexOutput({
-		...exactAuthor(rawAuthor),
+		...authorProfile,
 		counts_by_year: arrayValue(rawAuthor.counts_by_year).slice(0, 12),
 		top_works_total: numberValue(recordValue(recordValue(works.payload).meta).count) ?? workRows.length,
 		top_works: workRows,
-		results: [{ ...exactAuthor(rawAuthor), top_works: workRows }],
+		results: [{ ...authorProfile, top_works: workRows }],
 	}, "openalex_get_author", query, [result.endpoint, works.endpoint], works.credentialStatus);
 }
 

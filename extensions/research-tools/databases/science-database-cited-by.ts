@@ -6,14 +6,18 @@ import {
 	normalizeTitle,
 } from "../../../scripts/lib/research/identity.mjs";
 import { readDatabaseEnv } from "./database-env.js";
-import { citationContexts } from "./science-database-citation-contexts.js";
 import {
 	EUROPE_PMC_DOCS,
 	EUROPE_PMC_REST_BASE,
 	fetchEuropePmcJson,
 } from "./science-database-europepmc-http.js";
-import { searchExactOpenAlex } from "./science-database-openalex-exact.js";
-import { OPENCITATIONS_DOCS, searchOpenCitations } from "./science-database-opencitations.js";
+
+const OPENCITATIONS_DOCS_URL = "https://api.opencitations.net/index/v2";
+const TR_COLLATOR = new Intl.Collator("tr");
+const OPTIONAL_CITED_BY_KEYS = [
+	"doi", "doiUrl", "arxivId", "pmid", "pmcid", "title", "year", "publicationDate",
+	"venue", "citationCount", "isInfluential", "intents", "contexts", "url", "openAccessPdf",
+] as const;
 
 // Birleşik ileri atıf ("bu makaleye kim atıf yaptı?") adaptörü.
 // Yalnızca dört açık atıf kaynağını (OpenCitations, Semantic Scholar, OpenAlex,
@@ -84,7 +88,7 @@ type SourceFetchOutput = {
 };
 
 const SOURCE_DOCS: Record<CitedBySourceId, string> = {
-	opencitations: OPENCITATIONS_DOCS,
+	opencitations: OPENCITATIONS_DOCS_URL,
 	semanticscholar: "https://api.semanticscholar.org/api-docs/graph",
 	openalex: "https://developers.openalex.org/api-reference/works",
 	europepmc: EUROPE_PMC_DOCS,
@@ -419,9 +423,11 @@ async function runSourceAdapter(
 	if (custom) {
 		payload = recordValue(await custom(doi, options));
 	} else if (source === "opencitations") {
+		const { searchOpenCitations } = await import("./science-database-opencitations.js");
 		payload = recordValue(await searchOpenCitations({ query: `citations:${doi}`, limit: options.limit, signal: options.signal, sort: options.sort }));
 	} else if (source === "semanticscholar") {
 		try {
+			const { citationContexts } = await import("./science-database-citation-contexts.js");
 			payload = recordValue(await citationContexts({ query: `DOI:${doi}`, limit: options.limit, signal: options.signal }));
 		} catch (error) {
 			if (error instanceof Error && /\(HTTP 404\)/.test(error.message)) return { endpoints: [], rows: [] };
@@ -432,6 +438,7 @@ async function runSourceAdapter(
 			? `openalex_citations:https://doi.org/${doi} sort=pub_date`
 			: `openalex_citations:https://doi.org/${doi}`;
 		try {
+			const { searchExactOpenAlex } = await import("./science-database-openalex-exact.js");
 			const res = await searchExactOpenAlex(exactQuery, options.limit, options.sort, options.signal);
 			if (!res) throw new Error("OpenAlex ileri atıf sorgusu çözümlenemedi.");
 			payload = recordValue(res);
@@ -525,11 +532,8 @@ function mergeIntoCluster(target: CitedByRecord, incoming: CitedByRecord): void 
 
 function cleanCitedByRecord(record: CitedByRecord): CitedByRecord {
 	const out: CitedByRecord = { citedBySources: [...record.citedBySources], authors: [...record.authors] };
-	const optionalKeys = [
-		"doi", "doiUrl", "arxivId", "pmid", "pmcid", "title", "year", "publicationDate",
-		"venue", "citationCount", "isInfluential", "intents", "contexts", "url", "openAccessPdf",
-	] as const;
-	for (const key of optionalKeys) {
+	for (let i = 0; i < OPTIONAL_CITED_BY_KEYS.length; i += 1) {
+		const key = OPTIONAL_CITED_BY_KEYS[i]!;
 		const value = record[key];
 		if (value !== undefined) (out as Record<string, unknown>)[key] = Array.isArray(value) ? [...value] : value;
 	}
@@ -543,8 +547,15 @@ function rowToCluster(row: NormalizedCitingRow): CitedByRecord {
 
 function mergeCitingRows(rows: NormalizedCitingRow[]): { duplicates: number; records: CitedByRecord[] } {
 	const clusters: Array<CitedByRecord | undefined> = [];
+	const clusterKeys: Array<string[] | undefined> = [];
 	const keyToCluster = new Map<string, number>();
 	const ambiguousTitleKeys = new Set<string>();
+	const bindKey = (key: string, idx: number): void => {
+		if (key.startsWith("title:") && ambiguousTitleKeys.has(key)) return;
+		if (keyToCluster.get(key) === idx) return;
+		keyToCluster.set(key, idx);
+		clusterKeys[idx]!.push(key);
+	};
 
 	for (const row of rows) {
 		const keys = identityKeysFor(row);
@@ -567,10 +578,8 @@ function mergeCitingRows(rows: NormalizedCitingRow[]): { duplicates: number; rec
 		if (!matchingIndices.length) {
 			const newIdx = clusters.length;
 			clusters.push(incoming);
-			for (const key of keys) {
-				if (key.startsWith("title:") && ambiguousTitleKeys.has(key)) continue;
-				keyToCluster.set(key, newIdx);
-			}
+			clusterKeys.push([]);
+			for (const key of keys) bindKey(key, newIdx);
 			continue;
 		}
 
@@ -578,25 +587,29 @@ function mergeCitingRows(rows: NormalizedCitingRow[]): { duplicates: number; rec
 		const primary = clusters[primaryIdx]!;
 		mergeIntoCluster(primary, incoming);
 
-		for (const secondaryIdx of matchingIndices.slice(1)) {
+		for (let mi = 1; mi < matchingIndices.length; mi += 1) {
+			const secondaryIdx = matchingIndices[mi]!;
 			const secondary = clusters[secondaryIdx];
 			if (!secondary || !identifiersCompatible(primary, secondary)) continue;
 			mergeIntoCluster(primary, secondary);
 			clusters[secondaryIdx] = undefined;
-			for (const [key, mappedIdx] of keyToCluster.entries()) {
-				if (mappedIdx === secondaryIdx) keyToCluster.set(key, primaryIdx);
+			const secKeys = clusterKeys[secondaryIdx];
+			clusterKeys[secondaryIdx] = undefined;
+			if (secKeys) {
+				for (const key of secKeys) {
+					if (keyToCluster.get(key) === secondaryIdx) bindKey(key, primaryIdx);
+				}
 			}
 		}
 
-		for (const key of [...identityKeysFor(primary), ...keys]) {
-			if (key.startsWith("title:") && ambiguousTitleKeys.has(key)) continue;
-			keyToCluster.set(key, primaryIdx);
-		}
+		for (const key of keys) bindKey(key, primaryIdx);
 	}
 
-	const records = clusters
-		.filter((cluster): cluster is CitedByRecord => cluster !== undefined)
-		.map(cleanCitedByRecord);
+	const records: CitedByRecord[] = [];
+	for (let i = 0; i < clusters.length; i += 1) {
+		const cluster = clusters[i];
+		if (cluster !== undefined) records.push(cluster);
+	}
 
 	return { duplicates: Math.max(0, rows.length - records.length), records };
 }
@@ -605,16 +618,36 @@ function dateSortKey(row: CitedByRecord): string {
 	return row.publicationDate ?? (row.year !== undefined ? String(row.year) : "");
 }
 
+function compareDateDesc(a: string, b: string): number {
+	return a === b ? 0 : b < a ? -1 : 1;
+}
+
 function sortCitedByRecords(records: CitedByRecord[], sort: CitedBySort): CitedByRecord[] {
 	return [...records].sort((a, b) => {
-		const byDate = dateSortKey(b).localeCompare(dateSortKey(a));
-		const byYear = (b.year ?? -1) - (a.year ?? -1);
+		if (sort === "pub_date") {
+			const byDate = compareDateDesc(dateSortKey(a), dateSortKey(b));
+			if (byDate !== 0) return byDate;
+			const byYear = (b.year ?? -1) - (a.year ?? -1);
+			if (byYear !== 0) return byYear;
+			const bySources = b.citedBySources.length - a.citedBySources.length;
+			if (bySources !== 0) return bySources;
+			const byInfluential = (b.isInfluential ? 1 : 0) - (a.isInfluential ? 1 : 0);
+			if (byInfluential !== 0) return byInfluential;
+			const byCitations = (b.citationCount ?? -1) - (a.citationCount ?? -1);
+			if (byCitations !== 0) return byCitations;
+			return TR_COLLATOR.compare(a.doi ?? a.title ?? "", b.doi ?? b.title ?? "");
+		}
 		const bySources = b.citedBySources.length - a.citedBySources.length;
+		if (bySources !== 0) return bySources;
 		const byInfluential = (b.isInfluential ? 1 : 0) - (a.isInfluential ? 1 : 0);
+		if (byInfluential !== 0) return byInfluential;
 		const byCitations = (b.citationCount ?? -1) - (a.citationCount ?? -1);
-		const byTie = (a.doi ?? a.title ?? "").localeCompare(b.doi ?? b.title ?? "", "tr");
-		if (sort === "pub_date") return byDate || byYear || bySources || byInfluential || byCitations || byTie;
-		return bySources || byInfluential || byCitations || byYear || byDate || byTie;
+		if (byCitations !== 0) return byCitations;
+		const byYear = (b.year ?? -1) - (a.year ?? -1);
+		if (byYear !== 0) return byYear;
+		const byDate = compareDateDesc(dateSortKey(a), dateSortKey(b));
+		if (byDate !== 0) return byDate;
+		return TR_COLLATOR.compare(a.doi ?? a.title ?? "", b.doi ?? b.title ?? "");
 	});
 }
 

@@ -12,20 +12,45 @@ export function pacingDisabled(): boolean {
 	return readDatabaseEnv("KATIP_NO_REQUEST_PACING") === "1";
 }
 
-export function createRequestPacer(): <T>(minGapMs: number, run: () => Promise<T>) => Promise<T> {
+export type RequestPacerOptions = {
+	/**
+	 * `"serial"` (default) waits for each request to settle before starting the
+	 * next (required by callers wrapping cross-process locks). `"start-spacing"`
+	 * enforces `minGapMs` between request starts while allowing in-flight HTTP
+	 * RTTs to overlap.
+	 */
+	mode?: "serial" | "start-spacing";
+};
+
+export function createRequestPacer(
+	options?: RequestPacerOptions,
+): <T>(minGapMs: number, run: () => Promise<T>) => Promise<T> {
 	let queue: Promise<unknown> = Promise.resolve();
 	let lastStartedAt = Number.NEGATIVE_INFINITY;
+	const overlap = options?.mode === "start-spacing";
 	return <T>(minGapMs: number, run: () => Promise<T>): Promise<T> => {
-		const next = queue.then(async () => {
-			if (pacingDisabled()) return run();
+		const acquireSlot = async (): Promise<void> => {
+			if (pacingDisabled()) return;
 			const now = Date.now();
 			const gap = Number.isFinite(minGapMs) && minGapMs > 0 ? minGapMs : 0;
 			const wait = now < lastStartedAt ? gap : lastStartedAt + gap - now;
 			if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
 			lastStartedAt = Date.now();
+		};
+		if (overlap) {
+			const ticket = queue.then(acquireSlot);
+			queue = ticket.catch(() => {});
+			return ticket.then(run);
+		}
+		const next = queue.then(async () => {
+			await acquireSlot();
 			return run();
 		});
 		queue = next.catch(() => {});
 		return next;
 	};
+}
+
+export function createStartPacer(): <T>(minGapMs: number, run: () => Promise<T>) => Promise<T> {
+	return createRequestPacer({ mode: "start-spacing" });
 }
