@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -94,8 +94,9 @@ test("BUG-CLI-1: startPiProcess drains >128KB stderr without deadlock, persists 
 		process.on("message", (msg) => {
 			if (!msg || msg.type !== "katip.setup.handoff.ack") return;
 			if (msg.active) {
-				process.stderr.write("LIVE_HANDOFF_MSG\\n");
-				setTimeout(() => process.send({ type: "katip.setup.handoff", id, active: false }), 40);
+				process.stderr.write("LIVE_HANDOFF_MSG\\n", () => {
+					setTimeout(() => process.send({ type: "katip.setup.handoff", id, active: false }), 100);
+				});
 			} else {
 				process.stderr.write("FINAL_TAIL_MARKER\\n");
 				process.exit(0);
@@ -151,86 +152,69 @@ test("BUG-CLI-1: launchPiChat suppresses stderr on TUI exit 0, replays after lea
 		releaseCorruptSubagentMarkers: () => [],
 	};
 
-	// 1. Overlapped TUI exit 0 -> captured stderr suppressed
+	// 1-3. Overlapped exit 0 suppressed; overlapped & sequential non-zero replayed AFTER leaveSplashAltScreen
 	{
 		const replayed: string[] = [];
 		let sawCapture: boolean | undefined;
 		await launchPiChat(baseOpts, {
-			...sharedDeps,
-			shouldPlayStartupSplash: () => true,
-			canOverlapSplashWithPi: () => true,
-			playStartupSplash: async () => "done",
-			leaveSplashAltScreen: () => {},
-			writeStderr: (text) => replayed.push(text),
-			startPiProcess: (_opts, _args, _env, _stdin, hooks) => {
-				sawCapture = hooks?.captureStderr;
-				return { exitPromise: Promise.resolve(0), isExited: () => true, releaseSplashGate: () => {}, getCapturedStderr: () => "[pi-subagents] benign\n" };
-			},
+			...sharedDeps, shouldPlayStartupSplash: () => true, canOverlapSplashWithPi: () => true,
+			playStartupSplash: async () => "done", leaveSplashAltScreen: () => {}, writeStderr: (text) => replayed.push(text),
+			startPiProcess: (_o, _a, _e, _s, h) => { sawCapture = h?.captureStderr; return { exitPromise: Promise.resolve(0), isExited: () => true, releaseSplashGate: () => {}, getCapturedStderr: () => "[pi-subagents] benign\n" }; },
 		});
 		assert.equal(sawCapture, true);
 		assert.deepEqual(replayed, []);
 	}
-
-	// 2. Overlapped TUI non-zero exit -> replayed AFTER leaveSplashAltScreen
 	{
 		const order: string[] = [];
 		await launchPiChat(baseOpts, {
-			...sharedDeps,
-			shouldPlayStartupSplash: () => true,
-			canOverlapSplashWithPi: () => true,
-			playStartupSplash: async () => "done",
-			leaveSplashAltScreen: () => order.push("leave-alt"),
-			writeStderr: (text) => order.push(`stderr:${text.trim()}`),
+			...sharedDeps, shouldPlayStartupSplash: () => true, canOverlapSplashWithPi: () => true,
+			playStartupSplash: async () => "done", leaveSplashAltScreen: () => order.push("leave-alt"), writeStderr: (text) => order.push(`stderr:${text.trim()}`),
 			startPiProcess: () => ({ exitPromise: Promise.resolve(2), isExited: () => true, releaseSplashGate: () => {}, getCapturedStderr: () => "fatal crash trace" }),
 		});
 		assert.deepEqual(order, ["leave-alt", "stderr:fatal crash trace"]);
 		assert.equal(process.exitCode, 2);
 	}
-
-	// 3. Sequential splash non-zero exit -> replayed AFTER leaveSplashAltScreen
 	{
 		const order: string[] = [];
 		await launchPiChat(baseOpts, {
-			...sharedDeps,
-			shouldPlayStartupSplash: () => true,
-			canOverlapSplashWithPi: () => false,
-			playStartupSplash: async () => "done",
-			leaveSplashAltScreen: () => order.push("leave-alt"),
-			writeStderr: (text) => order.push(`stderr:${text.trim()}`),
-			runPi: async (_o, _a, _e, _s, hooks) => {
-				assert.equal(hooks?.captureStderr, true);
-				hooks?.onCapturedStderr?.("seq crash\n");
-				return 1;
-			},
+			...sharedDeps, shouldPlayStartupSplash: () => true, canOverlapSplashWithPi: () => false,
+			playStartupSplash: async () => "done", leaveSplashAltScreen: () => order.push("leave-alt"), writeStderr: (text) => order.push(`stderr:${text.trim()}`),
+			runPi: async (_o, _a, _e, _s, h) => { assert.equal(h?.captureStderr, true); h?.onCapturedStderr?.("seq crash\n"); return 1; },
 		});
 		assert.deepEqual(order, ["leave-alt", "stderr:seq crash"]);
 	}
-
 	// 4. Non-TUI modes (-p, json, rpc) and KATIP_STDERR_PASSTHROUGH=1 never enable stderr capture
 	for (const extra of [{ oneShotPrompt: "hi" }, { mode: "json" as const }, { mode: "rpc" as const }]) {
 		let receivedHooks: unknown = "unset";
 		await launchPiChat({ ...baseOpts, ...extra }, {
-			...sharedDeps,
-			shouldPlayStartupSplash: () => false,
+			...sharedDeps, shouldPlayStartupSplash: () => false,
 			runPi: async (_o, _a, _e, _s, hooks) => { receivedHooks = hooks; return 0; },
 		});
 		assert.equal(receivedHooks, undefined);
 	}
 
 	const oldPass = process.env.KATIP_STDERR_PASSTHROUGH;
-	process.env.KATIP_STDERR_PASSTHROUGH = "1";
+	const passKeys = process.platform === "win32" ? ["KATIP_STDERR_PASSTHROUGH", "katip_stderr_passthrough"] : ["KATIP_STDERR_PASSTHROUGH"];
 	try {
-		let receivedHooks: unknown = "unset";
-		await launchPiChat(baseOpts, {
-			...sharedDeps,
-			shouldPlayStartupSplash: () => false,
-			runPi: async (_o, _a, _e, _s, hooks) => { receivedHooks = hooks; return 0; },
-		});
-		assert.equal(receivedHooks, undefined);
+		for (const key of passKeys) {
+			delete process.env.KATIP_STDERR_PASSTHROUGH;
+			process.env[key] = "1";
+			let got: unknown = "unset";
+			await launchPiChat(baseOpts, { ...sharedDeps, shouldPlayStartupSplash: () => false, runPi: async (_o, _a, _e, _s, h) => { got = h; return 0; } });
+			assert.equal(got, undefined, `expected passthrough for ${key}`);
+		}
 	} finally {
-		if (oldPass === undefined) delete process.env.KATIP_STDERR_PASSTHROUGH;
-		else process.env.KATIP_STDERR_PASSTHROUGH = oldPass;
+		delete process.env.KATIP_STDERR_PASSTHROUGH;
+		if (oldPass !== undefined) process.env.KATIP_STDERR_PASSTHROUGH = oldPass;
 	}
+	// 5. Handoff stderr forwarding decodes split multi-byte UTF-8 without U+FFFD
+	const forwarded: string[] = [];
+	const glyph = Buffer.from("ğ─", "utf8");
+	await launchPiChat(baseOpts, {
+		...sharedDeps, shouldPlayStartupSplash: () => false, writeStderr: (text) => forwarded.push(text),
+		runPi: async (_o, _a, _e, _s, h) => { h?.stderrWriter?.(glyph.subarray(0, 3)); h?.stderrWriter?.(glyph.subarray(3)); return 0; },
+	});
+	assert.equal(forwarded.join(""), "ğ─");
 });
 
 test("BUG-CLI-1: releaseCorruptAllNullSubagentMarkers releases only dead empty/all-NUL markers and preserves artifacts", (t) => {
@@ -312,6 +296,41 @@ test("BUG-CLI-1: releaseCorruptAllNullSubagentMarkers releases only dead empty/a
 		join(resolve(root), "async-subagent-runs"),
 	);
 	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: join(root, "missing") }), []);
+
+	const linkType = process.platform === "win32" ? "junction" : "dir";
+	const outside = join(root, "outside");
+	const victimDir = join(outside, "victim-dir");
+	const victimFile = join(victimDir, "run-j");
+	mkdirSync(victimDir, { recursive: true });
+	writeFileSync(victimFile, "do-not-delete", "utf8");
+	const seedCorrupt = (dir: string, mkActive: boolean) => {
+		mkdirSync(join(dir, "run-j"), { recursive: true });
+		writeFileSync(join(dir, "run-j", "status.json"), Buffer.alloc(64, 0));
+		utimesSync(join(dir, "run-j", "status.json"), oldTime, oldTime);
+		if (mkActive) { mkdirSync(join(dir, ".active-runs"), { recursive: true }); writeFileSync(join(dir, ".active-runs", "run-j"), ""); utimesSync(join(dir, ".active-runs", "run-j"), oldTime, oldTime); }
+	};
+	const jRoot = join(root, "j-async");
+	seedCorrupt(jRoot, true);
+	symlinkSync(outside, join(jRoot, ".active-runs", "tool-calls"), linkType);
+	symlinkSync(jRoot, join(root, "j-async-link"), linkType);
+	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: join(root, "j-async-link"), now: () => nowMs }), []);
+	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: jRoot, now: () => nowMs }), ["run-j"]);
+	assert.equal(existsSync(victimFile) && existsSync(victimDir), true, "tool-calls junction target must survive");
+	const j2Root = join(root, "j2-async");
+	const j2ActiveReal = join(root, "j2-active-real");
+	seedCorrupt(j2Root, false);
+	mkdirSync(j2ActiveReal, { recursive: true });
+	writeFileSync(join(j2ActiveReal, "run-j"), "");
+	utimesSync(join(j2ActiveReal, "run-j"), oldTime, oldTime);
+	symlinkSync(j2ActiveReal, join(j2Root, ".active-runs"), linkType);
+	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: j2Root, now: () => nowMs }), []);
+	unlinkSync(join(j2Root, ".active-runs"));
+	seedCorrupt(j2Root, true);
+	mkdirSync(join(j2Root, ".active-runs", "tool-calls", "link-alias"), { recursive: true });
+	symlinkSync(victimDir, join(j2Root, ".active-runs", "tool-calls", "linked-dir"), linkType);
+	symlinkSync(victimDir, join(j2Root, ".active-runs", "tool-calls", "link-alias", "run-j"), linkType);
+	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: j2Root, now: () => nowMs }), ["run-j"]);
+	assert.equal(existsSync(victimFile) && existsSync(join(j2Root, ".active-runs", "tool-calls", "link-alias", "run-j")), true);
 });
 
 // ---------------------------------------------------------------------------
@@ -719,13 +738,15 @@ test("BUG-CLI-10: readManifestCached detects same-size racy package.json rewrite
 	assert.equal(reconcileKatipPackages([pkgDir], REPO_ROOT).includes(pkgDir), false);
 
 	// env-file case-insensitive cache invalidation on win32
-	const envPath = join(root, ".env");
-	writeFileSync(envPath, "FOO=one\n", "utf8");
-	const past = new Date(Date.now() - 5_000);
-	utimesSync(envPath, past, past);
-	assert.equal(readEnvFallbackValue("FOO", {}, { fallbackPath: envPath.toLowerCase() }), "one");
-	syncGlobalEnvKeys({ FOO: "two" }, { globalPath: envPath.toUpperCase(), keys: ["FOO"] });
-	assert.equal(readEnvFallbackValue("FOO", {}, { fallbackPath: envPath.toLowerCase() }), "two");
+	if (process.platform === "win32") {
+		const envPath = join(root, ".env");
+		writeFileSync(envPath, "FOO=one\n", "utf8");
+		const past = new Date(Date.now() - 5_000);
+		utimesSync(envPath, past, past);
+		assert.equal(readEnvFallbackValue("FOO", {}, { fallbackPath: envPath.toLowerCase() }), "one");
+		syncGlobalEnvKeys({ FOO: "two" }, { globalPath: envPath.toUpperCase(), keys: ["FOO"] });
+		assert.equal(readEnvFallbackValue("FOO", {}, { fallbackPath: envPath.toLowerCase() }), "two");
+	}
 
 	// MAGPIE_API_KEY env-only warm skip
 	const agentDir = join(root, "agent");

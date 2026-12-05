@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 import { getKatipStateDir } from "../config/paths.js";
 import {
@@ -435,6 +436,16 @@ export type LaunchPiChatDeps = {
 	writeStderr?: (text: string) => void;
 };
 
+function readLaunchEnv(env: NodeJS.ProcessEnv, key: string): string | undefined {
+	if (Object.hasOwn(env, key) && env[key] !== undefined) return env[key];
+	if (process.platform !== "win32") return undefined;
+	const lower = key.toLowerCase();
+	for (const entryKey of Object.keys(env)) {
+		if (entryKey.toLowerCase() === lower && env[entryKey] !== undefined) return env[entryKey];
+	}
+	return undefined;
+}
+
 export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChatDeps = {}): Promise<void> {
 	const doMaximize = deps.maximizeTerminalWindow ?? maximizeTerminalWindow;
 	const doResolveExecutables = deps.resolveAllExecutables ?? (() => resolveAllExecutables({ skipFromEnv: true }));
@@ -469,11 +480,15 @@ export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChat
 	} catch {
 		// Fail-soft: never interrupt launch on temp cleanup errors.
 	}
-	const captureStderr = tui && env.KATIP_STDERR_PASSTHROUGH !== "1";
+	const captureStderr = tui && readLaunchEnv(env, "KATIP_STDERR_PASSTHROUGH") !== "1";
+	const handoffStderrDecoder = new StringDecoder("utf8");
 	const forwardStderrChunk = (chunk: string | Buffer): void => {
-		writeStderr(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+		const text = typeof chunk === "string" ? chunk : handoffStderrDecoder.write(chunk);
+		if (text) writeStderr(text);
 	};
 	const replayStderrIfFailed = (captured: string, exitCode: number | undefined, threw: boolean): void => {
+		const trailing = handoffStderrDecoder.end();
+		if (trailing) writeStderr(trailing);
 		if (!captureStderr || !captured) return;
 		if (threw || (exitCode !== undefined && exitCode !== 0)) {
 			writeStderr(captured.endsWith("\n") ? captured : `${captured}\n`);

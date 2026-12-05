@@ -186,8 +186,33 @@ function defaultIsPidAlive(pid: number): boolean {
 	}
 }
 
+function isRealDirectory(dirPath: string): boolean {
+	try {
+		const stat = lstatSync(dirPath);
+		return stat.isDirectory() && !stat.isSymbolicLink();
+	} catch {
+		return false;
+	}
+}
+
+function isRealFile(filePath: string): boolean {
+	try {
+		const stat = lstatSync(filePath);
+		return stat.isFile() && !stat.isSymbolicLink();
+	} catch {
+		return false;
+	}
+}
+
+function isSafeEntryName(name: string, rejectLeadingDot = false): boolean {
+	if (!name || name === "." || name === "..") return false;
+	if (rejectLeadingDot && name.startsWith(".")) return false;
+	return basename(name) === name && !name.includes("/") && !name.includes("\\");
+}
+
 function releaseToolCallAliases(activeDir: string, runId: string): void {
 	const root = join(activeDir, TOOL_CALL_INDEX_DIR);
+	if (!isRealDirectory(root)) return;
 	let entries;
 	try {
 		entries = readdirSync(root, { withFileTypes: true });
@@ -195,13 +220,16 @@ function releaseToolCallAliases(activeDir: string, runId: string): void {
 		return;
 	}
 	for (const entry of entries) {
-		if (!entry.isDirectory()) continue;
+		if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeEntryName(entry.name)) continue;
 		const aliasDir = join(root, entry.name);
+		if (!isRealDirectory(aliasDir)) continue;
 		const aliasPath = join(aliasDir, runId);
+		if (!isRealFile(aliasPath)) continue;
 		try {
 			rmSync(aliasPath, { force: true });
 			let current = aliasDir;
 			while (current !== root && current.startsWith(`${root}${sep}`)) {
+				if (!isRealDirectory(current)) break;
 				try {
 					rmdirSync(current);
 				} catch {
@@ -239,7 +267,9 @@ export function releaseCorruptAllNullSubagentMarkers(
 	const released: string[] = [];
 	try {
 		const asyncRunsDir = options.asyncRunsDir ?? resolveSubagentsAsyncRunsDir(options);
+		if (!isRealDirectory(asyncRunsDir)) return released;
 		const activeDir = join(asyncRunsDir, ACTIVE_RUN_INDEX_DIR);
+		if (!isRealDirectory(activeDir)) return released;
 		const nowMs = (options.now ?? Date.now)();
 		const minAgeMs = options.minAgeMs ?? DEFAULT_MIN_AGE_MS;
 		const unknownPidMinAgeMs = options.unknownPidMinAgeMs ?? DEFAULT_UNKNOWN_PID_MIN_AGE_MS;
@@ -256,9 +286,7 @@ export function releaseCorruptAllNullSubagentMarkers(
 		for (const entry of entries) {
 			if (!entry.isFile() || entry.isSymbolicLink()) continue;
 			const runId = entry.name;
-			if (!runId || runId.startsWith(".") || basename(runId) !== runId || runId.includes("/") || runId.includes("\\")) {
-				continue;
-			}
+			if (!isSafeEntryName(runId, true)) continue;
 			const markerPath = join(activeDir, runId);
 			const runDir = join(asyncRunsDir, runId);
 			const statusPath = join(runDir, "status.json");
@@ -277,12 +305,14 @@ export function releaseCorruptAllNullSubagentMarkers(
 						if (isPidAlive(runnerPid)) continue;
 					} else {
 						const markerStat = lstatSync(markerPath);
+						if (!markerStat.isFile() || markerStat.isSymbolicLink()) continue;
 						if (statusAgeMs < unknownPidMinAgeMs || nowMs - markerStat.mtimeMs < unknownPidMinAgeMs) {
 							continue;
 						}
 					}
 				}
 
+				if (!isRealFile(markerPath)) continue;
 				rmSync(markerPath, { force: true });
 				releaseToolCallAliases(activeDir, runId);
 				released.push(runId);
