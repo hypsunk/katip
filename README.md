@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.6"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.6-f59e0b?style=flat-square" alt="Sürüm 0.9.6" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.0-f59e0b?style=flat-square" alt="Sürüm 1.0.0" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v095-yenilikleri">Yenilikler</a> ·
+  <a href="#v100-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,19 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.9.6 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.0 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v0.9.6 Yenilikleri
+## v1.0.0 Yenilikleri
 
-SciDB ayna devri, Chrome CDP çoklu yenileme ve toplu uzlaştırma devre kesici koruması sertleştirildi; `v0.9.5` ile gelen tarayıcı içi HTML kurtarma ve Google Translate balonu kapatma düzeltmelerini de içerir (**0 TypeScript / mimari ihlal**):
+İlk kararlı majör sürüm **v1.0.0**, 5 çakışmasız alanda (`scripts-lib`, `docx-pipeline`, `cli-startup`, `research-db`, `research-engine`) kapsamlı **tam-yığın performans hızlandırması** getirir (`171` dosya, `+12.686 / -5.895` satır, **78** tespit edilen darboğaz, **27** bağımsız incelemede kapatılan kenar-durum hatası; **1.618 / 1.618** test geçti, `3` atlandı, **0 TypeScript / mimari ihlal**):
 
-- **SciDB Ayna Tarama ve SSRF/DNS Devri:** Paralel ayna yoklama (`probeSciDbMirrors`), olumsuz yoklama ve tarayıcı-doğrulamalı önbellek eklendi; resmî ayna DNS/sinkhole hatalarında sonraki aynaya geçilirken havuz dışı yönlendirmeler ve güvenli olmayan tarayıcı URL'leri fail-closed reddedilir.
-- **SciDB CDP Çoklu Yenileme ve Devre Kesici:** Geçici hata sayfalarında sınırlı çoklu yenileme, sayfa içi yeniden denemeler, `AbortSignal` soket temizliği ve toplu uzlaştırmada soğuk/sıcak zaman aşımı ayrımıyla kademeli devre kesici eklendi.
-- **Tarayıcı İçi HTML Kurtarma ve Çeviri Balonu (`v0.9.5`):** Cloudflare doğrulaması sonrası PDF yerine ödeme duvarlı HTML giriş sayfası döndüğünde içerik korunur (`<=2 MiB`); her iki CDP başlatıcısı `--disable-features=Translate,TranslateUI` ile açılır.
+- **Referans, Yazar Kimliği &amp; CSL (`scripts-lib`):** Artımlı `Map` indeksleri, önek-filtreli ön-baskı eşleştirme ve `citeproc-js` bayt-birebir hızlı `ieee`/`vancouver` küme biçimlendiricisiyle IEEE CSL küme biçimlendirme **5.863,7×** (`527.73 → 0.09 ms`), yazar kanonikleştirme (`N=200`) **2.870,2×** (`5.711,59 → 1.99 ms`), toplu kütüphane upsert **878,9×** (`5.633,52 → 6.41 ms`) ve `collapsePreprintPairs` (`N=1000`) **547,7×** hızlandı.
+- **DOCX, OOXML &amp; DergiPark (`docx-pipeline`):** `node:zlib` ham kopyalı `zip-fast.ts`, `Map` indeksli kaynakça eşleştirici, tek Python sürecinde `--blind-ir`/`--blind-out` + lazy `matplotlib` ve tek-geçişli `<w:body>` tarayıcıyla `checkDergiparkRuntime` **813,9×**, `resolveBibSources` **138,5×**, `parseKatipWorkspaceLarge` **63,4×**, `validateDocxLarge` **8,6×** hızlandı; `document.xml` boyutu **%49** azaldı (`4.55 → 2.32 MB`).
+- **CLI Başlatma &amp; Paket Boyutu (`cli-startup`):** Dal-bazlı lazy `import()`, sıfır bağımlılıklı `terminal-core.ts`, `isLocalModelProviderFast` (**937,0×**), `enableCompileCache()` ve `esbuild` küçültmeyle `katip yardim` **18,8×** (`831.94 → 44.17 ms`), `katip paketler liste` **17,2×**, `npm run build` **1,58×–1,72×** hızlandı; `dist/` **%16,8**, `dist/extensions/` **%26,5** ve `research-tools.js` **%40,2** küçüldü (`npm pack` açılmış boyut **-%10,0**).
+- **Veritabanları, Motor &amp; TUI (`research-db`, `research-engine`):** Lazy `undici.Agent` HTTP havuzu (`dbFetch` **80,5×**), PubMed JATS `<front>` telif dilimleme (**262,9×**), bileşik `mergeSourceResults` (**27,5×**), TUI `assistantCard.render` (**2.727,0×**), `hasExecutableOnPath` (**2.670,0×**), `detectFullTextRecordIds` (**209,3×**) ve 5 ağır alt-araç modülünde lazy code-split eklendi; `50 ms` NTFS racy-mtime önbellek koruması ve `v0.9.6` SciDB/CDP iyileştirmeleri eksiksiz korundu.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -464,4 +465,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.6`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.0`

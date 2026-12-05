@@ -31,7 +31,7 @@
   <line x1="1" y1="42" x2="899" y2="42" stroke="#27272A" stroke-width="1"/>
   <circle class="dot" cx="26" cy="21" r="4.5" fill="#22C55E"/>
   <text x="42" y="26" class="m" font-size="13" font-weight="700" fill="#FAFAFA">@hypsunk/katip</text>
-  <text x="172" y="26" class="m" font-size="13" fill="#A1A1AA">v0.9.6</text>
+  <text x="172" y="26" class="m" font-size="13" fill="#A1A1AA">v1.0.0</text>
   <text x="874" y="26" text-anchor="end" class="m" font-size="12" fill="#A1A1AA">NODE &gt;=22.22 · MIT · PI_TELEMETRY=0</text>
 
   <!-- Upper Band: Vector KATIP Block Logo + Tagline + Install -->

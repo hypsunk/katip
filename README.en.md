@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.6"><img src="https://img.shields.io/badge/version-0.9.6-f59e0b?style=flat-square" alt="Version 0.9.6" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/version-1.0.0-f59e0b?style=flat-square" alt="Version 1.0.0" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v095">What's New</a> ·
+  <a href="#whats-new-in-v100">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,19 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.6 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.0 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v0.9.6
+## What's New in v1.0.0
 
-Hardens SciDB mirror failover, Chrome CDP multi-refresh retries, and batch-reconcile circuit breaking, and includes the `v0.9.5` browser-cleared HTML recovery and Google Translate UI fixes (**0 TypeScript / architecture violations**):
+KATIP's first stable major release **v1.0.0** delivers **full-stack performance acceleration** across 5 non-overlapping domains (`scripts-lib`, `docx-pipeline`, `cli-startup`, `research-db`, `research-engine` — `171` files, `+12,686 / -5,895` lines, **78** identified bottlenecks, **27** peer-verified edge-case fixes; verified with **1,618 / 1,618 passed tests**, `3` skipped, and **0 TypeScript / architecture violations**):
 
-- **SciDB Mirror Probing &amp; SSRF/DNS Failover:** Adds parallel mirror probing (`probeSciDbMirrors`), negative-probe and browser-verified mirror caching; fails over across official mirrors on DNS/sinkhole failures while failing closed on non-mirror redirects and unsafe browser URLs.
-- **SciDB CDP Multi-Refresh &amp; Reconcile Circuit Breaker:** Adds bounded error-page reloads, in-page fetch retries, `AbortSignal` socket cleanup, and cold/warm per-DOI timeouts with a stepped circuit breaker in batch reconciliation.
-- **In-Page HTML Recovery &amp; Translate Bubble (`v0.9.5`):** Preserves browser-cleared HTML landing pages (`<=2 MiB`) instead of discarding non-PDF bodies as `not_pdf`, and launches both CDP browsers with `--disable-features=Translate,TranslateUI`.
+- **Reference Library, Author Identity &amp; CSL (`scripts-lib`):** Incremental `Map` indexes, prefix-filtered preprint matching, and a `citeproc-js` byte-identical fast `ieee`/`vancouver` cluster formatter speed up IEEE CSL cluster formatting by **5,863.7×** (`527.73 → 0.09 ms`), author canonicalization (`N=200`) by **2,870.2×** (`5,711.59 → 1.99 ms`), batch library upsert by **878.9×** (`5,633.52 → 6.41 ms`), and `collapsePreprintPairs` (`N=1000`) by **547.7×**.
+- **DOCX, OOXML &amp; DergiPark (`docx-pipeline`):** Adds raw-copy `node:zlib` ZIP patching (`zip-fast.ts`), `Map`-indexed bibliography resolution, single-process Python `--blind-ir`/`--blind-out` with lazy `matplotlib`, and a single-pass `<w:body>` scanner — speeding up `checkDergiparkRuntime` by **813.9×**, `resolveBibSources` by **138.5×**, `parseKatipWorkspaceLarge` by **63.4×**, and `validateDocxLarge` by **8.6×**, while cutting `document.xml` size by **49%** (`4.55 → 2.32 MB`).
+- **CLI Startup &amp; Bundle Footprint (`cli-startup`):** Branch-level lazy `import()`, zero-dependency `terminal-core.ts`, `isLocalModelProviderFast` (**937.0×**), `enableCompileCache()`, and `esbuild` identifier minification (`keepNames: true`) speed up `katip yardim` by **18.8×** (`831.94 → 44.17 ms`), `katip paketler liste` by **17.2×**, and `npm run build` by **1.58×–1.72×**, shrinking `dist/` by **16.8%**, `dist/extensions/` by **26.5%**, and `research-tools.js` by **40.2%** (unpacked `npm pack` **-10.0%**).
+- **Databases, Research Engine &amp; TUI (`research-db`, `research-engine`):** Lazy `undici.Agent` HTTP pooling (`dbFetch` **80.5×**), PubMed JATS `<front>` permissions slicing (**262.9×**), compounded `mergeSourceResults` (**27.5×**), TUI `assistantCard.render` (**2,727.0×**), `hasExecutableOnPath` (**2,670.0×**), `detectFullTextRecordIds` (**209.3×**), lazy code-splitting across 5 heavy sub-tool modules, and `50 ms` NTFS racy-mtime cache guards — while preserving all `v0.9.6` SciDB/CDP hardening untouched.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -467,4 +468,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.6`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.0`
