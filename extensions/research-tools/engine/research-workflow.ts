@@ -346,7 +346,10 @@ export function registerResearchWorkflow(pi: ExtensionAPI, paths: { appRoot: str
 			return;
 		}
 		try {
-			workflowResourcesModPromise ??= import("pi-subagents/workflow-resources");
+			workflowResourcesModPromise ??= import("pi-subagents/workflow-resources").catch((err) => {
+				workflowResourcesModPromise = undefined;
+				throw err;
+			});
 			const { registerWorkflowResource } = await workflowResourcesModPromise;
 			if (gen !== activeSessionGen) return;
 			registration = registerWorkflowResource({

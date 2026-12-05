@@ -33,8 +33,8 @@ function receiptPriority(toolName: string): number {
 	return 1;
 }
 
-function receiptFingerprint(receipt: CapturedReceipt, preSerializedArtifact?: string): string {
-	const artifactJson = preSerializedArtifact ?? JSON.stringify(receipt.artifact);
+function receiptFingerprint(receipt: CapturedReceipt, preSerializedArtifact?: string, hasPreSerialized = false): string {
+	const artifactJson = hasPreSerialized ? preSerializedArtifact : JSON.stringify(receipt.artifact);
 	const header = JSON.stringify({
 		slug: receipt.slug ?? null,
 		runId: receipt.runId ?? null,
@@ -43,13 +43,18 @@ function receiptFingerprint(receipt: CapturedReceipt, preSerializedArtifact?: st
 		localLabel: receipt.localLabel,
 		scope: receipt.scope,
 	});
-	return sha256(`${header.slice(0, -1)},"artifact":${artifactJson}}`);
+	return sha256(artifactJson === undefined ? header : `${header.slice(0, -1)},"artifact":${artifactJson}}`);
 }
 
-function serializePersistedLine(hash: string, receipt: CapturedReceipt, artifactJson: string): string {
+function serializePersistedLine(hash: string, receipt: CapturedReceipt, artifactJson: string | undefined): string {
 	const { artifact: _omit, ...rest } = receipt;
 	const restJson = JSON.stringify(rest);
-	const receiptJson = restJson.length === 2 ? `{"artifact":${artifactJson}}` : `${restJson.slice(0, -1)},"artifact":${artifactJson}}`;
+	const receiptJson =
+		artifactJson === undefined
+			? restJson
+			: restJson.length === 2
+				? `{"artifact":${artifactJson}}`
+				: `${restJson.slice(0, -1)},"artifact":${artifactJson}}`;
 	return `{"hash":${JSON.stringify(hash)},"receipt":${receiptJson}}\n`;
 }
 
@@ -243,41 +248,45 @@ export class WorkspaceReceiptStore {
 		const filePath = join(workspaceRoot, RECEIPT_FILE_RELATIVE);
 		const defaultRecordedAt = scope?.recordedAt ?? new Date().toISOString();
 		const pendingLines: string[] = [];
-		for (const rawReceipt of receipts) {
-			const receipt: CapturedReceipt = {
-				...rawReceipt,
-				recordedAt: rawReceipt.recordedAt ?? defaultRecordedAt,
-				...(rawReceipt.slug !== undefined || scope?.slug !== undefined ? { slug: rawReceipt.slug ?? scope?.slug ?? null } : {}),
-				...(rawReceipt.runId !== undefined || scope?.runId !== undefined ? { runId: rawReceipt.runId ?? scope?.runId ?? null } : {}),
-				...(rawReceipt.sessionId !== undefined || scope?.sessionId !== undefined
-					? { sessionId: rawReceipt.sessionId ?? scope?.sessionId ?? null }
-					: {}),
-			};
-			const artifactJson = JSON.stringify(receipt.artifact);
-			const hash = receiptFingerprint(receipt, artifactJson);
-			if (bucket.has(hash)) continue;
-			if (bucket.size >= MAX_PERSISTED_RECEIPTS) {
-				// Önce başka/eski koşulara ait veya daha düşük öncelikli makbuzları çıkar.
-				let evictedKey: string | undefined;
-				for (const [k, existing] of bucket) {
-					const differentRun = Boolean(receipt.runId && existing.runId && existing.runId !== receipt.runId);
-					if (differentRun || receiptPriority(existing.toolName) < receiptPriority(receipt.toolName)) {
-						evictedKey = k;
-						break;
+		try {
+			for (const rawReceipt of receipts) {
+				const receipt: CapturedReceipt = {
+					...rawReceipt,
+					recordedAt: rawReceipt.recordedAt ?? defaultRecordedAt,
+					...(rawReceipt.slug !== undefined || scope?.slug !== undefined ? { slug: rawReceipt.slug ?? scope?.slug ?? null } : {}),
+					...(rawReceipt.runId !== undefined || scope?.runId !== undefined ? { runId: rawReceipt.runId ?? scope?.runId ?? null } : {}),
+					...(rawReceipt.sessionId !== undefined || scope?.sessionId !== undefined
+						? { sessionId: rawReceipt.sessionId ?? scope?.sessionId ?? null }
+						: {}),
+				};
+				const artifactJson = JSON.stringify(receipt.artifact);
+				const hash = receiptFingerprint(receipt, artifactJson, true);
+				if (bucket.has(hash)) continue;
+				const line = serializePersistedLine(hash, receipt, artifactJson);
+				if (bucket.size >= MAX_PERSISTED_RECEIPTS) {
+					// Önce başka/eski koşulara ait veya daha düşük öncelikli makbuzları çıkar.
+					let evictedKey: string | undefined;
+					for (const [k, existing] of bucket) {
+						const differentRun = Boolean(receipt.runId && existing.runId && existing.runId !== receipt.runId);
+						if (differentRun || receiptPriority(existing.toolName) < receiptPriority(receipt.toolName)) {
+							evictedKey = k;
+							break;
+						}
 					}
+					if (!evictedKey) continue;
+					bucket.delete(evictedKey);
 				}
-				if (!evictedKey) continue;
-				bucket.delete(evictedKey);
+				bucket.set(hash, receipt);
+				pendingLines.push(line);
 			}
-			bucket.set(hash, receipt);
-			pendingLines.push(serializePersistedLine(hash, receipt, artifactJson));
-		}
-		if (pendingLines.length > 0) {
-			try {
-				mkdirSync(dirname(filePath), { recursive: true });
-				appendFileSync(filePath, pendingLines.join(""), "utf8");
-			} catch {
-				// Disk yazılamazsa bellek içi kalır.
+		} finally {
+			if (pendingLines.length > 0) {
+				try {
+					mkdirSync(dirname(filePath), { recursive: true });
+					appendFileSync(filePath, pendingLines.join(""), "utf8");
+				} catch {
+					// Disk yazılamazsa bellek içi kalır.
+				}
 			}
 		}
 	}

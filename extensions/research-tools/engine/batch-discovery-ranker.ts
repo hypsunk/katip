@@ -180,7 +180,13 @@ function tokenizeQueryText(text: string | null | undefined, primary: boolean, is
 }
 
 function compileQueryProfile(ctx: PreRankQueryContext): CompiledQuery {
-	const cacheKey = `${ctx.topic ?? ""}\0${ctx.turkishDirect ?? ""}\0${ctx.englishQuery ?? ""}\0${ctx.turkishSynonym ?? ""}\0${(ctx.extraEnglishQueries ?? []).join("\x01")}`;
+	const cacheKey = JSON.stringify([
+		ctx.topic ?? "",
+		ctx.turkishDirect ?? "",
+		ctx.englishQuery ?? "",
+		ctx.turkishSynonym ?? "",
+		ctx.extraEnglishQueries ?? [],
+	]);
 	const cached = PROFILE_CACHE.get(cacheKey);
 	if (cached) return cached;
 

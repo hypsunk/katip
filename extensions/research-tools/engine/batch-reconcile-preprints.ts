@@ -24,13 +24,15 @@ const TYPE_KEYS = [
 ] as const;
 
 function encodeOptStr(v: unknown): string | null {
-	if (v === undefined || v === null) return "-";
+	if (v === undefined) return "u";
+	if (v === null) return "n";
 	if (typeof v !== "string") return null;
-	return `${v.length}:${v}`;
+	return `s${v.length}:${v}`;
 }
 
 function encodeOptStrList(v: unknown, allowSingleString: boolean): string | null {
-	if (v === undefined || v === null) return "-";
+	if (v === undefined) return "u";
+	if (v === null) return "n";
 	if (typeof v === "string") return allowSingleString ? `s${v.length}:${v}` : null;
 	if (!Array.isArray(v)) return null;
 	let out = `[${v.length}`;
@@ -42,19 +44,25 @@ function encodeOptStrList(v: unknown, allowSingleString: boolean): string | null
 	return `${out}]`;
 }
 
+function isPlainObject(v: object): boolean {
+	const proto = Object.getPrototypeOf(v);
+	return proto === Object.prototype || proto === null;
+}
+
 function encodeAuthorProfiles(v: unknown): string | null {
-	if (v === undefined || v === null) return "-";
+	if (v === undefined) return "u";
+	if (v === null) return "n";
 	if (!Array.isArray(v)) return null;
 	let out = `[${v.length}`;
 	for (let i = 0; i < v.length; i += 1) {
 		const item = v[i];
-		if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+		if (!item || typeof item !== "object" || Array.isArray(item) || !isPlainObject(item)) return null;
 		const rec = item as Record<string, unknown>;
 		for (const key in rec) {
 			if (Object.hasOwn(rec, key) && key !== "canonicalName" && key !== "orcid" && key !== "aliases") return null;
 		}
 		const name = encodeOptStr(rec.canonicalName);
-		const orcid = encodeOptStr(rec.orcid);
+		const orcid = Object.hasOwn(rec, "orcid") ? encodeOptStr(rec.orcid) : "a";
 		const aliases = encodeOptStrList(rec.aliases, false);
 		if (name === null || orcid === null || aliases === null) return null;
 		out += `{${name}|${orcid}|${aliases}}`;
@@ -63,11 +71,13 @@ function encodeAuthorProfiles(v: unknown): string | null {
 }
 
 function hydrationFingerprint(record: CanonicalRecord): string | null {
+	if (!record || typeof record !== "object" || !isPlainObject(record)) return null;
 	const raw = record as CanonicalRecord & Record<string, unknown>;
 	for (let i = 0; i < RAW_HINT_KEYS.length; i += 1) {
 		if (raw[RAW_HINT_KEYS[i]!] !== undefined) return null;
 	}
-	const parts: string[] = [raw.isPreprint === true ? "1" : "0"];
+	if (typeof raw.isPreprint !== "boolean") return null;
+	const parts: string[] = [raw.isPreprint ? "1" : "0"];
 	for (const field of [raw.doi, raw.doiUrl, raw.url, raw.arxivId, raw.venue, raw.preprintOfDoi, raw.publishedVersionDoi, raw.source]) {
 		const enc = encodeOptStr(field);
 		if (enc === null) return null;
@@ -96,7 +106,9 @@ export function hydratePreprintAndAuthorMetadata(records: CanonicalRecord[]): Ca
 		const raw = record as CanonicalRecord & Record<string, unknown>;
 		const fp = hydrationFingerprint(record);
 		if (fp !== null && HYDRATED_FP.get(record) === fp) {
-			return record;
+			const copy: CanonicalRecord = { ...record };
+			HYDRATED_FP.set(copy, fp);
+			return copy;
 		}
 		const links = extractPreprintLinks(raw);
 		const profiles = extractAuthorProfiles(raw);
@@ -107,7 +119,7 @@ export function hydratePreprintAndAuthorMetadata(records: CanonicalRecord[]): Ca
 			publishedVersionDoi: record.publishedVersionDoi ?? links.publishedVersionDoi ?? null,
 			isPreprint: Boolean(record.isPreprint || links.isPreprint),
 		};
-		const nextFp = fp !== null ? hydrationFingerprint(next) : null;
+		const nextFp = hydrationFingerprint(next);
 		if (nextFp !== null) HYDRATED_FP.set(next, nextFp);
 		return next;
 	});
