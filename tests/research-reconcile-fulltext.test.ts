@@ -85,7 +85,7 @@ function writeInventory(workspace: string, slug: string, records: CanonicalRecor
 }
 
 describe("research reconcile fulltext access & receipt detection", () => {
-	it("runBatchReconcile exposes fullTextUrl/fullTextSource priority (open_access_pdf > pmc > arxiv_html > scidb), metadata fields, and 900-char abstractSnippet", async () => {
+	it("runBatchReconcile exposes fullTextUrl/fullTextSource priority (pmc > open_access_pdf > arxiv_html > scidb), metadata fields, and 900-char abstractSnippet", async () => {
 		const ws = makeTempWorkspace();
 		try {
 			const slug = "ft-priority";
@@ -94,7 +94,7 @@ describe("research reconcile fulltext access & receipt detection", () => {
 			writeInventory(ws, slug, [
 				makeRecord({
 					recordId: "R1",
-					title: "OA PDF wins over PMC, arXiv, SciDB",
+					title: "PMC wins over OA PDF, arXiv, SciDB",
 					doi: "10.1000/oa.1",
 					pmcid: "PMC111111",
 					arxivId: "2401.00001",
@@ -105,9 +105,9 @@ describe("research reconcile fulltext access & receipt detection", () => {
 				}),
 				makeRecord({
 					recordId: "R2",
-					title: "PMC wins over arXiv and SciDB",
+					title: "OA PDF wins over arXiv and SciDB when PMCID absent",
 					doi: "10.1000/pmc.2",
-					pmcid: "PMC222222",
+					openAccessPdf: "https://example.org/r2.pdf",
 					arxivId: "2401.00002",
 					scidbPdf: "https://scidb.example/r2.pdf",
 					citationCount: 0,
@@ -154,20 +154,21 @@ describe("research reconcile fulltext access & receipt detection", () => {
 			);
 
 			const byTitle = new Map(result.compactRecords.map((r) => [r.title, r]));
-			const r1 = byTitle.get("OA PDF wins over PMC, arXiv, SciDB")!;
-			const r2 = byTitle.get("PMC wins over arXiv and SciDB")!;
+			const r1 = byTitle.get("PMC wins over OA PDF, arXiv, SciDB")!;
+			const r2 = byTitle.get("OA PDF wins over arXiv and SciDB when PMCID absent")!;
 			const r3 = byTitle.get("arXiv HTML wins over SciDB")!;
 			const r4 = byTitle.get("SciDB fallback when no OA/PMC/arXiv")!;
 			const r5 = byTitle.get("No full text access available")!;
 
-			assert.equal(r1.fullTextSource, "open_access_pdf");
-			assert.equal(r1.fullTextUrl, "https://example.org/r1.pdf");
+			assert.equal(r1.fullTextSource, "pmc");
+			assert.equal(r1.fullTextUrl, "https://pmc.ncbi.nlm.nih.gov/articles/PMC111111/");
+			assert.equal(r1.openAccessPdf, "https://example.org/r1.pdf");
 			assert.equal(r1.pmcid, "PMC111111");
 			assert.equal(r1.citationCount, 42);
 			assert.equal(r1.abstractSnippet, exact900);
 
-			assert.equal(r2.fullTextSource, "pmc");
-			assert.equal(r2.fullTextUrl, "https://pmc.ncbi.nlm.nih.gov/articles/PMC222222/");
+			assert.equal(r2.fullTextSource, "open_access_pdf");
+			assert.equal(r2.fullTextUrl, "https://example.org/r2.pdf");
 			assert.equal(r2.citationCount, 0);
 			assert.ok(r2.abstractSnippet && r2.abstractSnippet.endsWith("…") && r2.abstractSnippet.length === 901);
 
@@ -188,9 +189,11 @@ describe("research reconcile fulltext access & receipt detection", () => {
 				.filter((line) => line.startsWith("{"))
 				.map((line) => JSON.parse(line) as Record<string, unknown>);
 			assert.equal(ndjsonLines.length, 5);
+			const ndjsonR1 = ndjsonLines.find((item) => item.title === r1.title)!;
+			assert.equal(ndjsonR1.fullTextSource, "pmc");
 			const ndjsonR2 = ndjsonLines.find((item) => item.title === r2.title)!;
 			assert.equal(ndjsonR2.citationCount, 0);
-			assert.equal(ndjsonR2.fullTextSource, "pmc");
+			assert.equal(ndjsonR2.fullTextSource, "open_access_pdf");
 			const ndjsonR5 = ndjsonLines.find((item) => item.title === r5.title)!;
 			assert.equal("fullTextUrl" in ndjsonR5, false);
 			assert.equal("pmcid" in ndjsonR5, false);

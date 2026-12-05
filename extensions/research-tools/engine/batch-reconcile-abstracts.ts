@@ -2,23 +2,27 @@
 // özetlerini toplu `metadata:<pmid1,pmid2,...>` (`efetch.fcgi`) çağrılarıyla doldurur,
 // ayrıca DOI mevcut olup özet/dergi/PMID eksik olan kayıtları OpenAlex toplu
 // `filter=doi:...` sorgusuyla zenginleştirir.
+import { isLoggedIn as isAlphaLoggedIn } from "@companion-ai/alpha-hub/lib/auth";
 import {
-	normalizeDoi,
-	normalizePmcid,
-	normalizePmid,
-	type readChannelReceipts,
-	type CanonicalRecord,
-	type ChannelStat,
-	type QueryLogEntry,
+	normalizeDoi, normalizePmcid, normalizePmid,
+	type readChannelReceipts, type CanonicalRecord, type ChannelStat, type QueryLogEntry,
 } from "../../../scripts/lib/research/index.mjs";
-import { readEnvFallbackValue } from "../../../dist/config/env-file.js";
+import { readDatabaseEnv } from "../databases/database-env.js";
+import { reconstructInvertedAbstract } from "../databases/database-utils.js";
+import { dbFetch, parseRetryAfterMs } from "../databases/science-database-http.js";
 import type { ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 
 const PUBMED_ABSTRACT_BATCH_SIZE = 100;
 export const OPENALEX_DOI_BATCH_SIZE = 50;
-const OPENALEX_BATCH_CONCURRENCY = 3;
-const OPENALEX_TIMEOUT_MS = 15_000;
+const OPENALEX_BATCH_CONCURRENCY = 2;
+const OPENALEX_TIMEOUT_MS = 20_000;
+const OPENALEX_MAX_ATTEMPTS = 2;
+const OPENALEX_RETRY_DELAY_MS = 500;
+const OPENALEX_MAX_RETRY_WAIT_MS = 5_000;
+export const OPENALEX_BATCH_SELECT_FIELDS =
+	"doi,ids,title,abstract_inverted_index,primary_location,best_oa_location,open_access,referenced_works_count,biblio,type,type_crossref,is_retracted,authorships,cited_by_count";
 const BIOMEDICAL_SOURCES = new Set(["pubmed", "europepmc", "biorxiv", "medrxiv", "bioc", "clinicaltrials"]);
+const isAlphaAvailable = (): boolean => { try { return isAlphaLoggedIn(); } catch { return false; } };
 
 export function isBiomedicalRecord(record: CanonicalRecord): boolean {
 	if (record.pmid || record.pmcid) return true;
@@ -38,6 +42,7 @@ export type ReconcileRecord = CanonicalRecord & {
 	oaLandingUrl?: string | null;
 	scidbUrl?: string | null;
 	scidbSkipReason?: "circuit_breaker" | "budget_timeout" | null;
+	arxivDoiErrorSource?: string | null;
 	referencedWorksCount?: number | null;
 	citationAttempted?: boolean;
 	abstractEnriched?: boolean;
@@ -55,7 +60,8 @@ const DESIGN_PRIORITY: Record<StudyDesign, number> = {
 // PubMed özet tamamlamanın bekleyen PMID'leri atlamaması için geçici izleme.
 const pendingPubmedAbstractCheck = new WeakSet<CanonicalRecord>();
 
-export type OpenAlexBatchLookupFn = (dois: string[]) => Promise<Record<string, unknown>[]>;
+export type OpenAlexBatchLookupFn = (dois: string[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
+export interface OpenAlexBatchResult { requested: number; enriched: number; errors: number; chunks: number; lastError?: string; }
 
 function asObj(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -148,79 +154,90 @@ function applyStudyMetadata(
 			touched = true;
 		}
 	}
-	if (meta.oaStatus && !target.oaStatus) {
-		target.oaStatus = meta.oaStatus;
-		touched = true;
-	}
-	if (meta.oaLandingUrl && !target.oaLandingUrl) {
-		target.oaLandingUrl = meta.oaLandingUrl;
-		touched = true;
-	}
-	if (meta.referencedWorksCount !== undefined && (target.referencedWorksCount === undefined || target.referencedWorksCount === null || meta.referencedWorksCount > target.referencedWorksCount)) {
-		target.referencedWorksCount = meta.referencedWorksCount;
-		touched = true;
-	}
-	if (meta.volume && !target.volume) {
-		target.volume = meta.volume;
-		touched = true;
-	}
-	if (meta.issue && !target.issue) {
-		target.issue = meta.issue;
-		touched = true;
-	}
-	if (meta.pages && !target.pages) {
-		target.pages = meta.pages;
-		touched = true;
-	}
+	if (meta.oaStatus && !target.oaStatus) { target.oaStatus = meta.oaStatus; touched = true; }
+	if (meta.oaLandingUrl && !target.oaLandingUrl) { target.oaLandingUrl = meta.oaLandingUrl; touched = true; }
+	if (meta.referencedWorksCount !== undefined && (target.referencedWorksCount == null || meta.referencedWorksCount > target.referencedWorksCount)) { target.referencedWorksCount = meta.referencedWorksCount; touched = true; }
+	if (meta.volume && !target.volume) { target.volume = meta.volume; touched = true; }
+	if (meta.issue && !target.issue) { target.issue = meta.issue; touched = true; }
+	if (meta.pages && !target.pages) { target.pages = meta.pages; touched = true; }
 	return touched;
 }
 
 const GENERIC_VENUES = new Set(["pmc", "pubmed", "europe pmc", "europepmc", "web_search", "doi", "crossref", "openalex"]);
-function isGenericVenue(value: string | null | undefined): boolean {
-	return !value || GENERIC_VENUES.has(value.trim().toLowerCase());
-}
+const isGenericVenue = (value: string | null | undefined): boolean => !value || GENERIC_VENUES.has(value.trim().toLowerCase());
 
 export function reconstructAbstractInvertedIndex(index: unknown): string | undefined {
-	if (!index || typeof index !== "object" || Array.isArray(index)) return undefined;
-	const tokens: string[] = [];
-	for (const [word, positions] of Object.entries(index as Record<string, unknown>)) {
-		if (!Array.isArray(positions)) continue;
-		for (const pos of positions) {
-			if (typeof pos === "number" && Number.isInteger(pos) && pos >= 0 && pos < 20_000) {
-				tokens[pos] = word;
-			}
-		}
-	}
-	const joined = tokens.filter((t) => typeof t === "string" && t.length > 0).join(" ").replace(/\s+/gu, " ").trim();
-	return joined.length > 0 ? joined : undefined;
+	const text = reconstructInvertedAbstract(index, { maxPosition: 19_999, dedupeLast: true });
+	const clean = text?.replace(/\s+/gu, " ").trim();
+	return clean && clean.length > 0 ? clean : undefined;
 }
 
-async function fetchOpenAlexWorksByDois(dois: string[]): Promise<Record<string, unknown>[]> {
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(new Error("İşlem kullanıcı tarafından iptal edildi."));
+	if (ms <= 0) return Promise.resolve();
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => { clearTimeout(timer); reject(new Error("İşlem kullanıcı tarafından iptal edildi.")); };
+		const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+export async function fetchOpenAlexWorksByDois(
+	dois: string[],
+	parentSignal?: AbortSignal,
+	options: { timeoutMs?: number; maxAttempts?: number; retryDelayMs?: number } = {},
+): Promise<Record<string, unknown>[]> {
+	if (parentSignal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	const url = new URL("https://api.openalex.org/works");
 	url.searchParams.set("filter", `doi:${dois.map((d) => `https://doi.org/${d}`).join("|")}`);
 	url.searchParams.set("per-page", String(Math.min(50, Math.max(dois.length, 10))));
-	const apiKey = (readEnvFallbackValue("OPENALEX_API_KEY", process.env) ?? "").trim();
+	url.searchParams.set("select", OPENALEX_BATCH_SELECT_FIELDS);
+	const apiKey = readDatabaseEnv("OPENALEX_API_KEY") ?? "";
+	const mailto = readDatabaseEnv("OPENALEX_MAILTO") ?? readDatabaseEnv("CROSSREF_MAILTO") ?? readDatabaseEnv("UNPAYWALL_EMAIL") ?? readDatabaseEnv("NCBI_EMAIL") ?? "";
 	if (apiKey) url.searchParams.set("api_key", apiKey);
+	if (mailto) url.searchParams.set("mailto", mailto);
+	const userAgent = mailto ? `katip-science-database-search/1.0 (https://github.com/hypsunk/katip; mailto:${mailto})` : "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)";
+	const timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : OPENALEX_TIMEOUT_MS;
+	const maxAttempts = Math.max(1, Math.min(3, Math.floor(options.maxAttempts ?? OPENALEX_MAX_ATTEMPTS)));
+	const baseRetryMs = options.retryDelayMs !== undefined && options.retryDelayMs >= 0 ? options.retryDelayMs : OPENALEX_RETRY_DELAY_MS;
+	const timeoutLabel = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} sn` : `${timeoutMs} ms`;
+	const scrub = (text: string): string => [apiKey, mailto].filter(Boolean).reduce((acc, s) => acc.replaceAll(s, "[redacted]").replaceAll(encodeURIComponent(s), "[redacted]"), text);
 
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), OPENALEX_TIMEOUT_MS);
-	try {
-		const res = await fetch(url, {
-			headers: { accept: "application/json", "user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)" },
-			signal: controller.signal,
-		});
-		if (!res.ok) {
-			const msg = `OpenAlex toplu DOI isteği başarısız: HTTP ${res.status} ${res.statusText}`;
-			throw new Error(apiKey ? msg.replaceAll(apiKey, "[redacted]") : msg);
+	let lastErr: Error | undefined;
+	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+		if (parentSignal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+		const controller = new AbortController();
+		let timedOut = false;
+		let nonRetryable = false;
+		const timeoutReason = new Error(`OpenAlex toplu DOI isteği zaman aşımına uğradı (${timeoutLabel}, ${dois.length} DOI)`);
+		const onParentAbort = () => controller.abort(parentSignal?.reason ?? new Error("İşlem kullanıcı tarafından iptal edildi."));
+		parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+		const timer = setTimeout(() => { timedOut = true; controller.abort(timeoutReason); }, timeoutMs);
+		let retryWaitMs: number | undefined;
+		try {
+			const res = await dbFetch(url, { headers: { accept: "application/json", "user-agent": userAgent }, signal: controller.signal });
+			if (!res.ok) {
+				const err = new Error(scrub(`OpenAlex toplu DOI isteği başarısız: HTTP ${res.status} ${res.statusText}`));
+				const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+				const canRetry = (res.status === 429 && (retryAfterMs === undefined || retryAfterMs <= OPENALEX_MAX_RETRY_WAIT_MS)) || res.status === 408 || (res.status >= 500 && res.status <= 504);
+				if (attempt < maxAttempts && canRetry) { void res.body?.cancel().catch(() => undefined); lastErr = err; retryWaitMs = Math.min(retryAfterMs ?? baseRetryMs * attempt, OPENALEX_MAX_RETRY_WAIT_MS); }
+				else { nonRetryable = true; throw err; }
+			} else {
+				const payload = asObj(await res.json());
+				return Array.isArray(payload.results) ? payload.results.map((item) => asObj(item)) : [];
+			}
+		} catch (error) {
+			if (parentSignal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+			const err = timedOut ? timeoutReason : new Error(scrub(error instanceof Error ? error.message : String(error)));
+			if (attempt < maxAttempts && !nonRetryable) { lastErr = err; retryWaitMs = Math.min(baseRetryMs * attempt, OPENALEX_MAX_RETRY_WAIT_MS); }
+			else throw err;
+		} finally {
+			clearTimeout(timer);
+			parentSignal?.removeEventListener("abort", onParentAbort);
 		}
-		const payload = asObj(await res.json());
-		return Array.isArray(payload.results) ? payload.results.map((item) => asObj(item)) : [];
-	} catch (error) {
-		const rawMsg = error instanceof Error ? error.message : String(error);
-		throw new Error(apiKey ? rawMsg.replaceAll(apiKey, "[redacted]") : rawMsg);
-	} finally {
-		clearTimeout(timer);
+		if (retryWaitMs !== undefined) await sleepAbortable(retryWaitMs, parentSignal);
 	}
+	throw lastErr ?? new Error("OpenAlex toplu DOI isteği başarısız oldu.");
 }
 
 export async function enrichRecordsByDoiBatch(input: {
@@ -230,7 +247,7 @@ export async function enrichRecordsByDoiBatch(input: {
 	logReceipt: AbstractReceiptLogger;
 	queryLog: QueryLogEntry[];
 	signal?: AbortSignal;
-}): Promise<{ requested: number; enriched: number; errors: number }> {
+}): Promise<OpenAlexBatchResult> {
 	const byDoi = new Map<string, ReconcileRecord[]>();
 	for (const record of input.records) {
 		if (!record.doi) continue;
@@ -253,22 +270,21 @@ export async function enrichRecordsByDoiBatch(input: {
 		byDoi.set(key, bucket);
 	}
 	const dois = [...byDoi.keys()];
-	if (dois.length === 0) return { requested: 0, enriched: 0, errors: 0 };
+	if (dois.length === 0) return { requested: 0, enriched: 0, errors: 0, chunks: 0 };
 
 	const lookupFn = input.batchOpenAlexLookupFn ?? fetchOpenAlexWorksByDois;
 	const chunks: string[][] = [];
 	for (let offset = 0; offset < dois.length; offset += OPENALEX_DOI_BATCH_SIZE) {
 		chunks.push(dois.slice(offset, offset + OPENALEX_DOI_BATCH_SIZE));
 	}
-	let enriched = 0;
-	let errors = 0;
-	let chunkCursor = 0;
+	let enriched = 0, errors = 0, chunkCursor = 0;
+	let lastError: string | undefined;
 
 	const processChunk = async (chunk: string[]) => {
 		if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 		const queryLabel = `${chunk.length} DOI (toplu üstveri/özet)`;
 		try {
-			const works = await lookupFn(chunk);
+			const works = await lookupFn(chunk, input.signal);
 			let chunkEnriched = 0;
 			for (const rawWork of works) {
 				const work = asObj(rawWork);
@@ -352,8 +368,10 @@ export async function enrichRecordsByDoiBatch(input: {
 				reason: chunkEnriched > 0 ? `${chunkEnriched} kaydın eksik üstveri/özet alanı OpenAlex toplu DOI ile tamamlandı` : "OpenAlex toplu sorguda ek eksik alan bulunamadı",
 			});
 		} catch (error) {
+			if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 			errors += 1;
 			const message = error instanceof Error ? error.message : String(error);
+			lastError ??= message;
 			input.logReceipt({ source: "openalex", query: queryLabel, status: "error", results: 0, channels: ["openalex"], error: message });
 			input.queryLog.push({ stage: "kimlik", source: "openalex", query: queryLabel, status: "error", returned: 0, used: 0, reason: message.slice(0, 140) });
 		}
@@ -362,14 +380,11 @@ export async function enrichRecordsByDoiBatch(input: {
 	const workerCount = Math.min(OPENALEX_BATCH_CONCURRENCY, chunks.length);
 	await Promise.all(
 		Array.from({ length: workerCount }, async () => {
-			while (chunkCursor < chunks.length) {
-				const chunk = chunks[chunkCursor++]!;
-				await processChunk(chunk);
-			}
+			while (chunkCursor < chunks.length) await processChunk(chunks[chunkCursor++]!);
 		}),
 	);
 
-	return { requested: dois.length, enriched, errors };
+	return { requested: dois.length, enriched, errors, chunks: chunks.length, ...(lastError ? { lastError } : {}) };
 }
 
 export type AbstractSearchFn = (params: ScienceDatabaseSearchParams) => Promise<Record<string, unknown>>;
@@ -416,13 +431,7 @@ export async function fillMissingPubmedAbstracts(input: {
 		try {
 			const res = await input.searchFn({ source: "pubmed", query, limit: chunk.length });
 			const hits = Array.isArray(res.results) ? res.results : [];
-			input.logReceipt({
-				source: "pubmed",
-				query,
-				status: hits.length > 0 ? "ok" : "empty",
-				results: hits.length,
-				channels: ["pubmed"],
-			});
+			input.logReceipt({ source: "pubmed", query, status: hits.length > 0 ? "ok" : "empty", results: hits.length, channels: ["pubmed"] });
 			let chunkFilled = 0;
 			for (const rawHit of hits) {
 				if (!rawHit || typeof rawHit !== "object") continue;
@@ -458,28 +467,12 @@ export async function fillMissingPubmedAbstracts(input: {
 				}
 			}
 			filled += chunkFilled;
-			input.queryLog.push({
-				stage: "kimlik",
-				source: "pubmed",
-				query: `${chunk.length} PMID (${chunk[0]}…)`,
-				status: chunkFilled > 0 ? "ok" : "empty",
-				returned: hits.length,
-				used: chunkFilled,
-				reason: chunkFilled > 0 ? `${chunkFilled} kaydın özeti toplu efetch ile tamamlandı` : "efetch yanıtında özet bulunamadı",
-			});
+			input.queryLog.push({ stage: "kimlik", source: "pubmed", query: `${chunk.length} PMID (${chunk[0]}…)`, status: chunkFilled > 0 ? "ok" : "empty", returned: hits.length, used: chunkFilled, reason: chunkFilled > 0 ? `${chunkFilled} kaydın özeti toplu efetch ile tamamlandı` : "efetch yanıtında özet bulunamadı" });
 		} catch (error) {
 			errors += 1;
 			const message = error instanceof Error ? error.message : String(error);
 			input.logReceipt({ source: "pubmed", query, status: "error", results: 0, channels: ["pubmed"], error: message });
-			input.queryLog.push({
-				stage: "kimlik",
-				source: "pubmed",
-				query: `${chunk.length} PMID`,
-				status: "error",
-				returned: 0,
-				used: 0,
-				reason: message.slice(0, 140),
-			});
+			input.queryLog.push({ stage: "kimlik", source: "pubmed", query: `${chunk.length} PMID`, status: "error", returned: 0, used: 0, reason: message.slice(0, 140) });
 		}
 	}
 	return { requested: pmids.length, filled, errors };
@@ -491,7 +484,7 @@ function upsertChannelStat(stats: ChannelStat[], next: ChannelStat): void {
 	else stats.push(next);
 }
 
-const STALE_NA_DETAILS = new Set(["web araması yapılmadı", "alpha_search çağrılmadı"]);
+const STALE_NA_DETAILS = new Set(["web araması yapılmadı", "alpha_search çağrılmadı", "henüz çalıştırılmadı", "alphaXiv oturumu kapalı (devre dışı)"]);
 
 export function normalizeChannelStatCounts(stat: ChannelStat): ChannelStat {
 	if (typeof stat.returned === "number" && typeof stat.totalCount === "number" && stat.totalCount < stat.returned) {
@@ -546,7 +539,7 @@ function applyLedgerChannelStat(
  */
 export function summarizeAccessChannelStats(
 	records: CanonicalRecord[],
-	options: { unpaywallEmail: string; skipSciDb: boolean; integrityErrors: number },
+	options: { unpaywallEmail: string; skipSciDb: boolean; integrityErrors: number; arxivBatchErrorSource?: string },
 ): {
 	arxiv: { status: "ok" | "empty" | "blocked" | "error" | "n/a"; returned: number | null; detail: string; found: number; notFound: number; errors: number };
 	scidb: { status: "ok" | "empty" | "blocked" | "error" | "n/a"; returned: number | null; detail: string; found: number; blocked: number };
@@ -555,32 +548,22 @@ export function summarizeAccessChannelStats(
 	totalUniqueDois: number;
 } {
 	const doiRecords = new Map<string, CanonicalRecord>();
-	for (const rec of records) {
-		if (rec.doi && !doiRecords.has(rec.doi)) doiRecords.set(rec.doi, rec);
-	}
+	for (const rec of records) { if (rec.doi && !doiRecords.has(rec.doi)) doiRecords.set(rec.doi, rec); }
 	const uniqueList = [...doiRecords.values()];
 	const totalUniqueDois = uniqueList.length;
 
-	let arxivFound = 0;
-	let arxivNotFound = 0;
-	let arxivErrors = 0;
-	let scidbFound = 0;
-	let scidbNotFound = 0;
-	let scidbCircuitBlocked = 0;
-	let scidbBudgetSkipped = 0;
-	let scidbErrors = 0;
-	let uwOa = 0;
-	let uwClosed = 0;
-	let uwErrors = 0;
-	let uwBlocked = 0;
-	let intChecked = 0;
-	let intUnknownChecked = 0;
-	let intRetracted = 0;
+	let arxivFound = 0, arxivNotFound = 0, arxivErrors = 0, arxivS2BatchErrors = 0;
+	let scidbFound = 0, scidbNotFound = 0, scidbCircuitBlocked = 0, scidbBudgetSkipped = 0, scidbErrors = 0;
+	let uwOa = 0, uwClosed = 0, uwErrors = 0, uwBlocked = 0;
+	let intChecked = 0, intUnknownChecked = 0, intRetracted = 0;
 
 	for (const rec of uniqueList) {
 		if (rec.arxivDoiStatus === "found") arxivFound += 1;
 		else if (rec.arxivDoiStatus === "not_found") arxivNotFound += 1;
-		else if (rec.arxivDoiStatus === "error") arxivErrors += 1;
+		else if (rec.arxivDoiStatus === "error") {
+			arxivErrors += 1;
+			if ((rec as ReconcileRecord).arxivDoiErrorSource === "semanticscholar-batch") arxivS2BatchErrors += 1;
+		}
 
 		if (rec.scidbStatus === "found") scidbFound += 1;
 		else if (rec.scidbStatus === "not_found") scidbNotFound += 1;
@@ -650,6 +633,11 @@ export function summarizeAccessChannelStats(
 	const intStatus: "ok" | "error" | "n/a" =
 		totalUniqueDois === 0 ? "n/a" : options.integrityErrors > 0 && intTotalQueried === 0 ? "error" : "ok";
 
+	const arxivErrAttr =
+		arxivErrors === 0 ? "" :
+		arxivS2BatchErrors === arxivErrors || (arxivS2BatchErrors === 0 && options.arxivBatchErrorSource === "semanticscholar-batch") ? " (semanticscholar-batch)" :
+		arxivS2BatchErrors > 0 ? ` (${arxivS2BatchErrors} semanticscholar-batch)` : "";
+
 	return {
 		totalUniqueDois,
 		arxiv: {
@@ -658,10 +646,8 @@ export function summarizeAccessChannelStats(
 			detail:
 				arxivStatus === "n/a"
 					? "DOI veya arXiv kimliği yok"
-					: `${arxivFound + arxivNotFound + arxivErrors} DOI sorgulandı (${arxivFound} eşleşti, ${arxivNotFound} not_found${arxivErrors > 0 ? `, ${arxivErrors} hata` : ""}${arxivMajorityError && (arxivFound > 0 || arxivDirectCount > 0) ? " — kısmi hata" : ""})`,
-			found: arxivFound,
-			notFound: arxivNotFound,
-			errors: arxivErrors,
+					: `${arxivFound + arxivNotFound + arxivErrors} DOI sorgulandı (${arxivFound} eşleşti, ${arxivNotFound} not_found${arxivErrors > 0 ? `, ${arxivErrors} hata${arxivErrAttr}` : ""}${arxivMajorityError && (arxivFound > 0 || arxivDirectCount > 0) ? " — kısmi hata" : ""})`,
+			found: arxivFound, notFound: arxivNotFound, errors: arxivErrors,
 		},
 		scidb: {
 			status: scidbStatus,
@@ -717,6 +703,8 @@ export function updateReconcileChannelStats(input: {
 	unpaywallEmail: string;
 	skipSciDb: boolean;
 	integrityErrors: number;
+	openAlexBatch?: { requested: number; enriched: number; errors: number; chunks?: number; lastError?: string };
+	alphaSignedIn?: boolean;
 	workflow?: string | null;
 	mode?: string | null;
 }): ReturnType<typeof summarizeAccessChannelStats> {
@@ -751,16 +739,30 @@ export function updateReconcileChannelStats(input: {
 		}
 	}
 
+	const hasS2BatchErrorReceipt = input.receipts.some((r) => r.status === "error" && r.source === "semanticscholar-batch");
 	const aggStats = summarizeAccessChannelStats(input.records, {
-		unpaywallEmail: input.unpaywallEmail,
-		skipSciDb: input.skipSciDb,
-		integrityErrors: input.integrityErrors,
+		unpaywallEmail: input.unpaywallEmail, skipSciDb: input.skipSciDb, integrityErrors: input.integrityErrors,
+		...(hasS2BatchErrorReceipt ? { arxivBatchErrorSource: "semanticscholar-batch" } : {}),
 	});
+	const ob = input.openAlexBatch;
+	if (ob && ob.errors > 0) {
+		const prevOa = channelStats.find((item) => item.channel === "openalex");
+		const chunkNote = ob.chunks ? `${ob.errors}/${ob.chunks}` : `${ob.errors}`;
+		const errDetail = `toplu DOI zenginleştirme: ${chunkNote} grup hata${ob.enriched > 0 ? `, ${ob.enriched} kayıt zenginleştirildi` : ""}${ob.lastError ? ` (${ob.lastError.slice(0, 90)})` : ""}`;
+		const isPartial = (prevOa?.status === "ok") || ob.enriched > 0 || (typeof ob.chunks === "number" && ob.errors < ob.chunks);
+		const note = isPartial ? `kısmi hata — ${errDetail}` : errDetail;
+		if (prevOa && prevOa.status !== "n/a") {
+			const detail = prevOa.detail ? (prevOa.detail.includes(errDetail) ? prevOa.detail : `${prevOa.detail}; ${note}`) : note;
+			upsertChannelStat(channelStats, { ...prevOa, status: isPartial ? "ok" : "error", detail });
+		} else {
+			upsertChannelStat(channelStats, { channel: "openalex", status: isPartial ? "ok" : "error", returned: ob.enriched, detail: note });
+		}
+	}
 	upsertChannelStat(channelStats, { channel: "arxiv", ...aggStats.arxiv });
 	upsertChannelStat(channelStats, { channel: "scidb", ...aggStats.scidb });
 	upsertChannelStat(channelStats, { channel: "unpaywall", ...aggStats.unpaywall });
 	upsertChannelStat(channelStats, { channel: "integrity", ...aggStats.integrity });
-	const isQuickMode = input.workflow === "hizli" || input.mode === "hizli";
+	const isQuickMode = input.workflow === "hizli" || input.workflow === "arastir" || input.mode === "hizli";
 	const citationsDetail = isQuickMode ? "hızlı taramada kullanılmaz" : "bu koşuda çalıştırılmadı";
 	const prevCitations = channelStats.find((item) => item.channel === "citations");
 	if (!prevCitations) {
@@ -771,8 +773,9 @@ export function updateReconcileChannelStats(input: {
 	if (!channelStats.some((item) => item.channel === "merge")) {
 		upsertChannelStat(channelStats, { channel: "merge", status: "n/a", returned: null, detail: "envanter motoru ile tekilleştirildi" });
 	}
+	const alphaAvailable = input.alphaSignedIn ?? isAlphaAvailable();
 	applyLedgerChannelStat(channelStats, input.receipts, input.extraRecords, "web_search", "web araması", "henüz çalıştırılmadı");
-	applyLedgerChannelStat(channelStats, input.receipts, input.extraRecords, "alpha_search", "alphaXiv araması", "henüz çalıştırılmadı");
+	applyLedgerChannelStat(channelStats, input.receipts, input.extraRecords, "alpha_search", "alphaXiv araması", alphaAvailable ? "henüz çalıştırılmadı" : "alphaXiv oturumu kapalı (devre dışı)");
 	for (let idx = 0; idx < channelStats.length; idx += 1) {
 		channelStats[idx] = normalizeChannelStatCounts(channelStats[idx]!);
 	}

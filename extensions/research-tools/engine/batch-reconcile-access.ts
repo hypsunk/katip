@@ -257,6 +257,7 @@ export async function reconcileWaveA(input: {
 				}
 				let firstBatchError: string | undefined;
 				let batchErrorSource = "semanticscholar-batch";
+				const batchErrorGroups = new Map<string, { source: string; reason: string; dois: string[] }>();
 				for (const doi of arxivDois) {
 					if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 					const targets = recordsByDoi.get(doi) ?? [];
@@ -266,6 +267,7 @@ export async function reconcileWaveA(input: {
 						const resolvedArxivId = normalizeArxivId(entry.arxivId);
 						for (const item of targets) {
 							item.arxivDoiStatus = "found";
+							item.arxivDoiErrorSource = null;
 							if (!item.arxivId && resolvedArxivId) item.arxivId = resolvedArxivId;
 						}
 						arxivLogs.push({ stage: "kimlik", source: "arxiv", query: doi, status: "ok", returned: 1, used: 1, reason: `DOI→arXiv toplu eşleşti (${resolvedArxivId ?? entry.arxivId})`, effectiveSource: entry.method });
@@ -273,14 +275,29 @@ export async function reconcileWaveA(input: {
 						arxivDoiErrors += 1;
 						const msg = entry.error ?? "Semantic Scholar toplu arXiv çözümleme hatası";
 						const errSource = entry.method === "arxiv-doi" ? "arxiv" : (entry.method ?? "semanticscholar-batch");
+						const reason = msg.slice(0, 140);
 						if (!firstBatchError) { firstBatchError = msg; batchErrorSource = errSource; }
-						for (const item of targets) item.arxivDoiStatus = "error";
-						arxivLogs.push({ stage: "kimlik", source: errSource, query: doi, status: "error", returned: 0, used: 0, reason: msg.slice(0, 140), effectiveSource: errSource });
+						for (const item of targets) {
+							item.arxivDoiStatus = "error";
+							item.arxivDoiErrorSource = errSource;
+						}
+						const groupKey = `${errSource}\0${reason}`;
+						const existing = batchErrorGroups.get(groupKey);
+						if (existing) existing.dois.push(doi);
+						else batchErrorGroups.set(groupKey, { source: errSource, reason, dois: [doi] });
 					} else {
 						arxivDoiNotFound += 1;
-						for (const item of targets) item.arxivDoiStatus = "not_found";
+						for (const item of targets) {
+							item.arxivDoiStatus = "not_found";
+							item.arxivDoiErrorSource = null;
+						}
 					}
 					arxivDone += 1;
+				}
+				for (const group of batchErrorGroups.values()) {
+					const count = group.dois.length;
+					const label = group.source === "semanticscholar-batch" ? "Semantic Scholar" : group.source;
+					arxivLogs.push({ stage: "kimlik", source: group.source, query: count === 1 ? group.dois[0]! : `${count} DOI (toplu ${label})`, status: "error", returned: 0, used: 0, reason: count === 1 ? group.reason : `${count}× ${group.reason}`.slice(0, 180), effectiveSource: group.source });
 				}
 				if (arxivDoiNotFound > 0) {
 					arxivLogs.push({ stage: "kimlik", source: "arxiv", query: `${arxivDoiNotFound} DOI (toplu Semantic Scholar)`, status: "not_found", returned: 0, used: 0, reason: "DOI→arXiv toplu eşlemesinde arXiv sürümü bulunamadı", effectiveSource: "semanticscholar-batch" });
@@ -526,7 +543,7 @@ export async function reconcileWaveB(input: {
 			}
 			const deadline = start + scidbBudgetMs;
 			let consecutiveInfraBlocks = 0;
-			let scidbWarmedUp = false;
+			let coldAttemptUsed = false;
 			for (let idx = 0; idx < scidbDois.length; idx += 1) {
 				const doi = scidbDois[idx]!;
 				if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
@@ -544,7 +561,8 @@ export async function reconcileWaveB(input: {
 					break;
 				}
 				try {
-					const perDoiTimeoutMs = scidbWarmedUp ? warmPerDoiTimeoutMs : coldFirstDoiTimeoutMs;
+					const perDoiTimeoutMs = coldAttemptUsed ? warmPerDoiTimeoutMs : coldFirstDoiTimeoutMs;
+					coldAttemptUsed = true;
 					const callBudget = Math.min(remainingBudget, perDoiTimeoutMs);
 					const outcome = await raceWithBudget(
 						callBudget,
@@ -552,7 +570,10 @@ export async function reconcileWaveB(input: {
 						input.signal,
 					);
 					if (outcome.timedOut) {
-						if (deadline - Date.now() <= 0 || callBudget === remainingBudget) {
+						const stageBudgetExhausted = deadline - Date.now() <= 0 || callBudget === remainingBudget;
+						const wouldTripBreaker = consecutiveInfraBlocks + 1 >= SCIDB_CIRCUIT_BREAKER_THRESHOLD;
+						const hitPerDoiTimeout = callBudget >= perDoiTimeoutMs || (wouldTripBreaker && callBudget >= perDoiTimeoutMs * 0.5);
+						if (stageBudgetExhausted && !hitPerDoiTimeout) {
 							const remaining = scidbDois.length - idx;
 							markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
 							break;
@@ -560,14 +581,22 @@ export async function reconcileWaveB(input: {
 						scidbErrors += 1;
 						consecutiveInfraBlocks += 1;
 						const timeoutMsg = `SciDB tekil DOI zaman aşımı (${callBudget} ms)`;
-						for (const item of targets) {
-							item.scidbStatus = "error";
-							item.scidbSkipReason = null;
-						}
+						for (const item of targets) { item.scidbStatus = "error"; item.scidbSkipReason = null; }
 						input.logReceipt({ source: "scidb", query: doi, status: "error", results: 0, error: timeoutMsg });
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "error", returned: 0, used: 0, reason: timeoutMsg });
 						scidbDone += 1;
 						emitTick(`SciDB · ${doi}`);
+						if (consecutiveInfraBlocks >= SCIDB_CIRCUIT_BREAKER_THRESHOLD) {
+							markScidbInfraBlocked(`devre kesici: art arda ${consecutiveInfraBlocks} SciDB zaman aşımı (${timeoutMsg})`);
+							const remaining = scidbDois.length - (idx + 1);
+							if (remaining > 0) markRemainingScidbBlocked(idx + 1, `devre kesici: art arda ${consecutiveInfraBlocks} zaman aşımı sonrası kalan ${remaining} DOI atlandı`, `SciDB devre kesici (${remaining} DOI atlandı)`);
+							break;
+						}
+						if (stageBudgetExhausted) {
+							const remaining = scidbDois.length - (idx + 1);
+							if (remaining > 0) markRemainingScidbBlocked(idx + 1, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
+							break;
+						}
 						continue;
 					}
 					const res = outcome.value;
@@ -576,7 +605,6 @@ export async function reconcileWaveB(input: {
 						break;
 					}
 					consecutiveInfraBlocks = 0;
-					scidbWarmedUp = true;
 					const hits = Array.isArray(res.results) ? res.results : [];
 					const isDirectHit = res.mode === "doi" && hits.length > 0 && res.doiNotInSciDb !== true;
 					input.logReceipt({ source: "scidb", query: doi, status: isDirectHit ? "ok" : "empty", results: isDirectHit ? hits.length : 0 });

@@ -262,6 +262,7 @@ describe("Wave 2 w2-ext-reconcile fixes", () => {
 			unpaywallEmail: "",
 			skipSciDb: true,
 			integrityErrors: 0,
+			alphaSignedIn: true,
 			workflow: run.workflow,
 			mode: run.mode,
 		});
@@ -281,6 +282,25 @@ describe("Wave 2 w2-ext-reconcile fixes", () => {
 
 		const alphaStat = staleStats.find((s) => s.channel === "alpha_search")!;
 		assert.equal(alphaStat.detail, "henüz çalıştırılmadı");
+
+		// Signed-out alphaXiv reports disabled status rather than "henüz çalıştırılmadı"
+		const signedOutStats: ChannelStat[] = [];
+		updateReconcileChannelStats({
+			channelStats: signedOutStats,
+			records: [],
+			receipts: [],
+			crossrefTried: 0,
+			crossrefSolved: 0,
+			crossrefErrors: 0,
+			openalexFallbackSolved: 0,
+			unpaywallEmail: "",
+			skipSciDb: true,
+			integrityErrors: 0,
+			alphaSignedIn: false,
+			workflow: run.workflow,
+			mode: run.mode,
+		});
+		assert.equal(signedOutStats.find((s) => s.channel === "alpha_search")?.detail, "alphaXiv oturumu kapalı (devre dışı)");
 
 		// 2c. Explicit hizli workflow retains "hızlı taramada kullanılmaz"
 		const quickStats: ChannelStat[] = [];
@@ -334,8 +354,11 @@ describe("Wave 2 w2-ext-reconcile fixes", () => {
 
 		assert.equal(summary.arxivDoiErrors, 3);
 		const errorLogs = queryLog.filter((q) => q.status === "error");
-		assert.equal(errorLogs.length, 3);
-		assert.ok(errorLogs.every((q) => q.source === "semanticscholar-batch" && q.effectiveSource === "semanticscholar-batch"));
+		assert.equal(errorLogs.length, 1);
+		assert.equal(errorLogs[0]?.source, "semanticscholar-batch");
+		assert.equal(errorLogs[0]?.effectiveSource, "semanticscholar-batch");
+		assert.match(errorLogs[0]?.query ?? "", /^3 DOI \(toplu Semantic Scholar\)$/);
+		assert.match(errorLogs[0]?.reason ?? "", /^3× .*429/);
 		assert.equal(errorLogs.some((q) => q.source === "arxiv"), false);
 
 		const batchReceipt = receipts.find((r) => r.status === "error");

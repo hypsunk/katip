@@ -4,29 +4,16 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
+import { isLoggedIn as isAlphaLoggedIn } from "@companion-ai/alpha-hub/lib/auth";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import {
-	INVENTORY_SCHEMA_VERSION,
-	activeResearchRun,
-	dedupeCanonicalRecords,
-	extractCanonicalRow,
-	normalizeResearchSlug,
-	normalizeTitle,
-	parseTolerantJson,
-	readChannelReceipts,
-	readJsonFile,
-	recordChannelReceipt,
-	resolveWorkspacePath,
-	resolveWorkspaceRoot,
-	writeFileAtomicSync,
-	type CanonicalRecord,
-	type CanonicalStudyDesign,
-	type ChannelStat,
-	type QueryLogEntry,
-	type RecordIntegrity,
-	type ResearchInventory,
+	INVENTORY_SCHEMA_VERSION, activeResearchRun, dedupeCanonicalRecords, extractCanonicalRow,
+	normalizeResearchSlug, normalizeTitle, parseTolerantJson, readChannelReceipts, readJsonFile,
+	recordChannelReceipt, resolveWorkspacePath, resolveWorkspaceRoot, writeFileAtomicSync,
+	type CanonicalRecord, type CanonicalStudyDesign, type ChannelStat, type QueryLogEntry,
+	type RecordIntegrity, type ResearchInventory,
 } from "../../../scripts/lib/research/index.mjs";
 import { rankDiscoveryRecords } from "./batch-discovery-ranker.js";
 import type { PmcFullTextLinks } from "./batch-doi-enrich.js";
@@ -133,12 +120,14 @@ function recordIdentityKeys(record: CanonicalRecord): string[] {
 	return keys;
 }
 
-function resolveFullTextAccess(record: CanonicalRecord): {
+const isAlphaAvailable = (): boolean => { try { return isAlphaLoggedIn(); } catch { return false; } };
+
+export function resolveFullTextAccess(record: CanonicalRecord): {
 	fullTextUrl: string | null;
 	fullTextSource: FullTextSource | null;
 } {
-	if (record.openAccessPdf) return { fullTextUrl: record.openAccessPdf, fullTextSource: "open_access_pdf" };
 	if (record.pmcid) return { fullTextUrl: `https://pmc.ncbi.nlm.nih.gov/articles/${record.pmcid}/`, fullTextSource: "pmc" };
+	if (record.openAccessPdf) return { fullTextUrl: record.openAccessPdf, fullTextSource: "open_access_pdf" };
 	if (record.arxivId) return { fullTextUrl: `https://arxiv.org/html/${record.arxivId}`, fullTextSource: "arxiv_html" };
 	if (record.scidbPdf) return { fullTextUrl: record.scidbPdf, fullTextSource: "scidb" };
 	return { fullTextUrl: null, fullTextSource: null };
@@ -171,6 +160,7 @@ export async function runBatchReconcile(
 		citationBudgetMs?: number;
 		scidbBudgetMs?: number;
 		isScidbInfraBlockedFn?: () => boolean;
+		alphaSignedIn?: boolean;
 		progress?: ToolProgressReporter;
 		signal?: AbortSignal;
 	} = {},
@@ -354,7 +344,8 @@ export async function runBatchReconcile(
 	const missingDoiRecords = sequentialTargets.filter(isCitationLookupCandidate);
 	const knownDoisBeforeWaveA = new Set(batchTargets.map((r) => r.doi?.toLowerCase()).filter((d): d is string => Boolean(d)));
 	const useOpenAlexBatch = Boolean(deps.batchOpenAlexLookupFn || !deps.searchFn);
-	const batchArxivLookupFn = deps.batchArxivLookupFn ?? (deps.searchFn ? undefined : resolveArxivDoisBatch);
+	const batchArxivLookupFn =
+		deps.batchArxivLookupFn ?? (deps.searchFn ? undefined : (dois: string[]) => resolveArxivDoisBatch(dois, { signal: deps.signal }));
 	const integrityCheckFn = deps.integrityCheckFn ?? (deps.searchFn ? undefined : checkIntegrity);
 	const seqScope = requestedIdSet.size > 0 ? undefined : sequentialTargets;
 
@@ -389,26 +380,23 @@ export async function runBatchReconcile(
 	};
 
 	// Faz 1 (Wave A): Künye→DOI (20 sn bütçe), OpenAlex toplu zenginleştirme, arXiv ve Integrity paralel.
-	const [citationRes, waveARes] = await measureStage("waveAMs", () =>
+	const emptyOa = { requested: 0, enriched: 0, errors: 0, chunks: 0 as number, lastError: undefined as string | undefined };
+	const [citationRes, waveARes, openAlexWaveARes] = await measureStage("waveAMs", () =>
 		Promise.all([
-			measureStage("citationDoiMs", () =>
-				resolveMissingDoisByCitation({
-					records: sequentialTargets, totalMissing: missingDoiRecords.length, queryLog, searchFn,
-					logReceipt, progress: deps.progress, signal: deps.signal, budgetMs: deps.citationBudgetMs,
-				}),
-			),
+			measureStage("citationDoiMs", () => resolveMissingDoisByCitation({
+				records: sequentialTargets, totalMissing: missingDoiRecords.length, queryLog, searchFn,
+				logReceipt, progress: deps.progress, signal: deps.signal, budgetMs: deps.citationBudgetMs,
+			})),
 			reconcileWaveA({
 				records: batchTargets, sequentialRecords: seqScope, attemptedArxivIds, queryLog, searchFn,
 				batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick,
 			}),
 			useOpenAlexBatch
-				? measureStage("openAlexBatchMs", () =>
-						enrichRecordsByDoiBatch({
-							records: batchTargets, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
-							logReceipt, queryLog, signal: deps.signal,
-						}),
-					)
-				: Promise.resolve({ requested: 0, enriched: 0, errors: 0 }),
+				? measureStage("openAlexBatchMs", () => enrichRecordsByDoiBatch({
+					records: batchTargets, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
+					logReceipt, queryLog, signal: deps.signal,
+				}))
+				: Promise.resolve(emptyOa),
 		]),
 	);
 	stageTimingsMs.openAlexBatchMs = stageTimingsMs.openAlexBatchMs ?? 0;
@@ -422,31 +410,39 @@ export async function runBatchReconcile(
 	// Delta geçişi: Künye çözümlemesinden YENİ DOI kazanan kayıtlar için OpenAlex + arXiv + Integrity.
 	const deltaRecords = citationRes.newlyResolvedRecords.filter((r) => r.doi && !knownDoisBeforeWaveA.has(r.doi.toLowerCase()));
 	let integrityErrors = waveARes.integrityErrors;
+	let openAlexDeltaRes: typeof emptyOa = emptyOa;
 	if (deltaRecords.length > 0) {
-		const [deltaWaveA] = await measureStage("deltaMs", () =>
+		const [deltaWaveA, oaDelta] = await measureStage("deltaMs", () =>
 			Promise.all([
 				reconcileWaveA({
 					records: deltaRecords, sequentialRecords: deltaRecords, attemptedArxivIds, queryLog, searchFn,
 					batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick,
 				}),
 				useOpenAlexBatch
-					? measureStage("openAlexBatchMs", () =>
-							enrichRecordsByDoiBatch({
-								records: deltaRecords, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
-								logReceipt, queryLog, signal: deps.signal,
-							}),
-						)
-					: Promise.resolve({ requested: 0, enriched: 0, errors: 0 }),
+					? measureStage("deltaOpenAlexBatchMs", () => enrichRecordsByDoiBatch({
+						records: deltaRecords, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
+						logReceipt, queryLog, signal: deps.signal,
+					}))
+					: Promise.resolve(emptyOa),
 			]),
 		);
+		openAlexDeltaRes = { ...oaDelta, lastError: oaDelta.lastError };
 		integrityErrors += deltaWaveA.integrityErrors;
-		stageTimingsMs.arxivDoiMs += deltaWaveA.arxivDoiMs;
-		stageTimingsMs.integrityMs += deltaWaveA.integrityMs;
+		stageTimingsMs.deltaOpenAlexBatchMs = stageTimingsMs.deltaOpenAlexBatchMs ?? 0;
+		stageTimingsMs.deltaArxivDoiMs = deltaWaveA.arxivDoiMs;
+		stageTimingsMs.deltaIntegrityMs = deltaWaveA.integrityMs;
 	} else {
 		stageTimingsMs.deltaMs = 0;
 	}
+	const openAlexBatch = {
+		requested: openAlexWaveARes.requested + openAlexDeltaRes.requested,
+		enriched: openAlexWaveARes.enriched + openAlexDeltaRes.enriched,
+		errors: openAlexWaveARes.errors + openAlexDeltaRes.errors,
+		chunks: openAlexWaveARes.chunks + openAlexDeltaRes.chunks,
+		...(openAlexDeltaRes.lastError ?? openAlexWaveARes.lastError ? { lastError: openAlexDeltaRes.lastError ?? openAlexWaveARes.lastError } : {}),
+	};
 
-	// Faz 2 (Wave B): OpenAlex tamamlandıktan SONRA PubMed özetleri, Unpaywall (3 işçi) ve SciDB (15 sn bütçe) paralel.
+	// Faz 2 (Wave B): OpenAlex tamamlandıktan SONRA PubMed özetleri, Unpaywall (3 işçi) ve SciDB (120 sn aşama bütçesi; ilk DOI 40 sn, sonraki 15 sn, 3 ardışık hatada devre kesici) paralel.
 	deps.progress?.update(
 		{
 			phase: "Faz 2: DOI erişimi (Unpaywall, PubMed ve SciDB) yürütülüyor",
@@ -515,6 +511,8 @@ export async function runBatchReconcile(
 		unpaywallEmail,
 		skipSciDb: Boolean(input.skipSciDb),
 		integrityErrors,
+		openAlexBatch,
+		...(deps.alphaSignedIn !== undefined ? { alphaSignedIn: deps.alphaSignedIn } : {}),
 		workflow: resolvedWorkflow,
 		mode: activeRunMode,
 	});
@@ -595,11 +593,16 @@ export async function runBatchReconcile(
 		? `SciDB: ${aggStats.scidb.found} çözüm (${aggStats.scidb.detail})`
 		: `SciDB: ${aggStats.scidb.found} çözüm`;
 
+	const arxivErrPart = aggStats.arxiv.errors > 0
+		? ` / ${aggStats.arxiv.errors} hata${aggStats.arxiv.detail.includes("semanticscholar-batch") ? " (semanticscholar-batch)" : ""}`
+		: "";
+	const openAlexErrPart = openAlexBatch.errors > 0 ? ` · OpenAlex toplu: ${openAlexBatch.errors} hata` : "";
+
 	const buildSummary = (inlineLines: string[], omittedNote?: string): string => {
 		const header = [
 			`Kimlik ve erişim uzlaştırması tamamlandı: ${invPath.relative} (NDJSON: ${ndjsonPath.relative})`,
 			`Tekil çalışma: ${records.length} (satır içi: ${inlineLines.length}, öncelikli havuz: ${compactRecords.length}) · DOI mevcut: ${aggStats.totalUniqueDois} · Integrity denetlenen: ${aggStats.integrity.checked} (retracted: ${aggStats.integrity.retracted})`,
-			`arXiv: ${aggStats.arxiv.found} eşleşme / ${aggStats.arxiv.notFound} not_found · ${scidbLine} · Unpaywall: ${aggStats.unpaywall.status === "blocked" ? "blocked (UNPAYWALL_EMAIL yok)" : `${aggStats.unpaywall.oa} OA / ${aggStats.unpaywall.closed} kapalı`}`,
+			`arXiv: ${aggStats.arxiv.found} eşleşme / ${aggStats.arxiv.notFound} not_found${arxivErrPart} · ${scidbLine} · Unpaywall: ${aggStats.unpaywall.status === "blocked" ? "blocked (UNPAYWALL_EMAIL yok)" : `${aggStats.unpaywall.oa} OA / ${aggStats.unpaywall.closed} kapalı`}${openAlexErrPart}`,
 			`Tam metin erişilebilir aday: ${fullTextReadyCount}/${compactRecords.length}`,
 			"",
 			`Puanlanacak tekil kayıtlar (ilk ${inlineLines.length}/${compactRecords.length}, satır içi özet NDJSON):`,
@@ -653,7 +656,8 @@ export async function runBatchReconcile(
 	};
 }
 
-export function registerBatchReconcileTool(pi: ExtensionAPI): void {
+export function registerBatchReconcileTool(pi: ExtensionAPI, alphaSignedIn = isAlphaAvailable()): void {
+	const arxivReadHint = alphaSignedIn ? "arXiv için `alpha_get_paper({ fullText: true })` veya `fetch_content`" : "arXiv HTML/PDF için `fetch_content`";
 	pi.registerTool({
 		name: "katip_kimlik_uzlastir",
 		label: "KATIP Kimlik ve Erişim Uzlaştırıcı",
@@ -662,8 +666,8 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 		promptSnippet:
 			"Keşif sonrasında kayıtların DOI, arXiv, SciDB, Unpaywall ve integrity durumlarını tamamlamak için `katip_kimlik_uzlastir` çağırın.",
 		promptGuidelines: [
-			"`katip_kimlik_uzlastir` döndürdüğü öncelikli `R1..Rn` kayıtlarını 0–100 alaka ölçütleriyle puanlayın. `hizli_yayinla` çağırmadan ÖNCE en alakalı, `retracted` olmayan ilk 3–6 makalenin tam metnini okuyun: PDF URL'leri için `fetch_content` + `read` (uzun çıkarılan dosyalar için `belge_parcala`), YALNIZCA yerel dosyalar için `document_parse`, arXiv için `alpha_get_paper({ fullText: true })`, PMC için `katip_science_database_search` (`europepmc` `fulltext:` veya `bioc`) kullanın.",
-			"Yalnızca ≥85 (veya yeterli birincil kanıt yoksa 70–84 destekleyici bağlam) ve `retracted` olmayanları `unscoredPolicy: \"exclude_below_threshold\"` ile özetleyip `katip_arastirma` aracının `hizli_yayinla` işlemine verin; tam metni okunan kayıtları `readFullTextIds` içinde belirtin.",
+			`\`katip_kimlik_uzlastir\` döndürdüğü öncelikli \`R1..Rn\` kayıtlarını 0–100 alaka ölçütleriyle puanlayın. \`hizli_yayinla\` çağırmadan ÖNCE en alakalı, \`retracted\` olmayan ilk 3–6 makalenin tam metnini okuyun: PDF URL'leri için \`fetch_content\` + \`read\` (uzun çıkarılan dosyalar için \`belge_parcala\`), YALNIZCA yerel dosyalar için \`document_parse\`, ${arxivReadHint}, PMC için \`katip_science_database_search\` (\`europepmc\` \`fulltext:\` veya \`bioc\`) kullanın.`,
+			"Yalnızca ≥85 (veya yeterli birincil kanıt yoksa 70–84 destekleyici bağlam) ve `retracted` olmayanları `unscoredPolicy: \"exclude_below_threshold\"` ile özetleyip `katip_arastirma` aracının `hizli_yayinla` işlemine verin; motor oturum makbuzlarından doğrulanmış tam metin kimliklerini otomatik türetir (`readFullTextIds` isteğe bağlıdır).",
 		],
 		prepareArguments: (args) => {
 			if (!args || typeof args !== "object" || Array.isArray(args)) return args as never;
@@ -699,7 +703,9 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 					Type.Unsafe<ExtraAcademicRecord[]>({
 						type: "array",
 						maxItems: 50,
-						description: "Varsa `web_search` veya `alpha_search` sonuçlarından envantere eklenecek akademik kayıtlar.",
+						description: alphaSignedIn
+							? "Varsa `web_search` veya `alpha_search` sonuçlarından envantere eklenecek akademik kayıtlar."
+							: "Varsa `web_search` sonuçlarından envantere eklenecek akademik kayıtlar.",
 						items: Type.Object(
 							{
 								title: Type.String(),
@@ -718,7 +724,9 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 									Type.Unsafe<"web_search" | "alpha_search">({
 										type: "string",
 										enum: ["web_search", "alpha_search"],
-										description: "Ek kaydın kaynağı (`web_search` veya `alpha_search`).",
+										description: alphaSignedIn
+											? "Ek kaydın kaynağı (`web_search` veya `alpha_search`)."
+											: "Ek kaydın kaynağı (`web_search`).",
 									}),
 								),
 							},
@@ -759,18 +767,17 @@ export function registerBatchReconcileTool(pi: ExtensionAPI): void {
 						maxSequentialCandidates: params.maxSequentialCandidates,
 						skipSciDb: params.skipSciDb,
 					},
-					{ progress, signal },
+					{ progress, signal, alphaSignedIn },
 				);
+				const slimRecords = result.compactRecords.map((r) => ({
+					recordId: r.recordId, title: r.title.length > 160 ? `${r.title.slice(0, 159)}…` : r.title,
+					...(r.year !== null ? { year: r.year } : {}), ...(r.doi ? { doi: r.doi } : {}), ...(r.arxivId ? { arxivId: r.arxivId } : {}),
+					...(r.studyDesign ? { studyDesign: r.studyDesign } : {}), ...(r.fullTextUrl ? { fullTextUrl: r.fullTextUrl } : {}),
+					...(r.fullTextSource ? { fullTextSource: r.fullTextSource } : {}), integrity: r.integrity,
+				}));
 				return {
 					content: [{ type: "text", text: result.summaryText }],
-					details: {
-						inventoryPath: result.inventoryPath,
-						ndjsonPath: result.ndjsonPath,
-						uniqueCount: result.inventory.records.length,
-						channelStats: result.inventory.channelStats,
-						records: result.compactRecords,
-						stageTimingsMs: result.stageTimingsMs,
-					},
+					details: { inventoryPath: result.inventoryPath, ndjsonPath: result.ndjsonPath, uniqueCount: result.inventory.records.length, channelStats: result.inventory.channelStats, records: slimRecords, stageTimingsMs: result.stageTimingsMs },
 				};
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
