@@ -682,11 +682,12 @@ export function retractionWatchIndexFromCsv(text) {
 
 const RW_RACY_MTIME_WINDOW_NS = 50_000_000n;
 const isRwRacyMtime = (mtimeNs, refNowNs) => mtimeNs > refNowNs || refNowNs - mtimeNs <= RW_RACY_MTIME_WINDOW_NS;
+const rwCacheKey = (p) => { const r = resolve(p); return process.platform === "win32" ? r.toLowerCase() : r; };
 let retractionWatchMemo;
-const rwOutcome = (index, cachePath, fromCache, note) => ({ index, loaded: Boolean(index), count: index?.size ?? 0, cachePath, fromCache, ...(note ? { note } : {}) });
+const rwOutcome = (index, cachePath, fromCache, note) => ({ index: index ? new Map(index) : undefined, loaded: Boolean(index), count: index?.size ?? 0, cachePath, fromCache, ...(note ? { note } : {}) });
 
 function readCachedIndex(cachePath) {
-	const cacheKey = process.platform === "win32" ? cachePath.toLowerCase() : cachePath;
+	const cacheKey = rwCacheKey(cachePath);
 	const stat = statSync(cachePath, { bigint: true });
 	const nowNs = BigInt(Date.now()) * 1_000_000n;
 	let prefetched;
@@ -753,7 +754,11 @@ export async function loadRetractionWatch(options = {}) {
 	try {
 		const text = await downloadRetractionWatch(cachePath, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs });
 		const index = retractionWatchIndexFromCsv(text);
-		try { const stat = statSync(cachePath); retractionWatchMemo = { index, path: cachePath, mtimeMs: stat.mtimeMs, size: stat.size }; } catch { retractionWatchMemo = undefined; }
+		try {
+			const stat = statSync(cachePath, { bigint: true });
+			const nowNs = BigInt(Date.now()) * 1_000_000n;
+			retractionWatchMemo = { index, key: rwCacheKey(cachePath), mtimeNs: stat.mtimeNs, size: stat.size, ino: stat.ino, cachedAtNs: nowNs, rawText: isRwRacyMtime(stat.mtimeNs, nowNs) ? text : null };
+		} catch { retractionWatchMemo = undefined; }
 		return rwOutcome(index, cachePath, false);
 	} catch (error) {
 		const reason = errMsg(error);

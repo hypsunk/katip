@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 
 import { locateQuoteInArtifact } from "../scripts/lib/research/bundle-builder.mjs";
 import { CHANNEL_LEDGER_RELATIVE, readChannelReceipts } from "../scripts/lib/research/channel-ledger.mjs";
-import { readCachedRetractionWatchIndex } from "../scripts/lib/research/doi-integrity.mjs";
+import { loadRetractionWatch, readCachedRetractionWatchIndex } from "../scripts/lib/research/doi-integrity.mjs";
 import { lookupJournalMetadata } from "../scripts/lib/research/journal-validation.mjs";
 import {
 	DEFAULT_REFERENCE_LIBRARY_RELATIVE,
@@ -46,6 +46,47 @@ describe("v1 bugfix regressions: scripts/lib (BUG-SCR-1..7)", () => {
 			const reread = readCachedRetractionWatchIndex(csvPath);
 			assert.equal(reread.size, initialSize);
 			assert.equal(reread.has("10.9999/poison"), false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("BUG-SCR-1b: loadRetractionWatch stores valid bigint memo after download and returns isolated Map clones", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "katip-bug-scr1b-"));
+		try {
+			const csvPath = join(dir, "rw-dl.csv");
+			const v1 = "OriginalPaperDOI,Reason\n10.1000/dl01,reasonA\n";
+			const v2 = "OriginalPaperDOI,Reason\n10.1000/dl02,reasonB\n";
+			assert.equal(Buffer.byteLength(v1), Buffer.byteLength(v2));
+			const mockFetch = async () => new Response(v1, { status: 200, headers: { "content-type": "text/csv" } });
+
+			const downloaded = await loadRetractionWatch({
+				cachePath: csvPath,
+				allowDownload: true,
+				fetchFn: mockFetch as typeof fetch,
+			});
+			assert.equal(downloaded.loaded, true);
+			assert.ok(downloaded.index);
+			const dlEntry = downloaded.index.get("10.1000/dl01");
+			assert.ok(dlEntry);
+			downloaded.index.clear();
+			downloaded.index.set("10.9999/poison", { reason: "injected" });
+
+			const offline = await loadRetractionWatch({ cachePath: csvPath, offlineOnly: true });
+			assert.equal(offline.loaded, true);
+			assert.ok(offline.index);
+			assert.notEqual(offline.index, downloaded.index);
+			assert.equal(offline.index.has("10.9999/poison"), false);
+			assert.equal(offline.index.get("10.1000/dl01"), dlEntry, "Post-download memo should hit without reparsing");
+
+			offline.index.clear();
+			const reread = readCachedRetractionWatchIndex(csvPath);
+			assert.equal(reread.get("10.1000/dl01"), dlEntry);
+
+			writeFileSync(csvPath, v2, "utf8");
+			const invalidated = await loadRetractionWatch({ cachePath: csvPath, offlineOnly: true });
+			assert.equal(invalidated.index?.has("10.1000/dl02"), true);
+			assert.equal(invalidated.index?.has("10.1000/dl01"), false);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -123,6 +164,7 @@ describe("v1 bugfix regressions: scripts/lib (BUG-SCR-1..7)", () => {
 					'{"ts":"2026-01-01T10:00:00Z","runId":"run-1","source":"openalex","status":"ok"}',
 					'{"ts":"2026-01-01T10:01:00Z","runId":"\\u0072un-1","source":"pubmed","status":"ok"}',
 					'{"ts":"2026-01-01T10:02:00Z","runId":"other-run","source":"arxiv","status":"ok"}',
+					'{"ts":"2026-01-01T10:03:00Z","runId":"run\\/1","source":"crossref","status":"ok"}',
 				].join("\n") + "\n",
 				"utf8",
 			);
@@ -130,6 +172,11 @@ describe("v1 bugfix regressions: scripts/lib (BUG-SCR-1..7)", () => {
 			assert.deepEqual(
 				receipts.map((r) => r.source),
 				["openalex", "pubmed"],
+			);
+			const slashReceipts = readChannelReceipts({ workspace: dir, slug: "demo", runId: "run/1" });
+			assert.deepEqual(
+				slashReceipts.map((r) => r.source),
+				["crossref"],
 			);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

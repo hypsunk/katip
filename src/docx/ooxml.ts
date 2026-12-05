@@ -514,14 +514,20 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 		if (match[8] !== undefined) {
 			if (!match[8].trimEnd().endsWith("/")) {
 				const contentStart = BODY_TOKEN_RE.lastIndex;
-				let closeIdx = bodyXml.indexOf("</w:instrText>", contentStart);
-				let closeEnd = closeIdx !== -1 ? closeIdx + "</w:instrText>".length : -1;
-				if (closeIdx === -1) {
-					INSTR_CLOSE_RE.lastIndex = contentStart;
-					const closeMatch = INSTR_CLOSE_RE.exec(bodyXml);
-					if (closeMatch) {
-						closeIdx = closeMatch.index;
-						closeEnd = closeIdx + closeMatch[0].length;
+				const prefixIdx = bodyXml.indexOf("</w:instrText", contentStart);
+				let closeIdx = -1;
+				let closeEnd = -1;
+				if (prefixIdx !== -1) {
+					if (bodyXml.charCodeAt(prefixIdx + 13) === 62) {
+						closeIdx = prefixIdx;
+						closeEnd = prefixIdx + 14;
+					} else {
+						INSTR_CLOSE_RE.lastIndex = prefixIdx;
+						const closeMatch = INSTR_CLOSE_RE.exec(bodyXml);
+						if (closeMatch) {
+							closeIdx = closeMatch.index;
+							closeEnd = closeIdx + closeMatch[0].length;
+						}
 					}
 				}
 				if (closeIdx !== -1) {

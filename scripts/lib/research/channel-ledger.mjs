@@ -102,7 +102,7 @@ export function readChannelReceipts({ workspace, slug, runId, since }) {
 	const entries = [];
 	for (const line of readFileSync(path, "utf8").split("\n")) {
 		if (!line.trim()) continue;
-		if (canPrefilterRunId && !line.includes(runId) && !line.includes("\\u")) continue;
+		if (canPrefilterRunId && !line.includes(runId) && !line.includes("\\u") && !line.includes("\\/")) continue;
 		let entry;
 		try {
 			entry = JSON.parse(line);

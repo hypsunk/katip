@@ -310,6 +310,22 @@ describe("v1 bugfix regressions: DOCX pipeline (BUG-DOCX-1..12)", () => {
 		assert.equal(instrSpace.ok, true, instrSpace.errors.join("; "));
 		assert.equal(instrSpace.seqFieldCount, 1);
 
+		const instrMixed = await validateDocxBuffer(
+			makeMinimalDocx(
+				`<w:document ${W_NS}><w:body>` +
+					`<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> SEQ Tablo </w:instrText ></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>` +
+					`<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Türkçe Başlık Metni Burada</w:t></w:r></w:p>` +
+					`<w:tbl><w:tr><w:tc><w:p><w:r><w:t>hücre</w:t></w:r></w:p></w:tc></w:tr></w:tbl>` +
+					`<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF Tablo_1 </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Tablo 1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>` +
+					`</w:body></w:document>`,
+			),
+		);
+		assert.equal(instrMixed.ok, true, instrMixed.errors.join("; "));
+		assert.equal(instrMixed.headingCount, 1);
+		assert.equal(instrMixed.tableCount, 1);
+		assert.equal(instrMixed.seqFieldCount, 1);
+		assert.equal(instrMixed.refFieldCount, 1);
+
 		const tracked = await validateDocxBuffer(
 			makeMinimalDocx(
 				`<w:document ${W_NS} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>` +
