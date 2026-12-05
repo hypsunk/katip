@@ -66,11 +66,13 @@ type Align = (typeof AlignmentType)[keyof typeof AlignmentType];
 const foldI = (s: string) => s.trim().toLocaleLowerCase("tr-TR").replace(/ı/gu, "i");
 const upperUnlessPlaceholder = (s: string) => (s.startsWith("[") && s.endsWith("]") ? s : s.toLocaleUpperCase("tr-TR"));
 
-function run(text: string, theme: YokTheme, opts: { size?: number; bold?: boolean; italics?: boolean; underline?: boolean } = {}): TextRun {
-	const style = compactRunStyle(
-		{ font: theme.fontBody, size: opts.size ?? 24, bold: opts.bold, italics: opts.italics, color: BLACK },
-		theme,
-	);
+function run(
+	text: string,
+	theme: YokTheme,
+	opts: { size?: number; bold?: boolean; italics?: boolean; underline?: boolean; explicitStyle?: boolean } = {},
+): TextRun {
+	const rawStyle = { font: theme.fontBody, size: opts.size ?? 24, bold: opts.bold, italics: opts.italics, color: BLACK };
+	const style = opts.explicitStyle ? rawStyle : compactRunStyle(rawStyle, theme);
 	return new TextRun({
 		text,
 		...style,
@@ -160,7 +162,7 @@ function createKaeuH1(text: string, theme: YokTheme, opts: { pageBreakBefore?: b
 		style: opts.isTocHeading ? "TOCHeading" : undefined,
 		alignment: AlignmentType.LEFT, pageBreakBefore: opts.pageBreakBefore ?? true, keepNext: true, keepLines: true,
 		spacing: { before: h?.h1BeforeTwip ?? 1200, after: h?.h1AfterTwip ?? 480, line: 240, lineRule: LineRuleType.AUTO },
-		children: [run(label, theme, { size: theme.twips.heading1SizeHalfPt, bold: true })],
+		children: [run(label, theme, { size: theme.twips.heading1SizeHalfPt, bold: true, explicitStyle: true })],
 	});
 }
 
@@ -172,7 +174,7 @@ function createKaeuSubHeading(level: 2 | 3, prefix: string, title: string, theme
 		heading: isH2 ? HeadingLevel.HEADING_2 : HeadingLevel.HEADING_3,
 		alignment: AlignmentType.JUSTIFIED, pageBreakBefore, keepNext: true, keepLines: true,
 		spacing: { before: isH2 ? (h?.h2BeforeTwip ?? 480) : (h?.h3BeforeTwip ?? 240), after: isH2 ? (h?.h2AfterTwip ?? 120) : (h?.h3AfterTwip ?? 120), line: theme.twips.lineTwip, lineRule: LineRuleType.AUTO },
-		children: [run(display, theme, { size: isH2 ? theme.twips.heading2SizeHalfPt : theme.twips.heading3SizeHalfPt, bold: true })],
+		children: [run(display, theme, { size: isH2 ? theme.twips.heading2SizeHalfPt : theme.twips.heading3SizeHalfPt, bold: true, explicitStyle: true })],
 	});
 }
 
@@ -693,6 +695,9 @@ export async function exportKaeuDocx(options: ExportKaeuDocxOptions): Promise<Do
 					run: { font: theme.fontBody, size: theme.twips.bodySizeHalfPt, color: BLACK, language: { value: activeLocale } },
 					paragraph: { alignment: AlignmentType.JUSTIFIED, spacing: { before: activeProfile.paragraph.spacingBeforeTwip, after: activeProfile.paragraph.spacingAfterTwip, line: theme.twips.lineTwip, lineRule: LineRuleType.AUTO } },
 				},
+				heading1: { run: { font: theme.fontBody, size: theme.twips.heading1SizeHalfPt, bold: true, color: BLACK } },
+				heading2: { run: { font: theme.fontBody, size: theme.twips.heading2SizeHalfPt, bold: true, color: BLACK } },
+				heading3: { run: { font: theme.fontBody, size: theme.twips.heading3SizeHalfPt, bold: true, color: BLACK } },
 			},
 			paragraphStyles: [{
 				id: "TOCHeading", name: "TOC Heading", basedOn: "Normal", next: "Normal", quickFormat: true,

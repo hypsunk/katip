@@ -92,13 +92,14 @@ export function isFigureOrCaptionStart(line: string): boolean {
 	const trimmed = line.trim();
 	if (trimmed.length === 0) return false;
 	const c0 = trimmed.charCodeAt(0);
-	// Fast guard: only !, *, _, T/t, S/s, F/f, Ş (0x015e), ş (0x015f) can start an image or figure/table caption.
+	// Fast guard: only !, *, _, T/t, S/s, F/f, Ş (0x015e), ş (0x015f), ſ (0x017f) can start an image or figure/table caption.
 	if (
 		c0 !== 33 && c0 !== 42 && c0 !== 95 &&
 		c0 !== 84 && c0 !== 116 &&
 		c0 !== 83 && c0 !== 115 &&
 		c0 !== 70 && c0 !== 102 &&
-		c0 !== 0x015e && c0 !== 0x015f
+		c0 !== 0x015e && c0 !== 0x015f &&
+		c0 !== 0x017f
 	) {
 		return false;
 	}

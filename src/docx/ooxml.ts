@@ -30,7 +30,7 @@ const XML_PARTS_TO_VALIDATE = [
 	"word/settings.xml",
 ] as const;
 
-const UPDATE_FIELDS_TAG_RE = /<w:updateFields\b[^>]*\/?>/u;
+const UPDATE_FIELDS_TAG_RE = /<w:updateFields\b[^>]*\/>|<w:updateFields\b[^>]*>(?:\s*<\/w:updateFields>)?/u;
 const CLOSE_SETTINGS_RE = /<\/w:settings>/u;
 const DOC_DEFAULTS_BLOCK_RE = /<w:docDefaults\b[^>]*>[\s\S]*?<\/w:docDefaults>/u;
 const OPEN_STYLES_RE = /<w:styles\b[^>]*>/u;
@@ -42,10 +42,13 @@ const CLOSE_DOC_DEFAULTS_RE = /<\/w:docDefaults>/u;
 const HEADING_STYLE_RE = /^(Heading\d|Başlık\d|Balk\d|TOC\s*Heading|Subtitle|Title)/iu;
 const TURKISH_CHAR_RE = /[ğüşıöçĞÜŞİÖÇ]/u;
 const NUMERIC_ENTITY_RE = /&#(?:x([0-9a-fA-F]+)|(\d+));/gu;
+const PREDEF_ENTITY_RE = /&(?:amp|lt|gt|quot|apos);/gu;
 const SEQ_INSTR_RE = /^SEQ\s+/iu;
 const REF_INSTR_RE = /^REF\s+/iu;
 const DOCUMENT_OPEN_RE = /<w:document(?=[\s/>])/u;
 const BODY_OPEN_RE = /<w:body((?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*)>/u;
+const BODY_CLOSE_RE = /<\/w:body\s*>/gu;
+const INSTR_CLOSE_RE = /<\/w:instrText\s*>/gu;
 const ATTR_VAL_RE = /\bw:val=(?:"([^"]*)"|'([^']*)')/u;
 const ATTR_ORIENT_RE = /\bw:orient=(?:"([^"]*)"|'([^']*)')/u;
 const ATTR_W_RE = /\bw:w=(?:"([^"]*)"|'([^']*)')/u;
@@ -53,7 +56,8 @@ const ATTR_H_RE = /\bw:h=(?:"([^"]*)"|'([^']*)')/u;
 const ATTR_FMT_RE = /\bw:fmt=(?:"([^"]*)"|'([^']*)')/u;
 const ATTR_INSTR_RE = /\bw:instr=(?:"([^"]*)"|'([^']*)')/u;
 const ATTR_FLDCHARTYPE_RE = /\bw:fldCharType=(?:"(begin|separate|end)"|'(begin|separate|end)')/u;
-const COMMENT_OR_PI_RE = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>/gu;
+const DOC_MASK_RE =
+	/<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<\/?[A-Za-z_][\w:.-]*(?:[^>"']|"[^"]*"|'[^']*')*>/gu;
 const HAS_ELEMENT_TAG_RE = /<[A-Za-z_]/u;
 
 const FRESH_SETTINGS_XML = [
@@ -64,9 +68,9 @@ const FRESH_SETTINGS_XML = [
 	"",
 ].join("\n");
 
-// Single-pass token scanner for <w:body> (comments/CDATA/PIs + tracked-change containers + quote-aware attributes).
+// Single-pass token scanner for <w:body> (comments/CDATA/PIs routed to strict scanner; tracked-change containers + quote-aware attributes).
 const BODY_TOKEN_RE =
-	/<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<(\/)?w:(tbl|txbxContent|sdtContent|pPrChange|sectPrChange)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<w:bookmarkStart(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<w:pStyle(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:pgSz(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:pgNumType(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:fldSimple(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:fldChar(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:instrText(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|>([^<]+)</gu;
+	/<(\/)?(w:(?:tbl|txbxContent|sdtContent|pPrChange|sectPrChange|ins|del|moveFrom|moveTo|customXml|smartTag)|mc:AlternateContent)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<w:bookmarkStart(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<w:pStyle(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:pgSz(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:pgNumType(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:fldSimple(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:fldChar(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:instrText(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|>([^<]+)</gu;
 
 // Full tag-aware fallback tokenizer used only when an unmatched tag contains a quoted `>` inside an attribute value.
 const STRICT_TOKEN_RE =
@@ -86,6 +90,35 @@ function decodeNumericEntities(text: string): string {
 		const code = hex ? Number.parseInt(hex, 16) : Number.parseInt(dec ?? "", 10);
 		return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
 	});
+}
+
+function decodeXmlEntities(text: string): string {
+	const withNum = text.includes("&#") ? decodeNumericEntities(text) : text;
+	return withNum.includes("&") ? withNum.replace(PREDEF_ENTITY_RE, (ent) => {
+		if (ent === "&amp;") return "&";
+		if (ent === "&lt;") return "<";
+		if (ent === "&gt;") return ">";
+		return ent === "&quot;" ? '"' : "'";
+	}) : withNum;
+}
+
+function maskDocCommentsAndPis(docXml: string): string {
+	if (!docXml.includes("<!--") && !docXml.includes("<?")) return docXml;
+	return docXml.replace(DOC_MASK_RE, (tok) => {
+		const c1 = tok.charCodeAt(1);
+		if (c1 === 63 || (c1 === 33 && tok.charCodeAt(2) === 45)) return " ".repeat(tok.length);
+		return tok;
+	});
+}
+
+function findLastBodyClose(docScan: string, bodyStart: number): number {
+	const fast = docScan.lastIndexOf("</w:body>");
+	if (fast >= bodyStart && docScan.indexOf("</w:body", fast + 9) === -1) return fast;
+	BODY_CLOSE_RE.lastIndex = bodyStart;
+	let last = -1;
+	let m: RegExpExecArray | null;
+	while ((m = BODY_CLOSE_RE.exec(docScan)) !== null) last = m.index;
+	return last;
 }
 
 function containsTurkishChar(text: string): boolean {
@@ -210,12 +243,19 @@ const NESTED_CONTAINERS = new Set([
 	"w:sdtContent",
 	"w:pPrChange",
 	"w:sectPrChange",
+	"w:ins",
+	"w:del",
+	"w:moveFrom",
+	"w:moveTo",
+	"w:customXml",
+	"w:smartTag",
+	"mc:AlternateContent",
 ]);
 
 function scanBodyXmlStrict(bodyXml: string): BodyScanStats {
 	let turkishCharsPresent = false;
-	let textLen = 0;
-	let hasAnyChunk = false;
+	let textSample = "";
+	let hasMinimumText = false;
 	let tableCount = 0;
 	let headingCount = 0;
 	let landscapeSections = 0;
@@ -232,18 +272,21 @@ function scanBodyXmlStrict(bodyXml: string): BodyScanStats {
 		if (SEQ_INSTR_RE.test(instr)) seqFieldCount += 1;
 		else if (REF_INSTR_RE.test(instr)) refFieldCount += 1;
 	};
-	const recordText = (chunk: string): void => {
+	const recordText = (chunk: string, isCdata = false): void => {
 		if (!chunk) return;
 		if (inInstrText) {
 			const top = fieldStack[fieldStack.length - 1];
 			if (top && top.collecting) top.buffer += chunk;
 		}
-		if (!turkishCharsPresent && containsTurkishChar(chunk)) turkishCharsPresent = true;
-		if (textLen < 20) {
-			const trimmed = chunk.trim();
-			if (trimmed.length > 0) {
-				textLen += (hasAnyChunk ? 1 : 0) + trimmed.length;
-				hasAnyChunk = true;
+		if (!turkishCharsPresent && (isCdata ? TURKISH_CHAR_RE.test(chunk) : containsTurkishChar(chunk))) {
+			turkishCharsPresent = true;
+		}
+		if (!hasMinimumText && chunk.trim().length > 0) {
+			const decoded = !isCdata && chunk.includes("&") ? decodeXmlEntities(chunk) : chunk;
+			textSample = textSample.length > 0 ? `${textSample} ${decoded}` : decoded;
+			if (textSample.trim().length >= 20) {
+				hasMinimumText = true;
+				textSample = "";
 			}
 		}
 	};
@@ -252,7 +295,7 @@ function scanBodyXmlStrict(bodyXml: string): BodyScanStats {
 	let m: RegExpExecArray | null;
 	while ((m = STRICT_TOKEN_RE.exec(bodyXml)) !== null) {
 		if (m[1] !== undefined) {
-			recordText(m[1]);
+			recordText(m[1], true);
 			continue;
 		}
 		if (m[5] !== undefined) {
@@ -310,7 +353,7 @@ function scanBodyXmlStrict(bodyXml: string): BodyScanStats {
 	return {
 		hasBody: true,
 		turkishCharsPresent,
-		hasMinimumText: textLen >= 20,
+		hasMinimumText,
 		tableCount,
 		headingCount,
 		landscapeSections,
@@ -334,24 +377,29 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 		refFieldCount: 0,
 		bookmarkCount: 0,
 	};
-	const docScan = docXml.includes("<!--") || docXml.includes("<?")
-		? docXml.replace(COMMENT_OR_PI_RE, (tok) => " ".repeat(tok.length))
-		: docXml;
+	const docScan = maskDocCommentsAndPis(docXml);
 	if (!DOCUMENT_OPEN_RE.test(docScan)) return empty;
 	const openMatch = BODY_OPEN_RE.exec(docScan);
 	if (!openMatch) return empty;
 	const attrs = openMatch[1] ?? "";
-	if (attrs.trimEnd().endsWith("/")) return empty;
+	const trimmedAttrs = attrs.trimEnd();
+	if (trimmedAttrs.endsWith("/")) {
+		const hasBodyAttrs = trimmedAttrs.slice(0, -1).trim().length > 0;
+		return hasBodyAttrs ? { ...empty, hasBody: true } : empty;
+	}
 	const bodyStart = openMatch.index + openMatch[0].length;
-	const bodyEnd = docScan.lastIndexOf("</w:body>");
+	const bodyEnd = findLastBodyClose(docScan, bodyStart);
 	if (bodyEnd < bodyStart) return empty;
 	const bodyXml = docXml.slice(bodyStart, bodyEnd);
 	const probeBody = docScan.slice(bodyStart, bodyEnd);
 	if (!HAS_ELEMENT_TAG_RE.test(probeBody) && attrs.trim().length === 0) return empty;
+	if (bodyXml.includes("<!--") || bodyXml.includes("<![CDATA[") || bodyXml.includes("<?")) {
+		return scanBodyXmlStrict(bodyXml);
+	}
 
 	let turkishCharsPresent = false;
-	let textLen = 0;
-	let hasAnyChunk = false;
+	let textSample = "";
+	let hasMinimumText = false;
 	let tableCount = 0;
 	let headingCount = 0;
 	let landscapeSections = 0;
@@ -373,11 +421,12 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 		if (!turkishCharsPresent && containsTurkishChar(chunk)) {
 			turkishCharsPresent = true;
 		}
-		if (textLen < 20) {
-			const trimmed = chunk.trim();
-			if (trimmed.length > 0) {
-				textLen += (hasAnyChunk ? 1 : 0) + trimmed.length;
-				hasAnyChunk = true;
+		if (!hasMinimumText && chunk.trim().length > 0) {
+			const decoded = chunk.includes("&") ? decodeXmlEntities(chunk) : chunk;
+			textSample = textSample.length > 0 ? `${textSample} ${decoded}` : decoded;
+			if (textSample.trim().length >= 20) {
+				hasMinimumText = true;
+				textSample = "";
 			}
 		}
 	};
@@ -386,36 +435,42 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 	let match: RegExpExecArray | null;
 	while ((match = BODY_TOKEN_RE.exec(bodyXml)) !== null) {
 		const full = match[0];
-		// Skip XML comments (<!--...-->) and processing instructions (<?...?>) without side effects.
-		if (full.charCodeAt(0) === 60 && (full.charCodeAt(1) === 33 || full.charCodeAt(1) === 63)) {
-			if (match[1] !== undefined) recordText(match[1]); // CDATA payload
+		if (match[9] !== undefined) {
+			// If an unmatched tag held a quoted `>` inside an attribute value, valid XML 1.0 guarantees
+			// its real closing `>` appears before the next `<`, triggering our strict tag-aware scanner.
+			if (match[9].includes(">")) return scanBodyXmlStrict(bodyXml);
+			BODY_TOKEN_RE.lastIndex -= 1;
+			recordText(match[9]);
 			continue;
 		}
-		const containerTag = match[3];
+		// Rewind onto trailing `>` so text immediately glued after any matched tag is never skipped.
+		const containerTag = match[2];
 		if (containerTag !== undefined) {
-			const isClose = match[2] === "/";
+			const isClose = match[1] === "/";
 			const selfClosing = full.charCodeAt(full.length - 2) === 47; // '/'
 			if (!isClose) {
-				if (containerTag === "tbl") tableCount += 1;
+				if (containerTag === "w:tbl") tableCount += 1;
 				if (!selfClosing) nestedDepth += 1;
 			} else if (nestedDepth > 0) {
 				nestedDepth -= 1;
 			}
+			BODY_TOKEN_RE.lastIndex -= 1;
 			continue;
 		}
-		if (match[4] !== undefined) {
+		if (match[3] !== undefined) {
 			if (nestedDepth === 0) {
-				const rawStyle = readAttr(match[4], ATTR_VAL_RE);
+				const rawStyle = readAttr(match[3], ATTR_VAL_RE);
 				if (rawStyle) {
 					const val = rawStyle.includes("&#") ? decodeNumericEntities(rawStyle) : rawStyle;
 					if (HEADING_STYLE_RE.test(val)) headingCount += 1;
 				}
 			}
+			BODY_TOKEN_RE.lastIndex -= 1;
 			continue;
 		}
-		if (match[5] !== undefined) {
+		if (match[4] !== undefined) {
 			if (nestedDepth === 0) {
-				const pgAttrs = match[5];
+				const pgAttrs = match[4];
 				const orient = readAttr(pgAttrs, ATTR_ORIENT_RE);
 				const w = Number(readAttr(pgAttrs, ATTR_W_RE) ?? 0);
 				const h = Number(readAttr(pgAttrs, ATTR_H_RE) ?? 0);
@@ -423,22 +478,25 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 					landscapeSections += 1;
 				}
 			}
+			BODY_TOKEN_RE.lastIndex -= 1;
+			continue;
+		}
+		if (match[5] !== undefined) {
+			if (nestedDepth === 0) {
+				const fmt = readAttr(match[5], ATTR_FMT_RE);
+				if (fmt !== undefined) pageNumberFormats.push(fmt);
+			}
+			BODY_TOKEN_RE.lastIndex -= 1;
 			continue;
 		}
 		if (match[6] !== undefined) {
-			if (nestedDepth === 0) {
-				const fmt = readAttr(match[6], ATTR_FMT_RE);
-				if (fmt !== undefined) pageNumberFormats.push(fmt);
-			}
+			const instr = readAttr(match[6], ATTR_INSTR_RE);
+			if (instr) countInstr(instr);
+			BODY_TOKEN_RE.lastIndex -= 1;
 			continue;
 		}
 		if (match[7] !== undefined) {
-			const instr = readAttr(match[7], ATTR_INSTR_RE);
-			if (instr) countInstr(instr);
-			continue;
-		}
-		if (match[8] !== undefined) {
-			const charType = readAttr(match[8], ATTR_FLDCHARTYPE_RE);
+			const charType = readAttr(match[7], ATTR_FLDCHARTYPE_RE);
 			if (charType === "begin") {
 				fieldStack.push({ collecting: true, buffer: "" });
 			} else if (charType === "separate") {
@@ -450,40 +508,49 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 					countInstr(completed.buffer);
 				}
 			}
+			BODY_TOKEN_RE.lastIndex -= 1;
 			continue;
 		}
-		if (match[9] !== undefined) {
-			if (!match[9].trimEnd().endsWith("/")) {
-				const closeIdx = bodyXml.indexOf("</w:instrText>", BODY_TOKEN_RE.lastIndex);
-				if (closeIdx !== -1) {
-					const inner = bodyXml.slice(BODY_TOKEN_RE.lastIndex, closeIdx);
-					if (inner.includes("<!--") || inner.includes("<![CDATA[") || inner.includes("<?")) {
-						return scanBodyXmlStrict(bodyXml);
+		if (match[8] !== undefined) {
+			if (!match[8].trimEnd().endsWith("/")) {
+				const contentStart = BODY_TOKEN_RE.lastIndex;
+				const prefixIdx = bodyXml.indexOf("</w:instrText", contentStart);
+				let closeIdx = -1;
+				let closeEnd = -1;
+				if (prefixIdx !== -1) {
+					if (bodyXml.charCodeAt(prefixIdx + 13) === 62) {
+						closeIdx = prefixIdx;
+						closeEnd = prefixIdx + 14;
+					} else {
+						INSTR_CLOSE_RE.lastIndex = prefixIdx;
+						const closeMatch = INSTR_CLOSE_RE.exec(bodyXml);
+						if (closeMatch) {
+							closeIdx = closeMatch.index;
+							closeEnd = closeIdx + closeMatch[0].length;
+						}
 					}
+				}
+				if (closeIdx !== -1) {
+					const inner = bodyXml.slice(contentStart, closeIdx);
 					const top = fieldStack[fieldStack.length - 1];
 					if (top && top.collecting) top.buffer += inner;
 					recordText(inner);
-					BODY_TOKEN_RE.lastIndex = closeIdx + "</w:instrText>".length;
+					BODY_TOKEN_RE.lastIndex = closeEnd - 1;
+					continue;
 				}
 			}
-			continue;
-		}
-		if (match[10] !== undefined) {
-			// If an unmatched tag held a quoted `>` inside an attribute value, valid XML 1.0 guarantees
-			// its real closing `>` appears before the next `<`, triggering our strict tag-aware scanner.
-			if (match[10].includes(">")) return scanBodyXmlStrict(bodyXml);
 			BODY_TOKEN_RE.lastIndex -= 1;
-			recordText(match[10]);
 			continue;
 		}
 		// Only remaining alternative is <w:bookmarkStart ...>
 		bookmarkCount += 1;
+		BODY_TOKEN_RE.lastIndex -= 1;
 	}
 
 	return {
 		hasBody: true,
 		turkishCharsPresent,
-		hasMinimumText: textLen >= 20,
+		hasMinimumText,
 		tableCount,
 		headingCount,
 		landscapeSections,

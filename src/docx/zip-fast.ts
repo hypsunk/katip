@@ -13,6 +13,7 @@ const DOS_DATE_1980_01_01 = 0x0021;
 
 interface CdEntry {
 	name: string;
+	isDir: boolean;
 	flags: number;
 	method: number;
 	crc: number;
@@ -50,7 +51,8 @@ function findEocdOffset(buf: Buffer): number {
 function parseStandardZip(buf: Buffer): CdEntry[] | null {
 	if (buf.length < 22) throw new Error("Geçersiz ZIP: dosya çok kısa.");
 	const eocdOff = findEocdOffset(buf);
-	if (eocdOff === -1) throw new Error("Can't find end of central directory.");
+	// Return `null` on missing strict EOCD (e.g. trailing bytes after archive) so JSZip decides validity.
+	if (eocdOff === -1) return null;
 
 	const diskNo = buf.readUInt16LE(eocdOff + 4);
 	const cdDisk = buf.readUInt16LE(eocdOff + 6);
@@ -77,6 +79,7 @@ function parseStandardZip(buf: Buffer): CdEntry[] | null {
 	let pos = cdOffset;
 	for (let i = 0; i < cdCount; i += 1) {
 		if (pos + 46 > eocdOff || buf.readUInt32LE(pos) !== CD_SIG) return null;
+		const hostOs = buf.readUInt16LE(pos + 4) >> 8;
 		const flags = buf.readUInt16LE(pos + 8);
 		const method = buf.readUInt16LE(pos + 10);
 		const crc = buf.readUInt32LE(pos + 16);
@@ -85,6 +88,7 @@ function parseStandardZip(buf: Buffer): CdEntry[] | null {
 		const nameLen = buf.readUInt16LE(pos + 28);
 		const extraLen = buf.readUInt16LE(pos + 30);
 		const commentLen = buf.readUInt16LE(pos + 32);
+		const extAttr = buf.readUInt32LE(pos + 38);
 		const localOff = buf.readUInt32LE(pos + 42);
 		const cdLen = 46 + nameLen + extraLen + commentLen;
 		if (pos + cdLen > eocdOff) return null;
@@ -109,7 +113,9 @@ function parseStandardZip(buf: Buffer): CdEntry[] | null {
 		const name = nameSlice.toString("utf8");
 		if (seenNames.has(name)) return null;
 		seenNames.add(name);
-		entries.push({ name, flags, method, crc, compSize, uncompSize, localOff, cdStart: pos, cdLen, dataStart });
+		const isDosLike = hostOs === 0 || hostOs === 10 || hostOs === 11 || hostOs === 14;
+		const isDir = name.endsWith("/") || (isDosLike && (extAttr & 0x10) !== 0);
+		entries.push({ name, isDir, flags, method, crc, compSize, uncompSize, localOff, cdStart: pos, cdLen, dataStart });
 		pos += cdLen;
 	}
 	return entries;
@@ -127,10 +133,22 @@ function inflateEntryUtf8(buf: Buffer, entry: CdEntry): string {
 	return plain.toString("utf8");
 }
 
-function buildNewZipEntry(name: string, contentUtf8: string, localOffset: number): { lfh: Buffer; comp: Buffer; cd: Buffer } {
+function buildNewZipEntry(
+	name: string,
+	contentUtf8: string,
+	localOffset: number,
+): { lfh: Buffer; comp: Buffer; cd: Buffer } | null {
 	const nameBuf = Buffer.from(name, "utf8");
 	const plain = Buffer.from(contentUtf8, "utf8");
 	const comp = deflateRawSync(plain, { level: 6 });
+	if (
+		nameBuf.length > 0xffff ||
+		localOffset >= 0xffffffff ||
+		comp.length >= 0xffffffff ||
+		plain.length >= 0xffffffff
+	) {
+		return null;
+	}
 	const crc = crc32(plain) >>> 0;
 
 	const lfh = Buffer.alloc(30 + nameBuf.length);
@@ -178,7 +196,7 @@ export async function readZipEntriesFast(
 		const entries = new Map<string, string>();
 		const fileNames = new Set<string>();
 		for (const item of parsed) {
-			if (item.name.endsWith("/")) continue;
+			if (item.isDir) continue;
 			fileNames.add(item.name);
 			if (wanted.has(item.name)) {
 				entries.set(item.name, inflateEntryUtf8(zipBuf, item));
@@ -224,7 +242,7 @@ export async function patchZipEntriesFast(
 		const replacements = new Map<string, string>();
 		const seen = new Set<string>();
 		for (const item of parsed) {
-			if (item.name.endsWith("/")) continue;
+			if (item.isDir) continue;
 			seen.add(item.name);
 			const fn = transforms.get(item.name);
 			if (!fn) continue;
@@ -247,13 +265,22 @@ export async function patchZipEntriesFast(
 		const outParts: Buffer[] = [];
 		const cdParts: Buffer[] = [];
 		let curOffset = 0;
+		let overflow = false;
 
 		for (const item of parsed) {
+			if (curOffset >= 0xffffffff) {
+				overflow = true;
+				break;
+			}
 			const cdEntry = Buffer.from(zipBuf.subarray(item.cdStart, item.cdStart + item.cdLen));
 			const updated = replacements.get(item.name);
 			if (updated !== undefined) {
 				const plain = Buffer.from(updated, "utf8");
 				const comp = deflateRawSync(plain, { level: 6 });
+				if (comp.length >= 0xffffffff || plain.length >= 0xffffffff) {
+					overflow = true;
+					break;
+				}
 				const crc = crc32(plain) >>> 0;
 				const lfh = Buffer.from(zipBuf.subarray(item.localOff, item.dataStart));
 				// Raise versionNeededToExtract to >= 20 when switching a STORE (10) entry to DEFLATE (8).
@@ -281,17 +308,23 @@ export async function patchZipEntriesFast(
 			cdParts.push(cdEntry);
 		}
 
-		for (const [name, content] of additions) {
-			const built = buildNewZipEntry(name, content, curOffset);
-			outParts.push(built.lfh, built.comp);
-			curOffset += built.lfh.length + built.comp.length;
-			cdParts.push(built.cd);
+		if (!overflow) {
+			for (const [name, content] of additions) {
+				const built = buildNewZipEntry(name, content, curOffset);
+				if (!built) {
+					overflow = true;
+					break;
+				}
+				outParts.push(built.lfh, built.comp);
+				curOffset += built.lfh.length + built.comp.length;
+				cdParts.push(built.cd);
+			}
 		}
 
 		const totalEntries = parsed.length + additions.length;
 		let cdSize = 0;
 		for (const c of cdParts) cdSize += c.length;
-		if (totalEntries < 0xffff && curOffset < 0xffffffff && cdSize < 0xffffffff) {
+		if (!overflow && totalEntries < 0xffff && curOffset < 0xffffffff && cdSize < 0xffffffff) {
 			const eocd = Buffer.alloc(22);
 			eocd.writeUInt32LE(EOCD_SIG, 0);
 			eocd.writeUInt16LE(totalEntries, 8);

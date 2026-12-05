@@ -157,49 +157,71 @@ export function createBookmarkedCaptionParagraph(options: BookmarkedCaptionOptio
 	});
 }
 
-const CROSS_REF_RE = /(?<![\p{L}\p{N}_])(Tablo|Şekil)\s+(\d+)(?!\d)/giu;
-const HAS_CROSS_REF_CANDIDATE_RE = /(?:tablo|şekil)\s+\d/iu;
+const CROSS_REF_RE = /(?<![\p{L}\p{N}_])(Tablo|Şek[iİıI]l)\s+(\d+)(?!\d)/giu;
+const HAS_CROSS_REF_CANDIDATE_RE = /(?:tablo|şek[iİıI]l)\s+\d/iu;
 const SKIP_SPAN_RE = /`[^`]+`|\]\([^)]*\)/gu;
 
 interface CachedTargetMaps {
 	tablesRef: CrossReferenceTargets["tables"];
 	figuresRef: CrossReferenceTargets["figures"];
-	tablesLen: number;
-	figuresLen: number;
+	tableNums: number[];
+	tableIds: string[];
+	figNums: number[];
+	figIds: string[];
 	tableMap: Map<number, string>;
 	figureMap: Map<number, string>;
 }
 
 const targetMapsCache = new WeakMap<CrossReferenceTargets, CachedTargetMaps>();
 
+function targetsUnchanged(
+	list: CrossReferenceTargets["tables"],
+	nums: number[],
+	ids: string[],
+): boolean {
+	const len = list?.length ?? 0;
+	if (len !== nums.length) return false;
+	for (let i = 0; i < len; i += 1) {
+		const item = list![i];
+		if (!Object.is(item.number, nums[i]) || item.bookmarkId !== ids[i]) return false;
+	}
+	return true;
+}
+
 function getTargetMaps(targets: CrossReferenceTargets): { tableMap: Map<number, string>; figureMap: Map<number, string> } {
 	const tables = targets.tables;
 	const figures = targets.figures;
-	const tablesLen = tables?.length ?? 0;
-	const figuresLen = figures?.length ?? 0;
 	const cached = targetMapsCache.get(targets);
 	if (
 		cached &&
 		cached.tablesRef === tables &&
 		cached.figuresRef === figures &&
-		cached.tablesLen === tablesLen &&
-		cached.figuresLen === figuresLen
+		targetsUnchanged(tables, cached.tableNums, cached.tableIds) &&
+		targetsUnchanged(figures, cached.figNums, cached.figIds)
 	) {
 		return cached;
 	}
+	const tableNums: number[] = [];
+	const tableIds: string[] = [];
 	const tableMap = new Map<number, string>();
 	if (tables) {
 		for (const t of tables) {
+			tableNums.push(t.number);
+			tableIds.push(t.bookmarkId);
 			if (Number.isFinite(t.number) && t.bookmarkId) tableMap.set(t.number, t.bookmarkId);
 		}
 	}
+	const figNums: number[] = [];
+	const figIds: string[] = [];
 	const figureMap = new Map<number, string>();
 	if (figures) {
 		for (const f of figures) {
+			figNums.push(f.number);
+			figIds.push(f.bookmarkId);
 			if (Number.isFinite(f.number) && f.bookmarkId) figureMap.set(f.number, f.bookmarkId);
 		}
 	}
-	const entry: CachedTargetMaps = { tablesRef: tables, figuresRef: figures, tablesLen, figuresLen, tableMap, figureMap };
+	const entry: CachedTargetMaps = { tablesRef: tables, figuresRef: figures, tableNums, tableIds, figNums, figIds, tableMap, figureMap };
 	targetMapsCache.set(targets, entry);
 	return entry;
 }

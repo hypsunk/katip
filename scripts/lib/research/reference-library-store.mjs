@@ -136,11 +136,14 @@ function parseLibraryDocument(rawText, resolved) {
 	return { updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : null, entries: data.entries };
 }
 
+const cacheKeyFor = (absolutePath) => (process.platform === "win32" ? absolutePath.toLowerCase() : absolutePath);
+
 function setCacheEntry(absolutePath, stat, updatedAt, entries, shape, rawText, cachedAtNs) {
-	if (libraryCache.size >= LIBRARY_CACHE_LIMIT && !libraryCache.has(absolutePath)) {
+	const key = cacheKeyFor(absolutePath);
+	if (libraryCache.size >= LIBRARY_CACHE_LIMIT && !libraryCache.has(key)) {
 		libraryCache.clear();
 	}
-	libraryCache.set(absolutePath, {
+	libraryCache.set(key, {
 		mtimeNs: stat.mtimeNs,
 		size: stat.size,
 		ino: stat.ino,
@@ -154,9 +157,10 @@ function setCacheEntry(absolutePath, stat, updatedAt, entries, shape, rawText, c
 
 /** Atomik yazım sonrası bellek içi referans kütüphanesi önbelleğini günceller. */
 export function updateReferenceLibraryCache(absolutePath, updatedAt, entries, rawText) {
+	const key = cacheKeyFor(absolutePath);
 	const stat = statSync(absolutePath, { bigint: true, throwIfNoEntry: false });
 	if (!stat) {
-		libraryCache.delete(absolutePath);
+		libraryCache.delete(key);
 		return;
 	}
 	const shape = inspectEntryShapes(entries);
@@ -183,13 +187,14 @@ export function readReferenceLibrary(workspace, libraryPath = DEFAULT_REFERENCE_
 		mustExist: false,
 		rootAlreadyResolved: true,
 	});
+	const key = cacheKeyFor(resolved.absolute);
 	const stat = statSync(resolved.absolute, { bigint: true, throwIfNoEntry: false });
 	if (!stat) {
-		libraryCache.delete(resolved.absolute);
+		libraryCache.delete(key);
 		return { schemaVersion: 1, updatedAt: null, entries: [] };
 	}
 	const nowNs = BigInt(Date.now()) * 1_000_000n;
-	const cached = libraryCache.get(resolved.absolute);
+	const cached = libraryCache.get(key);
 	let prefetchedText;
 	if (cached && cached.mtimeNs === stat.mtimeNs && cached.size === stat.size && cached.ino === stat.ino) {
 		if (!isRacyMtime(stat.mtimeNs, cached.cachedAtNs)) {
@@ -199,7 +204,7 @@ export function readReferenceLibrary(workspace, libraryPath = DEFAULT_REFERENCE_
 			try {
 				prefetchedText = readLibraryRawText(resolved.absolute);
 			} catch (error) {
-				libraryCache.delete(resolved.absolute);
+				libraryCache.delete(key);
 				throw error;
 			}
 			if (prefetchedText === cached.rawText) {
@@ -211,7 +216,7 @@ export function readReferenceLibrary(workspace, libraryPath = DEFAULT_REFERENCE_
 			}
 		}
 	}
-	libraryCache.delete(resolved.absolute);
+	libraryCache.delete(key);
 	const rawText = prefetchedText ?? readLibraryRawText(resolved.absolute);
 	const { updatedAt, entries } = parseLibraryDocument(rawText, resolved);
 	const shape = inspectEntryShapes(entries);

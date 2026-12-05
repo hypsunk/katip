@@ -49,6 +49,8 @@ function probeEnvKey(): string {
 		process.env.CONDA_PREFIX ?? "",
 		process.env.PYTHONPATH ?? "",
 		process.env.PYTHONHOME ?? "",
+		process.env.PYTHONUSERBASE ?? "",
+		process.env.PYTHONNOUSERSITE ?? "",
 	].join("\0");
 }
 
@@ -144,8 +146,11 @@ function resolveCachedPythonProbe(): CachedPythonProbe {
 		pythonVersion,
 		missingPackages,
 	};
-	if (pythonProbeCache.size >= MAX_PROBE_CACHE) pythonProbeCache.clear();
-	pythonProbeCache.set(key, result);
+	// Only cache healthy probes so installing Python or missing packages takes effect immediately.
+	if (result.pythonAvailable && result.missingPackages.length === 0) {
+		if (pythonProbeCache.size >= MAX_PROBE_CACHE) pythonProbeCache.clear();
+		pythonProbeCache.set(key, result);
+	}
 	return result;
 }
 

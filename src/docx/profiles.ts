@@ -278,13 +278,9 @@ function assertInsideWorkspace(targetPath: string, workspaceDir: string, origina
 	}
 }
 
-function readRawProfileFile(filePath: string): RawRecord {
-	if (!existsSync(filePath)) {
-		throw new Error(`DOCX profil dosyası bulunamadı: ${filePath}`);
-	}
+function parseRawProfileText(filePath: string, rawText: string): RawRecord {
 	let parsed: unknown;
 	try {
-		const rawText = readFileSync(filePath, "utf8");
 		parsed = extname(filePath).toLowerCase() === ".json" ? JSON.parse(rawText) : parseYaml(rawText);
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
@@ -548,12 +544,27 @@ function buildValidatedProfile(raw: RawRecord, base: DocxProfile | null, sourceP
 }
 
 interface CachedProfileEntry {
-	stamp: string;
+	mtimeNs: bigint;
+	size: bigint;
+	ino: bigint;
+	baseVersion: number;
+	version: number;
+	cachedAtNs: bigint;
+	rawText: string | null;
 	profile: DocxProfile;
 }
 
 const MAX_PROFILE_CACHE = 32;
+// Windows NTFS coarse mtime (~15.6 ms): verify raw bytes inside a 50 ms racy-mtime window.
+const RACY_MTIME_WINDOW_NS = 50_000_000n;
 const profileCache = new Map<string, CachedProfileEntry>();
+let nextProfileVersion = 1;
+
+const normCachePath = (filePath: string): string =>
+	process.platform === "win32" ? filePath.toLowerCase() : filePath;
+
+const isRacyMtime = (mtimeNs: bigint, referenceNowNs: bigint): boolean =>
+	mtimeNs > referenceNowNs || referenceNowNs - mtimeNs <= RACY_MTIME_WINDOW_NS;
 
 function cloneProfile(p: DocxProfile): DocxProfile {
 	return {
@@ -575,52 +586,89 @@ function cloneProfile(p: DocxProfile): DocxProfile {
 	};
 }
 
-function getFileStamp(filePath: string): string | null {
-	try {
-		const st = statSync(filePath);
-		return `${st.mtimeMs}:${st.size}`;
-	} catch {
-		return null;
-	}
-}
-
 function loadCachedProfile(
 	targetPath: string,
+	appRoot: string,
 	base: DocxProfile | null,
-	baseStamp: string,
+	baseVersion: number,
 	defaultId?: string,
-): { profile: DocxProfile; stamp: string } {
-	const fileStamp = getFileStamp(targetPath);
-	if (fileStamp === null) {
+): { profile: DocxProfile; version: number } {
+	const cacheKey = `${normCachePath(appRoot)}\0${normCachePath(targetPath)}\0${defaultId ?? ""}`;
+	const st = statSync(targetPath, { bigint: true, throwIfNoEntry: false });
+	if (!st) {
+		profileCache.delete(cacheKey);
 		throw new Error(`DOCX profil dosyası bulunamadı: ${targetPath}`);
 	}
-	const cacheKey = `${targetPath}\0${defaultId ?? ""}`;
-	const stamp = `${fileStamp}|${baseStamp}`;
+	const nowNs = BigInt(Date.now()) * 1_000_000n;
 	const cached = profileCache.get(cacheKey);
-	if (cached && cached.stamp === stamp) {
-		return { profile: cached.profile, stamp };
+	let prefetchedText: string | undefined;
+	if (
+		cached &&
+		cached.baseVersion === baseVersion &&
+		cached.mtimeNs === st.mtimeNs &&
+		cached.size === st.size &&
+		cached.ino === st.ino
+	) {
+		if (!isRacyMtime(st.mtimeNs, cached.cachedAtNs)) {
+			return { profile: cached.profile, version: cached.version };
+		}
+		if (cached.rawText !== null) {
+			try {
+				prefetchedText = readFileSync(targetPath, "utf8");
+			} catch (err) {
+				profileCache.delete(cacheKey);
+				const msg = err instanceof Error ? err.message : String(err);
+				throw new Error(`DOCX profil dosyası ayrıştırılamadı (${targetPath}): ${msg}`);
+			}
+			if (prefetchedText === cached.rawText) {
+				if (!isRacyMtime(st.mtimeNs, nowNs)) {
+					cached.cachedAtNs = nowNs;
+					cached.rawText = null;
+				}
+				return { profile: cached.profile, version: cached.version };
+			}
+		}
 	}
-	const validated = buildValidatedProfile(readRawProfileFile(targetPath), base, targetPath, defaultId);
+	profileCache.delete(cacheKey);
+	let rawText: string;
+	try {
+		rawText = prefetchedText ?? readFileSync(targetPath, "utf8");
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		throw new Error(`DOCX profil dosyası ayrıştırılamadı (${targetPath}): ${msg}`);
+	}
+	const validated = buildValidatedProfile(parseRawProfileText(targetPath, rawText), base, targetPath, defaultId);
+	const version = nextProfileVersion;
+	nextProfileVersion += 1;
 	if (profileCache.size >= MAX_PROFILE_CACHE) profileCache.clear();
-	profileCache.set(cacheKey, { stamp, profile: validated });
-	return { profile: validated, stamp };
+	profileCache.set(cacheKey, {
+		mtimeNs: st.mtimeNs,
+		size: st.size,
+		ino: st.ino,
+		baseVersion,
+		version,
+		cachedAtNs: nowNs,
+		rawText: isRacyMtime(st.mtimeNs, nowNs) ? rawText : null,
+		profile: validated,
+	});
+	return { profile: validated, version };
 }
 
-function loadDefaultProfileInternal(appRoot: string): { profile: DocxProfile; stamp: string } {
+function loadDefaultProfileInternal(appRoot: string): { profile: DocxProfile; version: number } {
 	const defaultPath = builtinProfilePath(appRoot, "yok-varsayilan");
-	return loadCachedProfile(defaultPath, null, "");
+	return loadCachedProfile(defaultPath, appRoot, null, 0);
 }
 
 /** Yerleşik YÖK ve üniversite DOCX biçim profillerinin özet listesini döndürür. */
 export function listBuiltinDocxProfiles(appRoot: string): DocxProfileSummary[] {
 	if (!appRoot?.trim()) throw new Error("listBuiltinDocxProfiles: 'appRoot' parametresi zorunludur.");
 	const resolvedRoot = resolve(appRoot);
-	const { profile: defaultProfile, stamp: defaultStamp } = loadDefaultProfileInternal(resolvedRoot);
+	const { profile: defaultProfile, version: defaultVersion } = loadDefaultProfileInternal(resolvedRoot);
 	return BUILTIN_DOCX_PROFILE_IDS.map((id) => {
 		const loaded =
 			id === "yok-varsayilan"
 				? defaultProfile
-				: loadCachedProfile(builtinProfilePath(resolvedRoot, id), defaultProfile, defaultStamp).profile;
+				: loadCachedProfile(builtinProfilePath(resolvedRoot, id), resolvedRoot, defaultProfile, defaultVersion).profile;
 		return { id, name: loaded.name, institution: loaded.institution, citationStyle: loaded.citationStyle, path: loaded.sourcePath };
 	});
 }
@@ -630,14 +678,14 @@ export function loadDocxProfile(options: LoadDocxProfileOptions): DocxProfile {
 	if (!options?.appRoot?.trim()) throw new Error("loadDocxProfile: 'appRoot' parametresi zorunludur.");
 	const appRoot = resolve(options.appRoot);
 	const rawProfile = options.profile?.trim();
-	const { profile: defaultProfile, stamp: defaultStamp } = loadDefaultProfileInternal(appRoot);
+	const { profile: defaultProfile, version: defaultVersion } = loadDefaultProfileInternal(appRoot);
 	if (!rawProfile) return cloneProfile(defaultProfile);
 
 	const builtinId = normalizeBuiltinId(rawProfile);
 	if (builtinId) {
 		if (builtinId === "yok-varsayilan") return cloneProfile(defaultProfile);
 		const targetPath = builtinProfilePath(appRoot, builtinId);
-		return cloneProfile(loadCachedProfile(targetPath, defaultProfile, defaultStamp).profile);
+		return cloneProfile(loadCachedProfile(targetPath, appRoot, defaultProfile, defaultVersion).profile);
 	}
 
 	if (PROFILE_FILE_EXT_RE.test(rawProfile)) {
@@ -645,7 +693,7 @@ export function loadDocxProfile(options: LoadDocxProfileOptions): DocxProfile {
 		assertInsideWorkspace(rawProfile, workspaceDir, rawProfile);
 		const targetPath = resolve(workspaceDir, rawProfile);
 		const fallbackId = basename(targetPath, extname(targetPath)).trim() || defaultProfile.id;
-		return cloneProfile(loadCachedProfile(targetPath, defaultProfile, defaultStamp, fallbackId).profile);
+		return cloneProfile(loadCachedProfile(targetPath, appRoot, defaultProfile, defaultVersion, fallbackId).profile);
 	}
 
 	throw new Error(

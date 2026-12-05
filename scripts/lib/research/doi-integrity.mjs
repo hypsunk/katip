@@ -680,28 +680,36 @@ export function retractionWatchIndexFromCsv(text) {
 	return index;
 }
 
+const RW_RACY_MTIME_WINDOW_NS = 50_000_000n;
+const isRwRacyMtime = (mtimeNs, refNowNs) => mtimeNs > refNowNs || refNowNs - mtimeNs <= RW_RACY_MTIME_WINDOW_NS;
+const rwCacheKey = (p) => { const r = resolve(p); return process.platform === "win32" ? r.toLowerCase() : r; };
 let retractionWatchMemo;
-const rwOutcome = (index, cachePath, fromCache, note) => ({ index, loaded: Boolean(index), count: index?.size ?? 0, cachePath, fromCache, ...(note ? { note } : {}) });
+const rwOutcome = (index, cachePath, fromCache, note) => ({ index: index ? new Map(index) : undefined, loaded: Boolean(index), count: index?.size ?? 0, cachePath, fromCache, ...(note ? { note } : {}) });
 
 function readCachedIndex(cachePath) {
+	const cacheKey = rwCacheKey(cachePath);
 	const stat = statSync(cachePath, { bigint: true });
-	if (
-		retractionWatchMemo &&
-		retractionWatchMemo.path === cachePath &&
-		retractionWatchMemo.mtimeNs === stat.mtimeNs &&
-		retractionWatchMemo.size === stat.size &&
-		retractionWatchMemo.ino === stat.ino
-	) {
-		return retractionWatchMemo.index;
+	const nowNs = BigInt(Date.now()) * 1_000_000n;
+	let prefetched;
+	if (retractionWatchMemo && retractionWatchMemo.key === cacheKey && retractionWatchMemo.mtimeNs === stat.mtimeNs && retractionWatchMemo.size === stat.size && retractionWatchMemo.ino === stat.ino) {
+		if (!isRwRacyMtime(stat.mtimeNs, retractionWatchMemo.cachedAtNs)) return retractionWatchMemo.index;
+		if (retractionWatchMemo.rawText !== null) {
+			prefetched = readFileSync(cachePath, "utf8");
+			if (prefetched === retractionWatchMemo.rawText) {
+				if (!isRwRacyMtime(stat.mtimeNs, nowNs)) { retractionWatchMemo.cachedAtNs = nowNs; retractionWatchMemo.rawText = null; }
+				return retractionWatchMemo.index;
+			}
+		}
 	}
-	const index = retractionWatchIndexFromCsv(readFileSync(cachePath, "utf8"));
-	retractionWatchMemo = { index, path: cachePath, mtimeNs: stat.mtimeNs, size: stat.size, ino: stat.ino };
+	const rawText = prefetched ?? readFileSync(cachePath, "utf8");
+	const index = retractionWatchIndexFromCsv(rawText);
+	retractionWatchMemo = { index, key: cacheKey, mtimeNs: stat.mtimeNs, size: stat.size, ino: stat.ino, cachedAtNs: nowNs, rawText: isRwRacyMtime(stat.mtimeNs, nowNs) ? rawText : null };
 	return index;
 }
 
-/** Yerel Retraction Watch CSV dosyasını `(path, mtime, size, ino)` önbelleğiyle senkron okur. */
+/** Yerel Retraction Watch CSV dosyasını `(path, mtime, size, ino)` önbelleğiyle senkron okur (mutasyon-güvenli `Map` kopyası döndürür). */
 export function readCachedRetractionWatchIndex(cachePath) {
-	return readCachedIndex(cachePath);
+	return new Map(readCachedIndex(cachePath));
 }
 
 const WINDOWS_ROOTED_PATH_RE = /^[A-Za-z]:[\\/]/u;
@@ -746,7 +754,11 @@ export async function loadRetractionWatch(options = {}) {
 	try {
 		const text = await downloadRetractionWatch(cachePath, { fetchFn: options.fetchFn, timeoutMs: options.timeoutMs });
 		const index = retractionWatchIndexFromCsv(text);
-		try { const stat = statSync(cachePath); retractionWatchMemo = { index, path: cachePath, mtimeMs: stat.mtimeMs, size: stat.size }; } catch { retractionWatchMemo = undefined; }
+		try {
+			const stat = statSync(cachePath, { bigint: true });
+			const nowNs = BigInt(Date.now()) * 1_000_000n;
+			retractionWatchMemo = { index, key: rwCacheKey(cachePath), mtimeNs: stat.mtimeNs, size: stat.size, ino: stat.ino, cachedAtNs: nowNs, rawText: isRwRacyMtime(stat.mtimeNs, nowNs) ? text : null };
+		} catch { retractionWatchMemo = undefined; }
 		return rwOutcome(index, cachePath, false);
 	} catch (error) {
 		const reason = errMsg(error);
