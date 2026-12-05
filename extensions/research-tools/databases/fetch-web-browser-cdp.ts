@@ -105,6 +105,9 @@ export function buildFetchBrowserArgs(options: {
 		`--user-data-dir=${options.profile}`,
 		"--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble",
 		"--hide-crash-restore-bubble", "--noerrdialogs", "--disable-infobars", "--disable-extensions",
+		// Chrome's native translate bubble is browser UI, not page content; keep it
+		// off the offscreen window regardless of the page language.
+		"--disable-features=Translate,TranslateUI",
 		"--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
 		"--disable-sync", "--metrics-recording-only", "about:blank",
 	];

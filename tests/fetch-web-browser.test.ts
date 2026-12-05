@@ -79,6 +79,7 @@ test("fetch browser: headed args bind 127.0.0.1 and omit automation flags", () =
 	assert.ok(args.includes("--remote-debugging-address=127.0.0.1"));
 	assert.ok(args.includes("--remote-debugging-port=4567"));
 	assert.ok(args.includes("--user-data-dir=C:\\tmp\\fetch-browser"));
+	assert.ok(args.includes("--disable-features=Translate,TranslateUI"));
 	assert.ok(!args.includes("--no-sandbox"));
 	assert.equal(args.at(-1), "about:blank");
 });
@@ -92,6 +93,7 @@ test("fetch browser: headless args use --headless=new and bind 127.0.0.1", () =>
 	assert.ok(!args.includes("--disable-blink-features=AutomationControlled"));
 	assert.ok(args.includes("--remote-debugging-address=127.0.0.1"));
 	assert.ok(args.includes("--remote-debugging-port=4568"));
+	assert.ok(args.includes("--disable-features=Translate,TranslateUI"));
 });
 
 test("fetch browser: env defaults, disable flag, trim, and test-context guard", () => {
@@ -380,8 +382,11 @@ test("fetch browser: buildInPagePdfExpression streams, enforces limits, encodes 
 		}),
 		1_000,
 	);
-	assert.deepEqual(notPdfRes, { ok: false, error: "not_pdf" });
-	assert.equal(cancelledHtml, true);
+	assert.deepEqual(notPdfRes, {
+		ok: false, error: "not_pdf", html: "<html>not a pdf</html>",
+		status: 200, url: "https://example.org/paper.pdf", contentType: "text/html",
+	});
+	assert.equal(cancelledHtml, false);
 
 	const noReaderMissingLen = await evalExpr(
 		async () => ({

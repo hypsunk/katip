@@ -53,6 +53,7 @@ const TURNSTILE_ATTEMPTS = 5;
 const TURNSTILE_CLICK_WAIT_MS = 1_500;
 const MAX_RENDERED_HTML_BYTES = 5 * 1024 * 1024;
 const MAX_IN_PAGE_PDF_BYTES = 256 * 1024 * 1024;
+const MAX_IN_PAGE_HTML_BYTES = 2 * 1024 * 1024;
 const ABORT_TEARDOWN_FORCE_MS = 3_000;
 const SMALL_CHALLENGE_TEXT_CHARS = 2_000;
 const MIN_HTML_TEXT_CHARS = 200;
@@ -258,7 +259,7 @@ async function readRenderedDom(client: CdpClient): Promise<RenderedDom | null> {
 
 type InPagePdfResult =
 	| { ok: true; bytes: Uint8Array; status: number; finalUrl: string; contentType: string }
-	| { ok: false; reason: string };
+	| { ok: false; reason: string; html?: string; status?: number; finalUrl?: string; contentType?: string };
 
 export function buildInPagePdfExpression(pdfUrl: string, maxBytes: number): string {
 	// Keep single-message CDP base64 JSON strictly below V8's max string length (~512 MiB).
@@ -267,6 +268,7 @@ export function buildInPagePdfExpression(pdfUrl: string, maxBytes: number): stri
 	return `(async () => {
 		try {
 			const limit = ${limit};
+			const HTML_BODY_LIMIT = ${MAX_IN_PAGE_HTML_BYTES};
 			const response = await fetch(${JSON.stringify(pdfUrl)}, { credentials: "include", cache: "no-store", redirect: "follow" });
 			if (!response.ok) return { ok: false, error: "HTTP " + response.status };
 			const rawLength = response.headers.get("content-length");
@@ -276,6 +278,23 @@ export function buildInPagePdfExpression(pdfUrl: string, maxBytes: number): stri
 				return { ok: false, error: "too_large" };
 			}
 			const isPdfMagic = (buf) => buf.length >= 5 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46 && buf[4] === 0x2d;
+			const htmlBody = (chunks, kept) => {
+				const merged = new Uint8Array(kept);
+				let offset = 0;
+				for (const chunk of chunks) {
+					const take = Math.min(chunk.byteLength, kept - offset);
+					if (take <= 0) break;
+					merged.set(chunk.subarray(0, take), offset);
+					offset += take;
+				}
+				return {
+					ok: false, error: "not_pdf",
+					html: new TextDecoder().decode(merged),
+					status: response.status,
+					url: response.url,
+					contentType: response.headers.get("content-type") || "text/html",
+				};
+			};
 			let bytes;
 			if (response.body && typeof response.body.getReader === "function") {
 				const reader = response.body.getReader();
@@ -283,26 +302,33 @@ export function buildInPagePdfExpression(pdfUrl: string, maxBytes: number): stri
 				const head = new Uint8Array(5);
 				let headLen = 0;
 				let total = 0;
+				let kept = 0;
+				let notPdf = false;
 				while (true) {
 					const { done, value } = await reader.read();
 					if (done) break;
 					if (!value || value.byteLength === 0) continue;
 					total += value.byteLength;
-					if (total > limit) {
+					if (!notPdf && total > limit) {
 						try { await reader.cancel(); } catch {}
 						return { ok: false, error: "too_large" };
 					}
-					if (headLen < 5) {
+					if (!notPdf && headLen < 5) {
 						const take = Math.min(5 - headLen, value.byteLength);
 						head.set(value.subarray(0, take), headLen);
 						headLen += take;
-						if (headLen === 5 && !isPdfMagic(head)) {
+						if (headLen === 5 && !isPdfMagic(head)) notPdf = true;
+					}
+					if (notPdf) {
+						if (kept + value.byteLength > HTML_BODY_LIMIT) {
 							try { await reader.cancel(); } catch {}
-							return { ok: false, error: "not_pdf" };
+							break;
 						}
+						kept += value.byteLength;
 					}
 					chunks.push(value);
 				}
+				if (notPdf) return htmlBody(chunks, kept);
 				if (total < 5 || !isPdfMagic(head)) return { ok: false, error: "not_pdf" };
 				bytes = new Uint8Array(total);
 				let offset = 0;
@@ -315,7 +341,9 @@ export function buildInPagePdfExpression(pdfUrl: string, maxBytes: number): stri
 				const buffer = await response.arrayBuffer();
 				if (buffer.byteLength > limit) return { ok: false, error: "too_large" };
 				bytes = new Uint8Array(buffer);
-				if (!isPdfMagic(bytes)) return { ok: false, error: "not_pdf" };
+				if (!isPdfMagic(bytes)) {
+					return { ok: false, error: "not_pdf", html: new TextDecoder().decode(bytes.subarray(0, HTML_BODY_LIMIT)), status: response.status, url: response.url, contentType: response.headers.get("content-type") || "text/html" };
+				}
 			}
 			const STEP = 49152;
 			const parts = [];
@@ -403,9 +431,25 @@ async function tryInPagePdf(
 			url?: string;
 			contentType?: string;
 			error?: string;
+			html?: string;
 		}>(expression, { awaitPromise: true });
 		if (raw?.ok !== true || typeof raw.base64 !== "string") {
 			const reason = typeof raw?.error === "string" && raw.error ? raw.error : "fetch_error";
+			// A non-PDF body (paywall/landing page) is still browser-context content:
+			// keep it so the caller never replays the clearance cookie from Node.
+			if (reason === "not_pdf" && typeof raw?.html === "string" && raw.html.trim().length > 0) {
+				const htmlUrl = typeof raw.url === "string" && /^https?:/i.test(raw.url) ? raw.url : pdfUrl;
+				const htmlCheck = await validate(htmlUrl);
+				if (!htmlCheck.ok) return { ok: false, reason: `indirme SSRF: ${htmlCheck.reason}` };
+				return {
+					ok: false,
+					reason,
+					html: raw.html,
+					status: typeof raw.status === "number" ? raw.status : 200,
+					finalUrl: htmlUrl,
+					contentType: typeof raw.contentType === "string" && raw.contentType ? raw.contentType : "text/html",
+				};
+			}
 			return { ok: false, reason };
 		}
 		const decoded = Buffer.from(raw.base64, "base64");
@@ -576,6 +620,14 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 				};
 			}
 			inPageFailure = inPage.reason;
+			// Browser-context HTML (paywall/redirect) beats a cookie-only Node fetch.
+			if (inPage.html && isUsableHtml(inPage.html)) {
+				return htmlOutcome(
+					{ html: inPage.html, status: inPage.status ?? 200, contentType: inPage.contentType ?? "text/html" },
+					inPage.finalUrl ?? finalUrl,
+					challengePassed,
+				);
+			}
 			return undefined;
 		};
 		const browserLooksPdf = /pdf/i.test(snapshot.contentType) || /\.pdf(?:[?#]|$)/i.test(finalUrl);

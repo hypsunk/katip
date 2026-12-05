@@ -4,6 +4,14 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.9.5 — 2026-12-05
+
+Cloudflare doğrulaması geçildikten sonra tarayıcının PDF yerine ödeme duvarlı HTML giriş sayfası döndürdüğü `fetch_content` isteklerinde sahte WAF hatası giderildi ve otomatik Chrome/Edge penceresindeki Google Translate balonu kapatıldı:
+
+- **Tarayıcı içi HTML kurtarma (`extensions/research-tools/databases/fetch-web-browser.ts`):** `buildInPagePdfExpression` artık `%PDF-` sihirli baytları yerine HTML döndüğünde gövdeyi (en fazla 2 MiB) `not_pdf` sonucuyla birlikte taşır; `tryInPagePdf` bu HTML'i doğrulanmış nihai URL ile döndürür ve `runBrowserFetch` kullanılabilir HTML'i doğrudan tarayıcı sonucu olarak kullanır. Böylece Cloudflare'ın TLS/JS bağlamına bağladığı `cf_clearance` çerezini Node tarafında tekrarlayan istek 403 duvarına çarpsa bile içerik kaybedilmez; ödeme duvarlı giriş sayfası mevcut özet/giriş sayfası sınıflandırmasıyla işaretlenir.
+- **Google Translate balonu (`extensions/research-tools/databases/fetch-web-browser-cdp.ts`, `extensions/research-tools/databases/scidb-browser.ts`):** Her iki CDP başlatıcısına `--disable-features=Translate,TranslateUI` eklendi; `--lang=tr-TR` ile açılan ekran dışı pencerede İngilizce sayfalarda Chrome'un yerleşik çeviri balonu görünmez.
+- **Doğrulama (`tests/fetch-web-browser.test.ts`, `tests/science-database-scidb.test.ts`):** Tarayıcı içi ifadenin PDF olmayan gövdeyi HTML olarak döndürdüğü ve iki başlatıcının da çeviri özelliklerini kapattığı test edildi; gerçek Chrome ile canlı doğrulamada `chrome://version` komut satırında bayrak görüldü ve JAMA PDF bağlantısı artık sahte WAF hatası yerine HTTP 200 HTML giriş sayfası döndürüyor.
+
 ## v0.9.4 — 2026-12-05
 
 WAF/doğrulama duvarları veya okunamayan PDF/belge yanıtlarına takılan `fetch_content` istekleri için PDF ve HTML kurtaran yerel Chrome/Edge (CDP) yedeği ve kapsamlı güvenlik/yaşam döngüsü sertleştirmesi (**1.606 test**: **1.603 geçti, 3 atlandı**; `0` TypeScript / mimari ihlal):

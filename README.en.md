@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.4"><img src="https://img.shields.io/badge/version-0.9.4-f59e0b?style=flat-square" alt="Version 0.9.4" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.5"><img src="https://img.shields.io/badge/version-0.9.5-f59e0b?style=flat-square" alt="Version 0.9.5" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v094">What's New</a> ·
+  <a href="#whats-new-in-v095">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,20 +48,18 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.4 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.5 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v0.9.4
+## What's New in v0.9.5
 
-Local Chrome/Edge (CDP) fallback recovering both PDF and HTML for `fetch_content` requests blocked by WAF/challenge walls or unreadable document responses — verified with **1,606 tests** (**1,603 passed, 3 skipped**) and **0 TypeScript / architecture violations**:
+`fetch_content` requests where the Cloudflare-cleared browser session returns a paywalled HTML landing page instead of the PDF now use the page's real content instead of a false WAF error; Chrome's Google Translate bubble is disabled in the automated browser — verified with **1,606 tests** (**1,603 passed, 3 skipped**) and **0 TypeScript / architecture violations**:
 
-- **Local Chrome/Edge + CDP Fallback (PDF + HTML):** After direct HTTP, academic HTML alternate URL, `octet-stream` PDF magic-byte check, and Scrapling, when the gate (`fetch-content-browser-gate.ts`) matches, the URL opens in an offscreen Chrome/Edge window (`--window-position=-32000,-32000`). No third-party solving service is used; local code (`fetch-web-browser.ts`) polls challenge state and dispatches up to 5 automated CDP mouse clicks to detected Turnstile widget elements while waiting for clearance. PDF recovery pairs in-page streaming `fetch()` (capped at **256 MiB**) with cookie-scoped Node HTTP download fallback (verified via `%PDF-` magic bytes); HTML recovery validates rendered DOM/Node output for HTTP 2xx, WAF/challenge markers, and SSRF.
-- **Persistent Profile, Dynamic Linux Xvfb &amp; Lifecycle Safety:** The profile lives under `~/.katip/.state/fetch-browser/profile` so cookies are reused across calls; on headless Linux without `DISPLAY`, a free Xvfb display is selected dynamically (probing from `:99`, not hardcoded). CDP binds to `127.0.0.1`; idle sessions close automatically and browser process trees are terminated on Pi `session_shutdown`, exit, and signals.
-- **Per-URL Errors &amp; Diagnostics:** Each URL's underlying error is preserved with aligned indexing in `details.urlErrors` and displayed in the result card; `katip ara durum` and `katip tani` report unified browser status from `src/config/fetch-browser-env.ts`.
-- **Environment Flags:** `KATIP_FETCH_BROWSER` (`0` disables), `KATIP_FETCH_BROWSER_HEADLESS`, `KATIP_FETCH_BROWSER_PROFILE`, `KATIP_FETCH_BROWSER_PORT` (`9222` and out-of-range values fall back to a random free `127.0.0.1` port), `KATIP_FETCH_BROWSER_TIMEOUT_MS`, `KATIP_FETCH_BROWSER_MAX_PDF_MB`, `KATIP_CHROME_PATH` (plus `PUPPETEER_EXECUTABLE_PATH` alias), and `KATIP_CHROME_NO_SANDBOX` (restricted containers only; disables the OS sandbox).
+- **In-Page HTML Recovery:** When the in-page `fetch()` after Turnstile/Cloudflare clearance returns an HTML landing page instead of `%PDF-` bytes, the response is no longer discarded as `not_pdf`; the HTML body (up to 2 MiB) is kept from the browser session with the validated final URL and classified as a paywalled abstract/landing page. A cookie replay from Node — which Cloudflare walls with 403 because clearance is bound to the browser's TLS/JS context — can no longer turn a cleared challenge into a "verification passed but download still walled" error.
+- **Google Translate Bubble:** Both CDP launchers now pass `--disable-features=Translate,TranslateUI`, so Chrome's built-in translate bubble never appears in the offscreen automated browser opened with `--lang=tr-TR`.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -468,4 +466,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.4`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.5`

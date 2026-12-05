@@ -433,6 +433,7 @@ test("SciDB browser defaults to silent --headless=new, suppresses crash-restore 
 		assert.ok(headlessArgs.includes("--disable-session-crashed-bubble"));
 		assert.ok(headlessArgs.includes("--hide-crash-restore-bubble"));
 		assert.ok(headlessArgs.includes("--noerrdialogs"));
+		assert.ok(headlessArgs.includes("--disable-features=Translate,TranslateUI"));
 
 		process.env.KATIP_SCIDB_BROWSER_HEADLESS = "0";
 		process.env.KATIP_SCIDB_BROWSER_IDLE_MS = "0";

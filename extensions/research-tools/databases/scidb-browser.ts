@@ -90,6 +90,8 @@ export function buildChromeLaunchArgs(options: { port: number; profile: string; 
 		"--disable-sync",
 		"--metrics-recording-only",
 		"about:blank",
+		// Chrome's native translate bubble is browser UI, not page content.
+		"--disable-features=Translate,TranslateUI",
 	];
 }
 
