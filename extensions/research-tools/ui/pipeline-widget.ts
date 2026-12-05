@@ -175,6 +175,7 @@ export function registerPipelineWidget(pi: ExtensionAPI): void {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		lastWidgetKey = undefined;
 		lastStatus.initialized = false;
 		syncBadgesReturningRun(ctx, lastStatus);
 	});

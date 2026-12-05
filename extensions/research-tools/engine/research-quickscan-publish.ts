@@ -187,6 +187,7 @@ interface RecordMatchIndex {
 	byDoi: Map<string, PreparedRecord[]>;
 	byArxivBase: Map<string, PreparedRecord[]>;
 	minStdDoiLen: number;
+	maxStdDoiLen: number;
 	fallbackPmcid: PreparedRecord[];
 	fallbackPmid: PreparedRecord[];
 	fallbackDoi: PreparedRecord[];
@@ -205,6 +206,7 @@ function buildRecordMatchIndex(records: CanonicalRecord[]): RecordMatchIndex {
 		byDoi: new Map(),
 		byArxivBase: new Map(),
 		minStdDoiLen: Number.POSITIVE_INFINITY,
+		maxStdDoiLen: 0,
 		fallbackPmcid: [],
 		fallbackPmid: [],
 		fallbackDoi: [],
@@ -262,6 +264,7 @@ function buildRecordMatchIndex(records: CanonicalRecord[]): RecordMatchIndex {
 			pushMapBucket(idx.byDoi, doi, prep);
 			if (STD_DOI_RE.test(doi)) {
 				if (doi.length < idx.minStdDoiLen) idx.minStdDoiLen = doi.length;
+				if (doi.length > idx.maxStdDoiLen) idx.maxStdDoiLen = doi.length;
 			} else {
 				idx.fallbackDoi.push(prep);
 			}
@@ -302,22 +305,36 @@ function collectIdMatchesInTexts(
 			let m: RegExpExecArray | null;
 			while ((m = re.exec(lower)) !== null) addAll(index.byPmid.get(isHeader ? m[1]! : m[0]));
 		}
-		if (index.byDoi.size > 0 && lower.includes("10.")) {
+		if (index.maxStdDoiLen > 0 && lower.includes("10.")) {
 			EXTRACT_DOI_SPAN_RE.lastIndex = 0;
 			let m: RegExpExecArray | null;
 			while ((m = EXTRACT_DOI_SPAN_RE.exec(lower)) !== null) {
 				const span = m[0];
-				for (let end = Math.max(index.minStdDoiLen, 1); end <= span.length; end += 1) {
+				const maxEnd = Math.min(span.length, index.maxStdDoiLen);
+				for (let end = Math.max(index.minStdDoiLen, 1); end <= maxEnd; end += 1) {
 					if (end === span.length || !isAsciiDigitCode(span.charCodeAt(end))) {
 						addAll(index.byDoi.get(span.slice(0, end)));
 					}
 				}
+				const nextOffset = span.indexOf("10.", 3);
+				if (nextOffset !== -1) EXTRACT_DOI_SPAN_RE.lastIndex = m.index + nextOffset;
 			}
 		}
 		if (index.byArxivBase.size > 0) {
 			EXTRACT_ARXIV_RE.lastIndex = 0;
 			let m: RegExpExecArray | null;
-			while ((m = EXTRACT_ARXIV_RE.exec(lower)) !== null) addAll(index.byArxivBase.get(m[1]!));
+			while ((m = EXTRACT_ARXIV_RE.exec(lower)) !== null) {
+				const id = m[1]!;
+				addAll(index.byArxivBase.get(id));
+				const slash = id.indexOf("/");
+				if (slash > 0) {
+					let dash = id.indexOf("-");
+					while (dash !== -1 && dash < slash) {
+						addAll(index.byArxivBase.get(id.slice(dash + 1)));
+						dash = id.indexOf("-", dash + 1);
+					}
+				}
+			}
 		}
 		for (const p of index.fallbackPmcid) if (p.pmcid && hasBoundaryToken(lower, p.pmcid, false, false)) out.add(p);
 		for (const p of index.fallbackPmid) {

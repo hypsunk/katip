@@ -284,7 +284,7 @@ function indexDocumentText(text: string | null | undefined, suffixPrefix3: Set<s
 	};
 	for (let i = 0; i < words.length; i += 1) {
 		const w = words[i]!;
-		if (wordSet.has(w)) continue;
+		if (partSet.has(w) && wordSet.has(w)) continue;
 		wordSet.add(w);
 		addPart(w);
 		if (w.includes("-")) {
@@ -312,7 +312,9 @@ function partMatchesToken(part: string, token: QueryToken): boolean {
 }
 
 function wordMatchesToken(word: string, token: QueryToken): boolean {
-	if (token.isCompound) return word === token.folded || (word.includes("-") && word.replace(/-/g, "") === token.compact);
+	if (token.isCompound) {
+		return word === token.folded || word === token.compact || (word.includes("-") && word.replace(/-/g, "") === token.compact);
+	}
 	if (partMatchesToken(word, token)) return true;
 	if (word.includes("-")) {
 		const parts = word.split("-");

@@ -6,7 +6,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, type Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-import { resolveActiveDocxExport } from "../../../dist/docx/settings.js";
+import { getConfiguredDocxExport, normalizeDocxExportFormat } from "../../../dist/docx/settings.js";
 import { readPromptSpecs } from "../../../metadata/commands.mjs";
 import { labelDocxModeTr } from "./labels-tr.js";
 import { readCachedReferenceLibraryCount } from "./pipeline-widget.js";
@@ -252,7 +252,7 @@ type SystemResources = {
 
 let cachedResources: SystemResources | null = null;
 let pendingResources: Promise<SystemResources> | null = null;
-const HEADER_SETTINGS_CACHE = createStatFileCache<{ katipUi?: { animations?: boolean; compactHeader?: string }; docxLabel: string }>(4);
+const HEADER_SETTINGS_CACHE = createStatFileCache<{ katipUi?: { animations?: boolean; compactHeader?: string }; docxFormat: ReturnType<typeof getConfiguredDocxExport>["format"] }>(4);
 const BOUND_SUMMARY_PI = new WeakSet<object>();
 const BOUND_ANIM_CTRL = new WeakMap<object, { onStart: () => void; onSettled: () => void; onShutdown: () => void }>();
 
@@ -473,13 +473,15 @@ function equalizeCardPair(
 
 function readCachedHeaderSettings(): { katipUi?: { animations?: boolean; compactHeader?: string }; docxLabel: string } {
 	const settingsPath = resolvePath(getAgentDir(), "settings.json");
-	return HEADER_SETTINGS_CACHE.get(settingsPath, () => {
+	const raw = HEADER_SETTINGS_CACHE.get(settingsPath, () => {
 		let katipUi: { animations?: boolean; compactHeader?: string } | undefined;
 		try { katipUi = (JSON.parse(readFileSync(settingsPath, "utf8")) as { katipUi?: { animations?: boolean; compactHeader?: string } }).katipUi; } catch {}
-		let docxLabel = "KAEÜ Tez";
-		try { docxLabel = labelDocxModeTr(resolveActiveDocxExport(settingsPath).format); } catch {}
-		return { katipUi, docxLabel };
+		let docxFormat: ReturnType<typeof getConfiguredDocxExport>["format"] = "kaeu";
+		try { docxFormat = getConfiguredDocxExport(settingsPath).format; } catch {}
+		return { katipUi, docxFormat };
 	});
+	const activeFormat = normalizeDocxExportFormat(process.env.KATIP_DOCX_FORMAT) ?? raw.docxFormat;
+	return { katipUi: raw.katipUi, docxLabel: labelDocxModeTr(activeFormat) };
 }
 
 function readHeaderUiPrefs(): { animations: boolean; compactHeader: "auto" | "always" | "never" } {
@@ -497,7 +499,7 @@ type WorkspaceSummary = {
 };
 
 const WORKSPACE_SUMMARY_TTL_MS = 2_000;
-let cachedWorkspaceSummary: { cwd: string; at: number; value: WorkspaceSummary } | null = null;
+let cachedWorkspaceSummary: { cwd: string; at: number; docxEnv: string | undefined; value: WorkspaceSummary } | null = null;
 
 function invalidateWorkspaceSummaryCache(): void {
 	cachedWorkspaceSummary = null;
@@ -505,7 +507,8 @@ function invalidateWorkspaceSummaryCache(): void {
 
 function summarizeWorkspaceLive(cwd: string): WorkspaceSummary {
 	const now = Date.now();
-	if (cachedWorkspaceSummary && cachedWorkspaceSummary.cwd === cwd && now - cachedWorkspaceSummary.at < WORKSPACE_SUMMARY_TTL_MS) {
+	const docxEnv = process.env.KATIP_DOCX_FORMAT;
+	if (cachedWorkspaceSummary && cachedWorkspaceSummary.cwd === cwd && cachedWorkspaceSummary.docxEnv === docxEnv && now - cachedWorkspaceSummary.at < WORKSPACE_SUMMARY_TTL_MS) {
 		return cachedWorkspaceSummary.value;
 	}
 	let resumableRuns = 0;
@@ -524,7 +527,7 @@ function summarizeWorkspaceLive(cwd: string): WorkspaceSummary {
 	} catch {}
 	const docxLabel = readCachedHeaderSettings().docxLabel;
 	const value: WorkspaceSummary = { resumableRuns, outputFiles, libraryCount, docxLabel, isEmpty: resumableRuns === 0 && outputFiles === 0 && libraryCount === 0 };
-	cachedWorkspaceSummary = { cwd, at: now, value };
+	cachedWorkspaceSummary = { cwd, at: now, docxEnv, value };
 	return value;
 }
 
@@ -618,13 +621,14 @@ export function installKatipHeader(
 				timer.unref?.();
 
 				if (typeof pi.on === "function") {
-					const hadCtrl = BOUND_ANIM_CTRL.has(pi);
+					const prevCtrl = BOUND_ANIM_CTRL.get(pi);
+					prevCtrl?.onShutdown();
 					BOUND_ANIM_CTRL.set(pi, {
 						onStart: () => { if (!paused) { pausedElapsed = Math.max(0, Date.now() - startAt); paused = true; } },
 						onSettled: () => { if (paused) { paused = false; startAt = Date.now() - Math.max(pausedElapsed, HEADER_ENTRANCE_MS); clearAnimTimer(); } },
 						onShutdown: () => clearAnimTimer(),
 					});
-					if (!hadCtrl) {
+					if (!prevCtrl) {
 						pi.on("agent_start", () => BOUND_ANIM_CTRL.get(pi)?.onStart());
 						pi.on("agent_settled", () => BOUND_ANIM_CTRL.get(pi)?.onSettled());
 						pi.on("session_shutdown", () => BOUND_ANIM_CTRL.get(pi)?.onShutdown());

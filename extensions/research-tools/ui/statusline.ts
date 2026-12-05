@@ -398,7 +398,7 @@ export function installKatipStatusLine(
 			const leafId = ctx.sessionManager.getLeafId();
 			const firstRef = entryCount > 0 ? entries[0] : undefined;
 			const lastRef = entryCount > 0 ? entries[entryCount - 1] : undefined;
-			if (cache.entryCount === entryCount && cache.leafId === leafId && cache.lastRef === lastRef) {
+			if (cache.entryCount === entryCount && cache.leafId === leafId && cache.firstRef === firstRef && cache.lastRef === lastRef) {
 				return cache.totals;
 			}
 			// Append-only fast path: O(Δ) instead of rescanning entire session history on every new entry.

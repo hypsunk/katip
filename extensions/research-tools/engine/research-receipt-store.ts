@@ -2,10 +2,11 @@
 // makbuzları etkin koşu bağlamıyla (`slug`, `runId`, `sessionId`, `recordedAt`)
 // etiketler ve `--devam` ile yeni oturum açıldığında `outputs/.drafts/.katip-receipts.jsonl`
 // üzerinden yalnızca ilgili koşunun makbuzlarını geri yükler.
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { activeResearchRun, foldSlugText, readRun, sha256 } from "../../../scripts/lib/research/index.mjs";
+import { createStatFileCache } from "../shared.js";
 import type { CapturedReceipt } from "./research-bundle-tool.js";
 import { getSessionResearchBinding } from "./research-session-state.js";
 
@@ -72,34 +73,23 @@ function inferSlugFromDocumentPath(documentPath: string | undefined): string | n
 	return foldSlugText(stripped || base) || null;
 }
 
-const CREATED_AT_HEAD_RE = /"createdAt"\s*:\s*"([^"\\]+)"/;
+const INVENTORY_CREATED_AT_CACHE = createStatFileCache<string | null>(16);
 
 function readInventoryCreatedAt(workspaceRoot: string, slug: string | null): string | null {
 	if (!slug || slug === "__arastir__") return null;
 	const path = join(workspaceRoot, "outputs", ".drafts", `${slug}-inventory.json`);
-	if (!existsSync(path)) return null;
-	let fd: number | undefined;
-	try {
-		fd = openSync(path, "r");
-		const buf = Buffer.allocUnsafe(1024);
-		const bytes = readSync(fd, buf, 0, 1024, 0);
-		const head = buf.toString("utf8", 0, bytes);
-		const m = CREATED_AT_HEAD_RE.exec(head);
-		if (m?.[1] && Number.isFinite(Date.parse(m[1]))) return m[1];
-		if (bytes < 1024) return null;
-	} catch {
-		return null;
-	} finally {
-		if (fd !== undefined) {
-			try { closeSync(fd); } catch {}
-		}
-	}
-	try {
-		const parsed = JSON.parse(readFileSync(path, "utf8")) as { createdAt?: unknown };
-		return typeof parsed?.createdAt === "string" && Number.isFinite(Date.parse(parsed.createdAt)) ? parsed.createdAt : null;
-	} catch {
-		return null;
-	}
+	return INVENTORY_CREATED_AT_CACHE.get(
+		path,
+		() => {
+			try {
+				const parsed = JSON.parse(readFileSync(path, "utf8")) as { createdAt?: unknown };
+				return typeof parsed?.createdAt === "string" && Number.isFinite(Date.parse(parsed.createdAt)) ? parsed.createdAt : null;
+			} catch {
+				return null;
+			}
+		},
+		() => null,
+	);
 }
 
 /** `tool_result` anında etkin koşu ve oturum etiketini çözer. */

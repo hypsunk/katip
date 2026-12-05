@@ -220,6 +220,10 @@ export function renderMarkdownLatex(markdown: string): string {
 			}
 		}
 
+		if (cur === "\n") {
+			i += 1;
+			continue;
+		}
 		SPECIAL_MATH_SCAN_RE.lastIndex = i + 1;
 		const nextMatch = SPECIAL_MATH_SCAN_RE.exec(markdown);
 		if (!nextMatch) break;

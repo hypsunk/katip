@@ -77,8 +77,13 @@ async function extractArtifactTitle(full: string, ext: string, normalizedRel: st
 	try {
 		fh = await open(full, "r");
 		const buf = Buffer.allocUnsafe(HEADING_READ_BYTES);
-		const { bytesRead } = await fh.read(buf, 0, HEADING_READ_BYTES, 0);
-		const head = buf.toString("utf8", 0, bytesRead).slice(0, 200);
+		let totalRead = 0;
+		while (totalRead < HEADING_READ_BYTES) {
+			const { bytesRead } = await fh.read(buf, totalRead, HEADING_READ_BYTES - totalRead, totalRead);
+			if (bytesRead <= 0) break;
+			totalRead += bytesRead;
+		}
+		const head = buf.toString("utf8", 0, totalRead).slice(0, 200);
 		const match = head.match(/^#\s+(.+)/m);
 		if (match) return match[1]!.trim();
 	} catch {} finally {

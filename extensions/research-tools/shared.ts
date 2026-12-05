@@ -89,37 +89,78 @@ export async function hasExecutableOnPathAsync(name: string, env: NodeJS.Process
 }
 
 export interface StatFileCache<T> {
-	get(absPath: string, loader: () => T): T;
+	get(absPath: string, loader: () => T, onMissing?: () => T): T;
 	invalidate(absPath?: string): void;
 }
 
-/** `(absPath, mtimeMs, size, ino)` tabanlı hafif dosya önbelleği (atomik yeniden adlandırmaları anında algılar). */
+const RACY_STAT_WINDOW_NS = 50_000_000n;
+const RACY_RAW_MAX_BYTES = 4n * 1024n * 1024n;
+
+type StatCacheEntry<T> = {
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	size: bigint;
+	ino: bigint;
+	racy: boolean;
+	raw?: Buffer;
+	value: T;
+};
+
+/** `(absPath, mtimeNs, ctimeNs, size, ino)` tabanlı hafif dosya önbelleği (racy-mtime doğrulamalı; aynı tick/boyut yerinde yazmaları ve atomik yeniden adlandırmaları algılar). */
 export function createStatFileCache<T>(maxEntries = 32): StatFileCache<T> {
-	const cache = new Map<string, { mtimeMs: number; size: number; ino: number; value: T }>();
+	const cache = new Map<string, StatCacheEntry<T>>();
+	const readRawIfSmall = (absPath: string, size: bigint): Buffer | undefined => {
+		if (size < 0n || size > RACY_RAW_MAX_BYTES) return undefined;
+		try {
+			return readFileSync(absPath);
+		} catch {
+			return undefined;
+		}
+	};
 	return {
-		get(absPath: string, loader: () => T): T {
-			let mtimeMs = -1;
-			let size = -1;
-			let ino = -1;
+		get(absPath: string, loader: () => T, onMissing?: () => T): T {
+			let mtimeNs: bigint;
+			let ctimeNs: bigint;
+			let size: bigint;
+			let ino: bigint;
 			try {
-				const st = statSync(absPath);
-				mtimeMs = st.mtimeMs;
+				const st = statSync(absPath, { bigint: true });
+				mtimeNs = st.mtimeNs;
+				ctimeNs = st.ctimeNs;
 				size = st.size;
 				ino = st.ino;
 			} catch {
 				cache.delete(absPath);
-				return loader();
+				return onMissing ? onMissing() : loader();
 			}
+			const nowNs = BigInt(Date.now()) * 1_000_000n;
+			const isCurrentlyRacy = nowNs - mtimeNs < RACY_STAT_WINDOW_NS || nowNs - ctimeNs < RACY_STAT_WINDOW_NS;
 			const hit = cache.get(absPath);
-			if (hit && hit.mtimeMs === mtimeMs && hit.size === size && hit.ino === ino) {
-				return hit.value;
+			if (hit && hit.mtimeNs === mtimeNs && hit.ctimeNs === ctimeNs && hit.size === size && hit.ino === ino) {
+				if (!hit.racy && !isCurrentlyRacy) return hit.value;
+				if (hit.raw !== undefined) {
+					const cur = readRawIfSmall(absPath, size);
+					if (cur !== undefined && cur.equals(hit.raw)) {
+						if (!isCurrentlyRacy) {
+							hit.racy = false;
+							hit.raw = undefined;
+						}
+						return hit.value;
+					}
+					cache.delete(absPath);
+					const value = loader();
+					cache.set(absPath, { mtimeNs, ctimeNs, size, ino, racy: isCurrentlyRacy, raw: isCurrentlyRacy ? cur : undefined, value });
+					return value;
+				}
 			}
+			cache.delete(absPath);
+			const raw = isCurrentlyRacy ? readRawIfSmall(absPath, size) : undefined;
 			const value = loader();
 			if (cache.size >= maxEntries) {
 				const oldest = cache.keys().next().value;
 				if (oldest !== undefined) cache.delete(oldest);
 			}
-			cache.set(absPath, { mtimeMs, size, ino, value });
+			cache.set(absPath, { mtimeNs, ctimeNs, size, ino, racy: isCurrentlyRacy, raw, value });
 			return value;
 		},
 		invalidate(absPath?: string): void {

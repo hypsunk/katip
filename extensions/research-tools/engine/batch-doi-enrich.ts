@@ -1,7 +1,6 @@
 // Toplu DOI zenginleştirme, PMC tam metin bağları (Europe PMC XML / NCBI BioC),
 // sınırlı gövdeli HTTP okuma ve .env yedek okuma yardımcıları.
 // Hem `batch-scrape-matrix.ts` hem `batch-reconcile.ts` tarafından paylaşılır.
-import { statSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -25,7 +24,7 @@ import {
 	preferOaStatus,
 } from "../../../scripts/lib/research/inventory-biblio.mjs";
 import { readEnvFallbackValue, resolveGlobalEnvPath } from "../../../dist/config/env-file.js";
-import { runWithBoundedConcurrency } from "../shared.js";
+import { createStatFileCache, runWithBoundedConcurrency } from "../shared.js";
 import { buildPmcFullTextLinks, type PmcFullTextLinks } from "../databases/science-database-bioc.js";
 import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "../databases/science-database-http.js";
 
@@ -63,8 +62,9 @@ export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void>
 }
 
 const EMPTY_ENV: NodeJS.ProcessEnv = Object.freeze({});
-const ENV_FILE_CACHE = new Map<string, { mtimeMs: number; size: number; ino: number; values: Map<string, string | undefined>; invalid: boolean }>();
-const ENV_FILE_CACHE_MAX = 24;
+type CachedEnvFileEntry = { values: Map<string, string | undefined>; invalid: boolean };
+const ENV_FILE_CACHE = createStatFileCache<CachedEnvFileEntry | null>(24);
+const NON_SINGLE_SPACE_WS_RE = /[^\S ]| {2}/u;
 
 function getLiveProcessEnv(key: string): string | undefined {
 	// Node's `process.env` getter is already case-insensitive on Windows (libuv).
@@ -73,28 +73,12 @@ function getLiveProcessEnv(key: string): string | undefined {
 }
 
 function readCachedEnvFileKey(filePath: string, key: string): string | undefined {
-	let mtimeMs: number;
-	let size: number;
-	let ino: number;
-	try {
-		const st = statSync(filePath);
-		mtimeMs = st.mtimeMs;
-		size = st.size;
-		ino = st.ino;
-	} catch {
-		ENV_FILE_CACHE.delete(filePath);
-		return undefined;
-	}
-	let entry = ENV_FILE_CACHE.get(filePath);
-	if (!entry || entry.mtimeMs !== mtimeMs || entry.size !== size || entry.ino !== ino) {
-		if (ENV_FILE_CACHE.size >= ENV_FILE_CACHE_MAX && !entry) {
-			const oldest = ENV_FILE_CACHE.keys().next().value;
-			if (oldest !== undefined) ENV_FILE_CACHE.delete(oldest);
-		}
-		entry = { mtimeMs, size, ino, values: new Map(), invalid: false };
-		ENV_FILE_CACHE.set(filePath, entry);
-	}
-	if (entry.invalid) return undefined;
+	const entry = ENV_FILE_CACHE.get(
+		filePath,
+		() => ({ values: new Map(), invalid: false }),
+		() => null,
+	);
+	if (!entry || entry.invalid) return undefined;
 	const lookupKey = process.platform === "win32" ? key.toUpperCase() : key;
 	if (entry.values.has(lookupKey)) return entry.values.get(lookupKey);
 	try {
@@ -241,7 +225,7 @@ export function reconstructOpenAlexAbstract(index: unknown): string | undefined 
 	if (count === 0) return undefined;
 	tokens.length = count;
 	const joined = tokens.join(" ");
-	const normalized = joined.includes("  ") || /[\t\r\n\u00a0]/.test(joined) ? joined.replace(/\s+/gu, " ").trim() : joined.trim();
+	const normalized = NON_SINGLE_SPACE_WS_RE.test(joined) ? joined.replace(/\s+/gu, " ").trim() : joined.trim();
 	return normalized || undefined;
 }
 

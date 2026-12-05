@@ -100,23 +100,64 @@ const truncateArtifact = (text: string): { text: string; truncated: boolean } =>
 const shortHashFromDigest = (digest: string): string => digest.slice("sha256:".length, "sha256:".length + 12);
 const shortHash = (value: string): string => shortHashFromDigest(sha256(value));
 const REALPATH_ROOT_CACHE = new Map<string, string>();
-const ARTIFACT_DIGEST_CACHE = new WeakMap<Artifact, { sig: number; contentHash: string; id: string }>();
+type CachedArtifactDigest =
+	| { kind: "text"; textRef: string; contentHash: string; id: string }
+	| { kind: "pages"; keys: readonly number[]; textRefs: readonly string[]; contentHash: string; id: string }
+	| { kind: "sections"; keys: readonly string[]; textRefs: readonly string[]; contentHash: string; id: string };
 
-function artifactQuickSig(artifact: Artifact): number {
-	if (artifact.kind === "text") return artifact.text.length;
-	if (artifact.kind === "pages") return artifact.pages.reduce((s, p) => s + p.text.length, 0) * 31 + artifact.pages.length;
-	return artifact.sections.reduce((s, sec) => s + sec.text.length, 0) * 37 + artifact.sections.length;
+const ARTIFACT_DIGEST_CACHE = new WeakMap<Artifact, CachedArtifactDigest>();
+
+function matchesArtifactCache(cached: CachedArtifactDigest, artifact: Artifact): boolean {
+	if (cached.kind !== artifact.kind) return false;
+	if (cached.kind === "text" && artifact.kind === "text") return cached.textRef === artifact.text;
+	if (cached.kind === "pages" && artifact.kind === "pages") {
+		if (cached.keys.length !== artifact.pages.length) return false;
+		for (let i = 0; i < artifact.pages.length; i += 1) {
+			const p = artifact.pages[i]!;
+			if (p.page !== cached.keys[i] || p.text !== cached.textRefs[i]) return false;
+		}
+		return true;
+	}
+	if (cached.kind === "sections" && artifact.kind === "sections") {
+		if (cached.keys.length !== artifact.sections.length) return false;
+		for (let i = 0; i < artifact.sections.length; i += 1) {
+			const s = artifact.sections[i]!;
+			if (s.section !== cached.keys[i] || s.text !== cached.textRefs[i]) return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+function buildArtifactCacheEntry(artifact: Artifact, contentHash: string, id: string): CachedArtifactDigest {
+	if (artifact.kind === "text") return { kind: "text", textRef: artifact.text, contentHash, id };
+	if (artifact.kind === "pages") {
+		return {
+			kind: "pages",
+			keys: artifact.pages.map((p) => p.page),
+			textRefs: artifact.pages.map((p) => p.text),
+			contentHash,
+			id,
+		};
+	}
+	return {
+		kind: "sections",
+		keys: artifact.sections.map((s) => s.section),
+		textRefs: artifact.sections.map((s) => s.text),
+		contentHash,
+		id,
+	};
 }
 
 function getArtifactDigest(artifact: Artifact, needText: boolean): { contentHash: string; id: string; text?: string } {
-	const sig = artifactQuickSig(artifact);
 	const cached = ARTIFACT_DIGEST_CACHE.get(artifact);
-	if (cached && cached.sig === sig && !needText) return cached;
+	const hit = cached !== undefined && matchesArtifactCache(cached, artifact);
+	if (hit && !needText) return cached;
 	const text = `${JSON.stringify(artifact)}\n`;
-	if (cached && cached.sig === sig) return { contentHash: cached.contentHash, id: cached.id, text };
+	if (hit) return { contentHash: cached.contentHash, id: cached.id, text };
 	const contentHash = sha256(text);
 	const id = `n-${shortHashFromDigest(contentHash)}`;
-	ARTIFACT_DIGEST_CACHE.set(artifact, { sig, contentHash, id });
+	ARTIFACT_DIGEST_CACHE.set(artifact, buildArtifactCacheEntry(artifact, contentHash, id));
 	return { contentHash, id, text };
 }
 
@@ -730,11 +771,10 @@ export function extractObservedIntegrityByDoi(input: {
 
 	for (const receipt of input.receipts ?? []) {
 		const cached = ARTIFACT_DIGEST_CACHE.get(receipt.artifact);
+		const cacheHit = cached !== undefined && matchesArtifactCache(cached, receipt.artifact);
 		const isIntegrityRaw = asRecord(receipt.raw)?.source === "integrity";
-		if (!isIntegrityRaw && (!cached || cached.sig !== artifactQuickSig(receipt.artifact))) continue;
-		const snapshotId = cached && cached.sig === artifactQuickSig(receipt.artifact)
-			? cached.id
-			: getArtifactDigest(receipt.artifact, false).id;
+		if (!isIntegrityRaw && !cacheHit) continue;
+		const snapshotId = cacheHit ? cached.id : getArtifactDigest(receipt.artifact, false).id;
 		if (!toolSnapshotIds.has(snapshotId)) continue;
 		scannedSnapshots.add(snapshotId);
 		if (receipt.artifact.kind !== "text") continue;

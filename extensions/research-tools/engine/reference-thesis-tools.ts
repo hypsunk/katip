@@ -114,30 +114,52 @@ export interface PiToolOutcome {
 	isError?: boolean;
 }
 
-function toJsonValue(value: unknown): JsonValue {
-	if (value === null || typeof value === "boolean" || typeof value === "string") return value;
-	if (typeof value === "number") return Number.isFinite(value) ? value : null;
-	if (value instanceof Date) return value.toISOString();
-	if (Array.isArray(value)) {
-		const out = new Array<JsonValue>(value.length);
-		for (let i = 0; i < value.length; i += 1) {
-			const item = value[i];
-			out[i] = item === undefined || typeof item === "function" || typeof item === "symbol" ? null : toJsonValue(item);
-		}
-		return out;
-	}
-	if (typeof value === "object") {
+const isJsonOmitted = (v: unknown): boolean => v === undefined || typeof v === "function" || typeof v === "symbol";
+
+function unwrapToJson(value: unknown, key: string): unknown {
+	if (value !== null && typeof value === "object") {
 		const toJSON = (value as { toJSON?: unknown }).toJSON;
-		if (typeof toJSON === "function") return toJsonValue(toJSON.call(value));
-		const out: JsonObject = {};
-		const rec = value as Record<string, unknown>;
-		for (const key in rec) {
-			if (!Object.hasOwn(rec, key)) continue;
-			const v = rec[key];
-			if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
-			out[key] = toJsonValue(v);
+		if (typeof toJSON === "function") return toJSON.call(value, key);
+	}
+	return value;
+}
+
+function toJsonValue(value: unknown, seen?: Set<object>, allowToJson = true): JsonValue {
+	const resolved = allowToJson ? unwrapToJson(value, "") : value;
+	if (resolved === null || typeof resolved === "boolean" || typeof resolved === "string") return resolved;
+	if (typeof resolved === "number") return Number.isFinite(resolved) ? (resolved === 0 ? 0 : resolved) : null;
+	if (typeof resolved === "bigint") throw new TypeError("Do not know how to serialize a BigInt");
+	if (typeof resolved === "object") {
+		if (resolved instanceof Number) {
+			const n = resolved.valueOf();
+			return Number.isFinite(n) ? (n === 0 ? 0 : n) : null;
 		}
-		return out;
+		if (resolved instanceof String) return resolved.valueOf();
+		if (resolved instanceof Boolean) return resolved.valueOf();
+		const active = seen ?? new Set<object>();
+		if (active.has(resolved)) throw new TypeError("Converting circular structure to JSON");
+		active.add(resolved);
+		try {
+			if (Array.isArray(resolved)) {
+				const out = new Array<JsonValue>(resolved.length);
+				for (let i = 0; i < resolved.length; i += 1) {
+					const item = unwrapToJson(resolved[i], String(i));
+					out[i] = isJsonOmitted(item) ? null : toJsonValue(item, active, false);
+				}
+				return out;
+			}
+			const out: JsonObject = {};
+			const rec = resolved as Record<string, unknown>;
+			for (const key in rec) {
+				if (!Object.hasOwn(rec, key)) continue;
+				const v = unwrapToJson(rec[key], key);
+				if (isJsonOmitted(v)) continue;
+				out[key] = toJsonValue(v, active, false);
+			}
+			return out;
+		} finally {
+			active.delete(resolved);
+		}
 	}
 	return null;
 }

@@ -225,7 +225,17 @@ export async function openFilePreviewOverlay(
 			totalRead += n;
 		}
 		const truncatedByBytes = totalRead > MAX_PREVIEW_BYTES;
-		const raw = buf.toString("utf8", 0, truncatedByBytes ? MAX_PREVIEW_BYTES : totalRead);
+		let decodeEnd = truncatedByBytes ? MAX_PREVIEW_BYTES : totalRead;
+		if (truncatedByBytes && decodeEnd > 0) {
+			let i = decodeEnd - 1;
+			while (i >= 0 && i >= decodeEnd - 3 && (buf[i]! & 0xc0) === 0x80) i -= 1;
+			if (i >= 0) {
+				const lead = buf[i]!;
+				const expected = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 0;
+				if (expected > 0 && decodeEnd - i < expected) decodeEnd = i;
+			}
+		}
+		const raw = buf.toString("utf8", 0, decodeEnd);
 		content = truncatedByBytes || raw.length > MAX_PREVIEW_BYTES
 			? `${raw.slice(0, MAX_PREVIEW_BYTES)}\n\n... [Önizleme ${Math.round(MAX_PREVIEW_BYTES / 1024)} KB sınırında kesildi]`
 			: raw;

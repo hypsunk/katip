@@ -76,7 +76,7 @@ export function createReferenceBrowserComponent(
 	done: (result: ReferenceBrowserSelection | undefined) => void,
 ): Component & Focusable {
 	const indexedEntries = entries.map(indexRefEntry);
-	const formattedCache = new Map<string, string>();
+	const formattedCache = new WeakMap<ReferenceLibraryEntry, Map<string, string>>();
 	let filter: IntegrityFilter = "all";
 	let styleIdx = 0;
 	let searchMode = false;
@@ -165,11 +165,15 @@ export function createReferenceBrowserComponent(
 			const current = filtered[selectedIndex];
 			const detail: string[] = [];
 			if (current) {
-				const fmtKey = `${style}\0${current.citekey}`;
-				let formatted = formattedCache.get(fmtKey);
+				let byStyle = formattedCache.get(current);
+				let formatted = byStyle?.get(style);
 				if (formatted === undefined) {
 					formatted = formatReferenceEntry(current, { style, locale: "tr-TR" });
-					formattedCache.set(fmtKey, formatted);
+					if (!byStyle) {
+						byStyle = new Map();
+						formattedCache.set(current, byStyle);
+					}
+					byStyle.set(style, formatted);
 				}
 				detail.push(boxRow(`${fg("dim", "Atıf:")} ${fg("accent", `[@${current.citekey}]`)} · ${fg("dim", "Bütünlük:")} ${labelStatusTr(current.integrity ?? "unverified")}${current.doi ? ` · DOI: ${current.doi}` : ""}`));
 				detail.push(boxRow(`${fg("dim", `${style.toUpperCase()}:`)} ${fg("text", formatted)}`));
