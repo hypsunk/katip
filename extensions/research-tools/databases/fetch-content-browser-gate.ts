@@ -1,9 +1,18 @@
-// `fetch_content` yedeğinin hata sınıflandırması ve gerçek Chrome tarayıcı
-// kapısı. Scrapling/akademik API katmanlarıyla paylaşılan "kurtarılabilir"
-// listeleri burada tutulur; tarayıcı yedeği yalnızca belge/WAF hatalarında,
-// SSRF/404/410/politika hatalarında asla denenmez.
+// `fetch_content` yedeğinin hata sınıflandırması ve isteğe bağlı yerel Chrome
+// tarayıcı kapısı. Güvenlik/uyumluluk: WAF, CAPTCHA, Turnstile, reCAPTCHA,
+// hCaptcha, Client Challenge ve HTTP 403 korumalı sayfalar için Scrapling ve
+// tarayıcı yedeği ASLA çalıştırılmaz; akademik URL'ler resmî API'lere gider,
+// akademik olmayanlar kullanıcıya dürüst hata mesajıyla hızlıca bildirilir.
 
 import { DOMAIN_POLICY_ERROR_PATTERNS } from "./fetch-content-helpers.js";
+
+export const GATED_ERROR_PATTERN =
+	/Blocked by Cloudflare|Client Challenge|reCAPTCHA|Turnstile|hCaptcha|CAPTCHA|\bHTTP\s+403\b/i;
+
+export function isWafOrAccessGate(args: { wafReason?: string; previousError?: string }): boolean {
+	if (args.wafReason) return true;
+	return Boolean(args.previousError && GATED_ERROR_PATTERN.test(args.previousError));
+}
 
 export const NON_RECOVERABLE_ERRORS = [
 	/^Blocked internal /i,
@@ -28,6 +37,7 @@ export const RECOVERABLE_ERRORS = [
 	/Client Challenge/i,
 	/Extracted content appears incomplete/i,
 	/Blocked by Cloudflare/i,
+	/\b(?:reCAPTCHA|Turnstile|hCaptcha|CAPTCHA)\b/i,
 	/PDF extraction failed/i,
 	/Invalid PDF structure/i,
 	/JavaScript-rendered/i,
@@ -61,10 +71,10 @@ function looksLikeDocumentPath(rawUrl: string): boolean {
 export function shouldTryBrowserFallback(args: { url: string; wafReason?: string; previousError?: string; enabled: boolean }): boolean {
 	if (!args.enabled) return false;
 	if (args.previousError && NON_RECOVERABLE_ERRORS.some((pattern) => pattern.test(args.previousError!))) return false;
-	if (args.wafReason) return true;
+	if (isWafOrAccessGate(args)) return false;
 	if (!args.previousError) return false;
 	if (/PDF extraction failed|Invalid PDF structure/i.test(args.previousError)) return true;
-	if (!/\bHTTP\s+(403|406|202)\b|Blocked by Cloudflare|Client Challenge/i.test(args.previousError)) return false;
-	if (/Blocked by Cloudflare|Client Challenge/i.test(args.previousError)) return true;
+	if (/JavaScript-rendered|content loads dynamically/i.test(args.previousError)) return true;
+	if (!/\bHTTP\s+(406|202)\b/i.test(args.previousError)) return false;
 	return looksLikeDocumentPath(args.url);
 }

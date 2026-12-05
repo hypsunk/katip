@@ -1,15 +1,50 @@
-// `fetch_content` PubMed düzeltmesi — PubMed HTML sayfası kısa, boş veya tarayıcı
-// doğrulama kabuğu olarak döndüğünde kaydın gerçek başlık/özet/üstverisini
-// NCBI E-utilities üzerinden getirir. Pi'nin belgelenmiş `tool_result`
-// dönüşümü kullanılır; web paketi yamalanmaz ve ikinci bir araç kaydedilmez.
-import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+// `fetch_content` PubMed/PMC ön-yönlendirme ve yedek kancası — `readable` kipinde
+// (kimlik doğrulamasız) PMC ve PubMed URL'lerini `tool_call` aşamasında ayırıp
+// HTML kazıma / reCAPTCHA tetiklemeden doğrudan resmî Europe PMC JATS XML,
+// NCBI BioC OA ve NCBI E-utilities API'lerinden getirir; domain policy kurallarına
+// uyar. Ön-yönlendirilmeyen (ör. `mode: "answer"` hatalı) çağrılar için `tool_result`
+// onarım katmanı korunur.
 import { join } from "node:path";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
+import { loadPiWebAccessConfig, type PiWebAccessConfig } from "../../../dist/pi/web-access.js";
 import { mapWithConcurrency } from "./database-utils.js";
-import { collectInputUrls, DOMAIN_POLICY_ERROR_PATTERNS, PDF_STUB_PATTERNS, stripPiWebFallbackOptions } from "./fetch-content-helpers.js";
+import {
+	annotateSummaryPdfStubs,
+	applyGenericPdfGuards,
+	buildRepairedFetchDetails,
+	guardGenericPdfFilename,
+	MAX_REPAIRED_INLINE_BYTES,
+	MAX_REPAIRED_INLINE_CHARS,
+	parseExtractedPdfStub,
+	readCachedFetchEntries,
+	rebuildBoundedFetchText,
+	type BoundedFetchTextResult,
+	type ExtractedPdfStubInfo,
+	type FetchEntry,
+	type GuardedPdfCopyResult,
+} from "./fetch-content-format.js";
+import {
+	collectInputUrls,
+	DOMAIN_POLICY_ERROR_PATTERNS,
+	extractRawErrorFromContent,
+	PDF_STUB_PATTERNS,
+	stripPiWebFallbackOptions,
+} from "./fetch-content-helpers.js";
+
+export {
+	annotateSummaryPdfStubs,
+	applyGenericPdfGuards,
+	buildRepairedFetchDetails,
+	guardGenericPdfFilename,
+	MAX_REPAIRED_INLINE_BYTES,
+	MAX_REPAIRED_INLINE_CHARS,
+	parseExtractedPdfStub,
+	rebuildBoundedFetchText,
+	type BoundedFetchTextResult,
+	type ExtractedPdfStubInfo,
+	type GuardedPdfCopyResult,
+};
 
 const PUBMED_HOST = "pubmed.ncbi.nlm.nih.gov";
 const PUBMED_PATH = /^\/(\d+)\/?$/;
@@ -20,25 +55,32 @@ const MIN_HEALTHY_CONTENT_CHARS = 200;
 const BOT_SHELL_MARKERS = ["Checking your browser", "reCAPTCHA", "DDoS-Guard", "cf-browser-verification"];
 // NCBI efetch tek istekte en fazla 100 kimlik kabul eder.
 const PMID_BATCH_SIZE = 100;
-// Tek hook çağrısında onarılacak en fazla PMID; fazlası açık hatayla işaretlenir.
+const MAX_PENDING_INTERCEPTS = 64;
+// Tek hook çağrısında onarılacak en fazla kimlik; fazlası açık hatayla işaretlenir.
 export const MAX_REPAIR_PMIDS = 200;
 export const MAX_REPAIR_PMCIDS = 8;
-/** Onarılan `fetch_content` yanıtlarının satır içi karakter/bayt üst sınırları (pi-web-access 30K varsayılanıyla uyumlu). */
-export const MAX_REPAIRED_INLINE_CHARS = 30_000;
-export const MAX_REPAIRED_INLINE_BYTES = 40_000;
-const WEB_SEARCH_CACHE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const MAX_WEB_SEARCH_CACHE_READ_BYTES = 32 * 1024 * 1024;
-const GENERIC_PDF_STEMS = new Set([
-	"powerpoint-presentation", "presentation", "document", "untitled", "slide", "slides",
-	"microsoft-word", "word-document", "download", "file", "article", "paper", "report",
-	"manuscript", "pdf", "index", "fulltext", "default", "output", "temp", "tmp", "book", "draft",
-]);
+
 const ABSTRACT_HEADING = "PubMed kaydı — özet ve üstveri; tam metin değil";
 const API_NOTE = "PubMed HTML sayfası kullanılabilir içerik vermedi; kayıt NCBI E-utilities üstveri/özet API'sinden alındı. Bu bir özet ve üstveri kaydıdır, açılmış tam metin değildir.";
+const PUBMED_PREROUTED_NOTE = "PubMed URL'si HTML kazıma yerine doğrudan resmî NCBI E-utilities üstveri/özet API'sine ön-yönlendirildi. Bu bir özet ve üstveri kaydıdır, açılmış tam metin değildir.";
 const PMC_FULLTEXT_NOTE = "PMC HTML sayfası dinamik/JS engeli verdi; tam metin KATIP Europe PMC / NCBI BioC açık erişim API'sinden alındı.";
 const PMC_ABSTRACT_NOTE = "PMC HTML sayfası dinamik/JS engeli verdi ve tam metin XML açık erişimde değildi; özet ve üstveri Europe PMC API'sinden alındı (tam metin değil).";
+const PMC_PREROUTED_FULLTEXT_NOTE = "PMC URL'si HTML kazıma ve reCAPTCHA tetiklemekten kaçınmak için doğrudan resmî Europe PMC / NCBI BioC açık erişim API'sine ön-yönlendirildi.";
+const PMC_PREROUTED_ABSTRACT_NOTE = "PMC URL'si doğrudan resmî Europe PMC / NCBI BioC açık erişim API'sine ön-yönlendirildi; tam metin XML açık erişimde değildi, özet ve üstveri döndürüldü (tam metin değil).";
 
-type FetchEntry = Record<string, unknown>;
+export type PubMedFetchFallbackOptions = {
+	readEnv?: (key: string) => string | undefined;
+	loadConfig?: () => PiWebAccessConfig;
+	pdfDir?: string;
+};
+
+type InterceptedTarget = { index: number; url: string; kind: "pubmed" | "pmc"; id: string };
+type PendingIntercept = {
+	originalUrls: string[];
+	remainingUrls: string[];
+	intercepted: InterceptedTarget[];
+};
+type ParsedDomainPolicy = { allow: string[]; deny: string[] } | "fail-closed";
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -49,8 +91,87 @@ function stringField(record: Record<string, unknown> | undefined, key: string): 
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function normalizePolicyHost(raw: string): string | undefined {
+	const host = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+	if (!host || /\s|[\\/?:#@]/.test(host) || host.length > 253) return undefined;
+	return host;
+}
+
+function parseDomainList(value: unknown): string[] | undefined {
+	if (value === undefined || value === null) return [];
+	if (!Array.isArray(value)) return undefined;
+	const out: string[] = [];
+	for (const item of value) {
+		if (typeof item !== "string") return undefined;
+		const normalized = normalizePolicyHost(item);
+		if (!normalized) return undefined;
+		out.push(normalized);
+	}
+	return out;
+}
+
+function readFetchDomainPolicy(options: PubMedFetchFallbackOptions): ParsedDomainPolicy {
+	try {
+		const agentDir = (options.readEnv ? options.readEnv("PI_CODING_AGENT_DIR") : process.env.PI_CODING_AGENT_DIR)?.trim();
+		const config = options.loadConfig
+			? options.loadConfig()
+			: loadPiWebAccessConfig(agentDir ? join(agentDir, "web-search.json") : undefined);
+		const rawFetch = config.fetchContent as unknown;
+		if (rawFetch === undefined || rawFetch === null) return { allow: [], deny: [] };
+		const fetchRec = asRecord(rawFetch);
+		if (!fetchRec) return "fail-closed";
+		const rawPolicy = fetchRec.domainPolicy;
+		if (rawPolicy === undefined || rawPolicy === null) return { allow: [], deny: [] };
+		const policyRec = asRecord(rawPolicy);
+		if (!policyRec) return "fail-closed";
+		const allow = parseDomainList(policyRec.allow);
+		const deny = parseDomainList(policyRec.deny);
+		if (!allow || !deny) return "fail-closed";
+		return { allow, deny };
+	} catch {
+		return "fail-closed";
+	}
+}
+
+function domainMatches(hostname: string, entry: string): boolean {
+	return hostname === entry || hostname.endsWith(`.${entry}`);
+}
+
+function isAllowedByDomainPolicy(rawUrl: string, policy: ParsedDomainPolicy): boolean {
+	if (policy === "fail-closed") return false;
+	if (policy.allow.length === 0 && policy.deny.length === 0) return true;
+	let hostname: string;
+	try {
+		hostname = new URL(rawUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+	} catch {
+		return false;
+	}
+	if (policy.deny.some((entry) => domainMatches(hostname, entry))) return false;
+	if (policy.allow.length > 0 && !policy.allow.some((entry) => domainMatches(hostname, entry))) return false;
+	return true;
+}
+
+/** `pi-web-access/fetch-params.ts` önceliğiyle (`urls` doluysa `url` yok sayılır) tekil URL listesini çıkarır. */
+function collectNormalizedCallUrls(input: Record<string, unknown>): string[] {
+	const seen = new Set<string>();
+	const list: string[] = [];
+	if (Array.isArray(input.urls)) {
+		for (const item of input.urls) {
+			if (typeof item !== "string") continue;
+			const clean = item.trim();
+			if (clean && !seen.has(clean)) {
+				seen.add(clean);
+				list.push(clean);
+			}
+		}
+	}
+	if (list.length > 0) return list;
+	if (typeof input.url === "string" && input.url.trim()) return [input.url.trim()];
+	return [];
+}
+
 /** Yalnız tam host `pubmed.ncbi.nlm.nih.gov` ve `/<pmid>` yolu PubMed kaydıdır. */
-function pubmedPmid(url: string): string | undefined {
+export function pubmedPmid(url: string): string | undefined {
 	let parsed: URL;
 	try {
 		parsed = new URL(url);
@@ -62,7 +183,7 @@ function pubmedPmid(url: string): string | undefined {
 	return PUBMED_PATH.exec(parsed.pathname)?.[1];
 }
 
-/** `pmc.ncbi.nlm.nih.gov/articles/PMC...` ve `ncbi.nlm.nih.gov/pmc/articles/PMC...` yollarını tanır. */
+/** `pmc.ncbi.nlm.nih.gov/articles/PMC...` ve `ncbi.nlm.nih.gov/pmc/articles/PMC...` (alt `/pdf/` yolları dâhil) yollarını tanır. */
 export function pmcIdFromUrl(url: string): string | undefined {
 	let parsed: URL;
 	try {
@@ -143,7 +264,7 @@ function recordContent(record: Record<string, unknown>): string {
 	return lines.join("\n");
 }
 
-/** Onarım gereken PMID'ler için tek toplu efetch; kayıtlar dönen `pmid` ile eşlenir. */
+/** Onarım/ön-yönlendirme gereken PMID'ler için tek toplu efetch; kayıtlar dönen `pmid` ile eşlenir. */
 async function fetchRecords(pmids: string[], signal?: AbortSignal): Promise<{ records: Map<string, Record<string, unknown>>; endpoints: string[]; failedPmids: Map<string, string> }> {
 	const records = new Map<string, Record<string, unknown>>();
 	const endpoints: string[] = [];
@@ -179,281 +300,6 @@ async function fetchRecords(pmids: string[], signal?: AbortSignal): Promise<{ re
 		}
 	}
 	return { records, endpoints, failedPmids };
-}
-
-export type ExtractedPdfStubInfo = { path: string; basename: string; pages?: number; chars?: number; genericFilename: boolean };
-
-export function parseExtractedPdfStub(content: string): ExtractedPdfStubInfo | undefined {
-	if (!content) return undefined;
-	const rawPath = (/^PDF extracted(?: and)? saved to:\s*([^\r\n]+)/im.exec(content) ?? /^PDF (?:extracted|saved) to:\s*([^\r\n]+)/im.exec(content))?.[1]?.trim();
-	if (!rawPath) return undefined;
-	const base = rawPath.split(/[\\/]/).pop()?.trim() || rawPath;
-	const stem = base.replace(/\.[^.]+$/, "").toLowerCase().replace(/[_\s]+/g, "-").replace(/-\d+$/, "");
-	const pages = Number(/^Pages:\s*(\d+)/im.exec(content)?.[1]);
-	const chars = Number(/^Characters:\s*(\d+)/im.exec(content)?.[1]);
-	return {
-		path: rawPath, basename: base,
-		...(Number.isFinite(pages) ? { pages } : {}), ...(Number.isFinite(chars) ? { chars } : {}),
-		genericFilename: GENERIC_PDF_STEMS.has(stem),
-	};
-}
-
-const formatGenericPdfWarning = (base: string): string =>
-	`Genel PDF dosya adı (${base}); aynı oturumdaki başka bir PDF bu dosyanın üzerine yazabilir — okumadan önce ilk satırdaki Source URL'sini doğrulayın.`;
-
-function resolvePiWebCacheDir(readEnv?: (key: string) => string | undefined): string {
-	const getEnv = (key: string): string | undefined => (readEnv ? (readEnv(key) ?? process.env[key]) : process.env[key])?.trim() || undefined;
-	const direct = getEnv("PI_WEB_ACCESS_CACHE_ROOT") ?? getEnv("PI_CODING_AGENT_DIR");
-	if (direct) return join(direct, "web-search-cache");
-	const legacy = join(homedir(), ".pi");
-	const primary = getEnv("XDG_CONFIG_HOME") ? join(getEnv("XDG_CONFIG_HOME")!, "pi") : join(homedir(), ".pi", "agent");
-	return join(!existsSync(join(primary, "web-search.json")) && existsSync(join(legacy, "web-search.json")) ? legacy : primary, "web-search-cache");
-}
-
-function readCachedFetchEntries(responseId: string, readEnv?: (key: string) => string | undefined): FetchEntry[] | undefined {
-	if (!WEB_SEARCH_CACHE_ID_RE.test(responseId)) return undefined;
-	const dir = resolvePiWebCacheDir(readEnv);
-	const filePath = join(dir, `${responseId}.json`);
-	try {
-		const dirStat = lstatSync(dir);
-		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return undefined;
-		const fileStat = lstatSync(filePath);
-		if (fileStat.isSymbolicLink() || !fileStat.isFile() || fileStat.size > MAX_WEB_SEARCH_CACHE_READ_BYTES) return undefined;
-		const parsed = asRecord(JSON.parse(readFileSync(filePath, "utf8")));
-		if (!parsed || parsed.id !== responseId || parsed.type !== "fetch" || !Array.isArray(parsed.urls)) return undefined;
-		return parsed.urls.map((raw) => ({ ...(asRecord(raw) ?? {}) }));
-	} catch { return undefined; }
-}
-
-/** `pi-web-access` özet kipinde gizlenen PDF yollarını ve genel PDF dosya adı uyarılarını satır içine ekler. */
-export function annotateSummaryPdfStubs<T extends { type: string; text?: string }>(
-	contentParts: readonly T[],
-	entries: readonly FetchEntry[],
-	details: Record<string, unknown> | undefined,
-	readEnv?: (key: string) => string | undefined,
-): T[] | undefined {
-	const textIdx = contentParts.findIndex((p) => p.type === "text" && typeof p.text === "string");
-	const rawText = textIdx >= 0 ? (contentParts[textIdx]!.text ?? "") : "";
-	if (!rawText) return undefined;
-	const responseId = stringField(details, "responseId");
-	if (responseId && rawText.includes("## Fetched URLs") && rawText.includes("get_search_content")) {
-		const allInline = entries.length > 0 && entries.every((e) => Boolean(stringField(e, "error")) || (typeof e.content === "string" && e.content.length > 0));
-		const cached = allInline ? undefined : readCachedFetchEntries(responseId, readEnv);
-		const effective = cached ? (entries.length === cached.length ? entries.map((e, i) => ((typeof e.content === "string" && e.content.length > 0) ? e : cached[i]!)) : cached) : entries;
-		const stubs = new Map<number, { title: string; stub: ExtractedPdfStubInfo }>();
-		effective.forEach((entry, index) => {
-			if (stringField(entry, "error")) return;
-			const stub = parseExtractedPdfStub(typeof entry.content === "string" ? entry.content : "");
-			if (stub && !rawText.includes(stub.path)) stubs.set(index, { title: stringField(entry, "title") ?? stringField(entry, "url") ?? `URL #${index}`, stub });
-		});
-		if (stubs.size === 0) return undefined;
-		const formatNote = (index: number, stub: ExtractedPdfStubInfo): string => {
-			const stats = [stub.pages ? `${stub.pages} sayfa` : "", stub.chars ? `${stub.chars} karakter` : ""].filter(Boolean).join(", ");
-			const warn = stub.genericFilename ? ` Uyarı: ${formatGenericPdfWarning(stub.basename)}` : "";
-			return `  - PDF extracted and saved to: ${stub.path}${stats ? ` (${stats})` : ""} — doğrudan \`read\` / \`document_search\` ile okuyun (urlIndex: ${index}); HTML'i yeniden getirmeye gerek yok.${warn}`;
-		};
-		const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
-		const out: string[] = [];
-		let inList = false;
-		let bulletIndex = 0;
-		const placed = new Set<number>();
-		for (const line of rawText.split(/\r?\n/)) {
-			if (line.trim() === "## Fetched URLs") { inList = true; out.push(line); continue; }
-			if (inList && line.trim() === "---") inList = false;
-			out.push(line);
-			if (inList && line.startsWith("- ") && bulletIndex < effective.length) {
-				let matched = -1;
-				for (let p = bulletIndex; p < effective.length; p += 1) {
-					const cur = effective[p]!;
-					const u = stringField(cur, "url");
-					const t = stringField(cur, "title");
-					if ((t && line.startsWith(`- ${t} (`)) || (u && (line.startsWith(`- ${u} (`) || line.startsWith(`- ${u}: Error - `)))) { matched = p; break; }
-				}
-				if (matched >= 0) {
-					const found = stubs.get(matched);
-					if (found) { out.push(formatNote(matched, found.stub)); placed.add(matched); }
-					bulletIndex = matched + 1;
-				}
-			}
-		}
-		const unplaced = [...stubs.entries()].filter(([idx]) => !placed.has(idx));
-		let nextText = out.join(eol);
-		if (unplaced.length > 0) {
-			const block = ["### Kaydedilen PDF Çıktıları", ...unplaced.map(([idx, item]) => `- [${idx}] ${item.title}${eol}${formatNote(idx, item.stub)}`)].join(eol);
-			const sep = nextText.lastIndexOf(`${eol}---`);
-			nextText = sep >= 0 ? `${nextText.slice(0, sep)}${eol}${eol}${block}${nextText.slice(sep)}` : `${nextText.trimEnd()}${eol}${eol}${block}`;
-		}
-		return contentParts.map((p, i) => (i === textIdx ? { ...p, text: nextText } : p));
-	}
-	const inlineStub = parseExtractedPdfStub(rawText);
-	if (inlineStub?.genericFilename && !rawText.includes("Genel PDF dosya adı (")) {
-		const nextText = `${rawText.trimEnd()}\n\n> Uyarı: ${formatGenericPdfWarning(inlineStub.basename)}`;
-		return contentParts.map((p, i) => (i === textIdx ? { ...p, text: nextText } : p));
-	}
-	return undefined;
-}
-
-const countTextLines = (text: string): number => (text ? text.split("\n").length : 0);
-
-const stripTrailingHighSurrogate = (text: string): string => {
-	const code = text.length > 0 ? text.charCodeAt(text.length - 1) : 0;
-	return code >= 0xd800 && code <= 0xdbff ? text.slice(0, -1) : text;
-};
-
-function clipAtCleanBoundary(text: string, limit: number): string {
-	if (limit <= 0) return "";
-	if (text.length <= limit) return text;
-	const slice = text.slice(0, limit);
-	const nextChar = text.charAt(limit);
-	if (nextChar && !/[\s.,;:!?)\]}]/.test(nextChar)) {
-		const lastNl = slice.lastIndexOf("\n");
-		if (lastNl >= Math.floor(limit * 0.7)) return stripTrailingHighSurrogate(slice.slice(0, lastNl).trimEnd());
-		const lastSpace = slice.lastIndexOf(" ");
-		if (lastSpace >= Math.floor(limit * 0.6)) return stripTrailingHighSurrogate(slice.slice(0, lastSpace).trimEnd());
-	}
-	return stripTrailingHighSurrogate(slice.trimEnd());
-}
-
-function trimToUtf8Bytes(text: string, maxBytes: number): string {
-	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-	let lo = 0;
-	let hi = text.length;
-	while (lo < hi) {
-		const mid = Math.ceil((lo + hi) / 2);
-		if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) lo = mid;
-		else hi = mid - 1;
-	}
-	return stripTrailingHighSurrogate(text.slice(0, lo));
-}
-
-function persistRepairedFetchText(fullText: string, cacheDir?: string): string | undefined {
-	const dir = cacheDir ?? join(tmpdir(), "katip-fetch-cache");
-	try {
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		const stat = lstatSync(dir);
-		if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
-		const filePath = join(dir, `katip-fetch-${randomUUID()}.md`);
-		writeFileSync(filePath, fullText, { flag: "wx", mode: 0o600, encoding: "utf8" });
-		return filePath;
-	} catch { return undefined; }
-}
-
-export type BoundedFetchTextResult = {
-	text: string; truncated: boolean; totalBytes: number; shownBytes: number;
-	totalLines: number; shownLines: number; fullTextPath?: string;
-};
-
-/** Onarılmış `fetch_content` çıktısını güvenli satır içi sınırla oluşturur; aşılırsa tam metni diske yazar. */
-export function rebuildBoundedFetchText(
-	entries: readonly FetchEntry[],
-	options: { maxChars?: number; maxBytes?: number; cacheDir?: string; persist?: boolean } = {},
-): BoundedFetchTextResult {
-	const maxChars = Math.max(256, Math.floor(options.maxChars ?? MAX_REPAIRED_INLINE_CHARS));
-	const maxBytes = Math.max(256, Math.floor(options.maxBytes ?? MAX_REPAIRED_INLINE_BYTES));
-	const bulletLines = entries.map((entry) => {
-		const url = stringField(entry, "url") ?? "";
-		const error = stringField(entry, "error");
-		if (error) return `- ${url}: Error - ${error}`;
-		return `- ${stringField(entry, "title") ?? url} (${(typeof entry.content === "string" ? entry.content : "").length} chars)`;
-	});
-	const bodyItems: Array<{ heading: string; content: string }> = [];
-	for (const entry of entries) {
-		if (stringField(entry, "error")) continue;
-		const raw = typeof entry.content === "string" ? entry.content : "";
-		const stub = parseExtractedPdfStub(raw);
-		const body = stub?.genericFilename && !raw.includes("Genel PDF dosya adı (") ? `${raw.trimEnd()}\n\n> Uyarı: ${formatGenericPdfWarning(stub.basename)}` : raw;
-		bodyItems.push({ heading: stringField(entry, "title") ?? stringField(entry, "url") ?? "İçerik", content: body });
-	}
-	const fullLines: string[] = ["## Fetched URLs", "", ...bulletLines, "", "---", ""];
-	for (const item of bodyItems) fullLines.push(`## ${item.heading}`, "", item.content, "");
-	const fullText = fullLines.join("\n");
-	const totalBytes = Buffer.byteLength(fullText, "utf8");
-	const totalLines = countTextLines(fullText);
-	if (fullText.length <= maxChars && totalBytes <= maxBytes) {
-		return { text: fullText, truncated: false, totalBytes, shownBytes: totalBytes, totalLines, shownLines: totalLines };
-	}
-	const fullTextPath = options.persist === false ? undefined : persistRepairedFetchText(fullText, options.cacheDir);
-	const notice = fullTextPath
-		? `> Satır içi çıktı bağlam bütçesi için kısaltıldı (${fullText.length} karakter / ${totalBytes} bayt). Tam metin: ${fullTextPath}\n> Kalan içeriği \`read\` (\`offset\`/\`limit\`) veya \`document_search\` ile okuyun; gerekirse URL'leri tek tek \`fetch_content\` ile getirin.`
-		: `> Satır içi çıktı bağlam bütçesi için kısaltıldı (${fullText.length} karakter / ${totalBytes} bayt). Tam içerik için URL'leri tek tek \`fetch_content\` ile getirin.`;
-	const headerCap = Math.min(Math.floor(maxChars * 0.35), 8_000);
-	const keptBullets: string[] = [];
-	let headerChars = "## Fetched URLs\n\n".length;
-	for (let i = 0; i < bulletLines.length; i += 1) {
-		const rawLine = bulletLines[i]!;
-		const line = rawLine.length > 320 ? `${stripTrailingHighSurrogate(rawLine.slice(0, 317))}...` : rawLine;
-		if (keptBullets.length > 0 && headerChars + line.length + 1 > headerCap) { keptBullets.push(`- ... (+${bulletLines.length - i} URL daha)`); break; }
-		keptBullets.push(line);
-		headerChars += line.length + 1;
-	}
-	const prefix = ["## Fetched URLs", "", ...keptBullets, "", notice, "", "---", ""].join("\n");
-	const suffixTemplateLen = (fullTextPath ? fullTextPath.length : 0) + 64;
-	const overhead = bodyItems.reduce((sum, item) => sum + Math.min(item.heading.length, 160) + 12 + suffixTemplateLen, 0);
-	const allowances = new Array<number>(bodyItems.length).fill(0);
-	const order = bodyItems.map((item, i) => ({ i, len: item.content.length })).sort((a, b) => a.len - b.len);
-	const avgBpc = Math.max(1, totalBytes / Math.max(1, fullText.length));
-	const charBudget = Math.min(maxChars, Math.floor(maxBytes / avgBpc));
-	let rem = Math.max(0, charBudget - prefix.length - overhead - 32);
-	for (let k = 0; k < order.length; k += 1) {
-		const grant = Math.min(order[k]!.len, Math.floor(rem / (order.length - k)));
-		allowances[order[k]!.i] = grant;
-		rem -= grant;
-	}
-	const loc = fullTextPath ? `; tam metin: ${fullTextPath}` : "";
-	const parts: string[] = [prefix];
-	for (let i = 0; i < bodyItems.length; i += 1) {
-		const item = bodyItems[i]!;
-		const heading = item.heading.length > 160 ? `${stripTrailingHighSurrogate(item.heading.slice(0, 157))}...` : item.heading;
-		const allow = allowances[i]!;
-		if (allow >= item.content.length) parts.push(`## ${heading}\n\n${item.content}\n`);
-		else if (allow < 80) parts.push(`## ${heading}\n\n*[İçerik satır içi bütçe nedeniyle atlandı (${item.content.length} karakter)${loc}]*\n`);
-		else {
-			const clipped = clipAtCleanBoundary(item.content, allow);
-			parts.push(`## ${heading}\n\n${clipped}\n\n*[... +${Math.max(0, item.content.length - clipped.length)} karakter kırpıldı${loc}]*\n`);
-		}
-	}
-	let text = parts.join("\n").trimEnd();
-	const footer = fullTextPath ? `\n\n[kırpıldı; tam metin: ${fullTextPath}]` : "\n\n[kırpıldı]";
-	if (text.length > maxChars || Buffer.byteLength(text, "utf8") > maxBytes) {
-		const keepChars = maxChars - footer.length;
-		const keepBytes = maxBytes - Buffer.byteLength(footer, "utf8");
-		if (keepChars > 0 && keepBytes > 0) {
-			let head = clipAtCleanBoundary(text, keepChars);
-			if (Buffer.byteLength(head, "utf8") > keepBytes) head = trimToUtf8Bytes(head, keepBytes).trimEnd();
-			text = `${stripTrailingHighSurrogate(head)}${footer}`;
-		} else {
-			text = stripTrailingHighSurrogate(trimToUtf8Bytes(text.slice(0, maxChars), maxBytes));
-		}
-	}
-	return { text, truncated: true, totalBytes, shownBytes: Buffer.byteLength(text, "utf8"), totalLines, shownLines: countTextLines(text), ...(fullTextPath ? { fullTextPath } : {}) };
-}
-
-export function buildRepairedFetchDetails(
-	prevDetails: unknown,
-	entries: readonly FetchEntry[],
-	built: BoundedFetchTextResult,
-	options: { includeUrlErrors?: boolean } = {},
-): { details: Record<string, unknown>; successful: number } {
-	const successful = entries.filter((entry) => !stringField(entry, "error")).length;
-	const totalChars = entries.reduce((sum, entry) => sum + (typeof entry.content === "string" ? entry.content.length : 0), 0);
-	const details: Record<string, unknown> = { ...(asRecord(prevDetails) ?? {}) };
-	for (const k of ["responseId", "truncated", "totalBytes", "totalLines", "shownBytes", "shownLines", "fullTextPath"]) delete details[k];
-	details.urls = entries.map((entry) => stringField(entry, "url") ?? "");
-	if (options.includeUrlErrors) details.urlErrors = entries.map((entry) => stringField(entry, "error") ?? null);
-	details.urlCount = entries.length;
-	details.successful = successful;
-	details.totalChars = totalChars;
-	if (built.truncated) {
-		Object.assign(details, { truncated: true, totalBytes: built.totalBytes, totalLines: built.totalLines, shownBytes: built.shownBytes, shownLines: built.shownLines, ...(built.fullTextPath ? { fullTextPath: built.fullTextPath } : {}) });
-	}
-	if (entries.length === 1) {
-		const only = entries[0]!;
-		details.title = stringField(only, "title") ?? "";
-		const onlyErr = stringField(only, "error");
-		if (onlyErr) details.error = onlyErr;
-		else delete details.error;
-	}
-	return { details, successful };
 }
 
 function formatPmcSections(record: Record<string, unknown>, sourceLabel: string): string {
@@ -510,10 +356,13 @@ function formatPmcSections(record: Record<string, unknown>, sourceLabel: string)
 async function fetchPmcArticle(
 	pmcid: string,
 	signal?: AbortSignal,
+	options: { preRouted?: boolean } = {},
 ): Promise<{ title?: string; content: string; contentScope: "fulltext" | "abstract"; endpoints: string[]; note: string } | { error: string }> {
 	const endpoints: string[] = [];
 	let epmcRecord: Record<string, unknown> | undefined;
 	const errors: string[] = [];
+	const fullTextNote = options.preRouted ? PMC_PREROUTED_FULLTEXT_NOTE : PMC_FULLTEXT_NOTE;
+	const abstractNote = options.preRouted ? PMC_PREROUTED_ABSTRACT_NOTE : PMC_ABSTRACT_NOTE;
 
 	try {
 		const { searchEuropePmcFullText } = await import("./science-database-europepmc-fulltext.js");
@@ -531,7 +380,7 @@ async function fetchPmcArticle(
 					content: formatPmcSections(first, "Europe PMC JATS XML"),
 					contentScope: "fulltext",
 					endpoints,
-					note: PMC_FULLTEXT_NOTE,
+					note: fullTextNote,
 				};
 			}
 		}
@@ -553,7 +402,7 @@ async function fetchPmcArticle(
 				content: formatPmcSections(first, "NCBI BioC OA"),
 				contentScope: "fulltext",
 				endpoints,
-				note: PMC_FULLTEXT_NOTE,
+				note: fullTextNote,
 			};
 		}
 	} catch (error) {
@@ -566,7 +415,7 @@ async function fetchPmcArticle(
 			content: formatPmcSections(epmcRecord, "Europe PMC"),
 			contentScope: "abstract",
 			endpoints,
-			note: PMC_ABSTRACT_NOTE,
+			note: abstractNote,
 		};
 	}
 
@@ -577,154 +426,312 @@ async function fetchPmcArticle(
 	};
 }
 
-export function registerPubMedFetchFallback(pi: ExtensionAPI): void {
+function hydrateRemainingEntries(
+	rawEntries: FetchEntry[],
+	pending: PendingIntercept,
+	eventContent: unknown,
+	eventDetails: unknown,
+	readEnv?: (key: string) => string | undefined,
+): FetchEntry[] {
+	if (pending.remainingUrls.length === 0) return [];
+	const detailsRec = asRecord(eventDetails);
+	const responseId = stringField(detailsRec, "responseId");
+	let effective = rawEntries;
+	const missingInline = effective.length < pending.remainingUrls.length
+		|| effective.some((e) => !stringField(e, "error") && !(typeof e.content === "string" && e.content.length > 0));
+	if (responseId && missingInline) {
+		const cached = readCachedFetchEntries(responseId, readEnv);
+		if (cached) {
+			effective = effective.length === cached.length
+				? effective.map((e, i) => ((typeof e.content === "string" && e.content.length > 0) || stringField(e, "error") ? e : cached[i]!))
+				: cached;
+		}
+	}
+	if (effective.length === pending.remainingUrls.length) return effective;
+	const byUrl = new Map<string, FetchEntry[]>();
+	for (const entry of effective) {
+		const key = stringField(entry, "url") ?? "";
+		const bucket = byUrl.get(key) ?? [];
+		bucket.push(entry);
+		byUrl.set(key, bucket);
+	}
+	const fallbackErr = stringField(detailsRec, "error");
+	const matched: FetchEntry[] = [];
+	const consumed = new Set<FetchEntry>();
+	for (const remUrl of pending.remainingUrls) {
+		const bucket = byUrl.get(remUrl);
+		const hit = bucket?.shift();
+		if (hit) {
+			matched.push(hit);
+			consumed.add(hit);
+			continue;
+		}
+		const rawErr = extractRawErrorFromContent(eventContent, remUrl) ?? fallbackErr ?? "fetch failed";
+		matched.push({ url: remUrl, title: "", content: "", error: rawErr });
+	}
+	for (const entry of effective) {
+		if (!consumed.has(entry)) matched.push(entry);
+	}
+	return matched;
+}
+
+async function resolvePubMedEntries(
+	entries: FetchEntry[],
+	targetIndexes: number[],
+	preRoutedIndexes: ReadonlySet<number>,
+	signal?: AbortSignal,
+): Promise<void> {
+	const pmids: string[] = [];
+	for (const index of targetIndexes) {
+		const pmid = pubmedPmid(stringField(entries[index], "url") ?? "");
+		if (pmid && !pmids.includes(pmid)) pmids.push(pmid);
+	}
+	const requested = pmids.slice(0, MAX_REPAIR_PMIDS);
+	const overLimit = new Set(pmids.slice(MAX_REPAIR_PMIDS));
+	const { records, endpoints, failedPmids } = await fetchRecords(requested, signal);
+
+	for (const index of targetIndexes) {
+		const entry = entries[index]!;
+		const url = stringField(entry, "url") ?? "";
+		const pmid = pubmedPmid(url);
+		const record = pmid ? records.get(pmid) : undefined;
+		if (!record) {
+			const batchError = pmid ? failedPmids.get(pmid) : undefined;
+			const reason = pmid && overLimit.has(pmid)
+				? `PubMed onarım sınırı (${MAX_REPAIR_PMIDS} PMID) aşıldı; PMID ${pmid} getirilmedi.`
+				: batchError
+				? `PubMed API isteği başarısız: ${batchError}`
+				: `PubMed API'si ${pmid ? `PMID ${pmid}` : "bu URL"} için kayıt döndürmedi.`;
+			const previous = preRoutedIndexes.has(index) ? undefined : stringField(entry, "error");
+			const cleanedPrev = previous ? stripPiWebFallbackOptions(previous).cleaned : undefined;
+			entries[index] = { ...entry, url, title: stringField(entry, "title") ?? "", content: "", error: cleanedPrev ? `${reason} Önceki hata: ${cleanedPrev}` : reason };
+			continue;
+		}
+		entries[index] = {
+			...entry,
+			url,
+			title: stringField(record, "title") ?? stringField(entry, "title") ?? url,
+			content: recordContent(record),
+			error: null,
+			contentScope: "abstract",
+			provenance: { endpoints, note: preRoutedIndexes.has(index) ? PUBMED_PREROUTED_NOTE : API_NOTE },
+		};
+	}
+}
+
+async function resolvePmcEntries(
+	entries: FetchEntry[],
+	targetItems: Array<{ index: number; pmcid: string }>,
+	preRoutedIndexes: ReadonlySet<number>,
+	signal?: AbortSignal,
+): Promise<void> {
+	const uniquePmcids: string[] = [];
+	const preRoutedPmcids = new Set<string>();
+	for (const item of targetItems) {
+		if (!uniquePmcids.includes(item.pmcid)) uniquePmcids.push(item.pmcid);
+		if (preRoutedIndexes.has(item.index)) preRoutedPmcids.add(item.pmcid);
+	}
+	const overLimitPmc = new Set(uniquePmcids.slice(MAX_REPAIR_PMCIDS));
+	const pmcResults = new Map<string, Awaited<ReturnType<typeof fetchPmcArticle>>>();
+	const targetPmcids = uniquePmcids.slice(0, MAX_REPAIR_PMCIDS);
+	const fetchedPmc = await mapWithConcurrency(targetPmcids, 3, async (pmcid) => {
+		if (signal?.aborted) return undefined;
+		return { pmcid, outcome: await fetchPmcArticle(pmcid, signal, { preRouted: preRoutedPmcids.has(pmcid) }) };
+	});
+	for (const item of fetchedPmc) {
+		if (item) pmcResults.set(item.pmcid, item.outcome);
+	}
+	for (const item of targetItems) {
+		const entry = entries[item.index]!;
+		const url = stringField(entry, "url") ?? "";
+		const outcome = pmcResults.get(item.pmcid);
+		if (!outcome || "error" in outcome) {
+			const reason = outcome && "error" in outcome
+				? outcome.error
+				: overLimitPmc.has(item.pmcid)
+				? `PMC onarım sınırı (${MAX_REPAIR_PMCIDS} PMCID) aşıldı; ${item.pmcid} getirilmedi.`
+				: `PMC tam metin kurtarma iptal edildi (${item.pmcid}).`;
+			const previous = preRoutedIndexes.has(item.index) ? undefined : stringField(entry, "error");
+			const cleanedPrev = previous ? stripPiWebFallbackOptions(previous).cleaned : undefined;
+			entries[item.index] = { ...entry, url, title: stringField(entry, "title") ?? "", content: "", error: cleanedPrev ? `${reason} Önceki hata: ${cleanedPrev}` : reason };
+			continue;
+		}
+		const note = preRoutedIndexes.has(item.index)
+			? (outcome.contentScope === "fulltext" ? PMC_PREROUTED_FULLTEXT_NOTE : PMC_PREROUTED_ABSTRACT_NOTE)
+			: (outcome.contentScope === "fulltext" ? PMC_FULLTEXT_NOTE : PMC_ABSTRACT_NOTE);
+		entries[item.index] = {
+			...entry,
+			url,
+			title: outcome.title ?? stringField(entry, "title") ?? url,
+			content: outcome.content,
+			error: null,
+			contentScope: outcome.contentScope,
+			provenance: { endpoints: outcome.endpoints, note },
+		};
+	}
+}
+
+export function registerPubMedFetchFallback(pi: ExtensionAPI, options: PubMedFetchFallbackOptions = {}): void {
+	const pendingIntercepts = new Map<string, PendingIntercept>();
+	const recordPending = (toolCallId: string, entry: PendingIntercept): void => {
+		if (pendingIntercepts.has(toolCallId)) pendingIntercepts.delete(toolCallId);
+		while (pendingIntercepts.size >= MAX_PENDING_INTERCEPTS) {
+			const oldest = pendingIntercepts.keys().next().value;
+			if (oldest === undefined) break;
+			pendingIntercepts.delete(oldest);
+		}
+		pendingIntercepts.set(toolCallId, entry);
+	};
+
+	pi.on("tool_call", (event) => {
+		if (event.toolName !== "fetch_content") return undefined;
+		const toolCallId = typeof event.toolCallId === "string" && event.toolCallId ? event.toolCallId : undefined;
+		const input = asRecord(event.input);
+		if (!toolCallId || !input) return undefined;
+		if (input.mode !== undefined && input.mode !== "readable") return undefined;
+		if (input.auth !== undefined) return undefined;
+
+		const originalUrls = collectNormalizedCallUrls(input);
+		if (originalUrls.length === 0) return undefined;
+
+		const policy = readFetchDomainPolicy(options);
+		if (policy === "fail-closed") return undefined;
+
+		const intercepted: InterceptedTarget[] = [];
+		const remainingUrls: string[] = [];
+		originalUrls.forEach((url, index) => {
+			const pmid = pubmedPmid(url);
+			const pmcid = pmid ? undefined : pmcIdFromUrl(url);
+			if ((pmid || pmcid) && isAllowedByDomainPolicy(url, policy)) {
+				intercepted.push({ index, url, kind: pmid ? "pubmed" : "pmc", id: (pmid ?? pmcid)! });
+			} else {
+				remainingUrls.push(url);
+			}
+		});
+		if (intercepted.length === 0) return undefined;
+
+		recordPending(toolCallId, { originalUrls, remainingUrls, intercepted });
+		input.urls = remainingUrls;
+		delete input.url;
+		return undefined;
+	});
+
+	pi.on("tool_execution_end", (event) => {
+		if (typeof event.toolCallId === "string" && event.toolCallId) {
+			pendingIntercepts.delete(event.toolCallId);
+		}
+	});
+
+	pi.on("session_shutdown", () => {
+		pendingIntercepts.clear();
+	});
+
 	pi.on("tool_result", async (event, ctx) => {
 		if (event.toolName !== "fetch_content") return undefined;
+		const toolCallId = typeof event.toolCallId === "string" && event.toolCallId ? event.toolCallId : undefined;
+		const pending = toolCallId ? pendingIntercepts.get(toolCallId) : undefined;
+		if (toolCallId) pendingIntercepts.delete(toolCallId);
+
 		const input = asRecord(event.input) ?? {};
 		const mode = typeof input.mode === "string" ? input.mode : undefined;
-		if (mode !== undefined && mode !== "readable" && mode !== "answer") return undefined;
+		if (!pending && mode !== undefined && mode !== "readable" && mode !== "answer") return undefined;
 
-		const inputUrls = collectInputUrls(input);
 		const structured = asRecord(event.structuredContent);
-		const rawEntries = Array.isArray(structured?.urls) ? structured.urls : [];
-		const entries: FetchEntry[] = rawEntries.map((raw) => ({ ...(asRecord(raw) ?? {}) }));
-
-		// Girdi listesinde olup yanıtta hiç görünmeyen PubMed ve PMC URL'leri de onarılır (kanonik yönlendirmeler yinelenmez).
-		const knownUrls = new Set<string>();
-		const knownPmids = new Set<string>();
-		const knownPmcids = new Set<string>();
-		for (const entry of entries) {
-			const existingUrl = stringField(entry, "url");
-			if (!existingUrl) continue;
-			knownUrls.add(existingUrl);
-			const existingPmid = pubmedPmid(existingUrl);
-			if (existingPmid) knownPmids.add(existingPmid);
-			const existingPmcid = pmcIdFromUrl(existingUrl);
-			if (existingPmcid) knownPmcids.add(existingPmcid);
-		}
-		for (const url of inputUrls) {
-			const pmid = pubmedPmid(url);
-			const pmcid = pmcIdFromUrl(url);
-			if (knownUrls.has(url) || (!pmid && !pmcid) || (pmid && knownPmids.has(pmid)) || (pmcid && knownPmcids.has(pmcid))) continue;
-			entries.push({ url, title: "", content: "", error: null });
-			knownUrls.add(url);
-			if (pmid) knownPmids.add(pmid);
-			if (pmcid) knownPmcids.add(pmcid);
-		}
-
-		const pubmedIndexes: { index: number; pmid: string }[] = [];
-		const pmcIndexes: { index: number; pmcid: string }[] = [];
-		entries.forEach((entry, index) => {
-			const url = stringField(entry, "url") ?? "";
-			const pmid = pubmedPmid(url);
-			if (pmid) {
-				pubmedIndexes.push({ index, pmid });
-				return;
-			}
-			const pmcid = pmcIdFromUrl(url);
-			if (pmcid) pmcIndexes.push({ index, pmcid });
-		});
-		if (pubmedIndexes.length === 0 && pmcIndexes.length === 0) return undefined;
-
-		const repairPubMedIndexes = pubmedIndexes.filter((item) => needsRepair(entries[item.index], mode, event.isError)).map((item) => item.index);
-		const repairPmcItems = pmcIndexes.filter((item) => needsRepair(entries[item.index], mode, event.isError));
-		if (repairPubMedIndexes.length === 0 && repairPmcItems.length === 0) {
-			// Sağlıklı answer yanıtı veya uzun sayfa: API çağrısı yok; readable kipinde PubMed kapsamı işaretlenir.
-			if (mode === "answer") return undefined;
-			const healthyPubMed = pubmedIndexes.filter((item) => !stringField(entries[item.index], "error"));
-			if (healthyPubMed.length === 0 || healthyPubMed.every((item) => stringField(entries[item.index], "contentScope") === "abstract")) return undefined;
-			for (const item of healthyPubMed) entries[item.index] = { ...entries[item.index]!, contentScope: "abstract" };
-			return { structuredContent: { ...(structured ?? {}), urls: entries } as ToolResultEventResult["structuredContent"] };
-		}
-
+		const rawEntries: FetchEntry[] = (Array.isArray(structured?.urls) ? structured.urls : []).map((raw) => ({ ...(asRecord(raw) ?? {}) }));
 		const signal = (ctx as { signal?: AbortSignal } | undefined)?.signal;
-		if (repairPubMedIndexes.length > 0) {
-			const pmids: string[] = [];
-			for (const index of repairPubMedIndexes) {
-				const pmid = pubmedPmid(stringField(entries[index], "url") ?? "");
-				if (pmid && !pmids.includes(pmid)) pmids.push(pmid);
-			}
-			const requested = pmids.slice(0, MAX_REPAIR_PMIDS);
-			const overLimit = new Set(pmids.slice(MAX_REPAIR_PMIDS));
-			const { records, endpoints, failedPmids } = await fetchRecords(requested, signal);
 
-			for (const index of repairPubMedIndexes) {
-				const entry = entries[index]!;
+		let entries: FetchEntry[];
+		const preRoutedIndexes = new Set<number>();
+		const repairPubMedIndexes: number[] = [];
+		const repairPmcItems: Array<{ index: number; pmcid: string }> = [];
+
+		if (pending) {
+			const bySlot = new Map<number, InterceptedTarget>();
+			for (const item of pending.intercepted) bySlot.set(item.index, item);
+			const remainingEntries = hydrateRemainingEntries(rawEntries, pending, event.content, event.details, options.readEnv);
+			entries = [];
+			let remCursor = 0;
+			for (let slot = 0; slot < pending.originalUrls.length; slot += 1) {
+				const hit = bySlot.get(slot);
+				if (hit) {
+					const idx = entries.length;
+					entries.push({ url: hit.url, title: "", content: "", error: null });
+					preRoutedIndexes.add(idx);
+					if (hit.kind === "pubmed") repairPubMedIndexes.push(idx);
+					else repairPmcItems.push({ index: idx, pmcid: hit.id });
+				} else if (remCursor < remainingEntries.length) {
+					entries.push(remainingEntries[remCursor++]!);
+				}
+			}
+			while (remCursor < remainingEntries.length) entries.push(remainingEntries[remCursor++]!);
+		} else {
+			entries = rawEntries;
+			const inputUrls = collectInputUrls(input);
+			// Girdi listesinde olup yanıtta hiç görünmeyen PubMed ve PMC URL'leri de onarılır (kanonik yönlendirmeler yinelenmez).
+			const knownUrls = new Set<string>();
+			const knownPmids = new Set<string>();
+			const knownPmcids = new Set<string>();
+			for (const entry of entries) {
+				const existingUrl = stringField(entry, "url");
+				if (!existingUrl) continue;
+				knownUrls.add(existingUrl);
+				const existingPmid = pubmedPmid(existingUrl);
+				if (existingPmid) knownPmids.add(existingPmid);
+				const existingPmcid = pmcIdFromUrl(existingUrl);
+				if (existingPmcid) knownPmcids.add(existingPmcid);
+			}
+			for (const url of inputUrls) {
+				const pmid = pubmedPmid(url);
+				const pmcid = pmcIdFromUrl(url);
+				if (knownUrls.has(url) || (!pmid && !pmcid) || (pmid && knownPmids.has(pmid)) || (pmcid && knownPmcids.has(pmcid))) continue;
+				entries.push({ url, title: "", content: "", error: null });
+				knownUrls.add(url);
+				if (pmid) knownPmids.add(pmid);
+				if (pmcid) knownPmcids.add(pmcid);
+			}
+
+			const pubmedIndexes: { index: number; pmid: string }[] = [];
+			const pmcIndexes: { index: number; pmcid: string }[] = [];
+			entries.forEach((entry, index) => {
 				const url = stringField(entry, "url") ?? "";
 				const pmid = pubmedPmid(url);
-				const record = pmid ? records.get(pmid) : undefined;
-				if (!record) {
-					const batchError = pmid ? failedPmids.get(pmid) : undefined;
-					const reason = pmid && overLimit.has(pmid)
-						? `PubMed onarım sınırı (${MAX_REPAIR_PMIDS} PMID) aşıldı; PMID ${pmid} getirilmedi.`
-						: batchError
-						? `PubMed API isteği başarısız: ${batchError}`
-						: `PubMed API'si ${pmid ? `PMID ${pmid}` : "bu URL"} için kayıt döndürmedi.`;
-					const previous = stringField(entry, "error");
-					const cleanedPrev = previous ? stripPiWebFallbackOptions(previous).cleaned : undefined;
-					entries[index] = { ...entry, url, title: stringField(entry, "title") ?? "", content: "", error: cleanedPrev ? `${reason} Önceki hata: ${cleanedPrev}` : reason };
-					continue;
-				}
-				entries[index] = {
-					...entry,
-					url,
-					title: stringField(record, "title") ?? stringField(entry, "title") ?? url,
-					content: recordContent(record),
-					error: null,
-					contentScope: "abstract",
-					provenance: { endpoints, note: API_NOTE },
-				};
-			}
-		}
-
-		if (repairPmcItems.length > 0) {
-			const uniquePmcids: string[] = [];
-			for (const item of repairPmcItems) {
-				if (!uniquePmcids.includes(item.pmcid)) uniquePmcids.push(item.pmcid);
-			}
-			const overLimitPmc = new Set(uniquePmcids.slice(MAX_REPAIR_PMCIDS));
-			const pmcResults = new Map<string, Awaited<ReturnType<typeof fetchPmcArticle>>>();
-			const targetPmcids = uniquePmcids.slice(0, MAX_REPAIR_PMCIDS);
-			const fetchedPmc = await mapWithConcurrency(targetPmcids, 3, async (pmcid) => {
-				if (signal?.aborted) return undefined;
-				return { pmcid, outcome: await fetchPmcArticle(pmcid, signal) };
+				if (pmid) { pubmedIndexes.push({ index, pmid }); return; }
+				const pmcid = pmcIdFromUrl(url);
+				if (pmcid) pmcIndexes.push({ index, pmcid });
 			});
-			for (const item of fetchedPmc) {
-				if (item) pmcResults.set(item.pmcid, item.outcome);
+			if (pubmedIndexes.length === 0 && pmcIndexes.length === 0) return undefined;
+
+			for (const item of pubmedIndexes) {
+				if (needsRepair(entries[item.index], mode, event.isError)) repairPubMedIndexes.push(item.index);
 			}
-			for (const item of repairPmcItems) {
-				const entry = entries[item.index]!;
-				const url = stringField(entry, "url") ?? "";
-				const outcome = pmcResults.get(item.pmcid);
-				if (!outcome || "error" in outcome) {
-					const reason = outcome && "error" in outcome
-						? outcome.error
-						: overLimitPmc.has(item.pmcid)
-						? `PMC onarım sınırı (${MAX_REPAIR_PMCIDS} PMCID) aşıldı; ${item.pmcid} getirilmedi.`
-						: `PMC tam metin kurtarma iptal edildi (${item.pmcid}).`;
-					const previous = stringField(entry, "error");
-					const cleanedPrev = previous ? stripPiWebFallbackOptions(previous).cleaned : undefined;
-					entries[item.index] = { ...entry, url, title: stringField(entry, "title") ?? "", content: "", error: cleanedPrev ? `${reason} Önceki hata: ${cleanedPrev}` : reason };
-					continue;
-				}
-				entries[item.index] = {
-					...entry,
-					url,
-					title: outcome.title ?? stringField(entry, "title") ?? url,
-					content: outcome.content,
-					error: null,
-					contentScope: outcome.contentScope,
-					provenance: { endpoints: outcome.endpoints, note: outcome.note },
-				};
+			for (const item of pmcIndexes) {
+				if (needsRepair(entries[item.index], mode, event.isError)) repairPmcItems.push(item);
+			}
+			if (repairPubMedIndexes.length === 0 && repairPmcItems.length === 0) {
+				// Sağlıklı answer yanıtı veya uzun sayfa: API çağrısı yok; readable kipinde PubMed kapsamı işaretlenir.
+				if (mode === "answer") return undefined;
+				const healthyPubMed = pubmedIndexes.filter((item) => !stringField(entries[item.index], "error"));
+				if (healthyPubMed.length === 0 || healthyPubMed.every((item) => stringField(entries[item.index], "contentScope") === "abstract")) return undefined;
+				for (const item of healthyPubMed) entries[item.index] = { ...entries[item.index]!, contentScope: "abstract" };
+				return { structuredContent: { ...(structured ?? {}), urls: entries } as ToolResultEventResult["structuredContent"] };
 			}
 		}
 
-		const built = rebuildBoundedFetchText(entries);
-		const { details, successful } = buildRepairedFetchDetails(event.details, entries, built);
+		if (repairPubMedIndexes.length > 0) {
+			await resolvePubMedEntries(entries, repairPubMedIndexes, preRoutedIndexes, signal);
+		}
+		if (repairPmcItems.length > 0) {
+			await resolvePmcEntries(entries, repairPmcItems, preRoutedIndexes, signal);
+		}
+
+		const guarded = applyGenericPdfGuards(entries, { pdfDir: options.pdfDir });
+		const finalEntries = guarded.changed ? guarded.entries : entries;
+		const built = rebuildBoundedFetchText(finalEntries, { pdfDir: options.pdfDir });
+		const { details, successful } = buildRepairedFetchDetails(event.details, finalEntries, built);
 		const media = event.content.filter((part) => part.type !== "text");
 		return {
 			content: [{ type: "text" as const, text: built.text }, ...media],
-			structuredContent: { ...(structured ?? {}), responseId: null, urls: entries } as ToolResultEventResult["structuredContent"],
+			structuredContent: { ...(structured ?? {}), responseId: null, urls: finalEntries } as ToolResultEventResult["structuredContent"],
 			details,
 			isError: successful === 0,
 		};

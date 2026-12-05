@@ -150,7 +150,7 @@ test("WEB-H1/M1/M2: Scrapling enforces manual redirects, retries=0, UTF-8 JSON, 
 			return { ok: true, status: 302, finalUrl: url, location: "http://169.254.169.254/latest/meta-data/", tempPdfPath: roguePdf } as ScraplingFetchResponse;
 		},
 	});
-	const res = await run(makeEvent([{ url: "https://public.example/start", title: "", content: "", error: "HTTP 403", status: 403 }]));
+	const res = await run(makeEvent([{ url: "https://public.example/start", title: "", content: "", error: "Extracted content appears incomplete", status: 200 }]));
 	assert.deepEqual(calledUrls, ["https://public.example/start"]);
 	assert.equal(res?.isError, true);
 	assert.match(String(res?.structuredContent?.urls[0]?.error ?? ""), /SSRF engeli/u);

@@ -319,7 +319,7 @@ describe("v1.0.0 database bugfixes (BUG-DB-1..16)", () => {
 				toolName: "fetch_content",
 				input: { url: "https://rebind.example.com/paper" },
 				structuredContent: {
-					urls: [{ url: "https://rebind.example.com/paper", status: 403, title: "", content: "", error: "HTTP 403 Forbidden" }],
+					urls: [{ url: "https://rebind.example.com/paper", status: 200, title: "", content: "", error: "Extracted content appears incomplete" }],
 				},
 				content: [{ type: "text", text: "error" }],
 			}, {});
@@ -339,9 +339,9 @@ describe("v1.0.0 database bugfixes (BUG-DB-1..16)", () => {
 				toolName: "fetch_content",
 				input: { url: "https://blocked.example.com/paper.pdf" },
 				structuredContent: {
-					urls: [{ url: "https://blocked.example.com/paper.pdf", status: 403, title: "", content: "", error: "Blocked by Cloudflare (403)" }],
+					urls: [{ url: "https://blocked.example.com/paper.pdf", status: 200, title: "", content: "", error: "PDF extraction failed: Invalid PDF structure." }],
 				},
-				content: [{ type: "text", text: "Blocked by Cloudflare (403)" }],
+				content: [{ type: "text", text: "PDF extraction failed: Invalid PDF structure." }],
 			};
 			const firstOut = await browserHandler!(cfEvent, {});
 			const firstErr = (firstOut?.structuredContent as { urls: Array<{ error?: string }> }).urls[0]?.error ?? "";

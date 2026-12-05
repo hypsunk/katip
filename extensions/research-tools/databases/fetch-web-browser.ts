@@ -1,7 +1,8 @@
-// `fetch_content` PDF/HTML recovery through a real browser. Cloudflare's
-// Turnstile check is passed by the browser itself (no solver and no token
-// forging); PDF bytes are then captured inside the same browser context first,
-// with a cookie-scoped Node fetch as the fast/fallback path.
+// Optional opt-in (`KATIP_FETCH_BROWSER=1`) real-browser recovery for benign
+// JS-rendered pages and non-gated PDFs. Compliance: never clicks, solves, or
+// waits out Cloudflare Turnstile, reCAPTCHA, hCaptcha, or WAF challenges —
+// if a challenge/CAPTCHA is present on initial load, fails fast immediately
+// with `{ ok: false, challengeDetected: true }` so the user can open the page directly.
 import {
 	BrowserAbortError,
 	beginBrowserCall,
@@ -49,8 +50,6 @@ export type BrowserFetcher = (url: string, options?: BrowserFetchOptions) => Pro
 
 export { buildFetchBrowserArgs, fetchBrowserEnabled, fetchBrowserHeadless, parseFetchBrowserTimeoutMs };
 
-const TURNSTILE_ATTEMPTS = 5;
-const TURNSTILE_CLICK_WAIT_MS = 1_500;
 const MAX_RENDERED_HTML_BYTES = 5 * 1024 * 1024;
 const MAX_IN_PAGE_PDF_BYTES = 256 * 1024 * 1024;
 const MAX_IN_PAGE_HTML_BYTES = 2 * 1024 * 1024;
@@ -58,8 +57,16 @@ const ABORT_TEARDOWN_FORCE_MS = 3_000;
 const SMALL_CHALLENGE_TEXT_CHARS = 2_000;
 const MIN_HTML_TEXT_CHARS = 200;
 const ACCEPT_LANGUAGE = "tr-TR,tr;q=0.9,en;q=0.8";
-const CHALLENGE_TEXT = /just a moment|attention required|checking your browser|verify you are human|bir dakika lütfen|insan olduğunuzu doğrulayın|tarayıcınız kontrol ediliyor|bağlantınızın güvenliğini kontrol ediyoruz/i;
-const TURNSTILE_WIDGET = /(?:class=["'][^"']*\bcf-turnstile\b|\.cf-turnstile\b|<iframe[^>]+src=["'][^"']*challenges\.cloudflare\.com)/i;
+const CHALLENGE_FAIL_FAST_REASON =
+	"Sayfa WAF/CAPTCHA/403 koruması arkasında; doğrulama atlanmadı, gerekirse tarayıcınızda doğrudan açın.";
+
+const CHALLENGE_TEXT =
+	/just a moment|attention required|checking your browser|verify you are human|bir dakika lütfen|insan olduğunuzu doğrulayın|tarayıcınız kontrol ediliyor|bağlantınızın güvenliğini kontrol ediyoruz/i;
+const CHALLENGE_TITLE = /just a moment|client challenge|attention required/i;
+const STRONG_CHALLENGE_HTML =
+	/cf-browser-verification|cdn-cgi\/challenge-platform|<title\b[^>]*>\s*(?:just a moment|client challenge)|\?bm-verify|_bm\/verify|akamai-bm|anubis_challenge|px-captcha|captcha-delivery\.com/i;
+const WEAK_CHALLENGE_HTML =
+	/(?:class=["'][^"']*\b(?:cf-turnstile|g-recaptcha|h-captcha)\b|\.cf-turnstile\b|<iframe[^>]+src=["'][^"']*(?:challenges\.cloudflare\.com|recaptcha|hcaptcha\.com)|challenges\.cloudflare\.com\/turnstile|recaptcha\/api\.js|google\.com\/recaptcha|hcaptcha\.com\/1\/api\.js|making sure you(?:'|&#39;)re not a bot|ddos-guard|awswaf|client challenge)/i;
 
 type PageSnapshot = {
 	title: string;
@@ -72,55 +79,18 @@ type PageSnapshot = {
 };
 
 const SNAPSHOT_EXPRESSION = `(() => {
+	const root = document.documentElement;
 	const body = document.body;
 	return {
 		title: document.title || "",
 		href: location.href,
 		readyState: document.readyState || "",
 		text: (body && body.innerText ? body.innerText : "").slice(0, 8000),
-		html: (body && body.innerHTML ? body.innerHTML : "").slice(0, 60000),
-		widget: !!(document.querySelector(".cf-turnstile") || document.querySelector("iframe[src*='challenges.cloudflare.com']")),
+		html: (root && root.outerHTML ? root.outerHTML : (body && body.innerHTML ? body.innerHTML : "")).slice(0, 60000),
+		widget: !!document.querySelector(".cf-turnstile, iframe[src*='challenges.cloudflare.com'], .g-recaptcha, iframe[src*='recaptcha'], .h-captcha, iframe[src*='hcaptcha.com'], #px-captcha"),
 		contentType: document.contentType || "",
 	};
 })()`;
-
-const CHALLENGE_STATE_EXPRESSION = `(() => {
-	const body = document.body;
-	const widget = document.querySelector(".cf-turnstile") || document.querySelector("iframe[src*='challenges.cloudflare.com']");
-	return {
-		title: document.title || "",
-		href: location.href,
-		readyState: document.readyState || "",
-		text: (body && body.innerText ? body.innerText : "").slice(0, 8000),
-		html: (body && body.innerHTML ? body.innerHTML : "").slice(0, 60000),
-		widget: !!widget,
-		contentType: document.contentType || "",
-	};
-})()`;
-
-const TURNSTILE_TOKEN_EXPRESSION = `(() => {
-	const widget = document.querySelector(".cf-turnstile");
-	const input = document.querySelector('input[name="cf-turnstile-response"]');
-	const holder = widget || document.querySelector("iframe[src*='challenges.cloudflare.com']");
-	const rect = holder ? holder.getBoundingClientRect() : null;
-	return {
-		token: input && typeof input.value === "string" ? input.value.trim() : "",
-		rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
-	};
-})()`;
-
-async function readChallengeState(client: CdpClient): Promise<PageSnapshot> {
-	const raw = await client.evaluate<Partial<PageSnapshot>>(CHALLENGE_STATE_EXPRESSION);
-	return {
-		title: typeof raw?.title === "string" ? raw.title : "",
-		href: typeof raw?.href === "string" ? raw.href : "",
-		readyState: typeof raw?.readyState === "string" ? raw.readyState : "",
-		text: typeof raw?.text === "string" ? raw.text : "",
-		html: typeof raw?.html === "string" ? raw.html : "",
-		widget: raw?.widget === true,
-		contentType: typeof raw?.contentType === "string" ? raw.contentType : "",
-	};
-}
 
 async function snapshotPage(client: CdpClient): Promise<PageSnapshot> {
 	const raw = await client.evaluate<Partial<PageSnapshot>>(SNAPSHOT_EXPRESSION);
@@ -144,71 +114,22 @@ function visibleTextLength(html: string): number {
 		.trim().length;
 }
 
-// A login/comment widget embedded in an article is not a wall; only challenge
-// copy or a widget on an otherwise empty document counts.
+// A login/comment widget embedded in a long article is not a wall; hard WAF
+// interstitial markers always count, while widget/weak cues require short text.
 function isChallenge(snapshot: PageSnapshot): boolean {
-	if (CHALLENGE_TEXT.test(snapshot.title) || CHALLENGE_TEXT.test(snapshot.text)) return true;
-	return snapshot.widget && snapshot.text.trim().length < SMALL_CHALLENGE_TEXT_CHARS;
+	if (CHALLENGE_TITLE.test(snapshot.title) || CHALLENGE_TEXT.test(snapshot.title) || CHALLENGE_TEXT.test(snapshot.text)) return true;
+	if (STRONG_CHALLENGE_HTML.test(snapshot.html)) return true;
+	const shortPage = snapshot.text.trim().length < SMALL_CHALLENGE_TEXT_CHARS;
+	if (!shortPage) return false;
+	return snapshot.widget || WEAK_CHALLENGE_HTML.test(snapshot.html) || (snapshot.html.length < 30_000 && /\brecaptcha\b/i.test(snapshot.html));
 }
 
 export function isChallengeHtml(html: string): boolean {
-	if (CHALLENGE_TEXT.test(html)) return true;
-	return TURNSTILE_WIDGET.test(html) && visibleTextLength(html) < SMALL_CHALLENGE_TEXT_CHARS;
-}
-
-async function clickWidget(client: CdpClient, rect: { x: number; y: number; width: number; height: number }): Promise<void> {
-	const x = rect.x + 28;
-	const y = rect.y + rect.height / 2;
-	for (const type of ["mousePressed", "mouseReleased"] as const) {
-		await client.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
-	}
-}
-
-/**
- * One polling loop handles all challenge shapes: token already present, widget
- * present, widget appearing late after the interstitial copy, or a challenge
- * that clears by itself. A non-empty Turnstile token always counts as passed.
- */
-async function passChallenge(client: CdpClient, deadline: number, signal: AbortSignal): Promise<boolean> {
-	let clicks = 0;
-	let tokenSeen = false;
-	while (Date.now() < deadline) {
-		if (signal.aborted) throw new BrowserAbortError();
-		// One evaluation per poll: Cloudflare's JS makes progress while the page
-		// is left alone, and hammering Runtime.evaluate keeps it on the wall.
-		const state = await readChallengeState(client);
-		if (/pdf/i.test(state.contentType)) return true;
-		if (!isChallenge(state)) return true;
-		let rect: { x: number; y: number; width: number; height: number } | null = null;
-		if (state.widget) {
-			const turnstile = await client.evaluate<{
-				token?: string;
-				rect?: { x: number; y: number; width: number; height: number } | null;
-			}>(TURNSTILE_TOKEN_EXPRESSION);
-			const token = typeof turnstile?.token === "string" ? turnstile.token : "";
-			if (token.length > 0) {
-				tokenSeen = true;
-				break;
-			}
-			rect = turnstile?.rect ?? null;
-		}
-		if (rect && rect.width > 0 && rect.height > 0 && clicks < TURNSTILE_ATTEMPTS) {
-			await clickWidget(client, rect);
-			clicks += 1;
-			await sleepAbortable(TURNSTILE_CLICK_WAIT_MS, signal, deadline);
-			continue;
-		}
-		await sleepAbortable(2_000, signal, deadline);
-	}
-	if (tokenSeen) {
-		const settleUntil = Math.min(deadline, Date.now() + 5_000);
-		while (Date.now() < settleUntil) {
-			if (!isChallenge(await snapshotPage(client))) return true;
-			await sleepAbortable(1_000, signal, settleUntil);
-		}
-		return true;
-	}
-	return !isChallenge(await snapshotPage(client));
+	if (!html) return false;
+	if (CHALLENGE_TEXT.test(html) || STRONG_CHALLENGE_HTML.test(html)) return true;
+	const shortPage = visibleTextLength(html) < SMALL_CHALLENGE_TEXT_CHARS;
+	if (!shortPage) return false;
+	return WEAK_CHALLENGE_HTML.test(html) || (html.length < 30_000 && /\brecaptcha\b/i.test(html));
 }
 
 type RenderedDom = { html: string; contentType: string; status: number };
@@ -217,7 +138,7 @@ function isUsableHtml(html: string): boolean {
 	return !isChallengeHtml(html) && visibleTextLength(html) >= MIN_HTML_TEXT_CHARS;
 }
 
-function htmlOutcome(candidate: RenderedDom, finalUrl: string, challengePassed: boolean): BrowserFetchOutcome {
+function htmlOutcome(candidate: RenderedDom, finalUrl: string): BrowserFetchOutcome {
 	return {
 		ok: true,
 		kind: "html",
@@ -225,7 +146,7 @@ function htmlOutcome(candidate: RenderedDom, finalUrl: string, challengePassed: 
 		status: candidate.status,
 		finalUrl,
 		contentType: candidate.contentType,
-		challengePassed,
+		challengePassed: false,
 	};
 }
 
@@ -259,7 +180,7 @@ async function readRenderedDom(client: CdpClient): Promise<RenderedDom | null> {
 
 type InPagePdfResult =
 	| { ok: true; bytes: Uint8Array; status: number; finalUrl: string; contentType: string }
-	| { ok: false; reason: string; html?: string; status?: number; finalUrl?: string; contentType?: string };
+	| { ok: false; reason: string; challengeDetected?: boolean; html?: string; status?: number; finalUrl?: string; contentType?: string };
 
 export function buildInPagePdfExpression(pdfUrl: string, maxBytes: number): string {
 	// Keep single-message CDP base64 JSON strictly below V8's max string length (~512 MiB).
@@ -375,10 +296,9 @@ export function buildInPagePdfExpression(pdfUrl: string, maxBytes: number): stri
 }
 
 /**
- * Cloudflare clearance is bound to the browser's TLS/JS context, so cookie
- * replay from Node can still be walled. Warm the target origin as an HTML page,
- * pass any challenge there, then fetch the PDF in-page and ship the bytes back
- * as base64. The tab is always left on about:blank afterwards.
+ * Fetches a benign non-gated PDF within the target origin's browser context and
+ * returns the verified bytes as base64. Immediately aborts with `challengeDetected`
+ * if any WAF/CAPTCHA wall appears on load. Always resets the tab to `about:blank`.
  */
 async function tryInPagePdf(
 	client: CdpClient,
@@ -397,31 +317,17 @@ async function tryInPagePdf(
 	if (target.protocol !== "http:" && target.protocol !== "https:") {
 		return { ok: false, reason: "URL HTTP(S) değil" };
 	}
-	const warmUrl = new URL("/", target.origin).toString();
-	const warmCheck = await validate(warmUrl);
-	if (!warmCheck.ok) return { ok: false, reason: `ısınma sayfası SSRF: ${warmCheck.reason}` };
+	const originUrl = new URL("/", target.origin).toString();
+	const originCheck = await validate(originUrl);
+	if (!originCheck.ok) return { ok: false, reason: `kök sayfa SSRF: ${originCheck.reason}` };
 	try {
-		const warmNavigation = await client.send("Page.navigate", { url: warmUrl });
-		const warmError = typeof warmNavigation.errorText === "string" ? warmNavigation.errorText : "";
-		if (warmError && warmError !== "net::ERR_ABORTED") return { ok: false, reason: `ısınma hatası: ${warmError}` };
+		const nav = await client.send("Page.navigate", { url: originUrl });
+		const navError = typeof nav.errorText === "string" ? nav.errorText : "";
+		if (navError && navError !== "net::ERR_ABORTED") return { ok: false, reason: `sayfa açma hatası: ${navError}` };
 		await sleepAbortable(1_500, signal, deadline);
-		let snapshot = await snapshotPage(client);
+		const snapshot = await snapshotPage(client);
 		if (isChallenge(snapshot)) {
-			if (!(await passChallenge(client, deadline, signal))) return { ok: false, reason: "ısınma sayfasında Cloudflare geçilemedi" };
-			snapshot = await snapshotPage(client);
-		}
-		let currentOrigin = "";
-		try {
-			currentOrigin = new URL(snapshot.href).origin;
-		} catch {}
-		if (currentOrigin !== target.origin) {
-			const again = await client.send("Page.navigate", { url: warmUrl });
-			const againError = typeof again.errorText === "string" ? again.errorText : "";
-			if (againError && againError !== "net::ERR_ABORTED") return { ok: false, reason: `ısınma hatası: ${againError}` };
-			await sleepAbortable(1_500, signal, deadline);
-			if (isChallenge(await snapshotPage(client)) && !(await passChallenge(client, deadline, signal))) {
-				return { ok: false, reason: "ısınma sayfasında Cloudflare geçilemedi" };
-			}
+			return { ok: false, reason: CHALLENGE_FAIL_FAST_REASON, challengeDetected: true };
 		}
 		const expression = buildInPagePdfExpression(pdfUrl, maxBytes);
 		const raw = await client.evaluate<{
@@ -435,9 +341,10 @@ async function tryInPagePdf(
 		}>(expression, { awaitPromise: true });
 		if (raw?.ok !== true || typeof raw.base64 !== "string") {
 			const reason = typeof raw?.error === "string" && raw.error ? raw.error : "fetch_error";
-			// A non-PDF body (paywall/landing page) is still browser-context content:
-			// keep it so the caller never replays the clearance cookie from Node.
 			if (reason === "not_pdf" && typeof raw?.html === "string" && raw.html.trim().length > 0) {
+				if (isChallengeHtml(raw.html)) {
+					return { ok: false, reason: CHALLENGE_FAIL_FAST_REASON, challengeDetected: true };
+				}
 				const htmlUrl = typeof raw.url === "string" && /^https?:/i.test(raw.url) ? raw.url : pdfUrl;
 				const htmlCheck = await validate(htmlUrl);
 				if (!htmlCheck.ok) return { ok: false, reason: `indirme SSRF: ${htmlCheck.reason}` };
@@ -504,7 +411,11 @@ function abortedOutcome(): BrowserFetchOutcome {
 async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promise<BrowserFetchOutcome> {
 	if (options.signal?.aborted) return abortedOutcome();
 	if (!fetchBrowserEnabled()) {
-		return { ok: false, reason: "Tarayıcı tabanlı indirme kapalı (KATIP_FETCH_BROWSER=0).", challengeDetected: false };
+		return {
+			ok: false,
+			reason: "Tarayıcı tabanlı indirme kapalı (etkinleştirmek için KATIP_FETCH_BROWSER=1 ayarlayın).",
+			challengeDetected: false,
+		};
 	}
 	const validate = options.validateUrl ?? validateFallbackUrl;
 	const timeoutMs = options.timeoutMs ?? parseFetchBrowserTimeoutMs(readDatabaseEnv("KATIP_FETCH_BROWSER_TIMEOUT_MS"));
@@ -572,23 +483,17 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 		}
 		if (!downloadNavigation) await sleepAbortable(1_500, signal, deadline);
 
-		let snapshot = downloadNavigation
+		const snapshot = downloadNavigation
 			? { title: "", href: "", readyState: "complete", text: "", html: "", widget: false, contentType: "" }
 			: await snapshotPage(client);
-		let challengePassed = false;
 		if (!downloadNavigation && isChallenge(snapshot)) {
 			challengeObserved = true;
-			const passed = await passChallenge(client, deadline, signal);
-			if (!passed) {
-				return {
-					ok: false,
-					reason: "Cloudflare doğrulaması tarayıcıda geçilemedi.",
-					finalUrl: snapshot.href || undefined,
-					challengeDetected: true,
-				};
-			}
-			challengePassed = true;
-			snapshot = await snapshotPage(client);
+			return {
+				ok: false,
+				reason: CHALLENGE_FAIL_FAST_REASON,
+				finalUrl: snapshot.href || undefined,
+				challengeDetected: true,
+			};
 		}
 
 		// A download response (Content-Disposition: attachment) leaves the tab on
@@ -598,8 +503,15 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 		if (!finalCheck.ok) return ssrfFailure(finalCheck.reason, finalUrl);
 
 		let renderedCandidate: RenderedDom | undefined;
-		if (challengePassed && !isChallenge(await snapshotPage(client))) {
-			renderedCandidate = (await readRenderedDom(client)) ?? undefined;
+		if (!downloadNavigation) {
+			const candidate = await readRenderedDom(client);
+			if (candidate) {
+				if (isChallengeHtml(candidate.html)) {
+					challengeObserved = true;
+					return { ok: false, reason: CHALLENGE_FAIL_FAST_REASON, finalUrl, challengeDetected: true };
+				}
+				renderedCandidate = candidate;
+			}
 		}
 
 		let inPageFailure: string | undefined;
@@ -616,25 +528,23 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 					status: inPage.status,
 					finalUrl: inPage.finalUrl,
 					contentType: inPage.contentType,
-					challengePassed,
+					challengePassed: false,
 				};
 			}
+			if (inPage.challengeDetected) {
+				challengeObserved = true;
+				return { ok: false, reason: inPage.reason, finalUrl, challengeDetected: true };
+			}
 			inPageFailure = inPage.reason;
-			// Browser-context HTML (paywall/redirect) beats a cookie-only Node fetch.
 			if (inPage.html && isUsableHtml(inPage.html)) {
 				return htmlOutcome(
 					{ html: inPage.html, status: inPage.status ?? 200, contentType: inPage.contentType ?? "text/html" },
 					inPage.finalUrl ?? finalUrl,
-					challengePassed,
 				);
 			}
 			return undefined;
 		};
 		const browserLooksPdf = /pdf/i.test(snapshot.contentType) || /\.pdf(?:[?#]|$)/i.test(finalUrl);
-		if (challengePassed) {
-			const outcome = await attemptInPage();
-			if (outcome) return outcome;
-		}
 
 		const cookies = await client.send("Network.getCookies", { urls: [finalUrl] });
 		const cookie = cookieHeader(cookies.cookies);
@@ -667,7 +577,7 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 				status: pdfResult.status,
 				finalUrl: pdfResult.finalUrl,
 				contentType: pdfResult.contentType,
-				challengePassed,
+				challengePassed: false,
 			};
 		}
 
@@ -688,7 +598,7 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 		if (signal.aborted) throw new BrowserAbortError();
 		if (!htmlResult.ok) {
 			if (htmlResult.ssrfReason) return ssrfFailure(htmlResult.ssrfReason, finalUrl);
-			if (renderedCandidate && isUsableHtml(renderedCandidate.html)) return htmlOutcome(renderedCandidate, finalUrl, challengePassed);
+			if (renderedCandidate && isUsableHtml(renderedCandidate.html)) return htmlOutcome(renderedCandidate, finalUrl);
 			const detail = htmlResult.reason ?? pdfResult.reason ?? "bilinmeyen içerik";
 			const prefix = inPageFailure ? `tarayıcı içi PDF: ${inPageFailure}; ` : "";
 			return {
@@ -700,14 +610,9 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 		}
 		if (isChallengeHtml(htmlResult.body)) {
 			challengeObserved = true;
-			if (renderedCandidate && isUsableHtml(renderedCandidate.html)) return htmlOutcome(renderedCandidate, finalUrl, challengePassed);
-			if (!inPageAttempted) {
-				const outcome = await attemptInPage();
-				if (outcome) return outcome;
-			}
 			return {
 				ok: false,
-				reason: "Cloudflare doğrulaması tarayıcıda geçildi ama indirme yine doğrulama duvarı döndü.",
+				reason: CHALLENGE_FAIL_FAST_REASON,
 				finalUrl: htmlResult.finalUrl,
 				challengeDetected: true,
 			};
@@ -715,7 +620,7 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 		const htmlCheck = await validate(htmlResult.finalUrl);
 		if (!htmlCheck.ok) return ssrfFailure(htmlCheck.reason, htmlResult.finalUrl);
 		if (!isOkHttpStatus(htmlResult.status)) {
-			if (renderedCandidate && isUsableHtml(renderedCandidate.html)) return htmlOutcome(renderedCandidate, finalUrl, challengePassed);
+			if (renderedCandidate && isUsableHtml(renderedCandidate.html)) return htmlOutcome(renderedCandidate, finalUrl);
 			return {
 				ok: false,
 				reason: `HTTP ${htmlResult.status} döndü.`,
@@ -732,10 +637,10 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 		const nodeUsable = nodeText >= MIN_HTML_TEXT_CHARS;
 		const renderedUsable = renderedCandidate ? isUsableHtml(renderedCandidate.html) : false;
 		if (renderedUsable && renderedCandidate && (!nodeUsable || visibleTextLength(renderedCandidate.html) > nodeText)) {
-			return htmlOutcome(renderedCandidate, finalUrl, challengePassed);
+			return htmlOutcome(renderedCandidate, finalUrl);
 		}
-		if (nodeUsable) return htmlOutcome(nodeCandidate, htmlResult.finalUrl, challengePassed);
-		if (renderedUsable && renderedCandidate) return htmlOutcome(renderedCandidate, finalUrl, challengePassed);
+		if (nodeUsable) return htmlOutcome(nodeCandidate, htmlResult.finalUrl);
+		if (renderedUsable && renderedCandidate) return htmlOutcome(renderedCandidate, finalUrl);
 		return {
 			ok: false,
 			reason: "İçerik kabuğu döndü (görünür metin çok kısa).",
@@ -771,10 +676,7 @@ async function runBrowserFetch(url: string, options: BrowserFetchOptions): Promi
 
 let queue: Promise<unknown> = Promise.resolve();
 
-/**
- * Serializes browser calls: one CDP session and one persistent profile at a
- * time, so a challenge solved by one request never races another navigation.
- */
+/** Serializes optional browser calls across the single CDP session/profile. */
 export async function fetchViaRealBrowser(url: string, options: BrowserFetchOptions = {}): Promise<BrowserFetchOutcome> {
 	if (options.signal?.aborted) return abortedOutcome();
 	const run = queue.catch(() => {}).then(() => {
