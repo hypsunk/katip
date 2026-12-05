@@ -7,7 +7,10 @@ import { extractPaperSections } from "./alpha-sections.js";
 type AlphaHubLib = typeof import("@companion-ai/alpha-hub/lib");
 let alphaLibPromise: Promise<AlphaHubLib> | undefined;
 function loadAlphaLib(): Promise<AlphaHubLib> {
-	alphaLibPromise ??= import("@companion-ai/alpha-hub/lib");
+	alphaLibPromise ??= import("@companion-ai/alpha-hub/lib").catch((err) => {
+		alphaLibPromise = undefined;
+		throw err;
+	});
 	return alphaLibPromise;
 }
 
@@ -64,9 +67,14 @@ export function registerAlphaTools(pi: ExtensionAPI, signedIn = isLoggedIn()): v
 	// The alphaXiv MCP client keeps a connection open; close it so print and
 	// JSON runs can exit once the session ends.
 	pi.on("session_shutdown", async () => {
-		if (!alphaLibPromise) return;
-		const { disconnect } = await alphaLibPromise;
-		await disconnect();
+		const pending = alphaLibPromise;
+		if (!pending) return;
+		try {
+			const { disconnect } = await pending;
+			await disconnect();
+		} catch {
+			// Modül yüklenememiş veya bağlantı zaten kapanmış olabilir.
+		}
 	});
 	// Search, paper, Q&A, and code tools need an alphaXiv account. Without one,
 	// every call failed, so leave them out and let the model use the other

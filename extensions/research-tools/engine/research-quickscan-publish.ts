@@ -100,16 +100,21 @@ function isOpaqueReceiptTitle(rawTitle: string | null | undefined, localLabel: s
 }
 
 const isAsciiDigitCode = (c: number): boolean => c >= 48 && c <= 57;
-const isAsciiAlnumCode = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 97 && c <= 122);
+// U+017F (ſ) is the sole Unicode scalar value folding into [a-z] under /iu while staying outside [a-z] after .toLowerCase().
+const isAsciiAlnumCode = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c === 0x017f;
+const isJsWhitespaceAt = (s: string, i: number): boolean => {
+	const c = s.charCodeAt(i);
+	return c === 32 || (c >= 9 && c <= 13) || (c > 127 && /\s/.test(s[i]!));
+};
 const STD_PMCID_RE = /^pmc\d+$/;
 const STD_PMID_RE = /^\d+$/;
 const STD_DOI_RE = /^10\.\d+\/[\x21-\x7e]+$/;
 const STD_ARXIV_RE = /^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?\/\d{7})$/;
-const EXTRACT_PMCID_RE = /(?<![a-z0-9])pmc\d+(?!\d)/g;
-const EXTRACT_PMID_META_RE = /(?<![a-z0-9.])\d+(?!\d)/g;
-const EXTRACT_PMID_HEADER_RE = /\bpmid\s*[:#]?\s*(\d+)(?!\d)/g;
-const EXTRACT_DOI_SPAN_RE = /(?<![a-z0-9])10\.\d+\/\S+/g;
-const EXTRACT_ARXIV_RE = /(?<![a-z0-9])(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?\/\d{7})(?:v\d+)?(?!\d)/g;
+const EXTRACT_PMCID_RE = /(?<![a-z0-9\u017f])pmc\d+(?!\d)/g;
+const EXTRACT_PMID_META_RE = /(?<![a-z0-9.\u017f])\d+(?!\d)/g;
+const EXTRACT_PMID_HEADER_RE = /(?<![a-z0-9_\u017f])pmid\s*[:#]?\s*(\d+)(?!\d)/g;
+const EXTRACT_DOI_SPAN_RE = /(?<![a-z0-9\u017f])10\.\d+\/\S+/g;
+const EXTRACT_ARXIV_RE = /(?<![a-z0-9\u017f])(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?\/\d{7})(?:v\d+)?(?!\d)/g;
 
 const hasUrlPath = (u: string): boolean => {
 	const s = u.indexOf("/");
@@ -141,10 +146,10 @@ function hasHeaderPmidFallback(headerLower: string, pmid: string): boolean {
 		const beforeOk = pos === 0 || (!isAsciiAlnumCode(headerLower.charCodeAt(pos - 1)) && headerLower.charCodeAt(pos - 1) !== 95);
 		if (beforeOk) {
 			let cur = pos + 4;
-			while (cur < headerLower.length && headerLower.charCodeAt(cur) <= 32) cur += 1;
+			while (cur < headerLower.length && isJsWhitespaceAt(headerLower, cur)) cur += 1;
 			if (cur < headerLower.length && (headerLower.charCodeAt(cur) === 58 || headerLower.charCodeAt(cur) === 35)) {
 				cur += 1;
-				while (cur < headerLower.length && headerLower.charCodeAt(cur) <= 32) cur += 1;
+				while (cur < headerLower.length && isJsWhitespaceAt(headerLower, cur)) cur += 1;
 			}
 			if (headerLower.startsWith(pmid, cur)) {
 				const end = cur + pmid.length;
@@ -333,6 +338,10 @@ function collectIdMatchesInTexts(
 						addAll(index.byArxivBase.get(id.slice(dash + 1)));
 						dash = id.indexOf("-", dash + 1);
 					}
+					const dot = id.indexOf(".");
+					if (dot !== -1 && dot < slash) {
+						addAll(index.byArxivBase.get(id.slice(dot + 1)));
+					}
 				}
 			}
 		}
@@ -442,23 +451,24 @@ function matchReceiptToRecordId(r: CapturedReceipt, index: RecordMatchIndex): st
 				for (const tok of p.titleTokens) if (receiptTitleTokens.has(tok)) overlap += 1;
 				return overlap / p.titleTokens.length >= 0.5;
 			};
+			const tier72 = new Set<PreparedRecord>();
+			const tier70 = new Set<PreparedRecord>();
 			for (const normLine of openingNormLines) {
 				const exact = index.byExactNormTitle.get(normLine);
 				if (exact) {
-					for (const p of exact) if (p.longTitle && isConsistent(p)) hits.add(p);
+					for (const p of exact) if (p.longTitle && !tier70.has(p) && isConsistent(p)) tier72.add(p);
 				}
-			}
-			if (hits.size > 0) return pickBestFromTier(hits, false);
-			if (opaqueTitle) {
-				for (const normLine of openingNormLines) {
+				if (opaqueTitle) {
 					const bucket = index.byLongTitleFirstWord.get(firstSpaceWord(normLine));
-					if (!bucket) continue;
-					for (const p of bucket) {
-						if (normLine.startsWith(p.normTitle) && normLine.length <= p.normTitle.length + 24) hits.add(p);
+					if (bucket) {
+						for (const p of bucket) {
+							if (!tier72.has(p) && normLine.startsWith(p.normTitle) && normLine.length <= p.normTitle.length + 24) tier70.add(p);
+						}
 					}
 				}
-				if (hits.size > 0) return pickBestFromTier(hits, false);
 			}
+			if (tier72.size > 0) return pickBestFromTier(tier72, false);
+			if (tier70.size > 0) return pickBestFromTier(tier70, false);
 		}
 	}
 
@@ -605,13 +615,19 @@ function allocateQuickScanTargets(workspaceRoot: string, slug: string, overwrite
 	const anyExists = (t: ReturnType<typeof resolveSet>) =>
 		existsSync(t.finalTarget.absolute) || existsSync(t.provenanceTarget.absolute) ||
 		(t.bibTarget ? existsSync(t.bibTarget.absolute) : false) || (t.jsonTarget ? existsSync(t.jsonTarget.absolute) : false);
+	const validateSet = (t: ReturnType<typeof resolveSet>) => ({
+		finalTarget: resolveWorkspacePath({ workspaceRoot, target: t.finalTarget.relative, label: "hızlı tarama raporu" }),
+		provenanceTarget: resolveWorkspacePath({ workspaceRoot, target: t.provenanceTarget.relative, label: "hızlı tarama kaynak kökeni" }),
+		bibTarget: t.bibTarget ? resolveWorkspacePath({ workspaceRoot, target: t.bibTarget.relative, label: "hızlı tarama BibTeX" }) : undefined,
+		jsonTarget: t.jsonTarget ? resolveWorkspacePath({ workspaceRoot, target: t.jsonTarget.relative, label: "hızlı tarama CSL-JSON" }) : undefined,
+	});
 	const base = resolveSet("");
-	if (overwrite || !anyExists(base)) return base;
+	if (overwrite || !anyExists(base)) return validateSet(base);
 	for (let suffix = 2; suffix < 1000; suffix += 1) {
 		const cand = resolveSet(`-${suffix}`);
-		if (!anyExists(cand)) return cand;
+		if (!anyExists(cand)) return validateSet(cand);
 	}
-	return base;
+	return validateSet(base);
 }
 
 /** `/arastir` karar paketini doğrular, deterministik rapor/provenance ve isteğe bağlı ek çıktıları yazar. */

@@ -184,6 +184,9 @@ export function handleChunkDocument(input: {
 			const fileName = `chunk-${String(idx).padStart(3, "0")}.txt`;
 			const absTarget = join(chunksDir.absolute, fileName);
 			const relTarget = `${chunksDir.relative}/${fileName}`;
+			if (existsSync(absTarget)) {
+				resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: relTarget, label: "parça dosyası" });
+			}
 			writeFileAtomicSync(absTarget, `${bounded}\n`);
 			chunks.push({
 				index: idx,

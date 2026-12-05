@@ -10,10 +10,14 @@ const SECTION_ALIASES: Record<string, string[]> = {
 };
 
 const ALIAS_TO_SECTION = new Map<string, string>();
+let MAX_ALIAS_ALPHA_COUNT = 0;
 for (const [section, aliases] of Object.entries(SECTION_ALIASES)) {
-	for (const alias of aliases) ALIAS_TO_SECTION.set(alias, section);
+	for (const alias of aliases) {
+		ALIAS_TO_SECTION.set(alias, section);
+		const alphaCount = alias.replace(/[^a-z]/g, "").length;
+		if (alphaCount > MAX_ALIAS_ALPHA_COUNT) MAX_ALIAS_ALPHA_COUNT = alphaCount;
+	}
 }
-const MAX_HEADING_TRIMMED_LEN = 80;
 const LEADING_HASH_RE = /^[#\s]+/;
 const LEADING_NUM_RE = /^[0-9]+(?:\.[0-9]+)*\s+/;
 const NON_ALPHA_RE = /[^a-z\s]/g;
@@ -21,6 +25,31 @@ const MULTI_SPACE_RE = /\s+/g;
 const MD_HEADING_RE = /^\s*(#{1,6})\s+\S/;
 const NUM_CLOSING_RE = /^\s*[0-9]{1,2}\.?\s+[A-Z][A-Za-z\s\-/]{1,60}:?\s*$/;
 const CAPS_CLOSING_RE = /^[A-Z][A-Z\s\-/]{2,40}:?$/;
+
+function hasCandidateAliasAlphaCount(text: string): boolean {
+	let count = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		const c = text.charCodeAt(i);
+		if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+			if (++count > MAX_ALIAS_ALPHA_COUNT) return false;
+		}
+	}
+	return count > 0;
+}
+
+function matchesNumberedClosingHeading(trimmed: string): boolean {
+	let p = 1;
+	if (p < trimmed.length && trimmed.charCodeAt(p) >= 48 && trimmed.charCodeAt(p) <= 57) p += 1;
+	if (p < trimmed.length && trimmed.charCodeAt(p) === 46 /* '.' */) p += 1;
+	const wsStart = p;
+	while (p < trimmed.length) {
+		const c = trimmed.charCodeAt(p);
+		if (c === 32 || (c >= 9 && c <= 13) || (c > 127 && /\s/.test(trimmed[p]!))) p += 1;
+		else break;
+	}
+	if (p === wsStart || trimmed.length - p > 62) return false;
+	return NUM_CLOSING_RE.test(trimmed);
+}
 
 type SectionMap = Record<string, unknown>;
 
@@ -100,7 +129,7 @@ function isClosingSectionHeading(line: string, trimmed: string, activeLevel: num
 		const level = markdownHeadingLevel(line);
 		if (level > 0) return activeLevel === 0 || level <= activeLevel;
 	}
-	if (first >= 48 && first <= 57 && trimmed.length <= 68 && NUM_CLOSING_RE.test(line)) return true;
+	if (first >= 48 && first <= 57 && matchesNumberedClosingHeading(trimmed)) return true;
 	if (first >= 65 && first <= 90 && trimmed.length <= 42 && CAPS_CLOSING_RE.test(trimmed) && trimmed.split(/\s+/).length <= 5) return true;
 	return false;
 }
@@ -119,8 +148,7 @@ function pickTextSections(content: string, requested: string[]): SectionMap {
 	for (let i = 0; i < lines.length; i += 1) {
 		const line = lines[i]!;
 		const trimmed = line.trim();
-		const shortEnough = trimmed.length > 0 && trimmed.length <= MAX_HEADING_TRIMMED_LEN;
-		const maybeSection = shortEnough ? canonicalizeSection(trimmed) : undefined;
+		const maybeSection = trimmed.length > 0 && hasCandidateAliasAlphaCount(trimmed) ? canonicalizeSection(trimmed) : undefined;
 		if (maybeSection && requestedSet.has(maybeSection)) {
 			activeSection = maybeSection;
 			activeLevel = trimmed.charCodeAt(0) === 35 ? markdownHeadingLevel(line) : 0;
@@ -134,7 +162,7 @@ function pickTextSections(content: string, requested: string[]): SectionMap {
 
 		if (activeSection && trimmed.length > 0) {
 			const c0 = trimmed.charCodeAt(0);
-			if (maybeSection || c0 === 35 || (shortEnough && ((c0 >= 48 && c0 <= 57) || (c0 >= 65 && c0 <= 90)))) {
+			if (maybeSection || c0 === 35 || (c0 >= 48 && c0 <= 57) || (c0 >= 65 && c0 <= 90 && trimmed.length <= 42)) {
 				if (isClosingSectionHeading(line, trimmed, activeLevel, activeSection, maybeSection)) {
 					activeSection = undefined;
 					activeBuffer = undefined;

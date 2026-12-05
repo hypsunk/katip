@@ -24,7 +24,7 @@ import {
 	preferOaStatus,
 } from "../../../scripts/lib/research/inventory-biblio.mjs";
 import { readEnvFallbackValue, resolveGlobalEnvPath } from "../../../dist/config/env-file.js";
-import { createStatFileCache, runWithBoundedConcurrency } from "../shared.js";
+import { runWithBoundedConcurrency } from "../shared.js";
 import { buildPmcFullTextLinks, type PmcFullTextLinks } from "../databases/science-database-bioc.js";
 import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "../databases/science-database-http.js";
 
@@ -62,33 +62,12 @@ export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void>
 }
 
 const EMPTY_ENV: NodeJS.ProcessEnv = Object.freeze({});
-type CachedEnvFileEntry = { values: Map<string, string | undefined>; invalid: boolean };
-const ENV_FILE_CACHE = createStatFileCache<CachedEnvFileEntry | null>(24);
 const NON_SINGLE_SPACE_WS_RE = /[^\S ]| {2}/u;
 
 function getLiveProcessEnv(key: string): string | undefined {
-	// Node's `process.env` getter is already case-insensitive on Windows (libuv).
-	const val = process.env[key];
-	return val !== undefined ? val : undefined;
-}
-
-function readCachedEnvFileKey(filePath: string, key: string): string | undefined {
-	const entry = ENV_FILE_CACHE.get(
-		filePath,
-		() => ({ values: new Map(), invalid: false }),
-		() => null,
-	);
-	if (!entry || entry.invalid) return undefined;
-	const lookupKey = process.platform === "win32" ? key.toUpperCase() : key;
-	if (entry.values.has(lookupKey)) return entry.values.get(lookupKey);
-	try {
-		const val = readEnvFallbackValue(key, EMPTY_ENV, { fallbackPath: filePath });
-		entry.values.set(lookupKey, val);
-		return val;
-	} catch {
-		entry.invalid = true;
-		return undefined;
-	}
+	// Node's `process.env` is case-insensitive on Windows (libuv); Object.hasOwn blocks Object.prototype keys (e.g. "toString").
+	if (!Object.hasOwn(process.env, key)) return undefined;
+	return process.env[key];
 }
 
 /** Ortam değişkenini süreç ortamı > çalışma alanı `.env` > `~/.katip/.env` sırasıyla okur. */
@@ -96,13 +75,17 @@ export function readResearchEnvValue(key: string, workspaceRoot?: string): strin
 	const live = getLiveProcessEnv(key);
 	if (live !== undefined) return live;
 	if (workspaceRoot) {
-		const fromLocal = readCachedEnvFileKey(join(workspaceRoot, ".env"), key);
-		if (fromLocal !== undefined) return fromLocal;
+		try {
+			const fromLocal = readEnvFallbackValue(key, EMPTY_ENV, { fallbackPath: join(workspaceRoot, ".env") });
+			if (fromLocal !== undefined) return fromLocal;
+		} catch {
+			// Bozuk veya geçici olarak okunamayan yerel .env genel ~/.katip/.env yedeğini engellemez.
+		}
 	}
 	try {
-		return readCachedEnvFileKey(resolveGlobalEnvPath(process.env), key);
+		return readEnvFallbackValue(key, EMPTY_ENV, { fallbackPath: resolveGlobalEnvPath(process.env) });
 	} catch {
-		return process.env[key];
+		return undefined;
 	}
 }
 
@@ -513,7 +496,7 @@ export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 	const byTitle = new Map<string, ScrapeRecord>();
 	const byNormTitle = new Map<string, ScrapeRecord[]>();
 	const surnameMemo = new Map<string, string>();
-	const targetMeta = new Map<ScrapeRecord, { title: string; normTitle: string | undefined; firstAuthor: string | undefined; surname: string }>();
+	const targetMeta = new Map<ScrapeRecord, { title: string; normTitle: string | undefined; firstAuthor: string | undefined; surname: string; tKey: string | null }>();
 	const getSurname = (rawFirst: string | undefined): string => {
 		if (!rawFirst) return "";
 		let cached = surnameMemo.get(rawFirst);
@@ -564,6 +547,7 @@ export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 			...row, authors: [...row.authors], fullTextUrls: [...(row.fullTextUrls ?? [])], pdfUrls: [...(row.pdfUrls ?? [])],
 			repositoryUrls: [...(row.repositoryUrls ?? [])], sources: [...row.sources], queryVariants: [...(row.queryVariants ?? [])], conflicts: [...(row.conflicts ?? [])],
 		};
+		let targetTKey: string | null;
 		if (matched) {
 			const prevMeta = targetMeta.get(target);
 			const prevTitle = target.title;
@@ -573,21 +557,21 @@ export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 			const tNorm = target.title === prevTitle && prevMeta ? prevMeta.normTitle : (target.title === row.title ? normTitle : normalizeTitle(target.title));
 			const tFirst = target.authors[0];
 			const tSurname = tFirst === prevFirst && prevMeta ? prevMeta.surname : (tFirst === rowFirstAuthor ? rowSurname : getSurname(tFirst));
-			targetMeta.set(target, { title: target.title, normTitle: tNorm, firstAuthor: tFirst, surname: tSurname });
-			if (target.title !== prevTitle || tFirst !== prevFirst || target.year !== prevYear) {
-				const targetTKey = makeTitleKey(tNorm, tSurname, target.year);
-				if (targetTKey) byTitle.set(targetTKey, target);
-			}
+			const keyChanged = target.title !== prevTitle || tFirst !== prevFirst || target.year !== prevYear;
+			targetTKey = !keyChanged && prevMeta ? prevMeta.tKey : makeTitleKey(tNorm, tSurname, target.year);
+			targetMeta.set(target, { title: target.title, normTitle: tNorm, firstAuthor: tFirst, surname: tSurname, tKey: targetTKey });
 		} else {
 			attachPmcFullTextLinks(target);
 			out.push(target);
-			targetMeta.set(target, { title: target.title, normTitle, firstAuthor: target.authors[0], surname: rowSurname });
+			targetTKey = tKey;
+			targetMeta.set(target, { title: target.title, normTitle, firstAuthor: target.authors[0], surname: rowSurname, tKey });
 		}
 		if (target.doi) byDoi.set(target.doi.toLowerCase(), target);
 		if (target.arxivId) byArxiv.set(target.arxivId.toLowerCase(), target);
 		if (target.pmid) byPmid.set(target.pmid, target);
 		if (target.pmcid) byPmcid.set(target.pmcid.toUpperCase(), target);
 		if (tKey) byTitle.set(tKey, target);
+		if (targetTKey && targetTKey !== tKey) byTitle.set(targetTKey, target);
 		if (normTitle) {
 			const bucket = byNormTitle.get(normTitle);
 			if (bucket) {

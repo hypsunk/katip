@@ -16,32 +16,60 @@ const XML_NAMED_ENTITIES: Readonly<Record<string, string>> = {
 const DOCX_RUN_TOKEN_RE = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:tab\/>|<w:br\/>/g;
 const DOCX_EXT_RE = /\.doc[xm]$/i;
 
+const ZIP_MAX_COMMENT = 0xffff;
+
+function findZipEocdOffset(zip: Buffer): number {
+	if (zip.length < 22) return -1;
+	const minOffset = Math.max(0, zip.length - 22 - ZIP_MAX_COMMENT);
+	let pos = zip.length - 22;
+	while (pos >= minOffset) {
+		const hit = zip.lastIndexOf(ZIP_EOCD_SIG, pos);
+		if (hit < minOffset) return -1;
+		if (hit + 22 <= zip.length && hit + 22 + zip.readUInt16LE(hit + 20) === zip.length) {
+			return hit;
+		}
+		pos = hit - 1;
+	}
+	return -1;
+}
+
 // Reads one stored or deflated entry through the zip central directory.
 function readZipEntry(zip: Buffer, name: string): Buffer | undefined {
-	const end = zip.lastIndexOf(ZIP_EOCD_SIG);
+	const end = findZipEocdOffset(zip);
 	if (end < 0) return undefined;
 	let offset = zip.readUInt32LE(end + 16);
 	for (let index = zip.readUInt16LE(end + 10); index > 0; index -= 1) {
+		if (offset + 46 > end) return undefined;
 		if (zip.readUInt32LE(offset) !== 0x02014b50) return undefined;
 		const method = zip.readUInt16LE(offset + 10);
 		const size = zip.readUInt32LE(offset + 20);
 		const nameLength = zip.readUInt16LE(offset + 28);
+		const extraLength = zip.readUInt16LE(offset + 30);
+		const commentLength = zip.readUInt16LE(offset + 32);
+		const nextOffset = offset + 46 + nameLength + extraLength + commentLength;
+		if (nextOffset > end) return undefined;
 		const local = zip.readUInt32LE(offset + 42);
 		if (zip.toString("utf8", offset + 46, offset + 46 + nameLength) === name) {
+			if (local + 30 > end || zip.readUInt32LE(local) !== 0x04034b50) return undefined;
 			const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
+			if (start + size > end) return undefined;
 			const data = zip.subarray(start, start + size);
 			return method === 0 ? data : method === 8 ? inflateRawSync(data) : undefined;
 		}
-		offset += 46 + nameLength + zip.readUInt16LE(offset + 30) + zip.readUInt16LE(offset + 32);
+		offset = nextOffset;
 	}
 	return undefined;
 }
 
+function decodeNumericCodePoint(cp: number, fallback: string): string {
+	return Number.isSafeInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : fallback;
+}
+
 function decodeXml(text: string): string {
 	if (!text.includes("&")) return text;
-	return text.replace(XML_ENTITY_RE, (_match, hex: string, dec: string, named: string) => {
-		if (hex) return String.fromCodePoint(Number.parseInt(hex, 16));
-		if (dec) return String.fromCodePoint(Number(dec));
+	return text.replace(XML_ENTITY_RE, (match, hex: string, dec: string, named: string) => {
+		if (hex) return decodeNumericCodePoint(Number.parseInt(hex, 16), match);
+		if (dec) return decodeNumericCodePoint(Number.parseInt(dec, 10), match);
 		return XML_NAMED_ENTITIES[named.toLowerCase()] ?? "";
 	});
 }

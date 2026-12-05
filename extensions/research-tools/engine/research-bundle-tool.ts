@@ -99,7 +99,6 @@ const truncateArtifact = (text: string): { text: string; truncated: boolean } =>
 	text.length <= MAX_ARTIFACT_CHARS ? { text, truncated: false } : { text: text.slice(0, MAX_ARTIFACT_CHARS), truncated: true };
 const shortHashFromDigest = (digest: string): string => digest.slice("sha256:".length, "sha256:".length + 12);
 const shortHash = (value: string): string => shortHashFromDigest(sha256(value));
-const REALPATH_ROOT_CACHE = new Map<string, string>();
 type CachedArtifactDigest =
 	| { kind: "text"; textRef: string; contentHash: string; id: string }
 	| { kind: "pages"; keys: readonly number[]; textRefs: readonly string[]; contentHash: string; id: string }
@@ -107,22 +106,54 @@ type CachedArtifactDigest =
 
 const ARTIFACT_DIGEST_CACHE = new WeakMap<Artifact, CachedArtifactDigest>();
 
+function hasExactOrderedKeys(obj: object, k0: string, k1: string): boolean {
+	if (typeof (obj as { toJSON?: unknown }).toJSON === "function") return false;
+	let i = 0;
+	for (const key in obj) {
+		if (!Object.hasOwn(obj, key)) continue;
+		if (i === 0 ? key !== k0 : i === 1 ? key !== k1 : true) return false;
+		i += 1;
+	}
+	return i === 2;
+}
+
+function isCacheableArtifact(artifact: Artifact): boolean {
+	if (artifact.kind === "text") return hasExactOrderedKeys(artifact, "kind", "text");
+	if (artifact.kind === "pages") {
+		if (!hasExactOrderedKeys(artifact, "kind", "pages")) return false;
+		for (let i = 0; i < artifact.pages.length; i += 1) {
+			if (!hasExactOrderedKeys(artifact.pages[i]!, "page", "text")) return false;
+		}
+		return true;
+	}
+	if (artifact.kind === "sections") {
+		if (!hasExactOrderedKeys(artifact, "kind", "sections")) return false;
+		for (let i = 0; i < artifact.sections.length; i += 1) {
+			if (!hasExactOrderedKeys(artifact.sections[i]!, "section", "text")) return false;
+		}
+		return true;
+	}
+	return false;
+}
+
 function matchesArtifactCache(cached: CachedArtifactDigest, artifact: Artifact): boolean {
 	if (cached.kind !== artifact.kind) return false;
-	if (cached.kind === "text" && artifact.kind === "text") return cached.textRef === artifact.text;
+	if (cached.kind === "text" && artifact.kind === "text") {
+		return hasExactOrderedKeys(artifact, "kind", "text") && cached.textRef === artifact.text;
+	}
 	if (cached.kind === "pages" && artifact.kind === "pages") {
-		if (cached.keys.length !== artifact.pages.length) return false;
+		if (!hasExactOrderedKeys(artifact, "kind", "pages") || cached.keys.length !== artifact.pages.length) return false;
 		for (let i = 0; i < artifact.pages.length; i += 1) {
 			const p = artifact.pages[i]!;
-			if (p.page !== cached.keys[i] || p.text !== cached.textRefs[i]) return false;
+			if (!hasExactOrderedKeys(p, "page", "text") || p.page !== cached.keys[i] || p.text !== cached.textRefs[i]) return false;
 		}
 		return true;
 	}
 	if (cached.kind === "sections" && artifact.kind === "sections") {
-		if (cached.keys.length !== artifact.sections.length) return false;
+		if (!hasExactOrderedKeys(artifact, "kind", "sections") || cached.keys.length !== artifact.sections.length) return false;
 		for (let i = 0; i < artifact.sections.length; i += 1) {
 			const s = artifact.sections[i]!;
-			if (s.section !== cached.keys[i] || s.text !== cached.textRefs[i]) return false;
+			if (!hasExactOrderedKeys(s, "section", "text") || s.section !== cached.keys[i] || s.text !== cached.textRefs[i]) return false;
 		}
 		return true;
 	}
@@ -157,21 +188,12 @@ function getArtifactDigest(artifact: Artifact, needText: boolean): { contentHash
 	if (hit) return { contentHash: cached.contentHash, id: cached.id, text };
 	const contentHash = sha256(text);
 	const id = `n-${shortHashFromDigest(contentHash)}`;
-	ARTIFACT_DIGEST_CACHE.set(artifact, buildArtifactCacheEntry(artifact, contentHash, id));
-	return { contentHash, id, text };
-}
-
-function getCachedRealRoot(workspaceRoot: string): string {
-	let real = REALPATH_ROOT_CACHE.get(workspaceRoot);
-	if (real === undefined) {
-		real = realpathSync.native(workspaceRoot);
-		if (REALPATH_ROOT_CACHE.size >= 32) {
-			const oldest = REALPATH_ROOT_CACHE.keys().next().value;
-			if (oldest !== undefined) REALPATH_ROOT_CACHE.delete(oldest);
-		}
-		REALPATH_ROOT_CACHE.set(workspaceRoot, real);
+	if (isCacheableArtifact(artifact)) {
+		ARTIFACT_DIGEST_CACHE.set(artifact, buildArtifactCacheEntry(artifact, contentHash, id));
+	} else if (cached !== undefined) {
+		ARTIFACT_DIGEST_CACHE.delete(artifact);
 	}
-	return real;
+	return { contentHash, id, text };
 }
 const sectionList = (artifact: Artifact): { section: string; length: number }[] =>
 	artifact.kind === "sections" ? artifact.sections.map((item) => ({ section: item.section, length: item.text.length })) : [];
@@ -546,7 +568,7 @@ function captureLocalRead(
 	let realRoot: string;
 	let realFile: string;
 	try {
-		realRoot = getCachedRealRoot(workspaceRoot);
+		realRoot = realpathSync.native(workspaceRoot);
 		realFile = realpathSync.native(resolved.absolute);
 		if (!isWithinRealRoot(realRoot, realFile)) return [];
 		const stat = statSync(realFile);
@@ -748,13 +770,22 @@ function parseIntegrityResultsFromText(text: string): Array<{ doi: string; statu
 	return rows;
 }
 
+const DB_INTEGRITY_COMPLETENESS = "gözlenen veri tabanı yanıtı (bütünlük/kimlik makbuzu)";
+const INV_INTEGRITY_COMPLETENESS_PREFIX = "katip_kimlik_uzlastir envanter bütünlük makbuzu (";
+
+function isOfficialIntegritySnapshot(snap: { completenessEvidence?: string; toolCallId?: string | null }): boolean {
+	if (snap.toolCallId === "inventory-integrity") return true;
+	const ev = snap.completenessEvidence;
+	return typeof ev === "string" && (ev === DB_INTEGRITY_COMPLETENESS || ev.startsWith(INV_INTEGRITY_COMPLETENESS_PREFIX));
+}
+
 /**
  * Gözlenen `source: "integrity"` snapshot'larından (bellekteki makbuzlar ve diskteki
- * snapshot artefaktları) normalize edilmiş DOI -> `{ status, snapshotId }` haritası çıkarır.
+ * resmî bütünlük snapshot artefaktları) normalize edilmiş DOI -> `{ status, snapshotId }` haritası çıkarır.
  */
 export function extractObservedIntegrityByDoi(input: {
 	workspaceRoot: string;
-	snapshots: Array<{ id: string; artifactPath: string; origin?: string; completenessEvidence?: string }>;
+	snapshots: Array<{ id: string; artifactPath: string; origin?: string; completenessEvidence?: string; toolCallId?: string | null }>;
 	receipts?: CapturedReceipt[];
 }): Map<string, { status: ResolvedIntegrityStatus; snapshotId: string }> {
 	const map = new Map<string, { status: ResolvedIntegrityStatus; snapshotId: string }>();
@@ -770,15 +801,10 @@ export function extractObservedIntegrityByDoi(input: {
 	const scannedSnapshots = new Set<string>();
 
 	for (const receipt of input.receipts ?? []) {
-		const cached = ARTIFACT_DIGEST_CACHE.get(receipt.artifact);
-		const cacheHit = cached !== undefined && matchesArtifactCache(cached, receipt.artifact);
-		const isIntegrityRaw = asRecord(receipt.raw)?.source === "integrity";
-		if (!isIntegrityRaw && !cacheHit) continue;
-		const snapshotId = cacheHit ? cached.id : getArtifactDigest(receipt.artifact, false).id;
+		if (asRecord(receipt.raw)?.source !== "integrity" || receipt.artifact.kind !== "text") continue;
+		const snapshotId = getArtifactDigest(receipt.artifact, false).id;
 		if (!toolSnapshotIds.has(snapshotId)) continue;
 		scannedSnapshots.add(snapshotId);
-		if (receipt.artifact.kind !== "text") continue;
-		if (!isIntegrityRaw && !receipt.artifact.text.includes('"integrity"')) continue;
 		for (const row of parseIntegrityResultsFromText(receipt.artifact.text)) {
 			recordRow(row.doi, row.status, snapshotId);
 		}
@@ -787,6 +813,7 @@ export function extractObservedIntegrityByDoi(input: {
 	for (const snap of input.snapshots) {
 		if (scannedSnapshots.has(snap.id)) continue;
 		if (snap.origin !== undefined && snap.origin !== "tool_output") continue;
+		if (!isOfficialIntegritySnapshot(snap)) continue;
 		try {
 			const resolved = resolveWorkspacePath({
 				workspaceRoot: input.workspaceRoot,
@@ -795,7 +822,7 @@ export function extractObservedIntegrityByDoi(input: {
 				mustExist: true,
 			});
 			const raw = readFileSync(resolved.absolute, "utf8");
-			if (!raw.includes('"integrity"')) continue;
+			if (!raw.includes('\\"integrity\\"') && !raw.includes('"integrity"')) continue;
 			const artifact = asRecord(JSON.parse(raw));
 			if (artifact?.kind !== "text" || typeof artifact.text !== "string") continue;
 			for (const row of parseIntegrityResultsFromText(artifact.text)) {
