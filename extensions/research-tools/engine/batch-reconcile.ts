@@ -170,7 +170,7 @@ export async function runBatchReconcile(
 	}
 	const [
 		{ resolvePmcFullTextLinks },
-		{ reconcileWaveA, reconcileWaveB },
+		{ isSciDbSkippedByEnv, reconcileWaveA, reconcileWaveB },
 		{ enrichRecordsByDoiBatch, fillMissingPubmedAbstracts, updateReconcileChannelStats },
 		{ resolveArxivDoisBatch },
 		{ checkIntegrity },
@@ -379,26 +379,24 @@ export async function runBatchReconcile(
 		});
 	};
 
-	// Faz 1 (Wave A): Künye→DOI (20 sn bütçe), OpenAlex toplu zenginleştirme, arXiv ve Integrity paralel.
+	// Faz 1 (Wave A): Künye→DOI, OpenAlex ve Integrity paralel; arXiv toplu sorgusu OpenAlex sonrası çalışır (bilinen arXiv kimlikleri S2'yi atlar).
 	const emptyOa = { requested: 0, enriched: 0, errors: 0, chunks: 0 as number, lastError: undefined as string | undefined };
-	const [citationRes, waveARes, openAlexWaveARes] = await measureStage("waveAMs", () =>
-		Promise.all([
+	const [citationRes, waveARes, openAlexWaveARes] = await measureStage("waveAMs", () => {
+		const oaPromise = useOpenAlexBatch
+			? measureStage("openAlexBatchMs", () => enrichRecordsByDoiBatch({ records: batchTargets, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn, logReceipt, queryLog, signal: deps.signal }))
+			: Promise.resolve(emptyOa);
+		return Promise.all([
 			measureStage("citationDoiMs", () => resolveMissingDoisByCitation({
 				records: sequentialTargets, totalMissing: missingDoiRecords.length, queryLog, searchFn,
 				logReceipt, progress: deps.progress, signal: deps.signal, budgetMs: deps.citationBudgetMs,
 			})),
 			reconcileWaveA({
 				records: batchTargets, sequentialRecords: seqScope, attemptedArxivIds, queryLog, searchFn,
-				batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick,
+				batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick, beforeArxiv: oaPromise,
 			}),
-			useOpenAlexBatch
-				? measureStage("openAlexBatchMs", () => enrichRecordsByDoiBatch({
-					records: batchTargets, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
-					logReceipt, queryLog, signal: deps.signal,
-				}))
-				: Promise.resolve(emptyOa),
-		]),
-	);
+			oaPromise,
+		]);
+	});
 	stageTimingsMs.openAlexBatchMs = stageTimingsMs.openAlexBatchMs ?? 0;
 	stageTimingsMs.arxivDoiMs = waveARes.arxivDoiMs;
 	stageTimingsMs.integrityMs = waveARes.integrityMs;
@@ -412,20 +410,18 @@ export async function runBatchReconcile(
 	let integrityErrors = waveARes.integrityErrors;
 	let openAlexDeltaRes: typeof emptyOa = emptyOa;
 	if (deltaRecords.length > 0) {
-		const [deltaWaveA, oaDelta] = await measureStage("deltaMs", () =>
-			Promise.all([
+		const [deltaWaveA, oaDelta] = await measureStage("deltaMs", () => {
+			const oaDeltaPromise = useOpenAlexBatch
+				? measureStage("deltaOpenAlexBatchMs", () => enrichRecordsByDoiBatch({ records: deltaRecords, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn, logReceipt, queryLog, signal: deps.signal }))
+				: Promise.resolve(emptyOa);
+			return Promise.all([
 				reconcileWaveA({
 					records: deltaRecords, sequentialRecords: deltaRecords, attemptedArxivIds, queryLog, searchFn,
-					batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick,
+					batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick, beforeArxiv: oaDeltaPromise,
 				}),
-				useOpenAlexBatch
-					? measureStage("deltaOpenAlexBatchMs", () => enrichRecordsByDoiBatch({
-						records: deltaRecords, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn,
-						logReceipt, queryLog, signal: deps.signal,
-					}))
-					: Promise.resolve(emptyOa),
-			]),
-		);
+				oaDeltaPromise,
+			]);
+		});
 		openAlexDeltaRes = { ...oaDelta, lastError: oaDelta.lastError };
 		integrityErrors += deltaWaveA.integrityErrors;
 		stageTimingsMs.deltaOpenAlexBatchMs = stageTimingsMs.deltaOpenAlexBatchMs ?? 0;
@@ -442,7 +438,7 @@ export async function runBatchReconcile(
 		...(openAlexDeltaRes.lastError ?? openAlexWaveARes.lastError ? { lastError: openAlexDeltaRes.lastError ?? openAlexWaveARes.lastError } : {}),
 	};
 
-	// Faz 2 (Wave B): OpenAlex tamamlandıktan SONRA PubMed özetleri, Unpaywall (3 işçi) ve SciDB (120 sn aşama bütçesi; ilk DOI 40 sn, sonraki 15 sn, 3 ardışık hatada devre kesici) paralel.
+	// Faz 2 (Wave B): OpenAlex sonrası PubMed özetleri paralel; Unpaywall önce çalışır, SciDB (30 sn aşama; ilk DOI 10 sn, sonraki 8 sn, 1 soğuk / 2 sıcak zaman aşımında devre kesici) yalnız OA bulunmayan DOI'lere gider.
 	deps.progress?.update(
 		{
 			phase: "Faz 2: DOI erişimi (Unpaywall, PubMed ve SciDB) yürütülüyor",
@@ -509,7 +505,7 @@ export async function runBatchReconcile(
 		crossrefErrors,
 		openalexFallbackSolved,
 		unpaywallEmail,
-		skipSciDb: Boolean(input.skipSciDb),
+		skipSciDb: Boolean(input.skipSciDb) || isSciDbSkippedByEnv(),
 		integrityErrors,
 		openAlexBatch,
 		...(deps.alphaSignedIn !== undefined ? { alphaSignedIn: deps.alphaSignedIn } : {}),

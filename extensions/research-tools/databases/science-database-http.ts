@@ -31,6 +31,11 @@ export const SEMANTIC_SCHOLAR_KEY_URL = "https://www.semanticscholar.org/product
 const SEMANTIC_SCHOLAR_DEFAULT_RETRY_MS = 1_000;
 export const SEMANTIC_SCHOLAR_MAX_ATTEMPTS = 3;
 export const SEMANTIC_SCHOLAR_MAX_RETRY_WAIT_MS = 8_000;
+export const SEMANTIC_SCHOLAR_TERMINAL_COOLDOWN_KEYED_MS = 30_000;
+export const SEMANTIC_SCHOLAR_TERMINAL_COOLDOWN_ANON_MS = 60_000;
+const SEMANTIC_SCHOLAR_BACKOFF_JITTER_MS = 250;
+const QUOTA_LOCK_MAX_RETRIES = 120;
+const QUOTA_LOCK_RETRY_MS = 500;
 // Kişisel anahtar da anonim havuz da bütün uç noktalar toplamında saniyede bir
 // istek kaldırır; anahtarlı aralığı kısaltmak kotayı aşmanın en hızlı yoluydu.
 // DOI→arXiv çözümü her DOI için bir istek attığı için pacesiz art arda çağrıların
@@ -373,31 +378,60 @@ function assertNotCompromised(gate: QuotaGate): void {
 }
 
 // Kilit, HTTP denemesi/retry dizisinin tamamı boyunca tutulur: kardeş süreçler
-// aynı anda aynı kotayı hesaplayamaz.
-async function acquireQuotaLock(statePath: string, onCompromised: (error: Error) => void): Promise<() => Promise<void>> {
+// aynı anda aynı kotayı hesaplayamaz. Retry döngüsü AbortSignal'ı her adımda denetler.
+async function acquireQuotaLock(
+	statePath: string,
+	onCompromised: (error: Error) => void,
+	signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+	if (signal?.aborted) throw abortError(signal);
 	try {
 		if (!cachedLockFn) {
 			const mod = await import("proper-lockfile");
 			cachedLockFn = mod.lock as unknown as typeof cachedLockFn;
 		}
-		return await cachedLockFn!(statePath, {
-			realpath: false,
-			stale: 30_000,
-			update: 5_000,
-			retries: { retries: 120, factor: 1, minTimeout: 500, maxTimeout: 500, randomize: false },
-			onCompromised,
-		});
 	} catch (error) {
 		throw new Error(`Semantic Scholar kota kilidi alınamadı (${statePath}): ${errorText(error)}. İstek gönderilmedi.`);
 	}
+	for (let attempt = 0; attempt <= QUOTA_LOCK_MAX_RETRIES; attempt += 1) {
+		if (signal?.aborted) throw abortError(signal);
+		try {
+			const release = await cachedLockFn!(statePath, {
+				realpath: false,
+				stale: 30_000,
+				update: 5_000,
+				retries: 0,
+				onCompromised,
+			});
+			if (signal?.aborted) {
+				await release().catch(() => {});
+				throw abortError(signal);
+			}
+			return release;
+		} catch (error) {
+			if (signal?.aborted) throw abortError(signal);
+			const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+			if (code === "ELOCKED" && attempt < QUOTA_LOCK_MAX_RETRIES) {
+				await sleep(QUOTA_LOCK_RETRY_MS, signal);
+				continue;
+			}
+			throw new Error(`Semantic Scholar kota kilidi alınamadı (${statePath}): ${errorText(error)}. İstek gönderilmedi.`);
+		}
+	}
+	throw new Error(`Semantic Scholar kota kilidi alınamadı (${statePath}): bekleme sınırı aşıldı. İstek gönderilmedi.`);
 }
 
-async function withQuotaLock<T>(statePath: string, run: (gate: QuotaGate) => Promise<T>): Promise<T> {
+async function withQuotaLock<T>(statePath: string, run: (gate: QuotaGate) => Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (signal?.aborted) throw abortError(signal);
 	prepareQuotaState(statePath);
 	let compromised: Error | undefined;
-	const release = await acquireQuotaLock(statePath, (error) => {
-		compromised ??= error;
-	});
+	const release = await acquireQuotaLock(
+		statePath,
+		(error) => {
+			compromised ??= error;
+		},
+		signal,
+	);
 	const gate: QuotaGate = { statePath, compromised: () => compromised };
 	let failure: unknown;
 	try {
@@ -412,6 +446,20 @@ async function withQuotaLock<T>(statePath: string, run: (gate: QuotaGate) => Pro
 			// Kilit bırakma hatası var olan sağlayıcı hatasını maskelemez.
 			if (failure === undefined) throw new Error(`Semantic Scholar kota kilidi bırakılamadı (${statePath}): ${errorText(error)}.`);
 		}
+	}
+}
+
+export function isSemanticScholarCoolingDown(
+	nowMs = Date.now(),
+	apiKey = readDatabaseEnv("SEMANTIC_SCHOLAR_API_KEY"),
+): boolean {
+	if (pacingDisabled()) return false;
+	const statePath = quotaStatePath(apiKey);
+	if (!existsSync(statePath)) return false;
+	try {
+		return readQuotaState(statePath).cooldownUntil > nowMs;
+	} catch {
+		return false;
 	}
 }
 
@@ -554,12 +602,17 @@ async function semanticScholarAttempts(
 				throw new ScienceDatabaseRequestError("Semantic Scholar, SEMANTIC_SCHOLAR_API_KEY anahtarını reddetti (HTTP 403). Anahtarı kontrol edin veya ortak havuzu kullanmak için kaldırın; bu sırada openalex kaynağında arayın.", 403);
 			}
 			if (!(error instanceof ScienceDatabaseRequestError) || error.status !== 429) throw error;
-			const backoffMs = Math.min(baseRetryDelayMs * (2 ** attempt), maxRetryWaitMs);
-			const retryAfterMs = error.retryAfterMs ?? backoffMs;
-			// Her 429, terminal olsa bile cooldown yayımlar: sonraki çağrılar aynı
-			// bekleme süresini bekler.
+			const jitterMs = baseRetryDelayMs > 0 ? Math.floor(Math.random() * (SEMANTIC_SCHOLAR_BACKOFF_JITTER_MS + 1)) : 0;
+			const backoffMs = Math.min(baseRetryDelayMs * (2 ** attempt) + jitterMs, maxRetryWaitMs);
+			const isTerminal = attempt >= maxAttempts - 1;
+			const terminalCooldownMs = apiKey
+				? SEMANTIC_SCHOLAR_TERMINAL_COOLDOWN_KEYED_MS
+				: SEMANTIC_SCHOLAR_TERMINAL_COOLDOWN_ANON_MS;
+			const retryAfterMs = error.retryAfterMs ?? (isTerminal ? terminalCooldownMs : backoffMs);
+			// Her 429, terminal olsa bile cooldown yayımlar: Retry-After yoksa terminal
+			// 429 uzun soğuma (30s anahtarlı / 60s anonim) yayımlayarak takip çağrılarını hızla durdurur.
 			if (gate && !gate.compromised()) publishCooldown(gate, retryAfterMs);
-			if (attempt >= maxAttempts - 1) throw new ScienceDatabaseRequestError(terminalRateLimitMessage(apiKey, maxAttempts), 429, retryAfterMs);
+			if (isTerminal) throw new ScienceDatabaseRequestError(terminalRateLimitMessage(apiKey, maxAttempts), 429, retryAfterMs);
 			if (retryAfterMs > maxRetryWaitMs) throw new ScienceDatabaseRequestError(cooldownMessage(retryAfterMs, apiKey), 429, retryAfterMs);
 			if (gate) continue;
 			await sleep(retryAfterMs, signal);
@@ -579,7 +632,7 @@ export async function fetchSemanticScholar(url: URL, signal?: AbortSignal, optio
 	return semanticScholarPacer(0, () => {
 		if (signal?.aborted) throw abortError(signal);
 		if (pacingDisabled()) return semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, undefined, signal, options);
-		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, gate, signal, options));
+		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, gate, signal, options), signal);
 	});
 }
 
@@ -591,6 +644,6 @@ export async function postSemanticScholar(url: URL, body: unknown, signal?: Abor
 	return semanticScholarPacer(0, () => {
 		if (signal?.aborted) throw abortError(signal);
 		if (pacingDisabled()) return semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, undefined, signal, options);
-		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, gate, signal, options));
+		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, gate, signal, options), signal);
 	});
 }

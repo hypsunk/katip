@@ -1,14 +1,8 @@
 // `katip_kimlik_uzlastir` alt modülü: tekil DOI'ler için aşamalı (Wave A: arXiv+Integrity,
 // Wave B: Unpaywall+SciDB) erişim sorguları ve 40'lık eşzamanlı `integrity` denetimi.
-import {
-	normalizeArxivId,
-	normalizeDoi,
-	type CanonicalRecord,
-	type QueryLogEntry,
-	type RecordIntegrity,
-} from "../../../scripts/lib/research/index.mjs";
+import { normalizeArxivId, normalizeDoi, type CanonicalRecord, type QueryLogEntry, type RecordIntegrity } from "../../../scripts/lib/research/index.mjs";
 import type { ScienceDatabaseSearchParams } from "../databases/science-databases.js";
-import type { ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
+import { extractArxivIdFromRecord, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
 import type { IntegrityParams } from "../databases/science-database-integrity.js";
 import { isScidbInfraBlocked, markScidbInfraBlocked, SciDbBlockedError } from "../databases/science-database-scidb.js";
 import { readEnvFallbackValue } from "../../../dist/config/env-file.js";
@@ -17,10 +11,11 @@ import { isBiomedicalRecord, isLikelyPdfUrl, type ReconcileRecord } from "./batc
 export const INTEGRITY_BATCH_SIZE = 40;
 const INTEGRITY_CONCURRENCY = 2;
 const UNPAYWALL_CONCURRENCY = 3;
-export const SCIDB_STAGE_BUDGET_MS = 120_000;
-export const SCIDB_COLD_FIRST_DOI_TIMEOUT_MS = 40_000;
-export const SCIDB_PER_DOI_TIMEOUT_MS = 15_000;
+export const SCIDB_STAGE_BUDGET_MS = 30_000;
+export const SCIDB_COLD_FIRST_DOI_TIMEOUT_MS = 10_000;
+export const SCIDB_PER_DOI_TIMEOUT_MS = 8_000;
 const SCIDB_CIRCUIT_BREAKER_THRESHOLD = 3;
+export const isSciDbSkippedByEnv = (): boolean => /^(?:1|true)$/i.test((readEnvFallbackValue("KATIP_SKIP_SCIDB") ?? "").trim());
 
 const NON_ARXIV_REPO_PREFIXES = ["10.5281/zenodo.", "10.6084/", "10.17605/"] as const;
 const OA_REPO_PREFIXES = ["10.48550/", "10.5281/", "10.6084/", "10.17605/"] as const;
@@ -210,6 +205,7 @@ export async function reconcileWaveA(input: {
 	integrityCheckFn?: IntegrityCheckFn;
 	logReceipt: ReceiptLogger;
 	signal?: AbortSignal;
+	beforeArxiv?: Promise<unknown>;
 	onProgressTick?: (info: DoiAccessProgressInfo) => void;
 }): Promise<WaveASummary> {
 	if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
@@ -225,12 +221,7 @@ export async function reconcileWaveA(input: {
 	let arxivDone = 0, integrityDone = 0, arxivDoiMs = 0, integrityMs = 0;
 
 	const arxivScopeDois = input.batchArxivLookupFn ? uniqueDois : sequentialDois;
-	const arxivDois = arxivScopeDois.filter((doi) => {
-		if (isNonArxivRepoDoi(doi)) return false;
-		const targets = recordsByDoi.get(doi) ?? [];
-		if (targets.some((item) => Boolean(item.arxivId))) return false;
-		return targets.some((item) => !isTerminalArxivStatus(item));
-	});
+	let arxivDois: string[] = [];
 	const integrityDois = uniqueDois.filter((doi) => (recordsByDoi.get(doi) ?? []).some((item) => !isTerminalIntegrity(item)));
 
 	const emitTick = (lastDetail?: string) => {
@@ -244,7 +235,21 @@ export async function reconcileWaveA(input: {
 	const integrityLogs: QueryLogEntry[] = [];
 
 	const runArxivPipeline = async () => {
+		if (input.beforeArxiv) await input.beforeArxiv.catch(() => undefined);
+		if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 		const start = Date.now();
+		arxivDois = arxivScopeDois.filter((doi) => {
+			if (isNonArxivRepoDoi(doi)) return false;
+			const targets = recordsByDoi.get(doi) ?? [];
+			if (targets.some((item) => Boolean(item.arxivId))) return false;
+			const harvested = normalizeArxivId(targets.map(extractArxivIdFromRecord).find(Boolean));
+			if (harvested) {
+				for (const item of targets) { item.arxivId = harvested; item.arxivDoiStatus = "found"; item.arxivDoiErrorSource = null; }
+				arxivDoiFound += 1;
+				return false;
+			}
+			return targets.some((item) => !isTerminalArxivStatus(item));
+		});
 		try {
 			if (arxivDois.length > 0 && input.batchArxivLookupFn) {
 				let batchResults: Map<string, ArxivBatchLookupEntry>;
@@ -472,13 +477,8 @@ export async function reconcileWaveB(input: {
 				? warmPerDoiTimeoutMs
 				: SCIDB_COLD_FIRST_DOI_TIMEOUT_MS;
 
-	const scidbDois = input.skipSciDb
-		? []
-		: sequentialDois.filter((doi) => {
-				if (isScidbExcludedDoi(doi)) return false;
-				const targets = recordsByDoi.get(doi) ?? [];
-				return targets.some((item) => !isTerminalScidbStatus(item)) && !targets.some(hasAlternativeAccess);
-			});
+	const skipSciDb = Boolean(input.skipSciDb) || isSciDbSkippedByEnv();
+	let scidbDois: string[] = [];
 
 	const unpaywallDois: string[] = [];
 	const preResolvedUnpaywall: Array<{ status: "oa" | "closed"; targets: ReconcileRecord[] }> = [];
@@ -536,14 +536,18 @@ export async function reconcileWaveB(input: {
 	const runScidbPipeline = async () => {
 		const start = Date.now();
 		try {
-			if (input.skipSciDb || scidbDois.length === 0) return;
+			scidbDois = skipSciDb ? [] : sequentialDois.filter((doi) => {
+				if (isScidbExcludedDoi(doi)) return false;
+				const targets = recordsByDoi.get(doi) ?? [];
+				return targets.some((item) => !isTerminalScidbStatus(item)) && !targets.some(hasAlternativeAccess);
+			});
+			if (scidbDois.length === 0) return;
 			if (isInfraBlocked()) {
 				markRemainingScidbBlocked(0, `devre kesici: SciDB altyapı/ağ engeli etkin olduğundan ${scidbDois.length} DOI atlandı`, `SciDB devre kesici (${scidbDois.length} DOI atlandı)`);
 				return;
 			}
 			const deadline = start + scidbBudgetMs;
-			let consecutiveInfraBlocks = 0;
-			let coldAttemptUsed = false;
+			let consecutiveInfraBlocks = 0, consecutiveTimeouts = 0, coldAttemptUsed = false, scidbHadSuccess = false;
 			for (let idx = 0; idx < scidbDois.length; idx += 1) {
 				const doi = scidbDois[idx]!;
 				if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
@@ -571,7 +575,8 @@ export async function reconcileWaveB(input: {
 					);
 					if (outcome.timedOut) {
 						const stageBudgetExhausted = deadline - Date.now() <= 0 || callBudget === remainingBudget;
-						const wouldTripBreaker = consecutiveInfraBlocks + 1 >= SCIDB_CIRCUIT_BREAKER_THRESHOLD;
+						const timeoutLimit = scidbHadSuccess ? 2 : 1;
+						const wouldTripBreaker = consecutiveTimeouts + 1 >= timeoutLimit || consecutiveInfraBlocks + 1 >= SCIDB_CIRCUIT_BREAKER_THRESHOLD;
 						const hitPerDoiTimeout = callBudget >= perDoiTimeoutMs || (wouldTripBreaker && callBudget >= perDoiTimeoutMs * 0.5);
 						if (stageBudgetExhausted && !hitPerDoiTimeout) {
 							const remaining = scidbDois.length - idx;
@@ -579,6 +584,7 @@ export async function reconcileWaveB(input: {
 							break;
 						}
 						scidbErrors += 1;
+						consecutiveTimeouts += 1;
 						consecutiveInfraBlocks += 1;
 						const timeoutMsg = `SciDB tekil DOI zaman aşımı (${callBudget} ms)`;
 						for (const item of targets) { item.scidbStatus = "error"; item.scidbSkipReason = null; }
@@ -586,10 +592,10 @@ export async function reconcileWaveB(input: {
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "error", returned: 0, used: 0, reason: timeoutMsg });
 						scidbDone += 1;
 						emitTick(`SciDB · ${doi}`);
-						if (consecutiveInfraBlocks >= SCIDB_CIRCUIT_BREAKER_THRESHOLD) {
-							markScidbInfraBlocked(`devre kesici: art arda ${consecutiveInfraBlocks} SciDB zaman aşımı (${timeoutMsg})`);
+						if (consecutiveTimeouts >= timeoutLimit || consecutiveInfraBlocks >= SCIDB_CIRCUIT_BREAKER_THRESHOLD) {
+							markScidbInfraBlocked(`devre kesici: ${scidbHadSuccess ? `art arda ${consecutiveTimeouts}` : "ilk soğuk"} SciDB zaman aşımı (${timeoutMsg})`);
 							const remaining = scidbDois.length - (idx + 1);
-							if (remaining > 0) markRemainingScidbBlocked(idx + 1, `devre kesici: art arda ${consecutiveInfraBlocks} zaman aşımı sonrası kalan ${remaining} DOI atlandı`, `SciDB devre kesici (${remaining} DOI atlandı)`);
+							if (remaining > 0) markRemainingScidbBlocked(idx + 1, `devre kesici: SciDB zaman aşımı sonrası kalan ${remaining} DOI atlandı`, `SciDB devre kesici (${remaining} DOI atlandı)`);
 							break;
 						}
 						if (stageBudgetExhausted) {
@@ -605,6 +611,8 @@ export async function reconcileWaveB(input: {
 						break;
 					}
 					consecutiveInfraBlocks = 0;
+					consecutiveTimeouts = 0;
+					scidbHadSuccess = true;
 					const hits = Array.isArray(res.results) ? res.results : [];
 					const isDirectHit = res.mode === "doi" && hits.length > 0 && res.doiNotInSciDb !== true;
 					input.logReceipt({ source: "scidb", query: doi, status: isDirectHit ? "ok" : "empty", results: isDirectHit ? hits.length : 0 });
@@ -641,6 +649,7 @@ export async function reconcileWaveB(input: {
 					scidbErrors += 1;
 					const message = error instanceof Error ? error.message : String(error);
 					const flags = readSciDbErrorFlags(error);
+					consecutiveTimeouts = 0;
 					if (isAllMirrorsExhaustedInfraBlock(error)) {
 						if (!(flags.allMirrorsExhausted === true && flags.infraBlocked === false)) {
 							markScidbInfraBlocked(message);
@@ -740,7 +749,8 @@ export async function reconcileWaveB(input: {
 		}
 	};
 
-	await Promise.all([runScidbPipeline(), runUnpaywallPipeline()]);
+	await runUnpaywallPipeline();
+	await runScidbPipeline();
 	input.queryLog.push(...scidbLogs, ...unpaywallLogs);
 	return { uniqueDois, unpaywallEmail, scidbFound, scidbNotFound, scidbBlocked, scidbBudgetSkipped, scidbErrors, unpaywallOa, unpaywallClosed, unpaywallErrors, unpaywallMs, scidbMs };
 }
@@ -766,21 +776,10 @@ export async function reconcileDoiAccessAndIntegrity(input: {
 }): Promise<DoiAccessAndIntegritySummary> {
 	const [waveA, waveB] = await Promise.all([reconcileWaveA(input), reconcileWaveB(input)]);
 	return {
-		uniqueDois: waveA.uniqueDois,
-		unpaywallEmail: waveB.unpaywallEmail,
-		arxivDoiFound: waveA.arxivDoiFound,
-		arxivDoiNotFound: waveA.arxivDoiNotFound,
-		arxivDoiErrors: waveA.arxivDoiErrors,
-		scidbFound: waveB.scidbFound,
-		scidbNotFound: waveB.scidbNotFound,
-		scidbBlocked: waveB.scidbBlocked,
-		scidbBudgetSkipped: waveB.scidbBudgetSkipped,
-		scidbErrors: waveB.scidbErrors,
-		unpaywallOa: waveB.unpaywallOa,
-		unpaywallClosed: waveB.unpaywallClosed,
-		unpaywallErrors: waveB.unpaywallErrors,
-		integrityChecked: waveA.integrityChecked,
-		integrityRetracted: waveA.integrityRetracted,
-		integrityErrors: waveA.integrityErrors,
+		uniqueDois: waveA.uniqueDois, unpaywallEmail: waveB.unpaywallEmail,
+		arxivDoiFound: waveA.arxivDoiFound, arxivDoiNotFound: waveA.arxivDoiNotFound, arxivDoiErrors: waveA.arxivDoiErrors,
+		scidbFound: waveB.scidbFound, scidbNotFound: waveB.scidbNotFound, scidbBlocked: waveB.scidbBlocked, scidbBudgetSkipped: waveB.scidbBudgetSkipped, scidbErrors: waveB.scidbErrors,
+		unpaywallOa: waveB.unpaywallOa, unpaywallClosed: waveB.unpaywallClosed, unpaywallErrors: waveB.unpaywallErrors,
+		integrityChecked: waveA.integrityChecked, integrityRetracted: waveA.integrityRetracted, integrityErrors: waveA.integrityErrors,
 	};
 }

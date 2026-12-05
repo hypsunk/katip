@@ -253,31 +253,38 @@ test("scidb-browser fails immediately on non-retryable ERR_NAME_NOT_RESOLVED wit
 	assert.equal(clock.elapsed(), 0);
 });
 
-test("scidb-browser preserves 60s READY_BUDGET_MS when host serves a real DDoS-Guard challenge", async () => {
+test("scidb-browser fails fast without silent challenge polling when host serves a DDoS-Guard challenge", async () => {
 	const clock = createVirtualClock();
 	let reloads = 0;
+	let evals = 0;
 	const socket: CdpSocket = {
 		close: () => {},
 		send: async (method) => {
 			if (method === "Page.navigate") return {};
 			if (method === "Page.reload") reloads += 1;
 			if (method === "Runtime.evaluate") {
-				const elapsed = clock.elapsed();
-				if (elapsed < 15_000) {
-					return { result: { value: "DDoS-Guard|https://annas-archive.gl/scidb/10.1038/nature14539/|complete|1800" } };
-				}
-				return { result: { value: "Deep learning - Anna's Archive|https://annas-archive.gl/scidb/10.1038/nature14539/|interactive|12500" } };
+				evals += 1;
+				return { result: { value: "DDoS-Guard|https://annas-archive.gl/scidb/10.1038/nature14539/|complete|1800" } };
 			}
 			return {};
 		},
 	};
 
-	await waitForChallenge(socket, "annas-archive.gl", "https://annas-archive.gl/scidb/10.1038/nature14539/", {
-		now: clock.now,
-		sleepMs: clock.sleepMs,
-	});
+	await assert.rejects(
+		() =>
+			waitForChallenge(socket, "annas-archive.gl", "https://annas-archive.gl/scidb/10.1038/nature14539/", {
+				now: clock.now,
+				sleepMs: clock.sleepMs,
+			}),
+		(error: unknown) => {
+			assert.ok(error instanceof ScidbBrowserError);
+			assert.equal(error.challengeDetected, true);
+			return true;
+		},
+	);
 	assert.equal(reloads, 0);
-	assert.ok(clock.elapsed() >= 15_000 && clock.elapsed() < 20_000);
+	assert.equal(evals, 1);
+	assert.ok(clock.elapsed() <= 500, `expected fail-fast <=500ms, got ${clock.elapsed()}ms`);
 });
 
 test("science-database-scidb infra-block cooldown lasts 10 minutes and resets cleanly for tests", () => {
@@ -369,9 +376,9 @@ test("science-database-scidb does not sleep 1500ms across dead mirrors before br
 	assert.ok(elapsedToBrowser < 1_000, `expected <1000ms without 1500ms dead-mirror sleeps, got ${elapsedToBrowser}ms`);
 });
 
-test("S2_BATCH_SIZE is 400 so 158 DOIs complete in 1 single POST and 450 DOIs in 2 POSTs", async () => {
+test("S2_BATCH_SIZE is 100 so 158 DOIs split into [100, 58] and 450 DOIs into 5 POSTs", async () => {
 	process.env.KATIP_NO_REQUEST_PACING = "1";
-	assert.equal(S2_BATCH_SIZE, 400);
+	assert.equal(S2_BATCH_SIZE, 100);
 
 	const postSizes: number[] = [];
 	globalThis.fetch = (async (_input: string | URL, init?: RequestInit) => {
@@ -387,14 +394,14 @@ test("S2_BATCH_SIZE is 400 so 158 DOIs complete in 1 single POST and 450 DOIs in
 
 	const dois158 = Array.from({ length: 158 }, (_, i) => `10.1000/paper-${i}`);
 	const map158 = await resolveArxivDoisBatch(dois158);
-	assert.deepEqual(postSizes, [158]);
+	assert.deepEqual(postSizes, [100, 58]);
 	assert.equal(map158.size, 158);
 	assert.equal(map158.get("10.1000/paper-0")?.arxivId, "2401.12345");
 
 	postSizes.length = 0;
 	const dois450 = Array.from({ length: 450 }, (_, i) => `10.1000/bulk-${i}`);
 	const map450 = await resolveArxivDoisBatch(dois450);
-	assert.deepEqual(postSizes, [400, 50]);
+	assert.deepEqual(postSizes, [100, 100, 100, 100, 50]);
 	assert.equal(map450.size, 450);
 });
 

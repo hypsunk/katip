@@ -63,7 +63,7 @@ for (const [label, makeError, expectedGlAttempts] of [
 	["TypeError: fetch failed (cause yok)", () => new TypeError("fetch failed"), 2],
 	["ENOTFOUND", () => socketError("ENOTFOUND"), 1],
 	["ECONNRESET", () => socketError("ECONNRESET"), 2],
-	["ETIMEDOUT", () => socketError("ETIMEDOUT"), 2],
+	["ETIMEDOUT", () => socketError("ETIMEDOUT"), 1],
 ] as const) {
 	test(`SciDB ilk ayna ${label} atınca sonraki aynaya geçer`, async () => {
 		resetSciDbTransportForTests();
@@ -277,7 +277,7 @@ test("SciDB tarayıcı yedeği ilk ayna hata verince break yapmaz, sonraki aynad
 	assert.deepEqual(browserHosts, ["annas-archive.pk"]);
 });
 
-test("SciDB 403/503 challenge yolunda tarayıcı ilk aynada başarısız olunca sonraki aynayı dener", async () => {
+test("SciDB 403/503 challenge yolunda tarayıcı başlatmadan hızlı hata verir", async () => {
 	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
 	const httpHosts: string[] = [];
 	const browserHosts: string[] = [];
@@ -289,26 +289,22 @@ test("SciDB 403/503 challenge yolunda tarayıcı ilk aynada başarısız olunca 
 	setSciDbBrowserHooksForTests({
 		enabled: () => true,
 		fetchViaBrowser: async (url) => {
-			const host = hostOf(url);
-			browserHosts.push(host);
-			if (host === "annas-archive.gl") {
-				return { body: "<html><title>DDoS-Guard</title></html>", status: 403, url };
-			}
-			return { body: recordPage("Challenge Failover"), status: 200, url };
+			browserHosts.push(hostOf(url));
+			return { body: recordPage("Should Not Spawn"), status: 200, url };
 		},
 	});
 
-	const res = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
-	assert.equal(res.mode, "doi");
-	assert.deepEqual(httpHosts, ["annas-archive.gl", "annas-archive.pk"]);
-	assert.deepEqual(browserHosts, ["annas-archive.gl", "annas-archive.pk"]);
-
-	// Çalışan ayna (.pk) ancak başarıdan sonra hatırlandı.
-	httpHosts.length = 0;
-	browserHosts.length = 0;
-	await searchSciDb({ query: "10.1038/nature14540", limit: 1 });
-	assert.equal(httpHosts[0], "annas-archive.pk");
-	assert.equal(browserHosts[0], "annas-archive.pk");
+	await assert.rejects(
+		() => searchSciDb({ query: "10.1038/nature14539", limit: 1 }),
+		(error: unknown) => {
+			assert.ok(error instanceof SciDbBlockedError);
+			assert.equal(error.browserAttempted, false);
+			assert.match(error.message, /DDoS-Guard|Turnstile/i);
+			return true;
+		},
+	);
+	assert.deepEqual(httpHosts, ["annas-archive.gl"]);
+	assert.deepEqual(browserHosts, []);
 });
 
 test("SciDB allowInteractiveBrowser=false küresel infra-block zehirlemez", async () => {

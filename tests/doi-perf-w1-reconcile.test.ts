@@ -606,7 +606,7 @@ describe("Wave 1 dw1-reconcile-pipe: integrity scoping, phased pipeline, OA/SciD
 		assert.ok(citCalls < 12, `expected citation budget to stop early, got ${citCalls} calls`);
 	});
 
-	it("7. SciDB passes per-DOI AbortSignal, aborts on timeout & outer cancel, and does not trip breaker on 1 timeout", async () => {
+	it("7. SciDB passes per-DOI AbortSignal, aborts on timeout & outer cancel, trips on 1 cold timeout, and survives 1 warm timeout", async () => {
 		const records = [1, 2].map((n) => makeRecord({ recordId: `AS${n}`, title: `Abort Test ${n}`, doi: `10.1000/abort.${n}` }));
 		const receivedSignals: AbortSignal[] = [];
 		const abortedOnCall: boolean[] = [];
@@ -620,33 +620,28 @@ describe("Wave 1 dw1-reconcile-pipe: integrity scoping, phased pipeline, OA/SciD
 			searchFn: async (params) => {
 				if (params.source !== "scidb") return { results: [] };
 				assert.ok(params.signal instanceof AbortSignal, "SciDB searchFn must receive a per-DOI AbortSignal");
-				const idx = receivedSignals.length;
 				receivedSignals.push(params.signal);
-				if (idx === 0) {
-					return await new Promise((_resolve, reject) => {
-						params.signal!.addEventListener(
-							"abort",
-							() => {
-								abortedOnCall.push(true);
-								reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-							},
-							{ once: true },
-						);
-					});
-				}
-				return { mode: "doi", results: [{ pdfUrl: "https://example.org/ok.pdf" }] };
+				return await new Promise((_resolve, reject) => {
+					params.signal!.addEventListener(
+						"abort",
+						() => {
+							abortedOnCall.push(true);
+							reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+						},
+						{ once: true },
+					);
+				});
 			},
 		});
-		assert.equal(receivedSignals.length, 2);
+		assert.equal(receivedSignals.length, 1, "1 cold timeout must trip breaker immediately");
 		assert.equal(receivedSignals[0]!.aborted, true, "DOI #1 AbortSignal must be aborted on timeout");
-		assert.equal(receivedSignals[1]!.aborted, false, "DOI #2 AbortSignal must remain clean after success");
 		assert.deepEqual(abortedOnCall, [true]);
 		assert.equal(summary.scidbErrors, 1);
-		assert.equal(summary.scidbFound, 1);
-		assert.equal(summary.scidbBlocked, 0);
-		assert.equal(isScidbInfraBlocked(), false);
+		assert.equal(summary.scidbBlocked, 1);
+		assert.equal(isScidbInfraBlocked(), true);
 
 		// Outer AbortSignal cancels child DOI signal and rejects cleanly
+		resetScidbInfraBlockForTests();
 		const outer = new AbortController();
 		let childSignal: AbortSignal | undefined;
 		await assert.rejects(
@@ -669,9 +664,9 @@ describe("Wave 1 dw1-reconcile-pipe: integrity scoping, phased pipeline, OA/SciD
 	});
 
 	it("8. SciDB uses larger cold-start timeout for DOI #1 and shorter warm timeout for subsequent DOIs", async () => {
-		assert.ok(SCIDB_STAGE_BUDGET_MS >= 90_000, `expected realistic stage budget >=90s, got ${SCIDB_STAGE_BUDGET_MS}`);
-		assert.ok(SCIDB_COLD_FIRST_DOI_TIMEOUT_MS >= 35_000, `expected cold DOI #1 timeout >=35s, got ${SCIDB_COLD_FIRST_DOI_TIMEOUT_MS}`);
-		assert.ok(SCIDB_PER_DOI_TIMEOUT_MS >= 12_000 && SCIDB_PER_DOI_TIMEOUT_MS < SCIDB_COLD_FIRST_DOI_TIMEOUT_MS);
+		assert.equal(SCIDB_STAGE_BUDGET_MS, 30_000, `expected bounded 30s stage budget, got ${SCIDB_STAGE_BUDGET_MS}`);
+		assert.equal(SCIDB_COLD_FIRST_DOI_TIMEOUT_MS, 10_000, `expected bounded 10s cold DOI #1 timeout, got ${SCIDB_COLD_FIRST_DOI_TIMEOUT_MS}`);
+		assert.ok(SCIDB_PER_DOI_TIMEOUT_MS === 8_000 && SCIDB_PER_DOI_TIMEOUT_MS < SCIDB_COLD_FIRST_DOI_TIMEOUT_MS);
 
 		const records = [1, 2, 3].map((n) => makeRecord({ recordId: `CW${n}`, title: `Cold Warm ${n}`, doi: `10.1000/cw.${n}` }));
 		const seenSignals: AbortSignal[] = [];

@@ -75,17 +75,17 @@ describe("session 01a24723 reconcile engine regressions (ISS-01,02,03,05,06,10,1
 	beforeEach(() => resetScidbInfraBlockForTests());
 	afterEach(() => resetScidbInfraBlockForTests());
 
-	it("ISS-01: uses cold timeout only for first attempt, trips 3-strike breaker before stage budget, and logs final timeout when callBudget === remainingBudget", async () => {
-		const recs = [1, 2, 3, 4, 5].map((n) => makeRecord({ recordId: `S${n}`, title: `Paywalled ${n}`, doi: `10.1000/scidb.${n}` }));
-		const abortReasons: string[] = [];
-		const queryLog: QueryLogEntry[] = [];
-		const summary = await reconcileWaveB({
-			records: recs,
+	it("ISS-01: uses cold timeout only for first attempt, trips on 1 cold timeout or 2 warm timeouts, and logs final timeout at stage boundary", async () => {
+		// Cold timeout: DOI #1 gets cold timeout (120ms) and immediately trips circuit breaker (1 cold strike).
+		const coldRecs = [1, 2, 3, 4, 5].map((n) => makeRecord({ recordId: `S${n}`, title: `Paywalled ${n}`, doi: `10.1000/scidb.${n}` }));
+		const coldAbortReasons: string[] = [];
+		const coldSummary = await reconcileWaveB({
+			records: coldRecs,
 			unpaywallEmail: "",
 			scidbBudgetMs: 500,
 			scidbColdFirstDoiTimeoutMs: 120,
 			scidbPerDoiTimeoutMs: 40,
-			queryLog,
+			queryLog: [],
 			logReceipt: () => undefined,
 			searchFn: async (params) => {
 				if (params.source !== "scidb") return { results: [] };
@@ -93,7 +93,7 @@ describe("session 01a24723 reconcile engine regressions (ISS-01,02,03,05,06,10,1
 					params.signal!.addEventListener(
 						"abort",
 						() => {
-							abortReasons.push(params.signal!.reason instanceof Error ? params.signal!.reason.message : String(params.signal!.reason));
+							coldAbortReasons.push(params.signal!.reason instanceof Error ? params.signal!.reason.message : String(params.signal!.reason));
 							reject(new Error("aborted"));
 						},
 						{ once: true },
@@ -102,25 +102,61 @@ describe("session 01a24723 reconcile engine regressions (ISS-01,02,03,05,06,10,1
 			},
 		});
 
-		assert.equal(abortReasons.length, 3, "only 3 DOIs should be attempted before circuit breaker opens");
-		assert.match(abortReasons[0]!, /\(120 ms\)/, "DOI #1 gets cold timeout");
-		assert.match(abortReasons[1]!, /\(40 ms\)/, "DOI #2 uses warm timeout even after DOI #1 timed out");
-		assert.match(abortReasons[2]!, /\(40 ms\)/, "DOI #3 uses warm timeout");
-		assert.equal(summary.scidbErrors, 3);
-		assert.equal(summary.scidbBlocked, 2);
-		assert.equal(summary.scidbBudgetSkipped, 0);
-		assert.equal(isScidbInfraBlocked(), true, "3 consecutive timeouts must mark process-level SciDB infra block");
-		const stats = summarizeAccessChannelStats(recs, { unpaywallEmail: "", skipSciDb: false, integrityErrors: 0 });
-		assert.match(stats.scidb.detail, /3 hata, 2 devre kesiciyle atlandı/);
+		assert.equal(coldAbortReasons.length, 1, "1 cold timeout should open circuit breaker immediately");
+		assert.match(coldAbortReasons[0]!, /\(120 ms\)/, "DOI #1 gets cold timeout");
+		assert.equal(coldSummary.scidbErrors, 1);
+		assert.equal(coldSummary.scidbBlocked, 4);
+		assert.equal(coldSummary.scidbBudgetSkipped, 0);
+		assert.equal(isScidbInfraBlocked(), true, "cold timeout must mark process-level SciDB infra block");
+		const coldStats = summarizeAccessChannelStats(coldRecs, { unpaywallEmail: "", skipSciDb: false, integrityErrors: 0 });
+		assert.match(coldStats.scidb.detail, /1 hata, 4 devre kesiciyle atlandı/);
 
-		// Boundary: exact budget = cold + 2*warm so DOI #3 finishes on callBudget === remainingBudget (or with slight timer jitter)
+		// After a prior success: DOI #2 and #3 use warm timeout (40ms) and 2 consecutive warm timeouts open breaker.
 		resetScidbInfraBlockForTests();
-		const exactRecs = [1, 2, 3, 4].map((n) => makeRecord({ recordId: `E${n}`, title: `Exact ${n}`, doi: `10.1000/exact.${n}` }));
+		const warmRecs = [1, 2, 3, 4, 5].map((n) => makeRecord({ recordId: `W${n}`, title: `Warm ${n}`, doi: `10.1000/warm.${n}` }));
+		const warmAbortReasons: string[] = [];
+		const warmLogs: QueryLogEntry[] = [];
+		const warmSummary = await reconcileWaveB({
+			records: warmRecs,
+			unpaywallEmail: "",
+			scidbBudgetMs: 500,
+			scidbColdFirstDoiTimeoutMs: 120,
+			scidbPerDoiTimeoutMs: 40,
+			queryLog: warmLogs,
+			logReceipt: () => undefined,
+			searchFn: async (params) => {
+				if (params.source !== "scidb") return { results: [] };
+				if (params.query === "10.1000/warm.1") return { mode: "doi", results: [{ pdfUrl: "https://example.org/w1.pdf" }] };
+				return await new Promise((_resolve, reject) => {
+					params.signal!.addEventListener(
+						"abort",
+						() => {
+							warmAbortReasons.push(params.signal!.reason instanceof Error ? params.signal!.reason.message : String(params.signal!.reason));
+							reject(new Error("aborted"));
+						},
+						{ once: true },
+					);
+				});
+			},
+		});
+		assert.equal(warmAbortReasons.length, 2, "2 consecutive warm timeouts should open circuit breaker");
+		assert.match(warmAbortReasons[0]!, /\(40 ms\)/, "DOI #2 uses warm timeout");
+		assert.match(warmAbortReasons[1]!, /\(40 ms\)/, "DOI #3 uses warm timeout");
+		assert.equal(warmSummary.scidbFound, 1);
+		assert.equal(warmSummary.scidbErrors, 2);
+		assert.equal(warmSummary.scidbBlocked, 2);
+		assert.equal(warmSummary.scidbBudgetSkipped, 0);
+		assert.equal(warmLogs.filter((l) => l.status === "error").length, 2);
+		assert.equal(isScidbInfraBlocked(), true, "2 consecutive warm timeouts must call markScidbInfraBlocked");
+
+		// Boundary: exact budget = 80ms so cold DOI #1 finishes on callBudget === remainingBudget and still logs timeout.
+		resetScidbInfraBlockForTests();
+		const exactRecs = [1, 2, 3].map((n) => makeRecord({ recordId: `E${n}`, title: `Exact ${n}`, doi: `10.1000/exact.${n}` }));
 		const exactLogs: QueryLogEntry[] = [];
 		const exactSummary = await reconcileWaveB({
 			records: exactRecs,
 			unpaywallEmail: "",
-			scidbBudgetMs: 240,
+			scidbBudgetMs: 80,
 			scidbColdFirstDoiTimeoutMs: 80,
 			scidbPerDoiTimeoutMs: 80,
 			queryLog: exactLogs,
@@ -130,11 +166,11 @@ describe("session 01a24723 reconcile engine regressions (ISS-01,02,03,05,06,10,1
 				return await new Promise(() => undefined);
 			},
 		});
-		assert.equal(exactSummary.scidbErrors, 3, "DOI #3 timeout must still be logged when exhausting stage budget");
-		assert.equal(exactSummary.scidbBlocked, 1);
+		assert.equal(exactSummary.scidbErrors, 1, "DOI #1 timeout must still be logged when exhausting stage budget");
+		assert.equal(exactSummary.scidbBlocked, 2);
 		assert.equal(exactSummary.scidbBudgetSkipped, 0);
-		assert.equal(exactLogs.filter((l) => l.status === "error").length, 3);
-		assert.equal(isScidbInfraBlocked(), true, "3rd timeout at stage boundary must call markScidbInfraBlocked");
+		assert.equal(exactLogs.filter((l) => l.status === "error").length, 1);
+		assert.equal(isScidbInfraBlocked(), true, "cold timeout at stage boundary must call markScidbInfraBlocked");
 
 		// Stale comment removed from batch-reconcile.ts
 		const src = readFileSync(join(process.cwd(), "extensions", "research-tools", "engine", "batch-reconcile.ts"), "utf8");
