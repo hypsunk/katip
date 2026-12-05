@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.5"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.5-f59e0b?style=flat-square" alt="Sürüm 0.9.5" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.6"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.6-f59e0b?style=flat-square" alt="Sürüm 0.9.6" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -45,18 +45,19 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.9.5 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.9.6 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v0.9.5 Yenilikleri
+## v0.9.6 Yenilikleri
 
-WAF/doğrulama duvarlarını geçen tarayıcı oturumunun PDF yerine ödeme duvarlı HTML giriş sayfası döndürdüğü `fetch_content` istekleri artık sahte WAF hatası yerine sayfanın gerçek içeriğini kullanır; otomatik Chrome/Edge penceresindeki Google Translate balonu kapatıldı — **1.606 test** (**1.603 geçti, 3 atlandı**) ve **0 TypeScript / mimari ihlal** ile doğrulandı:
+SciDB ayna devri, Chrome CDP çoklu yenileme ve toplu uzlaştırma devre kesici koruması sertleştirildi; `v0.9.5` ile gelen tarayıcı içi HTML kurtarma ve Google Translate balonu kapatma düzeltmelerini de içerir (**0 TypeScript / mimari ihlal**):
 
-- **Tarayıcı İçi HTML Kurtarma:** Cloudflare/Turnstile doğrulaması geçildikten sonra tarayıcı içi `fetch()` `%PDF-` baytları yerine HTML giriş sayfası döndürdüğünde yanıt artık `not_pdf` diye atılmaz; HTML gövdesi (en fazla 2 MiB) tarayıcı oturumundan alınıp doğrulanmış nihai URL ile ödeme duvarlı özet/giriş sayfası olarak değerlendirilir. Böylece Cloudflare'ın TLS/JS'e bağladığı `cf_clearance` çerezini Node tarafında tekrarlayan isteğin 403 duvarına çarpması "doğrulama geçildi ama indirme duvara döndü" hatasına dönüşmez.
-- **Google Translate Balonu:** Her iki CDP başlatıcısı da `--disable-features=Translate,TranslateUI` ile açılır; `--lang=tr-TR` ile açılan ekran dışı otomatik tarayıcıda İngilizce sayfalarda Chrome'un yerleşik çeviri balonu hiç görünmez.
+- **SciDB Ayna Tarama ve SSRF/DNS Devri:** Paralel ayna yoklama (`probeSciDbMirrors`), olumsuz yoklama ve tarayıcı-doğrulamalı önbellek eklendi; resmî ayna DNS/sinkhole hatalarında sonraki aynaya geçilirken havuz dışı yönlendirmeler ve güvenli olmayan tarayıcı URL'leri fail-closed reddedilir.
+- **SciDB CDP Çoklu Yenileme ve Devre Kesici:** Geçici hata sayfalarında sınırlı çoklu yenileme, sayfa içi yeniden denemeler, `AbortSignal` soket temizliği ve toplu uzlaştırmada soğuk/sıcak zaman aşımı ayrımıyla kademeli devre kesici eklendi.
+- **Tarayıcı İçi HTML Kurtarma ve Çeviri Balonu (`v0.9.5`):** Cloudflare doğrulaması sonrası PDF yerine ödeme duvarlı HTML giriş sayfası döndüğünde içerik korunur (`<=2 MiB`); her iki CDP başlatıcısı `--disable-features=Translate,TranslateUI` ile açılır.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -463,4 +464,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.5`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.6`

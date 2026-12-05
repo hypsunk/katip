@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.5"><img src="https://img.shields.io/badge/version-0.9.5-f59e0b?style=flat-square" alt="Version 0.9.5" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.6"><img src="https://img.shields.io/badge/version-0.9.6-f59e0b?style=flat-square" alt="Version 0.9.6" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -48,18 +48,19 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.5 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.6 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v0.9.5
+## What's New in v0.9.6
 
-`fetch_content` requests where the Cloudflare-cleared browser session returns a paywalled HTML landing page instead of the PDF now use the page's real content instead of a false WAF error; Chrome's Google Translate bubble is disabled in the automated browser — verified with **1,606 tests** (**1,603 passed, 3 skipped**) and **0 TypeScript / architecture violations**:
+Hardens SciDB mirror failover, Chrome CDP multi-refresh retries, and batch-reconcile circuit breaking, and includes the `v0.9.5` browser-cleared HTML recovery and Google Translate UI fixes (**0 TypeScript / architecture violations**):
 
-- **In-Page HTML Recovery:** When the in-page `fetch()` after Turnstile/Cloudflare clearance returns an HTML landing page instead of `%PDF-` bytes, the response is no longer discarded as `not_pdf`; the HTML body (up to 2 MiB) is kept from the browser session with the validated final URL and classified as a paywalled abstract/landing page. A cookie replay from Node — which Cloudflare walls with 403 because clearance is bound to the browser's TLS/JS context — can no longer turn a cleared challenge into a "verification passed but download still walled" error.
-- **Google Translate Bubble:** Both CDP launchers now pass `--disable-features=Translate,TranslateUI`, so Chrome's built-in translate bubble never appears in the offscreen automated browser opened with `--lang=tr-TR`.
+- **SciDB Mirror Probing &amp; SSRF/DNS Failover:** Adds parallel mirror probing (`probeSciDbMirrors`), negative-probe and browser-verified mirror caching; fails over across official mirrors on DNS/sinkhole failures while failing closed on non-mirror redirects and unsafe browser URLs.
+- **SciDB CDP Multi-Refresh &amp; Reconcile Circuit Breaker:** Adds bounded error-page reloads, in-page fetch retries, `AbortSignal` socket cleanup, and cold/warm per-DOI timeouts with a stepped circuit breaker in batch reconciliation.
+- **In-Page HTML Recovery &amp; Translate Bubble (`v0.9.5`):** Preserves browser-cleared HTML landing pages (`<=2 MiB`) instead of discarding non-PDF bodies as `not_pdf`, and launches both CDP browsers with `--disable-features=Translate,TranslateUI`.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -466,4 +467,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.5`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.6`

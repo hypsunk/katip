@@ -4,6 +4,15 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v0.9.6 — 2026-12-05
+
+SciDB ayna tarama ve otomatik ayna devri sertleştirildi, Chrome CDP tarayıcı oturumunda çoklu yenileme ile `AbortSignal` temizliği eklendi ve toplu uzlaştırma (`batch-reconcile`) akışına kademeli devre kesici / bütçe koruması getirildi (`0` TypeScript / mimari ihlal):
+
+- **SciDB ayna tarama, sağlık önbelleği ve SSRF/DNS devri (`extensions/research-tools/databases/scidb-mirrors.ts`, `extensions/research-tools/databases/science-database-scidb.ts`):** Paralel ayna yoklama (`probeSciDbMirrors`), olumsuz yoklama ve tarayıcı-doğrulamalı ayna önbelleği eklendi; resmî ayna havuzundaki DNS çözümleme/sinkhole hatalarında sonraki sağlıklı aynaya sorunsuz geçilirken, havuz dışı yönlendirmeler ve güvenli olmayan tarayıcı nihai URL'leri (`http://` veya iç adres) SSRF korumasıyla fail-closed reddedilir.
+- **SciDB CDP çoklu yenileme ve yaşam döngüsü (`extensions/research-tools/databases/scidb-browser.ts`):** Geçici ağ/hata sayfalarında sınırlı çoklu yenileme (`SCIDB_MAX_ERROR_PAGE_RELOADS`), sayfa içi yeniden denemeler (`SCIDB_INPAGE_FETCH_RETRIES`), genişletilmiş doğrulama/hata sınıflandırması (`js-aarecord-list-outer` HTTP 200 koruması dâhil) ve `openSocket` / bekleme adımlarında `AbortSignal` iptal temizliği eklendi (`v0.9.5` ile gelen `--disable-features=Translate,TranslateUI` bayrağı korunur).
+- **Toplu uzlaştırma devre kesici ve bütçe kontrolü (`extensions/research-tools/engine/batch-reconcile-access.ts`, `extensions/research-tools/engine/batch-reconcile-abstracts.ts`):** DOI başına soğuk/sıcak zaman aşımı ayrımı, `AbortSignal` aktarımı ve tekil geçici ağ hatasında erken açılmayıp ardışık hatalarda veya tüm aynalar tükendiğinde tetiklenen devre kesici eklendi.
+- **Doğrulama (`tests/science-database-scidb.test.ts`, `tests/research-scidb-failover.test.ts`, `tests/doi-perf-w1-http.test.ts`, `tests/doi-perf-w1-reconcile.test.ts`):** 3-ayna devri, DNS/SSRF/havuz üyeliği değişmezleri, disk önbelleği test izolasyonu, CDP çoklu yenileme/iptal ve toplu uzlaştırma devre kesici testleri eklendi; ilgili 6 test paketinde **101/101** test geçti.
+
 ## v0.9.5 — 2026-12-05
 
 Cloudflare doğrulaması geçildikten sonra tarayıcının PDF yerine ödeme duvarlı HTML giriş sayfası döndürdüğü `fetch_content` isteklerinde sahte WAF hatası giderildi ve otomatik Chrome/Edge penceresindeki Google Translate balonu kapatıldı:
