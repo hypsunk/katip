@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.0-f59e0b?style=flat-square" alt="Sürüm 1.0.0" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.1-f59e0b?style=flat-square" alt="Sürüm 1.0.1" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v100-yenilikleri">Yenilikler</a> ·
+  <a href="#v101-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,20 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.0 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.1 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v1.0.0 Yenilikleri
+## v1.0.1 Yenilikleri
 
-İlk kararlı majör sürüm **v1.0.0**, 5 çakışmasız alanda (`scripts-lib`, `docx-pipeline`, `cli-startup`, `research-db`, `research-engine`) kapsamlı **tam-yığın performans hızlandırması** getirir (`171` dosya, `+12.686 / -5.895` satır, **78** tespit edilen darboğaz, **27** bağımsız incelemede kapatılan kenar-durum hatası; **1.618 / 1.618** test geçti, `3` atlandı, **0 TypeScript / mimari ihlal**):
+Kararlı bakım sürümü **v1.0.1**, tüm `v1.0.0` performans optimizasyonlarını koruyarak **TUI `stderr` izolasyonu**, **6 güvenlik sertleştirmesi** ve 5 alanda (`cli-launch`, `tui-ui`, `engine`, `db`, `docx-scripts` — `80` dosya, `+5.952 / -746` satır, `6` yeni regresyon test paketi) kapsamlı regresyon düzeltmeleri getirir (**1.696 / 1.696** test geçti, `3` atlandı, **0 TypeScript / mimari ihlal**):
 
-- **Referans, Yazar Kimliği &amp; CSL (`scripts-lib`):** Artımlı `Map` indeksleri, önek-filtreli ön-baskı eşleştirme ve `citeproc-js` bayt-birebir hızlı `ieee`/`vancouver` küme biçimlendiricisiyle IEEE CSL küme biçimlendirme **5.863,7×** (`527.73 → 0.09 ms`), yazar kanonikleştirme (`N=200`) **2.870,2×** (`5.711,59 → 1.99 ms`), toplu kütüphane upsert **878,9×** (`5.633,52 → 6.41 ms`) ve `collapsePreprintPairs` (`N=1000`) **547,7×** hızlandı.
-- **DOCX, OOXML &amp; DergiPark (`docx-pipeline`):** `node:zlib` ham kopyalı `zip-fast.ts`, `Map` indeksli kaynakça eşleştirici, tek Python sürecinde `--blind-ir`/`--blind-out` + lazy `matplotlib` ve tek-geçişli `<w:body>` tarayıcıyla `checkDergiparkRuntime` **813,9×**, `resolveBibSources` **138,5×**, `parseKatipWorkspaceLarge` **63,4×**, `validateDocxLarge` **8,6×** hızlandı; `document.xml` boyutu **%49** azaldı (`4.55 → 2.32 MB`).
-- **CLI Başlatma &amp; Paket Boyutu (`cli-startup`):** Dal-bazlı lazy `import()`, sıfır bağımlılıklı `terminal-core.ts`, `isLocalModelProviderFast` (**937,0×**), `enableCompileCache()` ve `esbuild` küçültmeyle `katip yardim` **18,8×** (`831.94 → 44.17 ms`), `katip paketler liste` **17,2×**, `npm run build` **1,58×–1,72×** hızlandı; `dist/` **%16,8**, `dist/extensions/` **%26,5** ve `research-tools.js` **%40,2** küçüldü (`npm pack` açılmış boyut **-%10,0**).
-- **Veritabanları, Motor &amp; TUI (`research-db`, `research-engine`):** Lazy `undici.Agent` HTTP havuzu (`dbFetch` **80,5×**), PubMed JATS `<front>` telif dilimleme (**262,9×**), bileşik `mergeSourceResults` (**27,5×**), TUI `assistantCard.render` (**2.727,0×**), `hasExecutableOnPath` (**2.670,0×**), `detectFullTextRecordIds` (**209,3×**) ve 5 ağır alt-araç modülünde lazy code-split eklendi; `50 ms` NTFS racy-mtime önbellek koruması ve `v0.9.6` SciDB/CDP iyileştirmeleri eksiksiz korundu.
+- **TUI `stderr` İzolasyonu &amp; CLI Başlatma (`cli-launch`):** `BUG-CLI-1` kök nedeni çift katmanlı kapatıldı — TUI modunda `stderr: "pipe"` ile 64 KB UTF-8 güvenli halka tampon (`<stateDir>/pi-stderr.log`, `/kurulum` `StringDecoder` canlı aktarımı, `KATIP_STDERR_PASSTHROUGH=1` kaçışı) ve yalnızca ölü/eski boş veya `%100` `0x00` (all-NUL) `.active-runs` işaretçilerini serbest bırakan `subagents-cleanup.ts` eklendi. `check-pi-rpc.mjs` `TEMP` izolasyonu, UTF-8 BOM toleransı, erken promise `.catch` ve `scripts/scidb-cookie.mjs` paketlemesi sağlandı.
+- **Güvenlik Sertleştirmeleri:** `<!DOCTYPE>` üstel **ReDoS** lineer ayrık tarayıcıyla giderildi (`10k` `[]` = `0.24 ms`); `subagents-cleanup.ts` `lstatSync` symlink/NTFS junction geçişini engeller; `fetch-content-fallback.ts` koşulsuz post-fetch DNS rebinding **SSRF** doğrulamasını geri getirir; güvenilmez makbuzların `integrity: "clean"` taklidi ve disk `retracted` kaydını bastırması kapatıldı; `settings-fast.ts` `!command` ve tanımsız `$VAR`/`${VAR}` kayıtlarında fail-closed `ModelRuntime`'a düşer; `resolveWorkspacePath` ile çıkış hedeflerinde `E_WORKSPACE_ESCAPE` geri getirildi.
+- **TUI Render &amp; Araştırma Motoru (`tui-ui`, `engine`):** Daraltılmış kartlarda `"Ctrl+O"` / `"… +N satır daha"`, `header.ts` `phase === "idle"` önbellek koşulu (donan decode karesi düzeltmesi), `statusline.ts` taze `usage` kopyası, `pipeline-widget.ts` `WeakMap` yaşam döngüsü, `runWithBoundedConcurrency` doğrulaması, `--devam` kaçışlı `\"integrity\"` yedeği, eski arXiv DOI dilimleme ve `research-receipt-store.ts` JSONL/`finally` flush düzeltildi.
+- **Veritabanları, DOCX &amp; Betikler (`db`, `docx-scripts`):** `dbFetch` `Request` yerel geçişi ve `EnvHttpProxyAgent` kapatma sırası (`UND_ERR_CLOSED` giderimi), `mapWithConcurrency`, `mergeSourceResults` yazar eşleştirme, PubMed/JATS/DergiPark/YÖK Tez ayrıştırıcıları, KAEÜ siyah Times New Roman başlık kilitleri (`explicitStyle`), `dergipark` `prisma.png` sıralı dalgası, `ooxml.ts` maskeleme/`</w:instrText >`, `zip-fast.ts` EOCD/32-bit sınırları ve `scripts/lib/**` racy-mtime, `channel-ledger` kaçışları ile `bundle-builder` surrogate pair hizalaması düzeltildi.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -465,4 +465,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.0`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.1`
