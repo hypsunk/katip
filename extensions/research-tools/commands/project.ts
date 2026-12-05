@@ -95,32 +95,41 @@ async function extractArtifactTitle(full: string, ext: string, normalizedRel: st
 export async function collectArtifacts(cwd: string): Promise<CollectedArtifact[]> {
 	const discovered: Array<{ dir: string; full: string; ext: string; normalizedRel: string }> = [];
 
-	await Promise.all(
-		ARTIFACT_DIRS.map(async (dir) => {
-			const dirPath = resolvePath(cwd, dir);
-			const walk = async (current: string): Promise<void> => {
-				let entries;
-				try {
-					entries = await readdir(current, { withFileTypes: true });
-				} catch {
-					return;
-				}
-				const subdirs: Promise<void>[] = [];
-				for (const entry of entries) {
-					const full = join(current, entry.name);
-					if (entry.isDirectory()) {
-						subdirs.push(walk(full));
-					} else {
-						const ext = fileExtension(entry.name);
-						if (!ARTIFACT_EXTS.has(ext)) continue;
-						discovered.push({ dir, full, ext, normalizedRel: relative(cwd, full).replaceAll("\\", "/") });
-					}
-				}
-				if (subdirs.length > 0) await Promise.all(subdirs);
-			};
-			await walk(dirPath);
-		}),
-	);
+	const dirQueue: Array<{ dir: string; current: string }> = ARTIFACT_DIRS.map((dir) => ({
+		dir,
+		current: resolvePath(cwd, dir),
+	}));
+	let activeWalkers = 0;
+	let walkCursor = 0;
+	await new Promise<void>((resolveWalk) => {
+		const pump = () => {
+			while (activeWalkers < COLLECT_CONCURRENCY && walkCursor < dirQueue.length) {
+				const next = dirQueue[walkCursor++]!;
+				activeWalkers += 1;
+				void readdir(next.current, { withFileTypes: true }).then(
+					(entries) => {
+						for (const entry of entries) {
+							const full = join(next.current, entry.name);
+							if (entry.isDirectory()) {
+								dirQueue.push({ dir: next.dir, current: full });
+							} else {
+								const ext = fileExtension(entry.name);
+								if (!ARTIFACT_EXTS.has(ext)) continue;
+								discovered.push({ dir: next.dir, full, ext, normalizedRel: relative(cwd, full).replaceAll("\\", "/") });
+							}
+						}
+					},
+					() => undefined,
+				).finally(() => {
+					activeWalkers -= 1;
+					if (walkCursor < dirQueue.length) pump();
+					else if (activeWalkers === 0) resolveWalk();
+				});
+			}
+			if (activeWalkers === 0 && walkCursor >= dirQueue.length) resolveWalk();
+		};
+		pump();
+	});
 
 	const items = await runWithBoundedConcurrency(discovered, COLLECT_CONCURRENCY, async ({ dir, full, ext, normalizedRel }) => {
 		const [title, info] = await Promise.all([
@@ -195,17 +204,17 @@ export function registerOutputsCommand(pi: ExtensionAPI): void {
 			}
 
 			if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
-				const isWin = process.platform === "win32";
+				const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
 				const docxNames = new Set<string>();
 				for (const it of items) {
 					if (it.path.startsWith("outputs/") && it.path.indexOf("/", 8) === -1 && it.path.toLowerCase().endsWith(".docx")) {
 						const base = it.path.slice(8);
-						docxNames.add(isWin ? base.toLowerCase() : base);
+						docxNames.add(caseInsensitive ? base.toLowerCase() : base);
 					}
 				}
 				const hasDocxInOutputs = (slug: string): boolean => {
 					if (!slug) return false;
-					const s = isWin ? slug.toLowerCase() : slug;
+					const s = caseInsensitive ? slug.toLowerCase() : slug;
 					return docxNames.has(`${s}-kaeu.docx`) || docxNames.has(`${s}-yok-tez.docx`) || docxNames.has(`${s}-dergipark.docx`) || docxNames.has(`${s}.docx`);
 				};
 				const selectedPath = await openSearchableOverlay(ctx, {

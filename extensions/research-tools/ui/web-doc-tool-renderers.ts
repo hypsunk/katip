@@ -154,6 +154,22 @@ function summarizeLines(text: string, theme: Theme, maxLines = 16): string[] {
 	return out;
 }
 
+function countSummarizedLines(text: string, maxLines = 16): number {
+	let count = 0;
+	let start = 0;
+	while (start <= text.length) {
+		const nl = text.indexOf("\n", start);
+		const line = nl === -1 ? text.slice(start) : text.slice(start, nl);
+		if (line.trimEnd()) {
+			count += 1;
+			if (count > maxLines) return maxLines + 1;
+		}
+		if (nl === -1) break;
+		start = nl + 1;
+	}
+	return count;
+}
+
 function progressBar(progress: number): string {
 	const clamped = Math.max(0, Math.min(1, progress));
 	const filled = Math.floor(clamped * 10);
@@ -169,11 +185,13 @@ function buildFilledResultCard(
 	style: { bgToken: CardBgToken; railColor: CardRailColor },
 	outputPad: number,
 	previewLines?: string[],
+	totalDetailCount?: number,
 ): Component {
 	const nonEmptyDetails = detailLines.filter(Boolean);
 	const nonEmptyPreview = (previewLines ?? []).filter(Boolean);
+	const detailCount = totalDetailCount ?? nonEmptyDetails.length;
 	const dur = formatDuration(durationMs);
-	const hint = !expanded && nonEmptyDetails.length > 0 ? "Ctrl+O" : "";
+	const hint = !expanded && detailCount > 0 ? "Ctrl+O" : "";
 	const rightText = [dur, hint].filter(Boolean).join(" · ");
 	const rows: CardRow[] = [
 		{
@@ -189,7 +207,7 @@ function buildFilledResultCard(
 		for (const line of nonEmptyPreview) {
 			rows.push({ left: `  ${line}` });
 		}
-		const hiddenCount = nonEmptyDetails.length - nonEmptyPreview.length;
+		const hiddenCount = detailCount - nonEmptyPreview.length;
 		if (hiddenCount > 0) {
 			rows.push({ left: theme.fg("dim", `  … +${hiddenCount} satır daha`) });
 		}
@@ -886,6 +904,7 @@ export function createWebDocToolRenderer(toolName: string): ToolRenderers {
 					{ bgToken: "toolErrorBg", railColor: "error" },
 					pad,
 					previewLines,
+					expanded ? undefined : countSummarizedLines(text, 12),
 				);
 			}
 
@@ -905,7 +924,7 @@ export function createWebDocToolRenderer(toolName: string): ToolRenderers {
 				return buildFilledResultCard(head, expanded ? summarizeLines(text, theme, 16) : [], expanded, context.durationMs, theme, {
 					bgToken: "toolSuccessBg",
 					railColor: "success",
-				}, pad, previewLines);
+				}, pad, previewLines, expanded ? undefined : countSummarizedLines(text, 16));
 			}
 
 			if (toolName === "document_parse") {
@@ -932,6 +951,7 @@ export function createWebDocToolRenderer(toolName: string): ToolRenderers {
 					{ bgToken: "toolSuccessBg", railColor: "success" },
 					pad,
 					previewLines,
+					expanded ? undefined : detailLines.length + countSummarizedLines(text, 14),
 				);
 			}
 
@@ -978,6 +998,7 @@ export function createWebDocToolRenderer(toolName: string): ToolRenderers {
 				{ bgToken: "toolSuccessBg", railColor: "success" },
 				pad,
 				previewLines,
+				expanded ? undefined : countSummarizedLines(text, 16),
 			);
 		},
 	};
@@ -992,12 +1013,13 @@ function wrapInnerComponent(
 ): Component {
 	let cachedSafeW = -1;
 	let cachedInnerRef: string[] | undefined;
-	let cachedInnerLen = -1;
+	let cachedInnerSnap: string[] | undefined;
 	let cachedLines: string[] | undefined;
 	return {
 		invalidate() {
 			cachedLines = undefined;
 			cachedInnerRef = undefined;
+			cachedInnerSnap = undefined;
 			inner.invalidate?.();
 		},
 		render(width: number): string[] {
@@ -1008,15 +1030,19 @@ function wrapInnerComponent(
 			const innerW = Math.max(1, cardW - 3);
 
 			const rawRendered = inner.render(innerW);
-			if (cachedLines && cachedSafeW === safeW && cachedInnerRef === rawRendered && cachedInnerLen === rawRendered.length) {
-				return cachedLines;
+			if (cachedLines && cachedSafeW === safeW && cachedInnerRef === rawRendered && cachedInnerSnap && cachedInnerSnap.length === rawRendered.length) {
+				let same = true;
+				for (let i = 0; i < rawRendered.length; i += 1) {
+					if (cachedInnerSnap[i] !== rawRendered[i]) { same = false; break; }
+				}
+				if (same) return cachedLines;
 			}
 			let start = 0;
 			let end = rawRendered.length;
 			while (start < end && visibleWidth(rawRendered[start]!) === 0) start += 1;
 			while (end > start && visibleWidth(rawRendered[end - 1]!) === 0) end -= 1;
 			if (start >= end) {
-				cachedSafeW = safeW; cachedInnerRef = rawRendered; cachedInnerLen = rawRendered.length; cachedLines = [];
+				cachedSafeW = safeW; cachedInnerRef = rawRendered; cachedInnerSnap = rawRendered.slice(); cachedLines = [];
 				return cachedLines;
 			}
 
@@ -1047,7 +1073,7 @@ function wrapInnerComponent(
 				const line = `${outerPad}${theme.bg(style.bgToken, body)}${outerPad}`;
 				out[idx] = visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line;
 			}
-			cachedSafeW = safeW; cachedInnerRef = rawRendered; cachedInnerLen = rawRendered.length; cachedLines = out;
+			cachedSafeW = safeW; cachedInnerRef = rawRendered; cachedInnerSnap = rawRendered.slice(); cachedLines = out;
 			return out;
 		},
 	};
@@ -1097,7 +1123,7 @@ export function wrapUpstreamToolRenderer(toolName: string, upstream: ToolRendere
 			const first = clip(firstNonEmptyLine(text) ?? "Tamamlandı", 84);
 			const head = context.isError || result.isError ? theme.fg("error", `✗ ${first}`) : theme.fg("success", `✓ ${first}`);
 			const previewLines = options.expanded ? [] : extractCleanPreviewLines(text, 2, 96).map((l) => theme.fg("dim", l));
-			return buildFilledResultCard(head, options.expanded ? summarizeLines(text, theme, 15) : [], options.expanded, context.durationMs, theme, style, pad, previewLines);
+			return buildFilledResultCard(head, options.expanded ? summarizeLines(text, theme, 15) : [], options.expanded, context.durationMs, theme, style, pad, previewLines, options.expanded ? undefined : countSummarizedLines(text, 15));
 		},
 	};
 }

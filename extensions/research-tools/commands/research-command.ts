@@ -32,14 +32,19 @@ let runCompletionCache: { cwd: string; at: number; items: Array<{ value: string;
 function listResearchRunCompletions(cwd: string): Array<{ value: string; label: string; description: string }> {
 	const now = Date.now();
 	if (runCompletionCache && runCompletionCache.cwd === cwd && now - runCompletionCache.at < RUN_COMPLETION_TTL_MS) {
-		return runCompletionCache.items;
+		return [...runCompletionCache.items];
 	}
 	const plansDir = join(cwd, "outputs", ".plans");
 	if (!existsSync(plansDir)) {
 		runCompletionCache = { cwd, at: now, items: [] };
 		return [];
 	}
-	const files = readdirSync(plansDir).filter((name) => name.endsWith(".state.json")).sort();
+	let files: string[];
+	try {
+		files = readdirSync(plansDir).filter((name) => name.endsWith(".state.json")).sort();
+	} catch {
+		return [];
+	}
 	const items: Array<{ value: string; label: string; description: string }> = [];
 	for (const file of files) {
 		try {
@@ -59,7 +64,7 @@ function listResearchRunCompletions(cwd: string): Array<{ value: string; label: 
 		}
 	}
 	runCompletionCache = { cwd, at: now, items };
-	return items;
+	return [...items];
 }
 
 function formatRunStatus(status: ReturnType<typeof runStatus>): string {
@@ -107,9 +112,13 @@ export function buildResearchRunActions(
 export function registerResearchCommand(pi: ExtensionAPI): void {
 	let activeCwd: string | undefined;
 	if (typeof pi.on === "function") {
+		const clearRunCache = () => { runCompletionCache = undefined; };
 		pi.on("session_start", (_event, ctx) => {
 			if (ctx?.cwd) activeCwd = ctx.cwd;
+			clearRunCache();
 		});
+		pi.on("tool_result", clearRunCache);
+		pi.on("agent_end", clearRunCache);
 	}
 
 	pi.registerCommand("arastirma", {

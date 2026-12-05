@@ -371,25 +371,54 @@ export function installKatipStatusLine(
 		footerState.requestRender = requestRender;
 		footerState.footerData = footerData;
 
+		type EntryUsageSnap = { ref: unknown; input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+		const extractEntryUsage = (entry: unknown): unknown => {
+			if (!entry || typeof entry !== "object") return undefined;
+			const record = entry as { type?: string; usage?: unknown; message?: { usage?: unknown } };
+			if (record.type === "usage") return record.usage;
+			if (record.type === "message") return record.message?.usage;
+			if (record.type === "branch_summary" || record.type === "compaction") return record.usage;
+			return undefined;
+		};
+		const snapshotEntryUsage = (entry: unknown): EntryUsageSnap => {
+			const ref = extractEntryUsage(entry);
+			const snap: EntryUsageSnap = { ref, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+			addUsage(snap, ref);
+			return snap;
+		};
+		const sameUsageSnap = (entry: unknown, snap: EntryUsageSnap | undefined): boolean => {
+			if (!snap) return entry === undefined;
+			const cur = snapshotEntryUsage(entry);
+			return (
+				cur.ref === snap.ref &&
+				Object.is(cur.input, snap.input) &&
+				Object.is(cur.output, snap.output) &&
+				Object.is(cur.cacheRead, snap.cacheRead) &&
+				Object.is(cur.cacheWrite, snap.cacheWrite) &&
+				Object.is(cur.cost, snap.cost)
+			);
+		};
+
 		const cache = {
 			entryCount: 0,
 			firstRef: undefined as unknown,
 			lastRef: undefined as unknown,
+			lastUsage: undefined as EntryUsageSnap | undefined,
+			refs: [] as unknown[],
 			leafId: null as string | null,
 			totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } as UsageTotals,
 		};
 
 		const accumulateEntry = (totals: UsageTotals, entry: unknown): void => {
-			const record = entry as {
-				type?: string;
-				usage?: unknown;
-				message?: { role?: string; usage?: unknown };
-			};
-			if (record.type === "usage") addUsage(totals, record.usage);
-			else if (record.type === "message" && record.message?.usage) addUsage(totals, record.message.usage);
-			else if ((record.type === "branch_summary" || record.type === "compaction") && record.usage) {
-				addUsage(totals, record.usage);
+			const usage = extractEntryUsage(entry);
+			if (usage) addUsage(totals, usage);
+		};
+
+		const isPrefixIntact = (entries: readonly unknown[], count: number): boolean => {
+			for (let i = 1; i < count - 1; i += 1) {
+				if (entries[i] !== cache.refs[i]) return false;
 			}
+			return true;
 		};
 
 		const readUsage = (): UsageTotals => {
@@ -398,32 +427,50 @@ export function installKatipStatusLine(
 			const leafId = ctx.sessionManager.getLeafId();
 			const firstRef = entryCount > 0 ? entries[0] : undefined;
 			const lastRef = entryCount > 0 ? entries[entryCount - 1] : undefined;
-			if (cache.entryCount === entryCount && cache.leafId === leafId && cache.firstRef === firstRef && cache.lastRef === lastRef) {
-				return cache.totals;
+			if (
+				cache.entryCount === entryCount &&
+				cache.leafId === leafId &&
+				cache.firstRef === firstRef &&
+				cache.lastRef === lastRef &&
+				sameUsageSnap(lastRef, cache.lastUsage) &&
+				isPrefixIntact(entries, entryCount)
+			) {
+				return { ...cache.totals };
 			}
-			// Append-only fast path: O(Δ) instead of rescanning entire session history on every new entry.
+			// Append-only fast path: O(Δ) accumulation after verifying prefix ref identity & unchanged prior tail usage.
 			if (
 				cache.entryCount > 0 &&
 				entryCount > cache.entryCount &&
 				firstRef === cache.firstRef &&
-				entries[cache.entryCount - 1] === cache.lastRef
+				entries[cache.entryCount - 1] === cache.lastRef &&
+				sameUsageSnap(entries[cache.entryCount - 1], cache.lastUsage) &&
+				isPrefixIntact(entries, cache.entryCount)
 			) {
 				for (let i = cache.entryCount; i < entryCount; i += 1) {
 					accumulateEntry(cache.totals, entries[i]);
+					cache.refs.push(entries[i]);
 				}
 				cache.entryCount = entryCount;
 				cache.lastRef = lastRef;
+				cache.lastUsage = snapshotEntryUsage(lastRef);
 				cache.leafId = leafId;
-				return cache.totals;
+				return { ...cache.totals };
 			}
 			const totals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-			for (let i = 0; i < entryCount; i += 1) accumulateEntry(totals, entries[i]);
+			const refs = new Array<unknown>(entryCount);
+			for (let i = 0; i < entryCount; i += 1) {
+				const entry = entries[i];
+				refs[i] = entry;
+				accumulateEntry(totals, entry);
+			}
 			cache.entryCount = entryCount;
 			cache.firstRef = firstRef;
 			cache.lastRef = lastRef;
+			cache.lastUsage = entryCount > 0 ? snapshotEntryUsage(lastRef) : undefined;
+			cache.refs = refs;
 			cache.leafId = leafId;
 			cache.totals = totals;
-			return totals;
+			return { ...totals };
 		};
 		footerState.usageReader = readUsage;
 

@@ -12,6 +12,7 @@ import { registerDocxFallback } from "./research-tools/providers/docx-fallback.j
 import { installKatipEditor, installKatipWorkingIndicator } from "./research-tools/ui/editor.js";
 import { registerPubMedFetchFallback } from "./research-tools/databases/fetch-content-pubmed.js";
 import { registerWebFetchFallback } from "./research-tools/databases/fetch-content-fallback.js";
+import { invalidateWorkspaceGuideLists } from "./research-tools/ui/command-guide-catalog.js";
 import { hideCommandsFromAutocomplete, hiddenCommandNames } from "./research-tools/ui/command-filter.js";
 import { createKatipCommandAutocomplete } from "./research-tools/ui/command-autocomplete.js";
 import { registerKatipCommandWizard } from "./research-tools/ui/command-wizard.js";
@@ -44,14 +45,7 @@ import { installKatipTitle } from "./research-tools/ui/title.js";
 import { registerKatipToolRenderers } from "./research-tools/ui/tool-renderers.js";
 import { APP_ROOT } from "./research-tools/shared.js";
 
-const FETCH_BROWSER_TRIGGER_TOOLS = new Set([
-	"fetch_content",
-	"katip_kimlik_uzlastir",
-	"katip_scrape",
-	"katip_science_database_search",
-	"katip_kesif",
-	"katip_arastirma",
-]);
+const FETCH_BROWSER_TRIGGER_TOOLS = new Set(["fetch_content"]);
 
 export default function researchTools(pi: ExtensionAPI): void {
 	const cache: { agentSummaryPromise?: Promise<{ agents: string[]; chains: string[] }> } = {};
@@ -87,7 +81,11 @@ export default function researchTools(pi: ExtensionAPI): void {
 		await installKatipHeader(pi, ctx, cache);
 	});
 	pi.on("tool_call", markFetchBrowserMaybeUsed);
-	pi.on("tool_result", markFetchBrowserMaybeUsed);
+	pi.on("tool_result", (event) => {
+		markFetchBrowserMaybeUsed(event);
+		invalidateWorkspaceGuideLists();
+	});
+	pi.on("agent_end", () => invalidateWorkspaceGuideLists());
 	pi.on("session_shutdown", async () => {
 		const tasks: Promise<unknown>[] = [Promise.resolve().then(() => closeScidbBrowserIfOpen())];
 		if (fetchBrowserMaybeUsed) {

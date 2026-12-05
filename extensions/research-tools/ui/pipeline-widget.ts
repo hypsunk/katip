@@ -13,6 +13,15 @@ import { labelStageTr } from "./labels-tr.js";
 
 const REF_LIB_COUNT_CACHE = createStatFileCache<number>(16);
 const RUN_STATE_CACHE = createStatFileCache<RunState | null>(32);
+const TRANSIENT_FS_CODES = new Set(["EBUSY", "EAGAIN", "EMFILE", "ENFILE", "EACCES", "EPERM"]);
+const LAST_UI_STATUS = new WeakMap<object, { lib?: string; run?: string; initialized: boolean }>();
+
+function isTransientFsError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const rec = error as { code?: unknown; cause?: { code?: unknown } };
+	return (typeof rec.code === "string" && TRANSIENT_FS_CODES.has(rec.code))
+		|| (typeof rec.cause?.code === "string" && TRANSIENT_FS_CODES.has(rec.cause.code));
+}
 
 export function readCachedReferenceLibraryCount(cwd: string): number {
 	const libAbs = join(cwd, DEFAULT_REFERENCE_LIBRARY_RELATIVE);
@@ -21,13 +30,18 @@ export function readCachedReferenceLibraryCount(cwd: string): number {
 
 function readCachedRun(cwd: string, slug: string): RunState | undefined {
 	const stateAbs = join(cwd, "outputs", ".plans", `${slug}.state.json`);
-	return RUN_STATE_CACHE.get(stateAbs, () => {
-		try {
-			return readRun(cwd, slug);
-		} catch {
-			return null;
-		}
-	}) ?? undefined;
+	try {
+		return RUN_STATE_CACHE.get(stateAbs, () => {
+			try {
+				return readRun(cwd, slug);
+			} catch (error) {
+				if (isTransientFsError(error)) throw error;
+				return null;
+			}
+		}) ?? undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 export const PIPELINE_WIDGET_KEY = "katip-pipeline-stepper";
@@ -101,44 +115,54 @@ function buildPipelineStateFromRun(run: RunState | undefined, activeTool?: strin
 
 function syncBadgesReturningRun(
 	ctx: ExtensionContext,
-	lastStatus?: { lib?: string; run?: string; initialized: boolean },
+	options?: { force?: boolean },
 ): RunState | undefined {
-	const ui = ctx.ui as { setStatus?: (key: string, value: string | undefined) => void };
-	if (!ui?.setStatus || !ctx.cwd) return undefined;
-	let libText: string | undefined;
-	try {
-		const count = readCachedReferenceLibraryCount(ctx.cwd);
-		libText = count > 0 ? `Kütüphane: ${count}` : undefined;
-	} catch {
-		libText = undefined;
-	}
-	if (!lastStatus || !lastStatus.initialized || lastStatus.lib !== libText) {
-		ui.setStatus("katip-lib", libText);
-		if (lastStatus) lastStatus.lib = libText;
+	if (!ctx.cwd) return undefined;
+	const ui = ctx.ui as { setStatus?: (key: string, value: string | undefined) => void } | undefined;
+	const hasSetStatus = typeof ui?.setStatus === "function";
+	let state: { lib?: string; run?: string; initialized: boolean } | undefined;
+	if (hasSetStatus) {
+		state = LAST_UI_STATUS.get(ui!);
+		if (!state) {
+			state = { initialized: false };
+			LAST_UI_STATUS.set(ui!, state);
+		}
+		let libText: string | undefined;
+		try {
+			const count = readCachedReferenceLibraryCount(ctx.cwd);
+			libText = count > 0 ? `Kütüphane: ${count}` : undefined;
+		} catch {
+			libText = undefined;
+		}
+		if (options?.force || !state.initialized || state.lib !== libText) {
+			ui!.setStatus!("katip-lib", libText);
+			state.lib = libText;
+		}
 	}
 	const binding = getSessionResearchBinding(ctx.cwd);
 	const run = binding ? readCachedRun(ctx.cwd, binding.slug) : undefined;
-	const active = Boolean(run && !run.published && run.status !== "completed" && run.stage !== "done");
-	const runText = active && run ? `Koşu: ${run.slug} (${labelStageTr(run.next ?? run.stage)})` : undefined;
-	if (!lastStatus || !lastStatus.initialized || lastStatus.run !== runText) {
-		ui.setStatus("katip-run", runText);
-		if (lastStatus) lastStatus.run = runText;
+	if (hasSetStatus && state) {
+		const active = Boolean(run && !run.published && run.status !== "completed" && run.stage !== "done");
+		const runText = active && run ? `Koşu: ${run.slug} (${labelStageTr(run.next ?? run.stage)})` : undefined;
+		if (options?.force || !state.initialized || state.run !== runText) {
+			ui!.setStatus!("katip-run", runText);
+			state.run = runText;
+		}
+		state.initialized = true;
 	}
-	if (lastStatus) lastStatus.initialized = true;
 	return run;
 }
 
 export function syncWorkspaceStatusBadges(ctx: ExtensionContext): void {
-	syncBadgesReturningRun(ctx);
+	syncBadgesReturningRun(ctx, { force: true });
 }
 
 export function registerPipelineWidget(pi: ExtensionAPI): void {
-	const lastStatus: { lib?: string; run?: string; initialized: boolean } = { initialized: false };
 	let lastWidgetKey: string | undefined;
 
 	const updateWidget = (ctx: ExtensionContext, activeTool?: string) => {
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
-		const run = syncBadgesReturningRun(ctx, lastStatus);
+		const run = syncBadgesReturningRun(ctx);
 		const state = buildPipelineStateFromRun(run, activeTool);
 		if (!state) {
 			if (lastWidgetKey !== undefined) {
@@ -176,8 +200,8 @@ export function registerPipelineWidget(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		lastWidgetKey = undefined;
-		lastStatus.initialized = false;
-		syncBadgesReturningRun(ctx, lastStatus);
+		if (ctx?.ui) LAST_UI_STATUS.delete(ctx.ui as object);
+		syncBadgesReturningRun(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => {
 		updateWidget(ctx);
@@ -191,9 +215,10 @@ export function registerPipelineWidget(pi: ExtensionAPI): void {
 	});
 	pi.on("agent_end", (_event, ctx) => {
 		clearWidget(ctx);
-		syncBadgesReturningRun(ctx, lastStatus);
+		syncBadgesReturningRun(ctx);
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		clearWidget(ctx);
+		if (ctx?.ui) LAST_UI_STATUS.delete(ctx.ui as object);
 	});
 }

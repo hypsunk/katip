@@ -84,7 +84,7 @@ export async function runTezBaslatWizard(
 
 	let fromProposalSlug: string | undefined;
 	let fromLiteratureSlug: string | undefined;
-	const outputSlugs = listWorkspaceOutputSlugs(workspace);
+	const outputSlugs = listWorkspaceOutputSlugs(workspace, { fresh: true });
 	if (outputSlugs.length > 0) {
 		const seedChoice = await openSearchableOverlay<string>(ctx, {
 			title: "/tez baslat — Mevcut Çıktıdan Tohum Aktar (İsteğe Bağlı)",

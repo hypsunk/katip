@@ -31,7 +31,7 @@ export function renderCitationPreview(
 	locale: CitationPreviewLocale = "tr-TR",
 ): string[] {
 	const lowered = style.trim().toLowerCase();
-	const key = (lowered in IN_TEXT_EXAMPLES ? lowered : "apa") as CitationPreviewStyle;
+	const key = (Object.hasOwn(IN_TEXT_EXAMPLES, lowered) ? lowered : "apa") as CitationPreviewStyle;
 	const cacheKey = `${key}:${locale}`;
 	const cached = CITATION_PREVIEW_CACHE.get(cacheKey);
 	if (cached) return [...cached];
