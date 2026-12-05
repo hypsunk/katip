@@ -4,13 +4,24 @@ import { afterEach, test } from "node:test";
 import {
 	SCIDB_OFFICIAL_MIRRORS,
 	SciDbBlockedError,
+	isScidbInfraBlocked,
 	parseSciDbRecordHtml,
 	parseSciDbSearchHtml,
 	probeSciDbMirrors,
 	resetSciDbTransportForTests,
 	scidbDoi,
 	searchSciDb,
+	setSciDbBrowserHooksForTests,
+	setSciDbTransportHooksForTests,
 } from "../extensions/research-tools/databases/science-database-scidb.js";
+import {
+	classifySciDbProbeResponse,
+	isIspBlockPage,
+	isSciDbChallengeResponse,
+	isSciDbNegativeProbeCached,
+	resolvePreferredSciDbMirror,
+	saveCachedSciDbMirror,
+} from "../extensions/research-tools/databases/scidb-mirrors.js";
 import {
 	SCIDB_BROWSER_IDLE_CLOSE_MS,
 	buildChromeLaunchArgs,
@@ -298,16 +309,27 @@ test("a search on a failover mirror builds record links on that mirror", async (
 	});
 });
 
-test("an HTTP response never switches mirrors", async () => {
-	for (const status of [429, 500, 503]) {
+test("HTTP 429 and browser-disabled challenges do not switch mirrors, while 5xx retries and fails over cleanly", async () => {
+	resetSciDbTransportForTests();
+	const seen429: string[] = [];
+	globalThis.fetch = (async (input: string | URL) => {
+		seen429.push(String(input));
+		return new Response("busy", { status: 429 });
+	}) as unknown as typeof fetch;
+	await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), /HTTP 429/);
+	assert.deepEqual(seen429, ["https://annas-archive.gl/scidb/10.1038/nature14539/"]);
+
+	for (const status of [500, 503]) {
 		resetSciDbTransportForTests();
+		setSciDbTransportHooksForTests({ retryDelayMs: 0 });
 		const seen: string[] = [];
 		globalThis.fetch = (async (input: string | URL) => {
 			seen.push(String(input));
 			return new Response("busy", { status });
 		}) as unknown as typeof fetch;
 		await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), new RegExp(`HTTP ${status}`));
-		assert.deepEqual(seen, ["https://annas-archive.gl/scidb/10.1038/nature14539/"]);
+		assert.equal(new Set(seen.map(hostOf)).size, SCIDB_OFFICIAL_MIRRORS.length);
+		assert.equal(isScidbInfraBlocked(), false);
 	}
 
 	resetSciDbTransportForTests();
@@ -320,8 +342,9 @@ test("an HTTP response never switches mirrors", async () => {
 	assert.deepEqual(challenged, ["https://annas-archive.gl/scidb/10.1038/nature14539/"]);
 });
 
-test("an explicit ANNAS_ARCHIVE_MIRROR pin never leaves that host", async () => {
+test("an explicit ANNAS_ARCHIVE_MIRROR pin retries transiently but never leaves that host", async () => {
 	process.env.ANNAS_ARCHIVE_MIRROR = "https://annas-archive.pk";
+	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
 	const seen: string[] = [];
 	globalThis.fetch = (async (input: string | URL) => {
 		seen.push(String(input));
@@ -333,7 +356,10 @@ test("an explicit ANNAS_ARCHIVE_MIRROR pin never leaves that host", async () => 
 		assert.match(error.message, /annas-archive\.pk \(ECONNRESET/);
 		return true;
 	});
-	assert.deepEqual(seen, ["https://annas-archive.pk/scidb/10.1038/nature14539/"]);
+	assert.deepEqual(seen, [
+		"https://annas-archive.pk/scidb/10.1038/nature14539/",
+		"https://annas-archive.pk/scidb/10.1038/nature14539/",
+	]);
 });
 
 test("all mirrors network-dead reports the hosts and codes, never not_found", async () => {
@@ -357,6 +383,7 @@ test("all mirrors network-dead reports the hosts and codes, never not_found", as
 });
 
 test("the mirror that last answered is tried first, and a setting change drops it", async () => {
+	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
 	const seen: string[] = [];
 	globalThis.fetch = (async (input: string | URL) => {
 		const url = String(input);
@@ -366,7 +393,7 @@ test("the mirror that last answered is tried first, and a setting change drops i
 	}) as typeof fetch;
 
 	await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
-	assert.equal(hostOf(seen[1]!), "annas-archive.pk");
+	assert.equal(hostOf(seen[seen.length - 1]!), "annas-archive.pk");
 	seen.length = 0;
 	// The host that answered is preferred, so the dead one is not paid for again.
 	await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
@@ -518,4 +545,180 @@ test("SciDB fails over on HTTP 451 / Turkish ISP block pages and honors ANNAS_AR
 		if (prevMirrors === undefined) delete process.env.ANNAS_ARCHIVE_MIRRORS;
 		else process.env.ANNAS_ARCHIVE_MIRRORS = prevMirrors;
 	}
+});
+
+test("probeSciDbMirrors retries transient reset once, supports scanAll diagnostics, and classifies challenge/ISP/DNS/timeout", async () => {
+	const attemptsByHost = new Map<string, number>();
+	const mockFetch = (async (input: string | URL) => {
+		const host = hostOf(String(input));
+		const n = (attemptsByHost.get(host) ?? 0) + 1;
+		attemptsByHost.set(host, n);
+		if (host === "annas-archive.gl") {
+			return new Response("<html><title>Just a moment...</title><div class=\"cf-turnstile\"></div></html>", { status: 503 });
+		}
+		if (host === "annas-archive.pk") {
+			if (n === 1) throw networkError("ECONNRESET");
+			return new Response("<html><title>Anna's Archive SciDB</title></html>", { status: 200 });
+		}
+		throw networkError("ENOTFOUND");
+	}) as unknown as typeof fetch;
+
+	const scan = await probeSciDbMirrors({
+		mirrors: [...SCIDB_OFFICIAL_MIRRORS],
+		fetchFn: mockFetch,
+		timeoutMs: 1_500,
+		retryDelayMs: 5,
+		scanAll: true,
+		persist: false,
+	});
+	assert.equal(scan.results.length, 3);
+	assert.equal(scan.winner, "https://annas-archive.pk");
+	assert.equal(scan.results[0]?.classification, "challenge");
+	assert.equal(scan.results[0]?.ok, true);
+	assert.equal(scan.results[1]?.classification, "ok");
+	assert.equal(scan.results[1]?.attempts, 2);
+	assert.equal(scan.results[2]?.classification, "dns_blocked");
+	assert.equal(attemptsByHost.get("annas-archive.gd"), 1);
+});
+
+test("scidb-mirrors classifies 503/429/202/200 challenges, ISP blocks, negative probe cache, and browser-verified cache", async () => {
+	assert.equal(isSciDbChallengeResponse(503, "<title>Just a moment...</title>"), true);
+	assert.equal(isSciDbChallengeResponse(429, "<div>altcha challenge</div>"), true);
+	assert.equal(isSciDbChallengeResponse(202, "Are you a robot?"), true);
+	assert.equal(isSciDbChallengeResponse(200, "<html><title>DDoS-Guard</title></html>"), true);
+	assert.equal(isSciDbChallengeResponse(200, recordPage("Altcha in medicine")), false);
+	assert.equal(isSciDbChallengeResponse(200, "<html></html>", new Headers({ "cf-mitigated": "challenge" })), true);
+	assert.equal(classifySciDbProbeResponse(503, "<title>DDoS-Guard</title>").classification, "challenge");
+	assert.equal(isIspBlockPage(200, "Access to this website has been blocked by your ISP"), true);
+	assert.equal(isIspBlockPage(200, recordPage("Study of btk.gov.tr")), false);
+
+	// Negative probe cache prevents re-probing dead HTTP mirrors within TTL,
+	// and saveCachedSciDbMirror supersedes it so subsequent calls reuse the verified mirror.
+	const prevProbe = process.env.KATIP_SCIDB_PROBE;
+	process.env.KATIP_SCIDB_PROBE = "1";
+	try {
+		let calls = 0;
+		globalThis.fetch = (async () => {
+			calls += 1;
+			throw networkError("ECONNRESET");
+		}) as typeof fetch;
+		const first = await probeSciDbMirrors({ mirrors: [...SCIDB_OFFICIAL_MIRRORS], retryDelayMs: 0, maxAttempts: 1, persist: true });
+		assert.equal(first.winner, null);
+		assert.equal(isSciDbNegativeProbeCached(), true);
+		const callsAfterFirst = calls;
+		assert.equal(await resolvePreferredSciDbMirror({}), null);
+		assert.equal(calls, callsAfterFirst);
+
+		saveCachedSciDbMirror("https://annas-archive.pk", { verifiedVia: "browser", persist: false });
+		assert.equal(isSciDbNegativeProbeCached(), false);
+		assert.equal(await resolvePreferredSciDbMirror({}), "https://annas-archive.pk");
+		assert.equal(calls, callsAfterFirst);
+	} finally {
+		if (prevProbe === undefined) delete process.env.KATIP_SCIDB_PROBE;
+		else process.env.KATIP_SCIDB_PROBE = prevProbe;
+	}
+});
+
+test("parseSciDbRecordHtml handles extra Tailwind classes and single-quoted iframe/anchor attributes", () => {
+	const html = `<html><body>
+<div id='left-side-menu' class='panel'>
+  <div>DOI: 10.1038/nature14539</div>
+  <div class="mb-1 text-gray-500 text-xs tracking-wide">English [en], .pdf, 🧬/scihub, 0.4MB, 📄 Journal article</div>
+  <div class="text-lg font-bold mt-2">Resilient Title <a href='/search?q=x'>🔍</a></div>
+  <div class="text-sm text-gray-700">Nature Publishing Group, Nature, 2015 may 27</div>
+  <div class="mt-1 italic text-sm">Ada Lovelace, Alan Turing</div>
+  <a href='/md5/ffbdbfd16706ef08a0ddbf85a3889237'>Record in Anna's Archive</a>
+</div>
+<div id='toggled-menu'></div>
+<iframe src='/pdfjs/web/viewer.html?file=https%3A//partner.example/single.pdf'></iframe>
+</body></html>`;
+	const record = parseSciDbRecordHtml(html, "https://annas-archive.pk/scidb/10.1038/nature14539/");
+	assert.equal(record.title, "Resilient Title");
+	assert.equal(record.format, "pdf");
+	assert.equal(record.year, 2015);
+	assert.equal(record.publisher, "Nature Publishing Group");
+	assert.deepEqual(record.authors, ["Ada Lovelace", "Alan Turing"]);
+	assert.equal(record.recordUrl, "https://annas-archive.pk/md5/ffbdbfd16706ef08a0ddbf85a3889237");
+	assert.equal(record.pdfUrl, "https://partner.example/single.pdf");
+});
+
+test("assertSafeSciDbUrl fails over on mirror DNS failure/sinkhole while preserving SSRF block for non-mirror redirects", async () => {
+	setSciDbTransportHooksForTests({
+		retryDelayMs: 0,
+		dnsValidator: async (rawUrl) => {
+			const host = hostOf(rawUrl);
+			if (host === "annas-archive.gl") return { ok: false, reason: "Failed to resolve annas-archive.gl: getaddrinfo ENOTFOUND" };
+			if (host === "annas-archive.pk") return { ok: false, reason: "Blocked internal address for annas-archive.pk: 127.0.0.1" };
+			return { ok: true, url: new URL(rawUrl) };
+		},
+	});
+	const fetchedHosts: string[] = [];
+	globalThis.fetch = (async (input: string | URL) => {
+		fetchedHosts.push(hostOf(String(input)));
+		return new Response(recordPage("DNS Failover Paper"), { status: 200 });
+	}) as typeof fetch;
+
+	const res = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+	assert.equal(res.mode, "doi");
+	assert.deepEqual(fetchedHosts, ["annas-archive.gd"]);
+
+	// Non-mirror redirect resolving to internal IP must STILL fail closed with SciDbBlockedError (SSRF protection).
+	resetSciDbTransportForTests();
+	setSciDbTransportHooksForTests({
+		retryDelayMs: 0,
+		dnsValidator: async (rawUrl) => {
+			if (hostOf(rawUrl) === "evil-ssrf.example") {
+				return { ok: false, reason: "Blocked internal address for evil-ssrf.example: 127.0.0.1" };
+			}
+			return { ok: true, url: new URL(rawUrl) };
+		},
+	});
+	const ssrfFetched: string[] = [];
+	globalThis.fetch = (async (input: string | URL) => {
+		ssrfFetched.push(hostOf(String(input)));
+		return new Response("", { status: 302, headers: { location: "https://evil-ssrf.example/secret" } });
+	}) as typeof fetch;
+	await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), (error: unknown) => {
+		assert.ok(error instanceof SciDbBlockedError);
+		assert.match(error.message, /SSRF/);
+		return true;
+	});
+	assert.deepEqual(ssrfFetched, ["annas-archive.gl"]);
+});
+
+test("browser fallback rejects unsafe http/internal final URLs and never remembers off-pool hosts as preferredMirror", async () => {
+	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
+	globalThis.fetch = (async () => {
+		throw networkError("ECONNRESET");
+	}) as typeof fetch;
+
+	const browserUrls: string[] = [];
+	setSciDbBrowserHooksForTests({
+		enabled: () => true,
+		fetchViaBrowser: async (url) => {
+			browserUrls.push(url);
+			const host = hostOf(url);
+			if (host === "annas-archive.gl") {
+				return { body: recordPage("Downgraded"), status: 200, url: "http://annas-archive.gl/scidb/10.1038/nature14539/" };
+			}
+			if (host === "annas-archive.pk") {
+				return { body: recordPage("Loopback"), status: 200, url: "https://127.0.0.1/scidb/10.1038/nature14539/" };
+			}
+			return { body: recordPage("Off-pool Redirect"), status: 200, url: "https://offpool-cdn.example/scidb/10.1038/nature14539/" };
+		},
+	});
+
+	const first = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+	assert.equal(first.mode, "doi");
+	assert.deepEqual(browserUrls.map(hostOf), ["annas-archive.gl", "annas-archive.pk", "annas-archive.gd"]);
+
+	// Off-pool origin must NOT become preferredMirror or fast-path target on the next call.
+	const secondHttpHosts: string[] = [];
+	globalThis.fetch = (async (input: string | URL) => {
+		secondHttpHosts.push(hostOf(String(input)));
+		return new Response(recordPage("Official Pool"), { status: 200 });
+	}) as typeof fetch;
+	const second = await searchSciDb({ query: "10.1038/nature14540", limit: 1 });
+	assert.equal(second.mode, "doi");
+	assert.deepEqual(secondHttpHosts, ["annas-archive.gl"]);
 });

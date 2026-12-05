@@ -17,8 +17,9 @@ import { isBiomedicalRecord, isLikelyPdfUrl, type ReconcileRecord } from "./batc
 export const INTEGRITY_BATCH_SIZE = 40;
 const INTEGRITY_CONCURRENCY = 2;
 const UNPAYWALL_CONCURRENCY = 3;
-export const SCIDB_STAGE_BUDGET_MS = 15_000;
-const SCIDB_PER_DOI_TIMEOUT_MS = 8_000;
+export const SCIDB_STAGE_BUDGET_MS = 120_000;
+export const SCIDB_COLD_FIRST_DOI_TIMEOUT_MS = 40_000;
+export const SCIDB_PER_DOI_TIMEOUT_MS = 15_000;
 const SCIDB_CIRCUIT_BREAKER_THRESHOLD = 3;
 
 const NON_ARXIV_REPO_PREFIXES = ["10.5281/zenodo.", "10.6084/", "10.17605/"] as const;
@@ -53,29 +54,82 @@ function resolvedOaStatusValue(record: CanonicalRecord): string | null {
 function isSciDbInfraBlock(error: unknown): boolean {
 	if (error instanceof SciDbBlockedError) return true;
 	const msg = error instanceof Error ? error.message : String(error);
-	return /DDoS-Guard|çerez|cookie|erişilemedi|ulaşılamadı|blocked/iu.test(msg);
-}
-
-function isImmediateNetworkInfraBlock(error: unknown): boolean {
-	const msg = error instanceof Error ? error.message : String(error);
-	return /hiçbir resmî ayna|ERR_CONNECTION_RESET|ECONNRESET|ERR_CONNECTION_REFUSED|ECONNREFUSED|ERR_NAME_NOT_RESOLVED|ENOTFOUND|ERR_TIMED_OUT|ETIMEDOUT|ERR_TUNNEL_CONNECTION_FAILED|ERR_SSL|ERR_CERT|infra[-_\s]?block|ağ engeli|altyapı engeli/iu.test(
+	return /DDoS-Guard|çerez|cookie|erişilemedi|ulaşılamadı|blocked|ERR_CONNECTION_RESET|ECONNRESET|ERR_CONNECTION_REFUSED|ECONNREFUSED|ERR_NAME_NOT_RESOLVED|ENOTFOUND|ERR_TIMED_OUT|ETIMEDOUT|ERR_TUNNEL_CONNECTION_FAILED|ERR_SSL|ERR_CERT|ağ engeli|zaman aşımı|timeout/iu.test(
 		msg,
 	);
 }
 
-async function raceWithBudget<T>(ms: number, run: () => Promise<T>): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+function readSciDbErrorFlags(error: unknown): {
+	allMirrorsExhausted?: boolean;
+	infraBlocked?: boolean;
+} {
+	if (!error || typeof error !== "object") return {};
+	const rec = error as Record<string, unknown>;
+	return {
+		...(typeof rec.allMirrorsExhausted === "boolean" ? { allMirrorsExhausted: rec.allMirrorsExhausted } : {}),
+		...(typeof rec.infraBlocked === "boolean" ? { infraBlocked: rec.infraBlocked } : {}),
+	};
+}
+
+function isAllMirrorsExhaustedInfraBlock(error: unknown): boolean {
+	const flags = readSciDbErrorFlags(error);
+	if (flags.allMirrorsExhausted === true || flags.infraBlocked === true) return true;
+	const msg = error instanceof Error ? error.message : String(error);
+	return /hiçbir resmî ayna|all\s+official\s+mirrors|allMirrorsExhausted|infra[-_\s]?block|altyapı engeli/iu.test(msg);
+}
+
+async function raceWithBudget<T>(
+	ms: number,
+	run: (signal: AbortSignal) => Promise<T>,
+	parentSignal?: AbortSignal,
+): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+	if (parentSignal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 	if (ms <= 0) return { timedOut: true };
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	const task = run();
-	const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
-		timer = setTimeout(() => resolve({ timedOut: true }), ms);
-	});
+	let didTimeout = false;
+	const controller = new AbortController();
+	let rejectParentAbort: ((err: Error) => void) | undefined;
+	const onParentAbort = () => {
+		const err = new Error("İşlem kullanıcı tarafından iptal edildi.");
+		controller.abort(parentSignal?.reason ?? err);
+		rejectParentAbort?.(err);
+	};
+	let task: Promise<T> | undefined;
 	try {
-		const outcome = await Promise.race([task.then((value) => ({ timedOut: false as const, value })), timeoutPromise]);
+		const parentAbortPromise = parentSignal
+			? new Promise<never>((_resolve, reject) => {
+					rejectParentAbort = reject;
+					parentSignal.addEventListener("abort", onParentAbort, { once: true });
+				})
+			: undefined;
+		const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+			timer = setTimeout(() => {
+				didTimeout = true;
+				resolve({ timedOut: true });
+				controller.abort(new Error(`SciDB tekil DOI zaman aşımı (${ms} ms)`));
+			}, ms);
+		});
+		task = run(controller.signal);
+		const racers: Array<Promise<{ timedOut: true } | { timedOut: false; value: T }>> = [
+			task.then(
+				(value) => ({ timedOut: false as const, value }),
+				(error) => {
+					if (didTimeout) return { timedOut: true as const };
+					throw error;
+				},
+			),
+			timeoutPromise,
+		];
+		if (parentAbortPromise) racers.push(parentAbortPromise);
+		const outcome = await Promise.race(racers);
 		if (outcome.timedOut) void task.catch(() => undefined);
 		return outcome;
+	} catch (error) {
+		if (task) void task.catch(() => undefined);
+		throw error;
 	} finally {
 		if (timer !== undefined) clearTimeout(timer);
+		if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
 	}
 }
 
@@ -108,7 +162,7 @@ export type DoiAccessProgressInfo = {
 export interface DoiAccessAndIntegritySummary {
 	uniqueDois: string[]; unpaywallEmail: string;
 	arxivDoiFound: number; arxivDoiNotFound: number; arxivDoiErrors: number;
-	scidbFound: number; scidbNotFound: number; scidbBlocked: number; scidbErrors: number;
+	scidbFound: number; scidbNotFound: number; scidbBlocked: number; scidbBudgetSkipped: number; scidbErrors: number;
 	unpaywallOa: number; unpaywallClosed: number; unpaywallErrors: number;
 	integrityChecked: number; integrityRetracted: number; integrityErrors: number;
 }
@@ -122,7 +176,7 @@ export interface WaveASummary {
 
 export interface WaveBSummary {
 	uniqueDois: string[]; unpaywallEmail: string;
-	scidbFound: number; scidbNotFound: number; scidbBlocked: number; scidbErrors: number;
+	scidbFound: number; scidbNotFound: number; scidbBlocked: number; scidbBudgetSkipped: number; scidbErrors: number;
 	unpaywallOa: number; unpaywallClosed: number; unpaywallErrors: number;
 	unpaywallMs: number; scidbMs: number;
 }
@@ -354,13 +408,15 @@ export async function reconcileWaveA(input: {
 	return { uniqueDois, arxivDoiFound, arxivDoiNotFound, arxivDoiErrors, integrityChecked, integrityRetracted, integrityErrors, arxivDoiMs, integrityMs };
 }
 
-/** Faz 2 (Wave B): OpenAlex sonrası eşzamanlı Unpaywall (3 işçi) + zaman bütçeli SciDB (15 sn). */
+/** Faz 2 (Wave B): OpenAlex sonrası eşzamanlı Unpaywall (3 işçi) + zaman bütçeli SciDB. */
 export async function reconcileWaveB(input: {
 	records: CanonicalRecord[];
 	sequentialRecords?: CanonicalRecord[];
 	skipSciDb?: boolean;
 	unpaywallEmail?: string | null;
 	scidbBudgetMs?: number;
+	scidbPerDoiTimeoutMs?: number;
+	scidbColdFirstDoiTimeoutMs?: number;
 	isScidbInfraBlockedFn?: () => boolean;
 	queryLog: QueryLogEntry[];
 	searchFn: AccessSearchFn;
@@ -376,7 +432,7 @@ export async function reconcileWaveB(input: {
 		? uniqueDois.filter((doi) => (recordsByDoi.get(doi) ?? []).some((item) => sequentialSet.has(item)))
 		: uniqueDois;
 
-	let scidbFound = 0, scidbNotFound = 0, scidbBlocked = 0, scidbErrors = 0;
+	let scidbFound = 0, scidbNotFound = 0, scidbBlocked = 0, scidbBudgetSkipped = 0, scidbErrors = 0;
 	let unpaywallOa = 0, unpaywallClosed = 0, unpaywallErrors = 0;
 	let scidbDone = 0, unpaywallDone = 0, unpaywallMs = 0, scidbMs = 0;
 
@@ -387,6 +443,17 @@ export async function reconcileWaveB(input: {
 		typeof input.scidbBudgetMs === "number" && Number.isFinite(input.scidbBudgetMs) && input.scidbBudgetMs > 0
 			? input.scidbBudgetMs
 			: SCIDB_STAGE_BUDGET_MS;
+	const hasExplicitPerDoiTimeout =
+		typeof input.scidbPerDoiTimeoutMs === "number" && Number.isFinite(input.scidbPerDoiTimeoutMs) && input.scidbPerDoiTimeoutMs > 0;
+	const warmPerDoiTimeoutMs = hasExplicitPerDoiTimeout ? input.scidbPerDoiTimeoutMs! : SCIDB_PER_DOI_TIMEOUT_MS;
+	const coldFirstDoiTimeoutMs =
+		typeof input.scidbColdFirstDoiTimeoutMs === "number" &&
+		Number.isFinite(input.scidbColdFirstDoiTimeoutMs) &&
+		input.scidbColdFirstDoiTimeoutMs > 0
+			? input.scidbColdFirstDoiTimeoutMs
+			: hasExplicitPerDoiTimeout
+				? warmPerDoiTimeoutMs
+				: SCIDB_COLD_FIRST_DOI_TIMEOUT_MS;
 
 	const scidbDois = input.skipSciDb
 		? []
@@ -427,13 +494,22 @@ export async function reconcileWaveB(input: {
 	const scidbLogs: QueryLogEntry[] = [];
 	const unpaywallLogs: QueryLogEntry[] = [];
 
-	const markRemainingScidbBlocked = (startIdx: number, reason: string, tickLabel: string) => {
+	const markRemainingScidbBlocked = (
+		startIdx: number,
+		reason: string,
+		tickLabel: string,
+		skipReason: "circuit_breaker" | "budget_timeout" = "circuit_breaker",
+	) => {
 		const remaining = scidbDois.length - startIdx;
 		if (remaining <= 0) return;
 		for (let restIdx = startIdx; restIdx < scidbDois.length; restIdx += 1) {
 			scidbBlocked += 1;
+			if (skipReason === "budget_timeout") scidbBudgetSkipped += 1;
 			scidbDone += 1;
-			for (const item of recordsByDoi.get(scidbDois[restIdx]!) ?? []) item.scidbStatus = "blocked";
+			for (const item of recordsByDoi.get(scidbDois[restIdx]!) ?? []) {
+				item.scidbStatus = "blocked";
+				item.scidbSkipReason = skipReason;
+			}
 		}
 		input.logReceipt({ source: "scidb", query: `${remaining} kalan DOI`, status: "blocked", results: 0, error: reason });
 		scidbLogs.push({ stage: "erişim", source: "scidb", query: `${remaining} kalan DOI`, status: "blocked", returned: 0, used: 0, reason });
@@ -450,6 +526,7 @@ export async function reconcileWaveB(input: {
 			}
 			const deadline = start + scidbBudgetMs;
 			let consecutiveInfraBlocks = 0;
+			let scidbWarmedUp = false;
 			for (let idx = 0; idx < scidbDois.length; idx += 1) {
 				const doi = scidbDois[idx]!;
 				if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
@@ -463,22 +540,30 @@ export async function reconcileWaveB(input: {
 				const remainingBudget = deadline - Date.now();
 				if (remainingBudget <= 0) {
 					const remaining = scidbDois.length - idx;
-					markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`);
+					markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
 					break;
 				}
 				try {
-					const callBudget = Math.min(remainingBudget, SCIDB_PER_DOI_TIMEOUT_MS);
-					const outcome = await raceWithBudget(callBudget, () => input.searchFn({ source: "scidb", query: doi, limit: 1 }));
+					const perDoiTimeoutMs = scidbWarmedUp ? warmPerDoiTimeoutMs : coldFirstDoiTimeoutMs;
+					const callBudget = Math.min(remainingBudget, perDoiTimeoutMs);
+					const outcome = await raceWithBudget(
+						callBudget,
+						(doiSignal) => input.searchFn({ source: "scidb", query: doi, limit: 1, signal: doiSignal }),
+						input.signal,
+					);
 					if (outcome.timedOut) {
 						if (deadline - Date.now() <= 0 || callBudget === remainingBudget) {
 							const remaining = scidbDois.length - idx;
-							markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`);
+							markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
 							break;
 						}
 						scidbErrors += 1;
 						consecutiveInfraBlocks += 1;
 						const timeoutMsg = `SciDB tekil DOI zaman aşımı (${callBudget} ms)`;
-						for (const item of targets) item.scidbStatus = "error";
+						for (const item of targets) {
+							item.scidbStatus = "error";
+							item.scidbSkipReason = null;
+						}
 						input.logReceipt({ source: "scidb", query: doi, status: "error", results: 0, error: timeoutMsg });
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "error", returned: 0, used: 0, reason: timeoutMsg });
 						scidbDone += 1;
@@ -491,6 +576,7 @@ export async function reconcileWaveB(input: {
 						break;
 					}
 					consecutiveInfraBlocks = 0;
+					scidbWarmedUp = true;
 					const hits = Array.isArray(res.results) ? res.results : [];
 					const isDirectHit = res.mode === "doi" && hits.length > 0 && res.doiNotInSciDb !== true;
 					input.logReceipt({ source: "scidb", query: doi, status: isDirectHit ? "ok" : "empty", results: isDirectHit ? hits.length : 0 });
@@ -506,6 +592,7 @@ export async function reconcileWaveB(input: {
 						const landingUrl = cleanStr(hit.sciDbUrl) ?? cleanStr(hit.scidbUrl) ?? recordUrl ?? rawUrl ?? downloadUrl ?? null;
 						for (const item of targets) {
 							item.scidbStatus = "found";
+							item.scidbSkipReason = null;
 							if (!item.scidbPdf && verifiedPdf) item.scidbPdf = verifiedPdf;
 							if (landingUrl && landingUrl !== verifiedPdf) {
 								if (!item.scidbUrl) item.scidbUrl = landingUrl;
@@ -515,21 +602,33 @@ export async function reconcileWaveB(input: {
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "ok", returned: hits.length, used: 1, reason: verifiedPdf ? "PDF konumu çözüldü" : "SciDB iniş sayfası kaydedildi (doğrulanmış PDF yok)" });
 					} else {
 						scidbNotFound += 1;
-						for (const item of targets) item.scidbStatus = "not_found";
+						for (const item of targets) {
+							item.scidbStatus = "not_found";
+							item.scidbSkipReason = null;
+						}
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "not_found", returned: 0, used: 0, reason: res.doiNotInSciDb === true ? "doiNotInSciDb (SciDB arşivinde yok)" : "arşivde bulunamadı" });
 					}
 				} catch (error) {
+					if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 					scidbErrors += 1;
 					const message = error instanceof Error ? error.message : String(error);
-					if (isInfraBlocked() || isImmediateNetworkInfraBlock(error)) {
-						markScidbInfraBlocked(message);
+					const flags = readSciDbErrorFlags(error);
+					if (isAllMirrorsExhaustedInfraBlock(error)) {
+						if (!(flags.allMirrorsExhausted === true && flags.infraBlocked === false)) {
+							markScidbInfraBlocked(message);
+						}
+						consecutiveInfraBlocks = SCIDB_CIRCUIT_BREAKER_THRESHOLD;
+					} else if (isInfraBlocked()) {
 						consecutiveInfraBlocks = SCIDB_CIRCUIT_BREAKER_THRESHOLD;
 					} else if (isSciDbInfraBlock(error)) {
 						consecutiveInfraBlocks += 1;
 					} else {
 						consecutiveInfraBlocks = 0;
 					}
-					for (const item of targets) item.scidbStatus = "error";
+					for (const item of targets) {
+						item.scidbStatus = "error";
+						item.scidbSkipReason = null;
+					}
 					input.logReceipt({ source: "scidb", query: doi, status: "error", results: 0, error: message });
 					scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "error", returned: 0, used: 0, reason: message.slice(0, 280) });
 				}
@@ -615,7 +714,7 @@ export async function reconcileWaveB(input: {
 
 	await Promise.all([runScidbPipeline(), runUnpaywallPipeline()]);
 	input.queryLog.push(...scidbLogs, ...unpaywallLogs);
-	return { uniqueDois, unpaywallEmail, scidbFound, scidbNotFound, scidbBlocked, scidbErrors, unpaywallOa, unpaywallClosed, unpaywallErrors, unpaywallMs, scidbMs };
+	return { uniqueDois, unpaywallEmail, scidbFound, scidbNotFound, scidbBlocked, scidbBudgetSkipped, scidbErrors, unpaywallOa, unpaywallClosed, unpaywallErrors, unpaywallMs, scidbMs };
 }
 
 /** Geriye dönük uyumlu tek çağrı: Wave A ve Wave B'yi paralel yürütür ve özetleri birleştirir. */
@@ -626,6 +725,8 @@ export async function reconcileDoiAccessAndIntegrity(input: {
 	skipSciDb?: boolean;
 	unpaywallEmail?: string | null;
 	scidbBudgetMs?: number;
+	scidbPerDoiTimeoutMs?: number;
+	scidbColdFirstDoiTimeoutMs?: number;
 	isScidbInfraBlockedFn?: () => boolean;
 	queryLog: QueryLogEntry[];
 	searchFn: AccessSearchFn;
@@ -645,6 +746,7 @@ export async function reconcileDoiAccessAndIntegrity(input: {
 		scidbFound: waveB.scidbFound,
 		scidbNotFound: waveB.scidbNotFound,
 		scidbBlocked: waveB.scidbBlocked,
+		scidbBudgetSkipped: waveB.scidbBudgetSkipped,
 		scidbErrors: waveB.scidbErrors,
 		unpaywallOa: waveB.unpaywallOa,
 		unpaywallClosed: waveB.unpaywallClosed,

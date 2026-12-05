@@ -37,6 +37,7 @@ export type ReconcileRecord = CanonicalRecord & {
 	oaStatus?: string | null;
 	oaLandingUrl?: string | null;
 	scidbUrl?: string | null;
+	scidbSkipReason?: "circuit_breaker" | "budget_timeout" | null;
 	referencedWorksCount?: number | null;
 	citationAttempted?: boolean;
 	abstractEnriched?: boolean;
@@ -565,7 +566,8 @@ export function summarizeAccessChannelStats(
 	let arxivErrors = 0;
 	let scidbFound = 0;
 	let scidbNotFound = 0;
-	let scidbBlocked = 0;
+	let scidbCircuitBlocked = 0;
+	let scidbBudgetSkipped = 0;
 	let scidbErrors = 0;
 	let uwOa = 0;
 	let uwClosed = 0;
@@ -582,8 +584,10 @@ export function summarizeAccessChannelStats(
 
 		if (rec.scidbStatus === "found") scidbFound += 1;
 		else if (rec.scidbStatus === "not_found") scidbNotFound += 1;
-		else if (rec.scidbStatus === "blocked") scidbBlocked += 1;
-		else if (rec.scidbStatus === "error") scidbErrors += 1;
+		else if (rec.scidbStatus === "blocked") {
+			if ((rec as ReconcileRecord).scidbSkipReason === "budget_timeout") scidbBudgetSkipped += 1;
+			else scidbCircuitBlocked += 1;
+		} else if (rec.scidbStatus === "error") scidbErrors += 1;
 
 		if (rec.unpaywallStatus === "oa") uwOa += 1;
 		else if (rec.unpaywallStatus === "closed") uwClosed += 1;
@@ -613,6 +617,7 @@ export function summarizeAccessChannelStats(
 						? "error"
 						: "empty";
 
+	const scidbBlocked = scidbCircuitBlocked + scidbBudgetSkipped;
 	const scidbChecked = scidbFound + scidbNotFound + scidbBlocked + scidbErrors;
 	const scidbStatus: "ok" | "empty" | "blocked" | "error" | "n/a" =
 		scidbChecked === 0
@@ -668,7 +673,7 @@ export function summarizeAccessChannelStats(
 						: totalUniqueDois === 0
 							? "DOI yok"
 							: "açık erişim/PMC/arXiv mevcut; SciDB gerekmedi"
-					: `${scidbChecked} DOI (${scidbFound} çözüldü, ${scidbNotFound} bulunamadı${scidbErrors > 0 ? `, ${scidbErrors} hata` : ""}${scidbBlocked > 0 ? `, ${scidbBlocked} devre kesiciyle atlandı` : ""})`,
+					: `${scidbChecked} DOI (${scidbFound} çözüldü, ${scidbNotFound} bulunamadı${scidbErrors > 0 ? `, ${scidbErrors} hata` : ""}${scidbCircuitBlocked > 0 ? `, ${scidbCircuitBlocked} devre kesiciyle atlandı` : ""}${scidbBudgetSkipped > 0 ? `, ${scidbBudgetSkipped} süre bütçesiyle atlandı` : ""})`,
 			found: scidbFound,
 			blocked: scidbBlocked,
 		},

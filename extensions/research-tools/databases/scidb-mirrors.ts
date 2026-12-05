@@ -17,8 +17,35 @@ export const SCIDB_MIRRORS_ENV = "ANNAS_ARCHIVE_MIRRORS";
 export const SCIDB_PROBE_ENV = "KATIP_SCIDB_PROBE";
 export const SCIDB_MIRROR_PROBE_TIMEOUT_MS = 5_000;
 export const SCIDB_MIRROR_CACHE_TTL_MS = 30 * 60 * 1000;
+export const SCIDB_NEGATIVE_PROBE_TTL_MS = 45_000;
+export const SCIDB_MIRROR_PROBE_ATTEMPTS = 2;
+export const SCIDB_MIRROR_PROBE_RETRY_DELAY_MS = 150;
 
-const CHALLENGE_MARKERS = [/DDoS-Guard/i, /Checking your browser before accessing/i, /\.well-known\/ddos-guard/i];
+export type MirrorProbeClassification =
+	| "ok"
+	| "challenge"
+	| "isp_blocked"
+	| "dns_blocked"
+	| "network_reset"
+	| "timeout"
+	| "http_error";
+
+const CHALLENGE_STATUSES = new Set([403, 503, 429, 202]);
+const CHALLENGE_MARKERS = [
+	/DDoS-Guard/i,
+	/Checking your browser before accessing/i,
+	/\.well-known\/ddos-guard/i,
+	/<title>\s*Just a moment\.{0,3}\s*<\/title>/i,
+	/\bcf-turnstile\b/i,
+	/\bcf-challenge\b|__cf_chl_|challenges\.cloudflare\.com/i,
+	/Attention Required!\s*\|\s*Cloudflare/i,
+	/\baltcha\b/i,
+	/are you (?:a|are) robot/i,
+];
+const AUTHENTIC_CONTENT_MARKERS = [
+	/id=["']left-side-menu["']/i,
+	/js-aarecord-list-outer/i,
+];
 const AUTHENTIC_MARKERS = [
 	/Anna['’`]?s\s+Archive/i,
 	/annas-archive\./i,
@@ -32,13 +59,21 @@ const ISP_BLOCK_MARKERS = [
 	/mahkeme\s+kararı(?:yla)?/i,
 	/bilgi\s+teknolojileri\s+ve\s+iletişim\s+kurumu/i,
 	/internet\s+sitesine\s+erişim/i,
+	/telekomünikasyon\s+iletişim\s+başkanlığı/i,
+	/erişim\s+sağlayıcıları\s+birliği/i,
+	/sulh\s+ceza\s+h[aâ]kimliği/i,
+	/access\s+to\s+this\s+(?:web\s*)?site\s+has\s+been\s+blocked/i,
+	/blocked\s+by\s+(?:your\s+)?(?:isp|internet\s+service\s+provider|court\s+order)/i,
+	/site\s+is\s+blocked\s+in\s+your\s+country/i,
 ];
 
 export interface MirrorProbeResult {
 	mirror: string;
 	ok: boolean;
+	classification: MirrorProbeClassification;
 	status?: number;
 	latencyMs: number;
+	attempts?: number;
 	reason: string;
 }
 
@@ -46,9 +81,17 @@ interface MirrorCacheRecord {
 	mirror: string;
 	checkedAt: number;
 	poolKey: string;
+	verifiedVia?: "http" | "browser";
+}
+
+interface NegativeProbeRecord {
+	poolKey: string;
+	checkedAt: number;
+	allResetBlocked: boolean;
 }
 
 let memoryCache: MirrorCacheRecord | null = null;
+let negativeProbeCache: NegativeProbeRecord | null = null;
 const inflightProbes = new Map<string, Promise<string | null>>();
 
 function mirrorCachePath(): string {
@@ -91,35 +134,87 @@ export function scidbMirrorProbeEnabled(): boolean {
 
 export function isIspBlockPage(status: number, body: string): boolean {
 	if (status === 451) return true;
-	if (!body) return false;
+	if (!body || body.length > 120_000) return false;
+	if (AUTHENTIC_CONTENT_MARKERS.some((re) => re.test(body))) return false;
 	return ISP_BLOCK_MARKERS.some((re) => re.test(body));
 }
 
-export function isAuthenticSciDbProbeResponse(status: number, body: string, location?: string | null): boolean {
-	if (status >= 500 || isIspBlockPage(status, body)) return false;
-	if (status === 403 && CHALLENGE_MARKERS.some((re) => re.test(body))) return true;
-	if (status >= 300 && status < 400) {
-		if (!location) return false;
-		const loc = location.trim();
-		if (loc.startsWith("//")) return false;
-		if (loc.startsWith("/")) {
-			return /^\/(?:$|scidb(?:\/|\?|$)|search(?:\/|\?|$)|\?)/i.test(loc);
-		}
-		try {
-			const parsed = new URL(loc);
-			if (parsed.protocol !== "https:") return false;
-			return /(?:^|\.)annas-archive\.[a-z]+$|(?:^|\.)ddos-guard\.(?:net|org|com)$/i.test(parsed.hostname);
-		} catch {
-			return false;
-		}
-	}
-	if (status >= 200 && status < 300) {
-		return AUTHENTIC_MARKERS.some((re) => re.test(body)) || CHALLENGE_MARKERS.some((re) => re.test(body));
+export function isSciDbChallengeResponse(status: number, body: string, headers?: Headers | null): boolean {
+	if (isIspBlockPage(status, body)) return false;
+	const cfMitigated = headers?.get?.("cf-mitigated")?.trim().toLowerCase() ?? "";
+	if (cfMitigated === "challenge") return true;
+	const hasMarker = CHALLENGE_MARKERS.some((re) => re.test(body));
+	if (!hasMarker) return false;
+	if (CHALLENGE_STATUSES.has(status)) return true;
+	if (status === 200) {
+		return body.length <= 40_000 && !AUTHENTIC_CONTENT_MARKERS.some((re) => re.test(body));
 	}
 	return false;
 }
 
-function readDiskMirrorCache(poolKey: string, now: number): { mirror: string; checkedAt: number } | null {
+export function classifySciDbProbeResponse(
+	status: number,
+	body: string,
+	location?: string | null,
+	headers?: Headers | null,
+): { ok: boolean; classification: MirrorProbeClassification; reason: string } {
+	if (isIspBlockPage(status, body)) {
+		return { ok: false, classification: "isp_blocked", reason: `ISS/erişim engeli (HTTP ${status})` };
+	}
+	if (isSciDbChallengeResponse(status, body, headers)) {
+		return { ok: true, classification: "challenge", reason: `doğrulama sayfası (HTTP ${status})` };
+	}
+	if (status >= 500) {
+		return { ok: false, classification: "http_error", reason: `sunucu hatası (HTTP ${status})` };
+	}
+	if (status >= 300 && status < 400) {
+		if (!location) {
+			return { ok: false, classification: "http_error", reason: `geçersiz yönlendirme (HTTP ${status})` };
+		}
+		const loc = location.trim();
+		if (loc.startsWith("//")) {
+			return { ok: false, classification: "http_error", reason: `geçersiz yönlendirme (HTTP ${status})` };
+		}
+		if (loc.startsWith("/")) {
+			const ok = /^\/(?:$|scidb(?:\/|\?|$)|search(?:\/|\?|$)|\?)/i.test(loc);
+			return ok
+				? { ok: true, classification: "ok", reason: `HTTP ${status}` }
+				: { ok: false, classification: "http_error", reason: `geçersiz yönlendirme (HTTP ${status})` };
+		}
+		try {
+			const parsed = new URL(loc);
+			const ok =
+				parsed.protocol === "https:" &&
+				/(?:^|\.)annas-archive\.[a-z]+$|(?:^|\.)ddos-guard\.(?:net|org|com)$/i.test(parsed.hostname);
+			return ok
+				? { ok: true, classification: "ok", reason: `HTTP ${status}` }
+				: { ok: false, classification: "http_error", reason: `geçersiz yönlendirme (HTTP ${status})` };
+		} catch {
+			return { ok: false, classification: "http_error", reason: `geçersiz yönlendirme (HTTP ${status})` };
+		}
+	}
+	if (status >= 200 && status < 300) {
+		if (AUTHENTIC_MARKERS.some((re) => re.test(body))) {
+			return { ok: true, classification: "ok", reason: `HTTP ${status}` };
+		}
+		return { ok: false, classification: "http_error", reason: `geçersiz yanıt (HTTP ${status})` };
+	}
+	return { ok: false, classification: "http_error", reason: `geçersiz yanıt (HTTP ${status})` };
+}
+
+export function isAuthenticSciDbProbeResponse(
+	status: number,
+	body: string,
+	location?: string | null,
+	headers?: Headers | null,
+): boolean {
+	return classifySciDbProbeResponse(status, body, location, headers).ok;
+}
+
+function readDiskMirrorCache(
+	poolKey: string,
+	now: number,
+): { mirror: string; checkedAt: number; verifiedVia?: "http" | "browser" } | null {
 	try {
 		const path = mirrorCachePath();
 		if (!existsSync(path)) return null;
@@ -132,13 +227,15 @@ function readDiskMirrorCache(poolKey: string, now: number): { mirror: string; ch
 			parsed.poolKey === poolKey &&
 			now - parsed.checkedAt < SCIDB_MIRROR_CACHE_TTL_MS
 		) {
-			return { mirror: parsed.mirror, checkedAt: parsed.checkedAt };
+			const verifiedVia = parsed.verifiedVia === "browser" || parsed.verifiedVia === "http" ? parsed.verifiedVia : undefined;
+			return { mirror: parsed.mirror, checkedAt: parsed.checkedAt, ...(verifiedVia ? { verifiedVia } : {}) };
 		}
 	} catch {}
 	return null;
 }
 
 function writeDiskMirrorCache(record: MirrorCacheRecord): void {
+	if (process.env.NODE_TEST_CONTEXT && !process.env.KATIP_HOME) return;
 	try {
 		const path = mirrorCachePath();
 		mkdirSync(dirname(path), { recursive: true });
@@ -146,8 +243,72 @@ function writeDiskMirrorCache(record: MirrorCacheRecord): void {
 	} catch {}
 }
 
+export function saveCachedSciDbMirror(
+	mirror: string,
+	options: { verifiedVia?: "http" | "browser"; pool?: readonly string[]; persist?: boolean } = {},
+): void {
+	const normalized = normalizeMirrorUrl(mirror);
+	if (!normalized) return;
+	const pool = [...(options.pool ?? getSciDbMirrorPool())];
+	if (!pool.includes(normalized)) return;
+	const record: MirrorCacheRecord = {
+		mirror: normalized,
+		checkedAt: Date.now(),
+		poolKey: pool.join("|"),
+		...(options.verifiedVia ? { verifiedVia: options.verifiedVia } : {}),
+	};
+	memoryCache = record;
+	negativeProbeCache = null;
+	if (options.persist !== false) {
+		writeDiskMirrorCache(record);
+	}
+}
+
+export function getCachedSciDbMirrorInfo(
+	now = Date.now(),
+): { mirror: string; verifiedVia?: "http" | "browser"; checkedAt: number } | null {
+	const pool = getSciDbMirrorPool();
+	const poolKey = pool.join("|");
+	if (
+		memoryCache &&
+		memoryCache.poolKey === poolKey &&
+		memoryCache.checkedAt <= now &&
+		now - memoryCache.checkedAt < SCIDB_MIRROR_CACHE_TTL_MS &&
+		pool.includes(memoryCache.mirror)
+	) {
+		return {
+			mirror: memoryCache.mirror,
+			checkedAt: memoryCache.checkedAt,
+			...(memoryCache.verifiedVia ? { verifiedVia: memoryCache.verifiedVia } : {}),
+		};
+	}
+	const fromDisk = readDiskMirrorCache(poolKey, now);
+	if (fromDisk && pool.includes(fromDisk.mirror)) {
+		memoryCache = {
+			mirror: fromDisk.mirror,
+			checkedAt: fromDisk.checkedAt,
+			poolKey,
+			...(fromDisk.verifiedVia ? { verifiedVia: fromDisk.verifiedVia } : {}),
+		};
+		return fromDisk;
+	}
+	return null;
+}
+
+export function isSciDbNegativeProbeCached(pool?: readonly string[], now = Date.now()): boolean {
+	if (!negativeProbeCache) return false;
+	const poolKey = (pool ?? getSciDbMirrorPool()).join("|");
+	if (negativeProbeCache.poolKey !== poolKey) return false;
+	if (negativeProbeCache.checkedAt > now || now - negativeProbeCache.checkedAt >= SCIDB_NEGATIVE_PROBE_TTL_MS) {
+		negativeProbeCache = null;
+		return false;
+	}
+	return true;
+}
+
 export function invalidateSciDbMirrorCache(mirror?: string): void {
 	if (!mirror || memoryCache?.mirror === mirror) memoryCache = null;
+	if (!mirror) negativeProbeCache = null;
 	try {
 		const path = mirrorCachePath();
 		if (!existsSync(path)) return;
@@ -162,7 +323,77 @@ export function invalidateSciDbMirrorCache(mirror?: string): void {
 
 export function resetSciDbMirrorProbeForTests(): void {
 	memoryCache = null;
+	negativeProbeCache = null;
 	inflightProbes.clear();
+	if (process.env.KATIP_HOME) {
+		invalidateSciDbMirrorCache();
+	}
+}
+
+function probeErrorCodes(error: unknown): string[] {
+	const codes: string[] = [];
+	const seen = new Set<unknown>();
+	const walk = (value: unknown, depth: number): void => {
+		if (!value || typeof value !== "object" || seen.has(value) || depth > 5) return;
+		seen.add(value);
+		if ("code" in value && typeof value.code === "string" && value.code) codes.push(value.code);
+		if (value instanceof AggregateError) for (const nested of value.errors) walk(nested, depth + 1);
+		if ("cause" in value) walk(value.cause, depth + 1);
+	};
+	walk(error, 0);
+	return codes;
+}
+
+function classifyProbeError(
+	error: unknown,
+	timedOut: boolean,
+	timeoutMs: number,
+): { classification: MirrorProbeClassification; retryable: boolean; reason: string } {
+	if (timedOut) {
+		return {
+			classification: "timeout",
+			retryable: true,
+			reason: `zaman aşımı (${Math.max(1, Math.round(timeoutMs / 1000))} sn)`,
+		};
+	}
+	const codes = probeErrorCodes(error);
+	for (const code of codes) {
+		if (code === "ENOTFOUND") return { classification: "dns_blocked", retryable: false, reason: `DNS engeli (${code})` };
+		if (code === "EAI_AGAIN") return { classification: "dns_blocked", retryable: true, reason: `DNS geçici hatası (${code})` };
+		if (code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT") {
+			return { classification: "timeout", retryable: true, reason: `bağlantı zaman aşımı (${code})` };
+		}
+		if (code === "ECONNRESET" || code === "ECONNABORTED" || code === "EPIPE" || code === "UND_ERR_SOCKET") {
+			return { classification: "network_reset", retryable: true, reason: `bağlantı sıfırlandı (${code})` };
+		}
+		if (code === "ECONNREFUSED") {
+			return { classification: "network_reset", retryable: false, reason: `bağlantı reddedildi (${code})` };
+		}
+	}
+	const msg = error instanceof Error ? error.message : String(error);
+	if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(msg)) {
+		return { classification: "dns_blocked", retryable: false, reason: msg.slice(0, 100) };
+	}
+	if (/ETIMEDOUT|timeout|timed out/i.test(msg)) {
+		return { classification: "timeout", retryable: true, reason: msg.slice(0, 100) };
+	}
+	const retryable = error instanceof TypeError && /fetch failed/i.test(msg);
+	return { classification: "network_reset", retryable, reason: msg.slice(0, 100) };
+}
+
+export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+	if (ms <= 0 || signal?.aborted) return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
 }
 
 export async function probeSciDbMirrors(options: {
@@ -172,10 +403,16 @@ export async function probeSciDbMirrors(options: {
 	userAgent?: string;
 	fetchFn?: typeof fetch;
 	persist?: boolean;
+	scanAll?: boolean;
+	maxAttempts?: number;
+	retryDelayMs?: number;
 } = {}): Promise<{ winner: string | null; results: MirrorProbeResult[] }> {
 	const mirrors = [...(options.mirrors ?? getSciDbMirrorPool())];
 	if (mirrors.length === 0) return { winner: null, results: [] };
 	const timeoutMs = options.timeoutMs ?? SCIDB_MIRROR_PROBE_TIMEOUT_MS;
+	const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? SCIDB_MIRROR_PROBE_ATTEMPTS));
+	const retryDelayMs = Math.max(0, options.retryDelayMs ?? SCIDB_MIRROR_PROBE_RETRY_DELAY_MS);
+	const scanAll = options.scanAll === true;
 	const fetchImpl = options.fetchFn ?? globalThis.fetch;
 	const ua =
 		options.userAgent ??
@@ -186,50 +423,138 @@ export async function probeSciDbMirrors(options: {
 		for (const c of controllers) c.abort();
 	};
 	if (options.signal?.aborted) {
-		return { winner: null, results: mirrors.map((mirror) => ({ mirror, ok: false, latencyMs: 0, reason: "iptal edildi" })) };
+		return {
+			winner: null,
+			results: mirrors.map((mirror) => ({
+				mirror,
+				ok: false,
+				classification: "timeout",
+				latencyMs: 0,
+				attempts: 0,
+				reason: "iptal edildi",
+			})),
+		};
 	}
 	options.signal?.addEventListener("abort", onParentAbort, { once: true });
 
 	const results: MirrorProbeResult[] = [];
+	const orderedResults: Array<MirrorProbeResult | undefined> = Array.from({ length: mirrors.length });
 	let winner: string | null = null;
+	let winnerClassification: MirrorProbeClassification | null = null;
 
 	const probeOne = async (mirror: string, idx: number): Promise<MirrorProbeResult> => {
 		const startedAt = Date.now();
-		const ctrl = controllers[idx]!;
-		const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-		timer.unref?.();
-		try {
-			const res = await fetchImpl(`${mirror}/scidb`, {
-				method: "GET",
-				redirect: "manual",
-				signal: ctrl.signal,
-				headers: {
-					accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-					"accept-language": "tr-TR,tr;q=0.9,en-US;q=0.8",
-					"user-agent": ua,
-				},
-			});
-			const body = (await readBoundedUtf8Text(res, 16_384, { truncate: true }).catch(() => "")) ?? "";
-			const location = res.headers?.get?.("location") ?? null;
-			const ok = isAuthenticSciDbProbeResponse(res.status, body, location);
-			const reason = ok
-				? `HTTP ${res.status}`
-				: isIspBlockPage(res.status, body)
-					? `ISS/erişim engeli (HTTP ${res.status})`
-					: `geçersiz yanıt (HTTP ${res.status})`;
-			return { mirror, ok, status: res.status, latencyMs: Date.now() - startedAt, reason };
-		} catch (error) {
-			const msg = error instanceof Error ? error.message : String(error);
-			const aborted = ctrl.signal.aborted && !options.signal?.aborted;
-			return {
+		const deadline = startedAt + timeoutMs;
+		const mirrorCtrl = controllers[idx]!;
+		let lastResult: MirrorProbeResult | undefined;
+
+		for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+			if (mirrorCtrl.signal.aborted || options.signal?.aborted) {
+				return (
+					lastResult ?? {
+						mirror,
+						ok: false,
+						classification: "timeout",
+						latencyMs: Date.now() - startedAt,
+						attempts: attempt - 1,
+						reason: "iptal edildi",
+					}
+				);
+			}
+			const remainingMs = deadline - Date.now();
+			if (attempt > 1 && remainingMs <= 50) break;
+			const attemptTimeoutMs =
+				attempt < maxAttempts
+					? Math.max(150, Math.min(remainingMs, Math.ceil(timeoutMs / 2)))
+					: Math.max(100, remainingMs);
+			const attemptCtrl = new AbortController();
+			const onMirrorAbort = () => attemptCtrl.abort();
+			mirrorCtrl.signal.addEventListener("abort", onMirrorAbort, { once: true });
+			let attemptTimedOut = false;
+			const timer = setTimeout(() => {
+				attemptTimedOut = true;
+				attemptCtrl.abort();
+			}, attemptTimeoutMs);
+			timer.unref?.();
+			try {
+				const res = await fetchImpl(`${mirror}/scidb`, {
+					method: "GET",
+					redirect: "manual",
+					signal: attemptCtrl.signal,
+					headers: {
+						accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+						"accept-language": "tr-TR,tr;q=0.9,en-US;q=0.8",
+						"user-agent": ua,
+					},
+				});
+				const body = (await readBoundedUtf8Text(res, 16_384, { truncate: true }).catch(() => "")) ?? "";
+				const location = res.headers?.get?.("location") ?? null;
+				const classified = classifySciDbProbeResponse(res.status, body, location, res.headers);
+				lastResult = {
+					mirror,
+					ok: classified.ok,
+					classification: classified.classification,
+					status: res.status,
+					latencyMs: Date.now() - startedAt,
+					attempts: attempt,
+					reason: classified.reason,
+				};
+				if (classified.ok) return lastResult;
+				const transientHttp =
+					classified.classification === "http_error" &&
+					((res.status >= 500 && res.status <= 504) || (res.status >= 200 && res.status < 300 && !body.trim()));
+				if (!transientHttp || attempt >= maxAttempts) return lastResult;
+			} catch (error) {
+				if (options.signal?.aborted) {
+					return {
+						mirror,
+						ok: false,
+						classification: "timeout",
+						latencyMs: Date.now() - startedAt,
+						attempts: attempt,
+						reason: "iptal edildi",
+					};
+				}
+				if (mirrorCtrl.signal.aborted && !attemptTimedOut) {
+					return (
+						lastResult ?? {
+							mirror,
+							ok: false,
+							classification: "timeout",
+							latencyMs: Date.now() - startedAt,
+							attempts: attempt,
+							reason: "iptal edildi",
+						}
+					);
+				}
+				const errInfo = classifyProbeError(error, attemptTimedOut, timeoutMs);
+				lastResult = {
+					mirror,
+					ok: false,
+					classification: errInfo.classification,
+					latencyMs: Date.now() - startedAt,
+					attempts: attempt,
+					reason: errInfo.reason,
+				};
+				if (!errInfo.retryable || attempt >= maxAttempts) return lastResult;
+			} finally {
+				clearTimeout(timer);
+				mirrorCtrl.signal.removeEventListener("abort", onMirrorAbort);
+			}
+			const waitMs = Math.min(retryDelayMs, Math.max(0, deadline - Date.now() - 80));
+			if (waitMs > 0) await sleepAbortable(waitMs, mirrorCtrl.signal);
+		}
+
+		return (
+			lastResult ?? {
 				mirror,
 				ok: false,
+				classification: "timeout",
 				latencyMs: Date.now() - startedAt,
-				reason: aborted ? `zaman aşımı (${Math.round(timeoutMs / 1000)} sn)` : msg.slice(0, 100),
-			};
-		} finally {
-			clearTimeout(timer);
-		}
+				attempts: maxAttempts,
+				reason: `zaman aşımı (${Math.max(1, Math.round(timeoutMs / 1000))} sn)`,
+			}
+		);
 	};
 
 	let done = false;
@@ -239,16 +564,24 @@ export async function probeSciDbMirrors(options: {
 			for (let i = 0; i < mirrors.length; i += 1) {
 				const mirror = mirrors[i]!;
 				void probeOne(mirror, i).then((result) => {
-					if (!done) results.push(result);
+					if (!done) {
+						results.push(result);
+						orderedResults[i] = result;
+					}
 					remaining -= 1;
-					if (result.ok && !winner) {
-						winner = result.mirror;
-						done = true;
-						for (let j = 0; j < controllers.length; j += 1) {
-							if (j !== i) controllers[j]!.abort();
+					if (result.ok) {
+						if (!winner || (scanAll && winnerClassification === "challenge" && result.classification === "ok")) {
+							winner = result.mirror;
+							winnerClassification = result.classification;
 						}
-						resolveDone();
-						return;
+						if (!scanAll && !done) {
+							done = true;
+							for (let j = 0; j < controllers.length; j += 1) {
+								if (j !== i) controllers[j]!.abort();
+							}
+							resolveDone();
+							return;
+						}
 					}
 					if (remaining === 0 && !done) {
 						done = true;
@@ -262,17 +595,34 @@ export async function probeSciDbMirrors(options: {
 		options.signal?.removeEventListener("abort", onParentAbort);
 	}
 
-	if (winner && options.persist !== false) {
-		const record: MirrorCacheRecord = {
-			mirror: winner,
-			checkedAt: Date.now(),
-			poolKey: mirrors.join("|"),
-		};
-		memoryCache = record;
-		writeDiskMirrorCache(record);
+	const finalResults = scanAll
+		? orderedResults.filter((item): item is MirrorProbeResult => item !== undefined)
+		: [...results];
+
+	if (!options.signal?.aborted && options.persist !== false) {
+		const poolKey = mirrors.join("|");
+		if (winner) {
+			const record: MirrorCacheRecord = {
+				mirror: winner,
+				checkedAt: Date.now(),
+				poolKey,
+				verifiedVia: "http",
+			};
+			memoryCache = record;
+			negativeProbeCache = null;
+			writeDiskMirrorCache(record);
+		} else {
+			negativeProbeCache = {
+				poolKey,
+				checkedAt: Date.now(),
+				allResetBlocked:
+					finalResults.length > 0 &&
+					finalResults.every((r) => r.classification === "network_reset" || r.classification === "timeout"),
+			};
+		}
 	}
 
-	return { winner, results: [...results] };
+	return { winner, results: finalResults };
 }
 
 export async function resolvePreferredSciDbMirror(options: {
@@ -289,13 +639,12 @@ export async function resolvePreferredSciDbMirror(options: {
 	const now = Date.now();
 
 	if (!options.forceProbe) {
-		if (memoryCache && memoryCache.poolKey === poolKey && memoryCache.checkedAt <= now && now - memoryCache.checkedAt < SCIDB_MIRROR_CACHE_TTL_MS) {
-			return memoryCache.mirror;
+		const cached = getCachedSciDbMirrorInfo(now);
+		if (cached && pool.includes(cached.mirror)) {
+			return cached.mirror;
 		}
-		const fromDisk = readDiskMirrorCache(poolKey, now);
-		if (fromDisk && pool.includes(fromDisk.mirror)) {
-			memoryCache = { mirror: fromDisk.mirror, checkedAt: fromDisk.checkedAt, poolKey };
-			return fromDisk.mirror;
+		if (isSciDbNegativeProbeCached(pool, now)) {
+			return null;
 		}
 	}
 

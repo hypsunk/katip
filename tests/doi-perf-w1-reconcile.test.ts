@@ -13,6 +13,7 @@ import {
 } from "../extensions/research-tools/databases/science-database-integrity.js";
 import { setEuropePmcTransportForTests } from "../extensions/research-tools/databases/science-database-europepmc-http.js";
 import {
+	isScidbInfraBlocked,
 	markScidbInfraBlocked,
 	resetScidbInfraBlockForTests,
 	SciDbBlockedError,
@@ -25,6 +26,7 @@ import {
 	enrichRecordsByDoiBatch,
 	isBiomedicalRecord,
 	OPENALEX_DOI_BATCH_SIZE,
+	summarizeAccessChannelStats,
 	type ReconcileRecord,
 } from "../extensions/research-tools/engine/batch-reconcile-abstracts.js";
 import {
@@ -32,6 +34,9 @@ import {
 	INTEGRITY_BATCH_SIZE,
 	reconcileWaveA,
 	reconcileWaveB,
+	SCIDB_COLD_FIRST_DOI_TIMEOUT_MS,
+	SCIDB_PER_DOI_TIMEOUT_MS,
+	SCIDB_STAGE_BUDGET_MS,
 } from "../extensions/research-tools/engine/batch-reconcile-access.js";
 import {
 	ARXIV_ID_BATCH_SIZE,
@@ -533,6 +538,10 @@ describe("Wave 1 dw1-reconcile-pipe: integrity scoping, phased pipeline, OA/SciD
 		assert.equal(budgetCalls, 1);
 		assert.ok(elapsed < 220, `SciDB budget should abort well before 250ms mock delay, elapsed=${elapsed}ms`);
 		assert.equal(waveBBudget.scidbBlocked, 4);
+		assert.equal(waveBBudget.scidbBudgetSkipped, 4);
+		const budgetStats = summarizeAccessChannelStats(recordsBudget, { unpaywallEmail: "", skipSciDb: false, integrityErrors: 0 });
+		assert.match(budgetStats.scidb.detail, /4 süre bütçesiyle atlandı/);
+		assert.equal(budgetStats.scidb.detail.includes("devre kesiciyle atlandı"), false);
 	});
 
 	it("6. resolveArxivIdsFromRecords batches 55 arXiv IDs into 2 calls (50+5) and maps DOIs back by normalized ID; resolveMissingDoisByCitation enforces soft budget", async () => {
@@ -595,5 +604,170 @@ describe("Wave 1 dw1-reconcile-pipe: integrity scoping, phased pipeline, OA/SciD
 		});
 		assert.equal(citRes.budgetExhausted, true);
 		assert.ok(citCalls < 12, `expected citation budget to stop early, got ${citCalls} calls`);
+	});
+
+	it("7. SciDB passes per-DOI AbortSignal, aborts on timeout & outer cancel, and does not trip breaker on 1 timeout", async () => {
+		const records = [1, 2].map((n) => makeRecord({ recordId: `AS${n}`, title: `Abort Test ${n}`, doi: `10.1000/abort.${n}` }));
+		const receivedSignals: AbortSignal[] = [];
+		const abortedOnCall: boolean[] = [];
+		const summary = await reconcileWaveB({
+			records,
+			unpaywallEmail: "",
+			scidbBudgetMs: 500,
+			scidbPerDoiTimeoutMs: 40,
+			queryLog: [],
+			logReceipt: () => undefined,
+			searchFn: async (params) => {
+				if (params.source !== "scidb") return { results: [] };
+				assert.ok(params.signal instanceof AbortSignal, "SciDB searchFn must receive a per-DOI AbortSignal");
+				const idx = receivedSignals.length;
+				receivedSignals.push(params.signal);
+				if (idx === 0) {
+					return await new Promise((_resolve, reject) => {
+						params.signal!.addEventListener(
+							"abort",
+							() => {
+								abortedOnCall.push(true);
+								reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+							},
+							{ once: true },
+						);
+					});
+				}
+				return { mode: "doi", results: [{ pdfUrl: "https://example.org/ok.pdf" }] };
+			},
+		});
+		assert.equal(receivedSignals.length, 2);
+		assert.equal(receivedSignals[0]!.aborted, true, "DOI #1 AbortSignal must be aborted on timeout");
+		assert.equal(receivedSignals[1]!.aborted, false, "DOI #2 AbortSignal must remain clean after success");
+		assert.deepEqual(abortedOnCall, [true]);
+		assert.equal(summary.scidbErrors, 1);
+		assert.equal(summary.scidbFound, 1);
+		assert.equal(summary.scidbBlocked, 0);
+		assert.equal(isScidbInfraBlocked(), false);
+
+		// Outer AbortSignal cancels child DOI signal and rejects cleanly
+		const outer = new AbortController();
+		let childSignal: AbortSignal | undefined;
+		await assert.rejects(
+			() =>
+				reconcileWaveB({
+					records: [makeRecord({ recordId: "AO1", title: "Outer Cancel", doi: "10.1000/outer.1" })],
+					unpaywallEmail: "",
+					queryLog: [],
+					signal: outer.signal,
+					logReceipt: () => undefined,
+					searchFn: async (params) => {
+						childSignal = params.signal;
+						setTimeout(() => outer.abort(), 15);
+						return await new Promise(() => undefined);
+					},
+				}),
+			/iptal edildi/u,
+		);
+		assert.equal(childSignal?.aborted, true);
+	});
+
+	it("8. SciDB uses larger cold-start timeout for DOI #1 and shorter warm timeout for subsequent DOIs", async () => {
+		assert.ok(SCIDB_STAGE_BUDGET_MS >= 90_000, `expected realistic stage budget >=90s, got ${SCIDB_STAGE_BUDGET_MS}`);
+		assert.ok(SCIDB_COLD_FIRST_DOI_TIMEOUT_MS >= 35_000, `expected cold DOI #1 timeout >=35s, got ${SCIDB_COLD_FIRST_DOI_TIMEOUT_MS}`);
+		assert.ok(SCIDB_PER_DOI_TIMEOUT_MS >= 12_000 && SCIDB_PER_DOI_TIMEOUT_MS < SCIDB_COLD_FIRST_DOI_TIMEOUT_MS);
+
+		const records = [1, 2, 3].map((n) => makeRecord({ recordId: `CW${n}`, title: `Cold Warm ${n}`, doi: `10.1000/cw.${n}` }));
+		const seenSignals: AbortSignal[] = [];
+		const summary = await reconcileWaveB({
+			records,
+			unpaywallEmail: "",
+			scidbBudgetMs: 1_000,
+			scidbColdFirstDoiTimeoutMs: 140,
+			scidbPerDoiTimeoutMs: 40,
+			queryLog: [],
+			logReceipt: () => undefined,
+			searchFn: async (params) => {
+				if (params.source !== "scidb") return { results: [] };
+				seenSignals.push(params.signal!);
+				if (params.query === "10.1000/cw.1") {
+					await new Promise((resolve) => setTimeout(resolve, 75));
+					return { mode: "doi", results: [{ pdfUrl: "https://example.org/cold1.pdf" }] };
+				}
+				if (params.query === "10.1000/cw.2") {
+					await new Promise((resolve) => setTimeout(resolve, 120));
+					return { mode: "doi", results: [{ pdfUrl: "https://example.org/late2.pdf" }] };
+				}
+				return { mode: "doi", results: [], doiNotInSciDb: true };
+			},
+		});
+		assert.equal(summary.scidbFound, 1);
+		assert.equal(summary.scidbErrors, 1);
+		assert.equal(summary.scidbNotFound, 1);
+		assert.equal(summary.scidbBlocked, 0);
+		assert.equal(seenSignals[0]!.aborted, false);
+		assert.equal(seenSignals[1]!.aborted, true);
+		assert.equal(seenSignals[2]!.aborted, false);
+	});
+
+	it("9. Single transient ECONNRESET/ETIMEDOUT does not trip breaker after 1 DOI; 3 consecutive or allMirrorsExhausted opens breaker", async () => {
+		const recsRecover = [1, 2, 3].map((n) => makeRecord({ recordId: `TR${n}`, title: `Transient ${n}`, doi: `10.1000/tr.${n}` }));
+		const queriedRecover: string[] = [];
+		const resRecover = await reconcileWaveB({
+			records: recsRecover,
+			unpaywallEmail: "",
+			queryLog: [],
+			logReceipt: () => undefined,
+			searchFn: async (params) => {
+				if (params.source !== "scidb") return { results: [] };
+				queriedRecover.push(params.query);
+				if (params.query === "10.1000/tr.1") throw new Error("fetch failed: ECONNRESET");
+				if (params.query === "10.1000/tr.2") return { mode: "doi", results: [{ pdfUrl: "https://example.org/tr2.pdf" }] };
+				throw new Error("ETIMEDOUT on single mirror");
+			},
+		});
+		assert.deepEqual(queriedRecover, ["10.1000/tr.1", "10.1000/tr.2", "10.1000/tr.3"]);
+		assert.equal(resRecover.scidbErrors, 2);
+		assert.equal(resRecover.scidbFound, 1);
+		assert.equal(resRecover.scidbBlocked, 0);
+		assert.equal(isScidbInfraBlocked(), false);
+
+		const recsThree = [1, 2, 3, 4, 5].map((n) => makeRecord({ recordId: `T3_${n}`, title: `Three Fail ${n}`, doi: `10.1000/t3.${n}` }));
+		const queriedThree: string[] = [];
+		const resThree = await reconcileWaveB({
+			records: recsThree,
+			unpaywallEmail: "",
+			queryLog: [],
+			logReceipt: () => undefined,
+			searchFn: async (params) => {
+				if (params.source !== "scidb") return { results: [] };
+				queriedThree.push(params.query);
+				throw new Error("socket hang up: ECONNRESET");
+			},
+		});
+		assert.deepEqual(queriedThree, ["10.1000/t3.1", "10.1000/t3.2", "10.1000/t3.3"]);
+		assert.equal(resThree.scidbErrors, 3);
+		assert.equal(resThree.scidbBlocked, 2);
+		assert.equal(resThree.scidbBudgetSkipped, 0);
+		assert.equal(isScidbInfraBlocked(), false);
+		const cbStats = summarizeAccessChannelStats(recsThree, { unpaywallEmail: "", skipSciDb: false, integrityErrors: 0 });
+		assert.match(cbStats.scidb.detail, /3 hata, 2 devre kesiciyle atlandı/);
+
+		const recsExhausted = [1, 2, 3].map((n) => makeRecord({ recordId: `EX${n}`, title: `Exhausted ${n}`, doi: `10.1000/ex.${n}` }));
+		const queriedExhausted: string[] = [];
+		const resExhausted = await reconcileWaveB({
+			records: recsExhausted,
+			unpaywallEmail: "",
+			queryLog: [],
+			logReceipt: () => undefined,
+			searchFn: async (params) => {
+				if (params.source !== "scidb") return { results: [] };
+				queriedExhausted.push(params.query);
+				throw Object.assign(new SciDbBlockedError("all mirrors failed without interactive browser"), {
+					allMirrorsExhausted: true,
+					infraBlocked: false,
+				});
+			},
+		});
+		assert.deepEqual(queriedExhausted, ["10.1000/ex.1"]);
+		assert.equal(resExhausted.scidbErrors, 1);
+		assert.equal(resExhausted.scidbBlocked, 2);
+		assert.equal(isScidbInfraBlocked(), false);
 	});
 });

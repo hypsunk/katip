@@ -15,12 +15,17 @@ import {
 	type ScidbBrowserPage,
 } from "./scidb-browser.js";
 import {
+	getCachedSciDbMirrorInfo,
 	getSciDbMirrorPool,
 	invalidateSciDbMirrorCache,
 	isIspBlockPage,
+	isSciDbChallengeResponse,
+	isSciDbNegativeProbeCached,
 	probeSciDbMirrors,
 	resetSciDbMirrorProbeForTests,
 	resolvePreferredSciDbMirror,
+	saveCachedSciDbMirror,
+	sleepAbortable,
 	SCIDB_BASE_ENV,
 	SCIDB_MIRRORS_ENV,
 	SCIDB_OFFICIAL_MIRRORS,
@@ -37,17 +42,17 @@ export const SCIDB_COOKIE_ENV = "ANNAS_ARCHIVE_COOKIE";
 export const SCIDB_UA_ENV = "ANNAS_ARCHIVE_USER_AGENT";
 export const SCIDB_MIN_GAP_MS = 1500;
 export const SCIDB_INFRA_BLOCK_TTL_MS = 10 * 60 * 1000;
+export const SCIDB_HTTP_BYPASS_TTL_MS = 5 * 60 * 1000;
 
 const REQUEST_TIMEOUT_MS = 25_000;
+const HTTP_TRANSIENT_MAX_ATTEMPTS = 2;
+const HTTP_RETRY_DELAY_MS = 150;
+const SCIDB_OFFICIAL_MIRROR_HOSTS = new Set(SCIDB_OFFICIAL_MIRRORS.map((m) => new URL(m).hostname.toLowerCase()));
 const USER_AGENT =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 20;
 const ABSTRACT_CHARS = 600;
-
-// DDoS-Guard answers a blocked request with its own interstitial page, not with
-// an error the caller can act on.
-const CHALLENGE_MARKERS = [/DDoS-Guard/i, /Checking your browser before accessing/i, /\.well-known\/ddos-guard/i];
 
 // Pacing is scoped per mirror host: repeated calls to a working mirror stay
 // polite (`SCIDB_MIN_GAP_MS`), while failing over across dead mirrors or moving
@@ -90,27 +95,70 @@ export function resetScidbInfraBlockForTests(): void {
 }
 
 let testBrowserEnabled: (() => boolean) | undefined;
-let testBrowserFetch: ((url: string) => Promise<ScidbBrowserPage>) | undefined;
+let testBrowserFetch: ((url: string, options?: { signal?: AbortSignal }) => Promise<ScidbBrowserPage>) | undefined;
+let testDnsValidator: ((rawUrl: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>) | undefined;
+let testRequestTimeoutMs: number | undefined;
+let testRetryDelayMs: number | undefined;
 
 export function setSciDbBrowserHooksForTests(hooks?: {
 	enabled?: () => boolean;
-	fetchViaBrowser?: (url: string) => Promise<ScidbBrowserPage>;
+	fetchViaBrowser?: (url: string, options?: { signal?: AbortSignal }) => Promise<ScidbBrowserPage>;
 }): void {
 	testBrowserEnabled = hooks?.enabled;
 	testBrowserFetch = hooks?.fetchViaBrowser;
+}
+
+export function setSciDbTransportHooksForTests(hooks?: {
+	dnsValidator?: (rawUrl: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>;
+	requestTimeoutMs?: number;
+	retryDelayMs?: number;
+}): void {
+	testDnsValidator = hooks?.dnsValidator;
+	testRequestTimeoutMs = hooks?.requestTimeoutMs;
+	testRetryDelayMs = hooks?.retryDelayMs;
 }
 
 function browserFallbackEnabled(): boolean {
 	return testBrowserEnabled ? testBrowserEnabled() : scidbBrowserEnabled();
 }
 
-function fetchViaBrowser(url: string): Promise<ScidbBrowserPage> {
-	return testBrowserFetch ? testBrowserFetch(url) : fetchScidbViaBrowser(url);
+function fetchViaBrowser(url: string, signal?: AbortSignal): Promise<ScidbBrowserPage> {
+	return testBrowserFetch
+		? testBrowserFetch(url, signal ? { signal } : undefined)
+		: fetchScidbViaBrowser(url, signal ? { signal } : undefined);
+}
+
+export interface SciDbBlockedErrorOptions {
+	allMirrorsExhausted?: boolean;
+	infraBlocked?: boolean;
+	browserAttempted?: boolean;
+	attemptedMirrors?: string[];
 }
 
 export class SciDbBlockedError extends Error {
-	constructor(message: string) {
+	readonly allMirrorsExhausted: boolean;
+	readonly infraBlocked: boolean;
+	readonly browserAttempted: boolean;
+	readonly attemptedMirrors: string[];
+	constructor(message: string, options?: SciDbBlockedErrorOptions) {
 		super(message);
+		this.name = "SciDbBlockedError";
+		this.allMirrorsExhausted = options?.allMirrorsExhausted === true;
+		this.infraBlocked = options?.infraBlocked === true;
+		this.browserAttempted = options?.browserAttempted === true;
+		this.attemptedMirrors = options?.attemptedMirrors ? [...options.attemptedMirrors] : [];
+	}
+}
+
+class SciDbMirrorNetworkError extends Error {
+	readonly code: string;
+	readonly label: string;
+	readonly retryable: boolean;
+	constructor(code: string, label: string, message?: string, retryable = false) {
+		super(message ?? `${code}: ${label}`);
+		this.code = code;
+		this.label = label;
+		this.retryable = retryable;
 	}
 }
 
@@ -129,19 +177,24 @@ function scidbBase(): string {
 }
 
 // The mirror that last answered is tried first, so a working host is not paid for
-// with a dead one on every request. The preference lives in memory only: it is
-// never written to disk, and it is dropped as soon as the setting changes.
+// with a dead one on every request. Working mirrors are also persisted via
+// scidb-mirrors so subsequent DOIs reuse a verified mirror without re-probing.
 let preferredMirror: string | undefined;
+let preferredMirrorVerifiedVia: "http" | "browser" | undefined;
 let preferredSetting: string | undefined;
+let httpTransportBlockedUntil = 0;
 
 // Exported for tests: the preference must not leak from one case to the next.
 export function resetSciDbTransportForTests(): void {
 	preferredMirror = undefined;
+	preferredMirrorVerifiedVia = undefined;
 	preferredSetting = undefined;
+	httpTransportBlockedUntil = 0;
 	scidbHostPacers.clear();
 	resetScidbInfraBlockForTests();
 	resetSciDbMirrorProbeForTests();
 	setSciDbBrowserHooksForTests(undefined);
+	setSciDbTransportHooksForTests(undefined);
 }
 
 // A changed ANNAS_ARCHIVE_MIRROR invalidates the remembered host: the setting is
@@ -149,8 +202,12 @@ export function resetSciDbTransportForTests(): void {
 function mirrorSetting(): string {
 	const setting = readDatabaseEnv(SCIDB_BASE_ENV) ?? "";
 	if (preferredSetting !== setting) {
+		const hadSetting = preferredSetting !== undefined;
 		preferredSetting = setting;
 		preferredMirror = undefined;
+		preferredMirrorVerifiedVia = undefined;
+		httpTransportBlockedUntil = 0;
+		if (hadSetting) invalidateSciDbMirrorCache();
 	}
 	return setting;
 }
@@ -163,9 +220,17 @@ function mirrorCandidates(): string[] {
 	return [preferredMirror, ...pool.filter((mirror) => mirror !== preferredMirror)];
 }
 
-function rememberMirror(base: string): void {
+function rememberMirror(base: string, verifiedVia: "http" | "browser" = "http", persistCache = true): void {
 	if (mirrorSetting()) return;
+	if (!getSciDbMirrorPool().includes(base)) return;
 	preferredMirror = base;
+	preferredMirrorVerifiedVia = verifiedVia;
+	if (persistCache) {
+		saveCachedSciDbMirror(base, {
+			verifiedVia,
+			persist: !process.env.NODE_TEST_CONTEXT || Boolean(process.env.KATIP_HOME),
+		});
+	}
 }
 
 // Only a failure that happens before any HTTP response says something about the
@@ -209,10 +274,23 @@ function errorCode(value: unknown): string | undefined {
 	return typeof value.code === "string" && value.code ? value.code : undefined;
 }
 
-function preHttpNetworkFailure(error: unknown): { code: string; label: string } | undefined {
+const TRANSIENT_HTTP_ERROR_CODES = new Set([
+	"ECONNRESET",
+	"ETIMEDOUT",
+	"ECONNABORTED",
+	"EPIPE",
+	"UND_ERR_SOCKET",
+	"UND_ERR_CONNECT_TIMEOUT",
+	"EAI_AGAIN",
+	"FETCH_FAILED",
+]);
+
+function preHttpNetworkFailure(error: unknown): { code: string; label: string; retryable: boolean } | undefined {
+	if (error instanceof SciDbMirrorNetworkError) {
+		return { code: error.code, label: error.label, retryable: error.retryable };
+	}
 	const chain = errorChain(error);
-	// The overall time budget ran out: today's timeout outcome stands, and a slow
-	// host must not be turned into a failover.
+	// Caller abort must not be turned into a failover.
 	const aborted = chain.some((value) => {
 		const name = value && typeof value === "object" && "name" in value && typeof value.name === "string" ? value.name : "";
 		const code = errorCode(value) ?? "";
@@ -223,17 +301,20 @@ function preHttpNetworkFailure(error: unknown): { code: string; label: string } 
 		const code = errorCode(value);
 		if (!code) continue;
 		const label = NETWORK_ERROR_LABELS[code];
-		if (label) return { code, label };
-		if (TLS_ERROR_PATTERN.test(code)) return { code, label: "TLS/sertifika hatası" };
+		if (label) return { code, label, retryable: TRANSIENT_HTTP_ERROR_CODES.has(code) };
+		if (TLS_ERROR_PATTERN.test(code)) return { code, label: "TLS/sertifika hatası", retryable: false };
 	}
 	const failedFetch = chain.some((value) => value instanceof TypeError && /fetch failed/i.test(value.message));
-	return failedFetch ? { code: "FETCH_FAILED", label: "bilinmeyen ağ hatası" } : undefined;
+	return failedFetch ? { code: "FETCH_FAILED", label: "bilinmeyen ağ hatası", retryable: true } : undefined;
 }
 
 // DDoS-Guard issues cookies bound to the requesting browser fingerprint, so the
 // User-Agent that fetched the cookie must be the one that sends it back.
 function clearPreferredMirror(mirror: string): void {
-	if (preferredMirror === mirror) preferredMirror = undefined;
+	if (preferredMirror === mirror) {
+		preferredMirror = undefined;
+		preferredMirrorVerifiedVia = undefined;
+	}
 	invalidateSciDbMirrorCache(mirror);
 }
 
@@ -321,8 +402,8 @@ function safeLimit(value: number | undefined): number {
 	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
 }
 
-function isBotChallenge(status: number, body: string): boolean {
-	return status === 403 && CHALLENGE_MARKERS.some((marker) => marker.test(body));
+function isBotChallenge(status: number, body: string, headers?: Headers | null): boolean {
+	return isSciDbChallengeResponse(status, body, headers);
 }
 
 // DDoS-Guard answers every request with a fresh __ddg8_ cookie and a redirect to
@@ -381,29 +462,71 @@ function cookieHeaderValue(jar: CookieJar, origin: string): string | undefined {
 	return [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
 }
 
-async function assertSafeSciDbUrl(targetUrl: string): Promise<URL> {
+function isKnownMirrorHost(hostname: string): boolean {
+	if (SCIDB_OFFICIAL_MIRROR_HOSTS.has(hostname)) return true;
+	return getSciDbMirrorPool().some((mirror) => {
+		try {
+			return new URL(mirror).hostname.toLowerCase() === hostname;
+		} catch {
+			return false;
+		}
+	});
+}
+
+async function assertSafeSciDbUrl(targetUrl: string, options: { isMirrorHop?: boolean } = {}): Promise<URL> {
 	const syncCheck = validateUrlHostnameSync(targetUrl, { requireHttps: true });
 	if (!syncCheck.ok) {
 		throw new SciDbBlockedError(`SciDB güvenli olmayan yönlendirme/adres engellendi (${syncCheck.reason}).`);
 	}
-	if (!process.env.NODE_TEST_CONTEXT && process.env.PI_OFFLINE !== "1") {
-		const dnsCheck = await validateFallbackUrl(targetUrl);
+	const validator =
+		testDnsValidator ?? (!process.env.NODE_TEST_CONTEXT && process.env.PI_OFFLINE !== "1" ? validateFallbackUrl : undefined);
+	if (validator) {
+		const dnsCheck = await validator(targetUrl);
 		if (!dnsCheck.ok) {
+			const hostname = syncCheck.hostname;
+			if (dnsCheck.reason.startsWith("Failed to resolve ") && (options.isMirrorHop || isKnownMirrorHost(hostname))) {
+				const isTransient = /\bEAI_AGAIN\b/i.test(dnsCheck.reason);
+				throw new SciDbMirrorNetworkError(
+					isTransient ? "EAI_AGAIN" : "ENOTFOUND",
+					isTransient ? "DNS geçici hatası" : "DNS çözümlenemedi",
+					dnsCheck.reason,
+					isTransient,
+				);
+			}
+			if (
+				dnsCheck.reason.startsWith("Blocked internal address for ") &&
+				!syncCheck.isIp &&
+				SCIDB_OFFICIAL_MIRROR_HOSTS.has(hostname)
+			) {
+				throw new SciDbMirrorNetworkError(
+					"DNS_SINKHOLE",
+					"DNS yönlendirme/engel (özel IP)",
+					dnsCheck.reason,
+					false,
+				);
+			}
 			throw new SciDbBlockedError(`SciDB SSRF yönlendirme engeli (${dnsCheck.reason}).`);
 		}
 	}
 	return syncCheck.url;
 }
 
-async function requestChain(url: string, jar: CookieJar, signal?: AbortSignal): Promise<{ body: string; status: number; url: string }> {
+type RequestChainResult = { body: string; status: number; url: string; headers: Headers };
+
+async function requestChain(url: string, jar: CookieJar, signal?: AbortSignal): Promise<RequestChainResult> {
 	if (signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+	let timedOut = false;
+	const timeoutMs = testRequestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+	const timeout = setTimeout(() => {
+		timedOut = true;
+		controller.abort();
+	}, timeoutMs);
 	(timeout as { unref?: () => void }).unref?.();
 	try {
 		let current = url;
 		for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-			const parsed = await assertSafeSciDbUrl(current);
+			const parsed = await assertSafeSciDbUrl(current, { isMirrorHop: hop === 0 });
 			const origin = parsed.origin;
 			const cookie = cookieHeaderValue(jar, origin);
 			const response = await fetch(current, {
@@ -428,20 +551,39 @@ async function requestChain(url: string, jar: CookieJar, signal?: AbortSignal): 
 				} catch {
 					throw new SciDbBlockedError("SciDB geçersiz yönlendirme adresi döndürdü.");
 				}
-				await assertSafeSciDbUrl(nextUrl);
+				await assertSafeSciDbUrl(nextUrl, { isMirrorHop: false });
 				current = nextUrl;
 				continue;
 			}
 			const body = (await readBoundedUtf8Text(response, MAX_SCIDB_HTML_BYTES, { truncate: true })) ?? "";
-			return { body, status: response.status, url: current };
+			return { body, status: response.status, url: current, headers: response.headers };
 		}
 		throw new SciDbBlockedError(
 			`SciDB, DDoS-Guard doğrulamasında yönlendirme döngüsüne girdi (${MAX_REDIRECTS} yönlendirme). ${cookieHint()}`,
 		);
+	} catch (error) {
+		if (timedOut && !signal?.aborted) {
+			throw new SciDbMirrorNetworkError("ETIMEDOUT", "istek zaman aşımı", "SciDB isteği zaman aşımına uğradı.", true);
+		}
+		throw error;
 	} finally {
 		clearTimeout(timeout);
 	}
 }
+
+function isTransientHttpStatus(status: number, body: string, headers: Headers): boolean {
+	if (isIspBlockPage(status, body) || isBotChallenge(status, body, headers)) return false;
+	return (status >= 500 && status <= 504) || (status >= 200 && status < 300 && body.trim().length === 0);
+}
+
+function isUsableBrowserPage(page: ScidbBrowserPage): boolean {
+	if (!validateUrlHostnameSync(page.url, { requireHttps: true }).ok) return false;
+	return page.status < 400 && page.body.trim().length > 0 && !isBotChallenge(page.status, page.body) && !isIspBlockPage(page.status, page.body);
+}
+
+const HTTP_BYPASS_ELIGIBLE_CODES = new Set([
+	"ECONNRESET", "ETIMEDOUT", "ECONNABORTED", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "FETCH_FAILED",
+]);
 
 type SciDbPage = { html: string; url: string; viaBrowser: boolean; origin: string; endpoints: string[] };
 
@@ -459,45 +601,130 @@ function pageEndpoints(attempts: string[], finalUrl: string): string[] {
 	return attempts[attempts.length - 1] === finalUrl ? [...attempts] : [...attempts, finalUrl];
 }
 
+async function tryBrowserOnMirror(
+	mirror: string,
+	url: string,
+	attempts: string[],
+	signal?: AbortSignal,
+): Promise<{ ok: true; page: SciDbPage } | { ok: false; code: string; reason: string; networkBlocked: boolean }> {
+	try {
+		const page = await fetchViaBrowser(url, signal);
+		if (signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
+		if (isUsableBrowserPage(page)) {
+			const origin = pageOrigin(page.url);
+			rememberMirror(origin, "browser");
+			return { ok: true, page: { html: page.body, url: page.url, viaBrowser: true, origin, endpoints: pageEndpoints(attempts, page.url) } };
+		}
+		clearPreferredMirror(mirror);
+		const safeUrl = validateUrlHostnameSync(page.url, { requireHttps: true });
+		if (!safeUrl.ok) {
+			return { ok: false, code: "BROWSER_UNSAFE_URL", reason: `tarayıcı güvenli olmayan adres döndürdü (${safeUrl.reason})`, networkBlocked: false };
+		}
+		const ispBlocked = isIspBlockPage(page.status, page.body);
+		return {
+			ok: false,
+			code: `BROWSER_HTTP_${page.status}`,
+			reason: ispBlocked ? `tarayıcı ISS/erişim engeli (HTTP ${page.status})` : `tarayıcı HTTP ${page.status} döndürdü`,
+			networkBlocked: ispBlocked,
+		};
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		clearPreferredMirror(mirror);
+		const msg = error instanceof Error ? error.message : String(error);
+		const networkBlocked = isScidbBrowserNetworkError(error);
+		return { ok: false, code: networkBlocked ? "BROWSER_NET" : "BROWSER_ERR", reason: msg, networkBlocked };
+	}
+}
+
 async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; allowInteractiveBrowser?: boolean } = {}): Promise<SciDbPage> {
 	return runWithAdapterSignal(options.signal, async () => {
-	if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
-	const probedWinner = await resolvePreferredSciDbMirror({ signal: options.signal, userAgent: scidbUserAgent() });
-	if (probedWinner) rememberMirror(probedWinner);
-	const seed = scidbCookie();
-	const seedOrigin = new URL(scidbBase()).origin;
-	const attempts: string[] = [];
-	const failures: Array<{ host: string; code: string; label: string }> = [];
-	const candidates = mirrorCandidates();
-	for (const mirror of candidates) {
 		if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
-		const url = `${mirror}${path}`;
-		const mirrorHost = new URL(mirror).host;
-		const hostPacer = scidbPacerForHost(mirrorHost);
-		attempts.push(url);
-		let result: { body: string; status: number; url: string };
-		try {
-			result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedOrigin), options.signal));
-		} catch (error) {
-			const failure = preHttpNetworkFailure(error);
-			if (!failure) throw error;
-			clearPreferredMirror(mirror);
-			failures.push({ host: mirrorHost, ...failure });
-			continue;
+		const browserAllowed = options.allowInteractiveBrowser !== false && browserFallbackEnabled();
+		const retryDelayMs = testRetryDelayMs ?? HTTP_RETRY_DELAY_MS;
+
+		if (!mirrorSetting()) {
+			const cached = getCachedSciDbMirrorInfo();
+			if (cached && !preferredMirror) {
+				preferredMirror = cached.mirror;
+				preferredMirrorVerifiedVia = cached.verifiedVia;
+			}
 		}
-		if (isIspBlockPage(result.status, result.body)) {
-			clearPreferredMirror(mirror);
-			failures.push({ host: mirrorHost, code: `HTTP_${result.status}`, label: "ISS/erişim engeli" });
-			continue;
+
+		// Fast-path: when HTTP transport was recently 0/3 reset-blocked and we have
+		// a warm browser-verified mirror, hit Chrome on that mirror directly.
+		const pool = getSciDbMirrorPool();
+		const fastMirror = mirrorSetting()
+			? scidbBase()
+			: preferredMirror && pool.includes(preferredMirror)
+				? preferredMirror
+				: undefined;
+		const canFastPathBrowser =
+			browserAllowed &&
+			Boolean(fastMirror) &&
+			(httpTransportBlockedUntil > Date.now() ||
+				(preferredMirrorVerifiedVia === "browser" && isSciDbNegativeProbeCached()));
+		if (canFastPathBrowser && fastMirror) {
+			const fastUrl = `${fastMirror}${path}`;
+			const fastRes = await tryBrowserOnMirror(fastMirror, fastUrl, [fastUrl], options.signal);
+			if (fastRes.ok) return fastRes.page;
+			httpTransportBlockedUntil = 0;
 		}
-		if (seed && isBotChallenge(result.status, result.body)) {
-			try {
-				result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedOrigin), options.signal));
-			} catch (error) {
-				const failure = preHttpNetworkFailure(error);
-				if (!failure) throw error;
+
+		const probedWinner = await resolvePreferredSciDbMirror({ signal: options.signal, userAgent: scidbUserAgent() });
+		if (probedWinner && !preferredMirror) {
+			preferredMirror = probedWinner;
+			preferredMirrorVerifiedVia = "http";
+		}
+
+		const seed = scidbCookie();
+		const seedOrigin = new URL(scidbBase()).origin;
+		const attempts: string[] = [];
+		const failures: Array<{ host: string; code: string; label: string }> = [];
+		const browserTriedMirrors = new Set<string>();
+		const browserNetworkBlockedMirrors = new Set<string>();
+		const browserErrors: string[] = [];
+		let lastChallengeStatus: number | undefined;
+		let lastHttp5xx: { status: number; url: string } | undefined;
+		const candidates = mirrorCandidates();
+
+		for (const mirror of candidates) {
+			if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
+			const url = `${mirror}${path}`;
+			const mirrorHost = new URL(mirror).host;
+			const hostPacer = scidbPacerForHost(mirrorHost);
+			attempts.push(url);
+
+			let result: RequestChainResult | undefined;
+			let mirrorNetworkFailure: { code: string; label: string; retryable: boolean } | undefined;
+
+			for (let httpAttempt = 1; httpAttempt <= HTTP_TRANSIENT_MAX_ATTEMPTS; httpAttempt += 1) {
+				if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
+				try {
+					const runRequest = () => requestChain(url, createCookieJar(seed, seedOrigin), options.signal);
+					const candidateRes = httpAttempt === 1 ? await hostPacer(SCIDB_MIN_GAP_MS, runRequest) : await runRequest();
+					result = candidateRes;
+					mirrorNetworkFailure = undefined;
+					if (isTransientHttpStatus(candidateRes.status, candidateRes.body, candidateRes.headers) && httpAttempt < HTTP_TRANSIENT_MAX_ATTEMPTS) {
+						await sleepAbortable(retryDelayMs, options.signal);
+						continue;
+					}
+					break;
+				} catch (error) {
+					if (options.signal?.aborted) throw error;
+					const failure = preHttpNetworkFailure(error);
+					if (!failure) throw error;
+					mirrorNetworkFailure = failure;
+					if (failure.retryable && httpAttempt < HTTP_TRANSIENT_MAX_ATTEMPTS) {
+						await sleepAbortable(retryDelayMs, options.signal);
+						continue;
+					}
+					break;
+				}
+			}
+
+			if (mirrorNetworkFailure || !result) {
 				clearPreferredMirror(mirror);
-				failures.push({ host: mirrorHost, ...failure });
+				failures.push({ host: mirrorHost, code: mirrorNetworkFailure?.code ?? "FETCH_FAILED", label: mirrorNetworkFailure?.label ?? "bilinmeyen ağ hatası" });
 				continue;
 			}
 			if (isIspBlockPage(result.status, result.body)) {
@@ -505,87 +732,107 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 				failures.push({ host: mirrorHost, code: `HTTP_${result.status}`, label: "ISS/erişim engeli" });
 				continue;
 			}
-		}
-		rememberMirror(mirror);
-		if (!isBotChallenge(result.status, result.body)) {
-			if (result.status >= 400) {
-				throw new Error(`SciDB isteği başarısız: HTTP ${result.status} (${result.url}).`);
-			}
-			return {
-				html: result.body,
-				url: result.url,
-				viaBrowser: false,
-				origin: pageOrigin(result.url),
-				endpoints: pageEndpoints(attempts, result.url),
-			};
-		}
-
-		let browserFailure: string | undefined;
-		if (options.allowInteractiveBrowser !== false && browserFallbackEnabled()) {
-			try {
-				const page = await fetchViaBrowser(url);
-				if (!isBotChallenge(page.status, page.body) && !isIspBlockPage(page.status, page.body) && page.status < 400) {
-					return {
-						html: page.body,
-						url: page.url,
-						viaBrowser: true,
-						origin: pageOrigin(page.url),
-						endpoints: pageEndpoints(attempts, page.url),
-					};
-				}
-				browserFailure = `tarayıcı HTTP ${page.status} döndürdü`;
-			} catch (error) {
-				browserFailure = error instanceof Error ? error.message : String(error);
-				if (isScidbBrowserNetworkError(error)) {
+			if (seed && isBotChallenge(result.status, result.body, result.headers)) {
+				try {
+					result = await hostPacer(SCIDB_MIN_GAP_MS, () => requestChain(url, createCookieJar(seed, seedOrigin), options.signal));
+				} catch (error) {
+					if (options.signal?.aborted) throw error;
+					const failure = preHttpNetworkFailure(error);
+					if (!failure) throw error;
 					clearPreferredMirror(mirror);
-					failures.push({ host: mirrorHost, code: "BROWSER_NET", label: browserFailure.slice(0, 80) });
+					failures.push({ host: mirrorHost, code: failure.code, label: failure.label });
+					continue;
+				}
+				if (isIspBlockPage(result.status, result.body)) {
+					clearPreferredMirror(mirror);
+					failures.push({ host: mirrorHost, code: `HTTP_${result.status}`, label: "ISS/erişim engeli" });
 					continue;
 				}
 			}
+
+			if (!isBotChallenge(result.status, result.body, result.headers)) {
+				if (result.status >= 500 && result.status <= 504) {
+					clearPreferredMirror(mirror);
+					lastHttp5xx = { status: result.status, url: result.url };
+					failures.push({ host: mirrorHost, code: `HTTP_${result.status}`, label: `sunucu hatası (HTTP ${result.status})` });
+					continue;
+				}
+				if (result.status >= 400) {
+					throw new Error(`SciDB isteği başarısız: HTTP ${result.status} (${result.url}).`);
+				}
+				if (result.body.trim().length === 0) {
+					clearPreferredMirror(mirror);
+					failures.push({ host: mirrorHost, code: "EMPTY_BODY", label: "boş yanıt gövdesi" });
+					continue;
+				}
+				const origin = pageOrigin(result.url);
+				rememberMirror(origin, "http");
+				httpTransportBlockedUntil = 0;
+				return { html: result.body, url: result.url, viaBrowser: false, origin, endpoints: pageEndpoints(attempts, result.url) };
+			}
+
+			lastChallengeStatus = result.status;
+			if (!browserAllowed) {
+				throw new SciDbBlockedError(`SciDB, DDoS-Guard tarayıcı doğrulaması istedi (HTTP ${result.status}). ${cookieHint()}`, {
+					allMirrorsExhausted: false, infraBlocked: false, browserAttempted: false, attemptedMirrors: [mirror],
+				});
+			}
+
+			browserTriedMirrors.add(mirror);
+			const browserRes = await tryBrowserOnMirror(mirror, url, attempts, options.signal);
+			if (browserRes.ok) return browserRes.page;
+			browserErrors.push(`${mirrorHost}: ${browserRes.reason}`);
+			if (browserRes.networkBlocked) browserNetworkBlockedMirrors.add(mirror);
+			failures.push({ host: mirrorHost, code: browserRes.code, label: browserRes.reason.slice(0, 80) });
+		}
+
+		// Preserve standard HTTP 5xx error if every mirror failed solely with 5xx.
+		if (lastHttp5xx && lastChallengeStatus === undefined && failures.length > 0 && failures.every((f) => /^HTTP_5\d\d$/.test(f.code))) {
+			throw new Error(`SciDB isteği başarısız: HTTP ${lastHttp5xx.status} (${lastHttp5xx.url}).`);
+		}
+
+		const detail = failures.map((failure) => `${failure.host} (${failure.code}: ${failure.label})`).join("; ");
+		if (browserAllowed) {
+			for (const mirror of candidates.filter((item) => !browserTriedMirrors.has(item))) {
+				if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
+				const mirrorHost = new URL(mirror).host;
+				browserTriedMirrors.add(mirror);
+				const browserRes = await tryBrowserOnMirror(mirror, `${mirror}${path}`, attempts, options.signal);
+				if (browserRes.ok) {
+					if (failures.length > 0 && failures.every((failure) => HTTP_BYPASS_ELIGIBLE_CODES.has(failure.code))) {
+						httpTransportBlockedUntil = Date.now() + SCIDB_HTTP_BYPASS_TTL_MS;
+					}
+					return browserRes.page;
+				}
+				browserErrors.push(`${mirrorHost}: ${browserRes.reason}`);
+				if (browserRes.networkBlocked) browserNetworkBlockedMirrors.add(mirror);
+			}
+		} else {
+			browserErrors.push("kapalı (KATIP_SCIDB_BROWSER ile açılabilir)");
+		}
+
+		const allMirrorsExhausted =
+			candidates.length > 0 && attempts.length >= candidates.length && (!browserAllowed || browserTriedMirrors.size >= candidates.length);
+		const allBrowserNetworkBlocked =
+			browserAllowed && candidates.length > 0 && browserTriedMirrors.size >= candidates.length && browserNetworkBlockedMirrors.size >= candidates.length;
+		const browserSummary = browserErrors.join("; ");
+		const blockedMeta: SciDbBlockedErrorOptions = {
+			allMirrorsExhausted, infraBlocked: allBrowserNetworkBlocked, browserAttempted: browserTriedMirrors.size > 0, attemptedMirrors: [...candidates],
+		};
+
+		if (failures.length > 0 && allBrowserNetworkBlocked) {
+			markScidbInfraBlocked(browserSummary ? `${browserSummary} (${detail})` : detail);
+		}
+		if (lastChallengeStatus !== undefined && failures.every((failure) => failure.code.startsWith("BROWSER_"))) {
+			throw new SciDbBlockedError(
+				`SciDB, DDoS-Guard tarayıcı doğrulaması istedi (HTTP ${lastChallengeStatus}). ${browserSummary ? `Otomatik tarayıcı da başarısız: ${browserSummary}. ` : ""}${cookieHint()}`,
+				blockedMeta,
+			);
 		}
 		throw new SciDbBlockedError(
-			`SciDB, DDoS-Guard tarayıcı doğrulaması istedi (HTTP ${result.status}). ${
-				browserFailure ? `Otomatik tarayıcı da başarısız: ${browserFailure}. ` : ""
-			}${cookieHint()}`,
+			`${browserSummary ? `Otomatik tarayıcı yedeği de başarısız: ${browserSummary}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).`,
+			blockedMeta,
 		);
-	}
-	const detail = failures.map((failure) => `${failure.host} (${failure.code}: ${failure.label})`).join("; ");
-	let networkBrowserFailure: string | undefined;
-	let browserNetworkBlocked = false;
-	const browserAllowed = options.allowInteractiveBrowser !== false && browserFallbackEnabled();
-	if (browserAllowed) {
-		for (const candidateUrl of attempts.length > 0 ? attempts : [`${candidates[0] ?? SCIDB_DEFAULT_BASE}${path}`]) {
-			if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
-			try {
-				const page = await fetchViaBrowser(candidateUrl);
-				if (!isBotChallenge(page.status, page.body) && !isIspBlockPage(page.status, page.body) && page.status < 400) {
-					rememberMirror(pageOrigin(page.url));
-					return {
-						html: page.body,
-						url: page.url,
-						viaBrowser: true,
-						origin: pageOrigin(page.url),
-						endpoints: pageEndpoints(attempts, page.url),
-					};
-				}
-				networkBrowserFailure = `tarayıcı HTTP ${page.status} döndürdü`;
-			} catch (error) {
-				networkBrowserFailure = error instanceof Error ? error.message : String(error);
-				browserNetworkBlocked = isScidbBrowserNetworkError(error);
-				break;
-			}
-		}
-	} else {
-		networkBrowserFailure = "kapalı (KATIP_SCIDB_BROWSER ile açılabilir)";
-	}
-	if (failures.length > 0 && (browserNetworkBlocked || !browserAllowed)) {
-		markScidbInfraBlocked(
-			browserNetworkBlocked && networkBrowserFailure ? `${networkBrowserFailure} (${detail})` : detail,
-		);
-	}
-	throw new SciDbBlockedError(
-		`${networkBrowserFailure ? `Otomatik tarayıcı yedeği de başarısız: ${networkBrowserFailure}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).`,
-	);
 	});
 }
 
@@ -610,10 +857,11 @@ function scidbDoiPath(doi: string): string {
 type ParsedRecord = Record<string, unknown>;
 
 function recordSection(html: string): string {
-	const start = html.indexOf("id=\"left-side-menu\"");
-	if (start < 0) return html;
-	const end = html.indexOf("id=\"toggled-menu\"", start);
-	return html.slice(start, end < 0 ? undefined : end);
+	const startMatch = /id=["']left-side-menu["']/i.exec(html);
+	if (!startMatch || startMatch.index === undefined) return html;
+	const rest = html.slice(startMatch.index);
+	const endMatch = /id=["']toggled-menu["']/i.exec(rest);
+	return endMatch && endMatch.index !== undefined ? rest.slice(0, endMatch.index) : rest;
 }
 
 const META_LABELS: Array<[keyof ParsedRecord, RegExp]> = [
@@ -624,9 +872,9 @@ const META_LABELS: Array<[keyof ParsedRecord, RegExp]> = [
 
 function sciDbLinks(section: string): Record<string, string> {
 	const links: Record<string, string> = {};
-	for (const match of section.matchAll(/<a\b[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi)) {
-		const href = decodeEntities(match[1] ?? "");
-		const label = textOf(match[2]);
+	for (const match of section.matchAll(/<a\b[^>]*href=(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi)) {
+		const href = decodeEntities(match[1] ?? match[2] ?? "");
+		const label = textOf(match[3]);
 		if (!href || !label) continue;
 		for (const [key, pattern] of META_LABELS) {
 			if (pattern.test(label) && !links[key]) links[key] = href;
@@ -680,7 +928,8 @@ function parseAuthorLine(line: string | undefined): string[] {
 }
 
 function pdfFileUrl(html: string): string | undefined {
-	const src = html.match(/<iframe\b[^>]*\bsrc="([^"]*)"/i)?.[1];
+	const match = html.match(/<iframe\b[^>]*\bsrc=(?:"([^"]*)"|'([^']*)')/i);
+	const src = match?.[1] ?? match?.[2];
 	if (!src) return undefined;
 	const file = decodeEntities(src).match(/[?&]file=([^&]+)/)?.[1];
 	return file ? safeDecodeURIComponent(file) : undefined;
@@ -690,10 +939,18 @@ export function parseSciDbRecordHtml(html: string, pageUrl: string): ParsedRecor
 	const origin = pageOrigin(pageUrl);
 	const section = recordSection(html);
 	const doi = textOf(section.match(/DOI:\s*([^<\s]+)/)?.[1]);
-	const metaLine = textOf(section.match(/class="text-xs text-gray-500"[^>]*>([\s\S]*?)<\/div>/i)?.[1]);
-	const title = stripLeadingSymbols(textOf(section.match(/class="font-bold"[^>]*>([\s\S]*?)<\/div>/i)?.[1]) ?? "");
-	const bibliographic = textOf(section.match(/<\/div>\s*<div>([\s\S]*?)<\/div>/i)?.[1]);
-	const authorLine = textOf(section.match(/class="italic"[^>]*>([\s\S]*?)<\/div>/i)?.[1]);
+	const metaLine = textOf(
+		section.match(/class=["'][^"']*(?:\btext-xs\b[^"']*\btext-gray-500\b|\btext-gray-500\b[^"']*\btext-xs\b)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1],
+	);
+	const titleMatch = section.match(/<div\b[^>]*class=["'][^"']*\bfont-bold\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+	const titleRaw = titleMatch?.[1] ?? section.match(/class=["'][^"']*\bfont-bold\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1];
+	const title = stripLeadingSymbols(textOf(titleRaw) ?? "");
+	const afterTitle = titleMatch && titleMatch.index !== undefined ? section.slice(titleMatch.index + titleMatch[0].length) : "";
+	const bibliographic = textOf(
+		afterTitle.match(/^\s*<div\b(?![^>]*class=["'][^"']*\bitalic\b[^"']*["'])[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
+			section.match(/<\/div>\s*<div>([\s\S]*?)<\/div>/i)?.[1],
+	);
+	const authorLine = textOf(section.match(/class=["'][^"']*\bitalic\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1]);
 	const links = sciDbLinks(section);
 	// Relative links belong to the mirror that served this page, not to the
 	// configured default: the page may have come from a failover mirror.

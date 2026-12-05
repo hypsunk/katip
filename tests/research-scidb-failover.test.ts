@@ -4,9 +4,13 @@ import { afterEach, test } from "node:test";
 import {
 	SCIDB_OFFICIAL_MIRRORS,
 	SciDbBlockedError,
+	isScidbInfraBlocked,
 	resetSciDbTransportForTests,
 	searchSciDb,
+	setSciDbBrowserHooksForTests,
+	setSciDbTransportHooksForTests,
 } from "../extensions/research-tools/databases/science-database-scidb.js";
+import { ScidbBrowserError } from "../extensions/research-tools/databases/scidb-browser.js";
 
 // Sahte fetch anında yanıt veriyor; 1500 ms ayna aralığı yalnız duvar saati ekler.
 process.env.KATIP_NO_REQUEST_PACING = "1";
@@ -53,15 +57,17 @@ function recordPage(title: string): string {
 }
 
 // Dört ağ hatası türü de "bu host erişilebilir değil" demektir; yanıt hiç
-// gelmediği için ayna yürüyüşü sıradaki host'a geçmeli.
-for (const [label, makeError] of [
-	["TypeError: fetch failed (cause yok)", () => new TypeError("fetch failed")],
-	["ENOTFOUND", () => socketError("ENOTFOUND")],
-	["ECONNRESET", () => socketError("ECONNRESET")],
-	["ETIMEDOUT", () => socketError("ETIMEDOUT")],
+// gelmediği için ayna yürüyüşü sıradaki host'a geçmeli. Geçici soket hataları
+// sıradaki aynaya geçmeden önce bir kez hızlıca yeniden denenir.
+for (const [label, makeError, expectedGlAttempts] of [
+	["TypeError: fetch failed (cause yok)", () => new TypeError("fetch failed"), 2],
+	["ENOTFOUND", () => socketError("ENOTFOUND"), 1],
+	["ECONNRESET", () => socketError("ECONNRESET"), 2],
+	["ETIMEDOUT", () => socketError("ETIMEDOUT"), 2],
 ] as const) {
 	test(`SciDB ilk ayna ${label} atınca sonraki aynaya geçer`, async () => {
 		resetSciDbTransportForTests();
+		setSciDbTransportHooksForTests({ retryDelayMs: 0 });
 		const seen: string[] = [];
 		globalThis.fetch = (async (input: string | URL) => {
 			const url = String(input);
@@ -76,12 +82,13 @@ for (const [label, makeError] of [
 		assert.equal(record.title, "Deep learning");
 		// Kayıt bağlantıları sayfayı gerçekten sunan aynaya kurulur.
 		assert.equal(record.sciDbUrl, "https://annas-archive.pk/scidb/10.1038/nature14539/");
-		assert.deepEqual(seen, [
+		assert.equal(seen.filter((u) => hostOf(u) === "annas-archive.gl").length, expectedGlAttempts);
+		assert.equal(seen.filter((u) => hostOf(u) === "annas-archive.pk").length, 1);
+		const provenance = result.provenance as { endpoints: string[] };
+		assert.deepEqual(provenance.endpoints, [
 			"https://annas-archive.gl/scidb/10.1038/nature14539/",
 			"https://annas-archive.pk/scidb/10.1038/nature14539/",
 		]);
-		const provenance = result.provenance as { endpoints: string[] };
-		assert.deepEqual(provenance.endpoints, seen);
 	});
 }
 
@@ -161,9 +168,172 @@ test("SciDB tüm aynalar ağ hatasıyla düşünce tarayıcı yedeği bildirilir
 		await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), (error: unknown) => {
 			assert.ok(error instanceof SciDbBlockedError);
 			assert.match(error.message, /tarayıcı/i);
+			assert.equal(error.allMirrorsExhausted, true);
+			assert.equal(error.infraBlocked, false);
 			return true;
 		});
+		// Tarayıcı kapalıyken süreç geneli infra-block zehirlenmez.
+		assert.equal(isScidbInfraBlocked(), false);
 	} finally {
 		delete process.env.KATIP_SCIDB_BROWSER;
 	}
+});
+
+test("SciDB iç istek zaman aşımı sonraki aynaya geçer; dış kullanıcı iptali hemen durur", async () => {
+	setSciDbTransportHooksForTests({ requestTimeoutMs: 35, retryDelayMs: 0 });
+	const seenHosts: string[] = [];
+	globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+		const host = hostOf(String(input));
+		seenHosts.push(host);
+		if (host === "annas-archive.gl") {
+			return await new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => {
+					reject(new DOMException("This operation was aborted", "AbortError"));
+				}, { once: true });
+			});
+		}
+		return new Response(recordPage("Timeout Failover"), { status: 200 });
+	}) as typeof fetch;
+
+	const res = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+	assert.equal(res.mode, "doi");
+	assert.equal(seenHosts[seenHosts.length - 1], "annas-archive.pk");
+	assert.ok(seenHosts.includes("annas-archive.gl"));
+
+	// Dış kullanıcı sinyali iptal edildiğinde sıradaki aynaya geçilmez.
+	resetSciDbTransportForTests();
+	setSciDbTransportHooksForTests({ requestTimeoutMs: 5_000, retryDelayMs: 0 });
+	const callerSeen: string[] = [];
+	const caller = new AbortController();
+	globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+		callerSeen.push(hostOf(String(input)));
+		return await new Promise<Response>((_resolve, reject) => {
+			setTimeout(() => caller.abort(), 15);
+			init?.signal?.addEventListener("abort", () => {
+				reject(new DOMException("Caller aborted", "AbortError"));
+			}, { once: true });
+		});
+	}) as typeof fetch;
+
+	await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539", signal: caller.signal }));
+	assert.deepEqual(callerSeen, ["annas-archive.gl"]);
+});
+
+test("SciDB geçici ECONNRESET, 503 ve boş gövde durumlarında aynı aynada ikinci denemede kurtarır", async () => {
+	for (const kind of ["reset", "503", "empty"] as const) {
+		resetSciDbTransportForTests();
+		setSciDbTransportHooksForTests({ retryDelayMs: 0 });
+		let calls = 0;
+		const seenHosts: string[] = [];
+		globalThis.fetch = (async (input: string | URL) => {
+			calls += 1;
+			seenHosts.push(hostOf(String(input)));
+			if (calls === 1) {
+				if (kind === "reset") throw socketError("ECONNRESET");
+				if (kind === "503") return new Response("temporarily unavailable", { status: 503 });
+				return new Response("   ", { status: 200 });
+			}
+			return new Response(recordPage(`Recovered ${kind}`), { status: 200 });
+		}) as typeof fetch;
+
+		const res = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+		assert.equal(res.mode, "doi");
+		assert.deepEqual(seenHosts, ["annas-archive.gl", "annas-archive.gl"]);
+	}
+});
+
+test("SciDB tarayıcı yedeği ilk ayna hata verince break yapmaz, sonraki aynada açar ve sıcak aynaya hızlı geçer", async () => {
+	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
+	let httpCalls = 0;
+	const browserHosts: string[] = [];
+	globalThis.fetch = (async () => {
+		httpCalls += 1;
+		throw socketError("ECONNRESET");
+	}) as typeof fetch;
+	setSciDbBrowserHooksForTests({
+		enabled: () => true,
+		fetchViaBrowser: async (url) => {
+			const host = hostOf(url);
+			browserHosts.push(host);
+			if (host === "annas-archive.gl") {
+				throw new ScidbBrowserError("Tarayıcı chrome-error ağ engeli (net::ERR_CONNECTION_RESET)", { networkBlocked: true });
+			}
+			return { body: recordPage("Browser Failover"), status: 200, url };
+		},
+	});
+
+	const first = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+	assert.equal(first.mode, "doi");
+	assert.deepEqual(browserHosts, ["annas-archive.gl", "annas-archive.pk"]);
+	assert.equal(isScidbInfraBlocked(), false);
+
+	// 2. DOI: HTTP tüm aynalarda reset yediği ve .pk tarayıcıda doğrulandığı için
+	// ölü HTTP denemeleri atlanır, doğrudan sıcak tarayıcı aynasına (.pk) gidilir.
+	const httpCallsBeforeSecond = httpCalls;
+	browserHosts.length = 0;
+	const second = await searchSciDb({ query: "10.1038/nature14540", limit: 1 });
+	assert.equal(second.mode, "doi");
+	assert.equal(httpCalls, httpCallsBeforeSecond);
+	assert.deepEqual(browserHosts, ["annas-archive.pk"]);
+});
+
+test("SciDB 403/503 challenge yolunda tarayıcı ilk aynada başarısız olunca sonraki aynayı dener", async () => {
+	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
+	const httpHosts: string[] = [];
+	const browserHosts: string[] = [];
+	globalThis.fetch = (async (input: string | URL) => {
+		const host = hostOf(String(input));
+		httpHosts.push(host);
+		return new Response("<html><title>Just a moment...</title><div class=\"cf-turnstile\"></div></html>", { status: 503 });
+	}) as typeof fetch;
+	setSciDbBrowserHooksForTests({
+		enabled: () => true,
+		fetchViaBrowser: async (url) => {
+			const host = hostOf(url);
+			browserHosts.push(host);
+			if (host === "annas-archive.gl") {
+				return { body: "<html><title>DDoS-Guard</title></html>", status: 403, url };
+			}
+			return { body: recordPage("Challenge Failover"), status: 200, url };
+		},
+	});
+
+	const res = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+	assert.equal(res.mode, "doi");
+	assert.deepEqual(httpHosts, ["annas-archive.gl", "annas-archive.pk"]);
+	assert.deepEqual(browserHosts, ["annas-archive.gl", "annas-archive.pk"]);
+
+	// Çalışan ayna (.pk) ancak başarıdan sonra hatırlandı.
+	httpHosts.length = 0;
+	browserHosts.length = 0;
+	await searchSciDb({ query: "10.1038/nature14540", limit: 1 });
+	assert.equal(httpHosts[0], "annas-archive.pk");
+	assert.equal(browserHosts[0], "annas-archive.pk");
+});
+
+test("SciDB allowInteractiveBrowser=false küresel infra-block zehirlemez", async () => {
+	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
+	globalThis.fetch = (async () => {
+		throw socketError("ECONNRESET");
+	}) as typeof fetch;
+	setSciDbBrowserHooksForTests({
+		enabled: () => true,
+		fetchViaBrowser: async (url) => ({ body: recordPage("Interactive OK"), status: 200, url }),
+	});
+
+	await assert.rejects(
+		() => searchSciDb({ query: "10.1038/nature14539", allowInteractiveBrowser: false }),
+		(error: unknown) => {
+			assert.ok(error instanceof SciDbBlockedError);
+			assert.equal(error.allMirrorsExhausted, true);
+			assert.equal(error.infraBlocked, false);
+			assert.equal(error.browserAttempted, false);
+			return true;
+		},
+	);
+	assert.equal(isScidbInfraBlocked(), false);
+
+	// Ardından etkileşimli tarayıcı izniyle çağrı sorunsuz çözülür.
+	const interactive = await searchSciDb({ query: "10.1038/nature14539" });
+	assert.equal(interactive.mode, "doi");
 });

@@ -6,9 +6,14 @@ import { join } from "node:path";
 import { afterEach, test, type TestContext } from "node:test";
 
 import {
+	buildChromeLaunchArgs,
+	fetchScidbViaBrowser,
+	isScidbBrowserChallenge,
 	isScidbBrowserNetworkError,
+	SCIDB_MAX_ERROR_PAGE_RELOADS,
 	SCIDB_NETWORK_ERROR_BUDGET_MS,
 	ScidbBrowserError,
+	scidbNavigationRetryable,
 	waitForChallenge,
 	type CdpSocket,
 } from "../extensions/research-tools/databases/scidb-browser.js";
@@ -91,13 +96,17 @@ function createVirtualClock() {
 	};
 }
 
-test("scidb-browser fails fast on ERR_CONNECTION_RESET + chrome-error within 8s and <=1 reload", async () => {
+test("scidb-browser retries ERR_CONNECTION_RESET + chrome-error via Page.navigate and fails fast within 8s", async () => {
 	const clock = createVirtualClock();
+	let navs = 0;
 	let reloads = 0;
 	const socket: CdpSocket = {
 		close: () => {},
 		send: async (method) => {
-			if (method === "Page.navigate") return { errorText: "net::ERR_CONNECTION_RESET" };
+			if (method === "Page.navigate") {
+				navs += 1;
+				return { errorText: "net::ERR_CONNECTION_RESET" };
+			}
 			if (method === "Page.reload") {
 				reloads += 1;
 				return {};
@@ -124,20 +133,25 @@ test("scidb-browser fails fast on ERR_CONNECTION_RESET + chrome-error within 8s 
 			return true;
 		},
 	);
-	assert.equal(reloads, 1);
+	assert.equal(navs, 1 + SCIDB_MAX_ERROR_PAGE_RELOADS);
+	assert.equal(reloads, 0);
 	assert.ok(
 		clock.elapsed() <= SCIDB_NETWORK_ERROR_BUDGET_MS,
 		`expected <= ${SCIDB_NETWORK_ERROR_BUDGET_MS}ms, got ${clock.elapsed()}ms`,
 	);
 });
 
-test("scidb-browser fails fast on chrome-error without synchronous navigation errorText", async () => {
+test("scidb-browser retries chrome-error without synchronous errorText via Page.navigate and fails fast within 8s", async () => {
 	const clock = createVirtualClock();
+	let navs = 0;
 	let reloads = 0;
 	const socket: CdpSocket = {
 		close: () => {},
 		send: async (method) => {
-			if (method === "Page.navigate") return {};
+			if (method === "Page.navigate") {
+				navs += 1;
+				return {};
+			}
 			if (method === "Page.reload") {
 				reloads += 1;
 				return {};
@@ -161,8 +175,53 @@ test("scidb-browser fails fast on chrome-error without synchronous navigation er
 			return true;
 		},
 	);
-	assert.equal(reloads, 1);
+	assert.equal(navs, 1 + SCIDB_MAX_ERROR_PAGE_RELOADS);
+	assert.equal(reloads, 0);
 	assert.ok(clock.elapsed() <= SCIDB_NETWORK_ERROR_BUDGET_MS);
+});
+
+test("scidb-browser recovers on attempt #4 after 3 resets, handles about:blank, expanded transient codes, and >400-char challenges", async () => {
+	const clock = createVirtualClock();
+	let navs = 0;
+	const socket: CdpSocket = {
+		close: () => {},
+		send: async (method) => {
+			if (method === "Page.navigate") {
+				navs += 1;
+				if (navs <= 3) return { errorText: "net::ERR_CONNECTION_RESET" };
+				return {};
+			}
+			if (method === "Runtime.evaluate") {
+				if (navs <= 3) return { result: { value: "|about:blank|complete|0" } };
+				return { result: { value: "Deep learning - Anna's Archive|https://annas-archive.pk/scidb/10.1038/nature14539/|complete|14000" } };
+			}
+			return {};
+		},
+	};
+	await waitForChallenge(socket, "annas-archive.pk", "https://annas-archive.pk/scidb/10.1038/nature14539/", {
+		now: clock.now,
+		sleepMs: clock.sleepMs,
+	});
+	assert.equal(navs, 4);
+
+	for (const code of ["net::ERR_SSL_PROTOCOL_ERROR", "net::ERR_QUIC_PROTOCOL_ERROR", "net::ERR_SOCKET_NOT_CONNECTED"]) {
+		assert.equal(scidbNavigationRetryable(code), true, code);
+	}
+	const longPadding = "<!-- padding -->".repeat(60); // > 900 chars (> 400)
+	assert.equal(isScidbBrowserChallenge(200, `${longPadding}<div class="cf-turnstile"></div>`), true);
+	assert.equal(isScidbBrowserChallenge(200, `${longPadding}<div id="left-side-menu">altcha study</div>`), false);
+
+	const launchArgs = buildChromeLaunchArgs({ port: 9222, profile: "/tmp/p", headless: true });
+	assert.ok(launchArgs.includes("--remote-debugging-address=127.0.0.1"));
+	assert.ok(launchArgs.some((arg) => arg.startsWith("--lang=")));
+
+	// Pre-aborted AbortSignal rejects fetchScidbViaBrowser immediately without launching Chrome.
+	const ac = new AbortController();
+	ac.abort();
+	await assert.rejects(
+		() => fetchScidbViaBrowser("https://annas-archive.gl/scidb/10.1038/nature14539/", { signal: ac.signal }),
+		(error: unknown) => error instanceof ScidbBrowserError && error.disconnected === true,
+	);
 });
 
 test("scidb-browser fails immediately on non-retryable ERR_NAME_NOT_RESOLVED with networkBlocked", async () => {
@@ -253,15 +312,21 @@ test("science-database-scidb marks infra-block on network-dead mirrors + browser
 		},
 	});
 
-	await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), SciDbBlockedError);
-	assert.equal(fetchCalls, SCIDB_OFFICIAL_MIRRORS.length);
-	assert.equal(browserCalls, 1);
+	await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), (error: unknown) => {
+		assert.ok(error instanceof SciDbBlockedError);
+		assert.equal(error.allMirrorsExhausted, true);
+		assert.equal(error.infraBlocked, true);
+		return true;
+	});
+	// Each mirror retries once on transient ECONNRESET, and browser tries all 3 mirrors (no early break).
+	assert.equal(fetchCalls, SCIDB_OFFICIAL_MIRRORS.length * 2);
+	assert.equal(browserCalls, SCIDB_OFFICIAL_MIRRORS.length);
 	assert.equal(isScidbInfraBlocked(), true);
 
 	// Subsequent call returns immediate non-throwing skipped/infra-blocked result with 0 network/browser calls.
 	const skipped = await searchSciDb({ query: "10.1038/nature14539" });
-	assert.equal(fetchCalls, SCIDB_OFFICIAL_MIRRORS.length);
-	assert.equal(browserCalls, 1);
+	assert.equal(fetchCalls, SCIDB_OFFICIAL_MIRRORS.length * 2);
+	assert.equal(browserCalls, SCIDB_OFFICIAL_MIRRORS.length);
 	assert.equal(skipped.status, "blocked");
 	assert.equal(skipped.skipped, true);
 	assert.equal(skipped.infraBlocked, true);
