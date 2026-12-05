@@ -224,6 +224,7 @@ export declare function downloadRetractionWatch(
 	options?: { fetchFn?: typeof fetch; timeoutMs?: number },
 ): Promise<string>;
 export declare function retractionWatchIndexFromCsv(text: string): Map<string, RetractionWatchEntry>;
+export declare function readCachedRetractionWatchIndex(cachePath: string): Map<string, RetractionWatchEntry>;
 export declare function loadRetractionWatch(options?: RetractionWatchLoadOptions): Promise<RetractionWatchLoadResult>;
 export declare function fetchCrossrefMessage(
 	doi: string,

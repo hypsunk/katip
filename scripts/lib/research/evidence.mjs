@@ -5,6 +5,7 @@
 // kaynak artefaktında belirtilen konumda birebir bulunduğunu denetlemektir.
 import { existsSync, readFileSync } from "node:fs";
 
+import { Compile } from "typebox/compile";
 import { Value } from "typebox/value";
 
 import {
@@ -54,19 +55,32 @@ function contentKey(record) {
 	return JSON.stringify(record);
 }
 
+const compiledSchemaCache = new WeakMap();
+const WS_NORM_RE = /\s+/gu;
+
+function checkSchemaCompiled(schema, value) {
+	let validator = compiledSchemaCache.get(schema);
+	if (!validator) {
+		validator = Compile(schema);
+		compiledSchemaCache.set(schema, validator);
+	}
+	return validator.Check(value);
+}
+
 /** Aynı ID iki farklı içerikle gelirse kayıt reddedilir; aynı içerik idempotenttir. */
 function indexById(records, label, diagnostics) {
 	const byId = new Map();
-	for (const [index, record] of records.entries()) {
+	for (let index = 0; index < records.length; index += 1) {
+		const record = records[index];
 		const id = record?.id;
 		if (typeof id !== "string") continue;
-		const key = contentKey(record);
 		const existing = byId.get(id);
 		if (!existing) {
-			byId.set(id, { record, key, index });
+			byId.set(id, { record, key: null, index });
 			continue;
 		}
-		if (existing.key !== key) {
+		if (existing.key === null) existing.key = contentKey(existing.record);
+		if (existing.key !== contentKey(record)) {
 			diagnostics.push(
 				diagnostic("E_ID_CONFLICT", `/${label}/${index}/id`, `${label}[${index}] "${id}" kimliği farklı içerikle tekrar ediyor; ilk kayıt ${existing.index}. dizinde.`),
 			);
@@ -85,22 +99,39 @@ function isLowSurrogate(code) {
 
 /** NFC + yalnız whitespace sadeleştirmesi; kayıtlı offset/hash asla yeniden yazılmaz. */
 export function normalizeForComparison(text) {
-	return text.normalize("NFC").replace(/\s+/gu, " ").trim();
+	return text.normalize("NFC").replace(WS_NORM_RE, " ").trim();
 }
 
-function resolveLocatorText(artifact, locator) {
+function resolveLocatorText(artifactEntry, locator) {
+	const artifact = artifactEntry?.artifact;
 	if (!artifact || typeof artifact !== "object") return null;
 	if (locator.kind === "text") {
 		return artifact.kind === "text" ? artifact.text : null;
 	}
 	if (locator.kind === "page_text") {
 		if (artifact.kind !== "pages") return null;
-		const page = artifact.pages.find((item) => item.page === locator.page);
-		return page ? page.text : null;
+		let pageMap = artifactEntry.pageMap;
+		if (!pageMap) {
+			pageMap = new Map();
+			for (let i = 0; i < artifact.pages.length; i += 1) {
+				const item = artifact.pages[i];
+				if (!pageMap.has(item.page)) pageMap.set(item.page, item.text);
+			}
+			artifactEntry.pageMap = pageMap;
+		}
+		return pageMap.get(locator.page) ?? null;
 	}
 	if (artifact.kind !== "sections") return null;
-	const section = artifact.sections.find((item) => item.section === locator.section);
-	return section ? section.text : null;
+	let sectionMap = artifactEntry.sectionMap;
+	if (!sectionMap) {
+		sectionMap = new Map();
+		for (let i = 0; i < artifact.sections.length; i += 1) {
+			const item = artifact.sections[i];
+			if (!sectionMap.has(item.section)) sectionMap.set(item.section, item.text);
+		}
+		artifactEntry.sectionMap = sectionMap;
+	}
+	return sectionMap.get(locator.section) ?? null;
 }
 
 function artifactKindForLocator(locator) {
@@ -120,8 +151,9 @@ function validateCapturedAt(value) {
  * - `normalized`: yalnız NFC/whitespace farkı var (uyarı)
  * - `mismatch`: hiç eşleşmiyor (hata)
  */
-function checkPassageAgainstArtifact({ passage, artifact, snapshot, diagnostics, warnings }) {
-	const text = resolveLocatorText(artifact, passage.locator);
+function checkPassageAgainstArtifact({ passage, artifactEntry, snapshot, diagnostics, warnings }) {
+	const artifact = artifactEntry?.artifact;
+	const text = resolveLocatorText(artifactEntry, passage.locator);
 	const expectedKind = artifactKindForLocator(passage.locator);
 	if (text === null) {
 		diagnostics.push(
@@ -158,12 +190,6 @@ function checkPassageAgainstArtifact({ passage, artifact, snapshot, diagnostics,
 	}
 	const slice = text.slice(start, end);
 	if (slice === passage.quote) {
-		if (passage.quoteHash !== sha256(passage.quote)) {
-			diagnostics.push(
-				diagnostic("E_QUOTE_HASH_MISMATCH", `/passages/${passage.id}/quoteHash`, `Pasaj "${passage.id}" alıntı özeti alıntı metniyle eşleşmiyor.`),
-			);
-			return "mismatch";
-		}
 		return "exact";
 	}
 	if (normalizeForComparison(slice) === normalizeForComparison(passage.quote)) {
@@ -174,12 +200,6 @@ function checkPassageAgainstArtifact({ passage, artifact, snapshot, diagnostics,
 				`Pasaj "${passage.id}" yalnız Unicode/whitespace normalizasyonu sonrası eşleşiyor; saklanan konum birebir alıntı değil.`,
 			),
 		);
-		if (passage.quoteHash !== sha256(passage.quote)) {
-			diagnostics.push(
-				diagnostic("E_QUOTE_HASH_MISMATCH", `/passages/${passage.id}/quoteHash`, `Pasaj "${passage.id}" alıntı özeti alıntı metniyle eşleşmiyor.`),
-			);
-			return "mismatch";
-		}
 		return "normalized";
 	}
 	diagnostics.push(
@@ -193,21 +213,23 @@ function checkPassageAgainstArtifact({ passage, artifact, snapshot, diagnostics,
 }
 
 /** Tam doğrulama (senkron). CLI ve extension aynı sonucu kullanır. */
-export function validateEvidenceBundleSync({ workspace, proposalPath, documentPath }) {
+export function validateEvidenceBundleSync({ workspace, proposalPath, documentPath, documentText: inlineDocumentText, proposal: inlineProposal, skipStaleCheck = false }) {
 	const diagnostics = [];
 	const warnings = [];
 	const workspaceRoot = resolveWorkspaceRoot(workspace);
 
-	const document = resolveWorkspacePath({ workspaceRoot, target: documentPath, label: "belge", mustExist: true });
-	const proposal = resolveWorkspacePath({ workspaceRoot, target: proposalPath, label: "öneri", mustExist: true });
+	const hasInlineDoc = typeof inlineDocumentText === "string";
+	const hasInlineProposal = inlineProposal !== undefined;
+	const document = resolveWorkspacePath({ workspaceRoot, target: documentPath, label: "belge", mustExist: !hasInlineDoc, rootAlreadyResolved: true });
+	const proposal = resolveWorkspacePath({ workspaceRoot, target: proposalPath, label: "öneri", mustExist: !hasInlineProposal, rootAlreadyResolved: true });
 
-	const documentText = readTextFile(document.absolute);
+	const documentText = hasInlineDoc ? inlineDocumentText : readTextFile(document.absolute);
 	const documentDigest = sha256(documentText);
-	const rawProposal = readJsonFile(proposal.absolute, { label: "öneri", code: "E_PROPOSAL_INVALID" });
+	const rawProposal = hasInlineProposal ? inlineProposal : readJsonFile(proposal.absolute, { label: "öneri", code: "E_PROPOSAL_INVALID" });
 
 	const bundle = rawProposal;
 	let schemaOk = true;
-	if (!Value.Check(EVIDENCE_BUNDLE_SCHEMA, bundle)) {
+	if (!checkSchemaCompiled(EVIDENCE_BUNDLE_SCHEMA, bundle)) {
 		schemaOk = false;
 		diagnostics.push(...schemaDiagnostics(EVIDENCE_BUNDLE_SCHEMA, bundle, ""));
 	}
@@ -280,7 +302,7 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 		}
 		let resolved;
 		try {
-			resolved = resolveWorkspacePath({ workspaceRoot, target: snapshot.artifactPath, label: `snapshot ${snapshot.id} artefaktı`, mustExist: true });
+			resolved = resolveWorkspacePath({ workspaceRoot, target: snapshot.artifactPath, label: `snapshot ${snapshot.id} artefaktı`, mustExist: true, rootAlreadyResolved: true });
 		} catch (error) {
 			if (error instanceof ResearchError) {
 				diagnostics.push(diagnostic(error.code, `/${label}/artifactPath`, error.message));
@@ -313,11 +335,11 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 			diagnostics.push(diagnostic("E_SNAPSHOT_ARTIFACT_INVALID", `/${label}/artifactPath`, `Snapshot "${snapshot.id}" artefaktı geçerli JSON değil.`));
 			continue;
 		}
-		if (!Value.Check(SNAPSHOT_ARTIFACT_SCHEMA, artifact)) {
+		if (!checkSchemaCompiled(SNAPSHOT_ARTIFACT_SCHEMA, artifact)) {
 			diagnostics.push(...schemaDiagnostics(SNAPSHOT_ARTIFACT_SCHEMA, artifact, `/${label}/artifactPath`));
 			continue;
 		}
-		artifacts.set(snapshot.id, artifact);
+		artifacts.set(snapshot.id, { artifact, pageMap: null, sectionMap: null });
 	}
 
 	// Kaynak bütünlüğü: clean/corrected yalnız gözlenen bir araç makbuzuyla kabul edilir.
@@ -350,9 +372,9 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 			diagnostics.push(diagnostic("E_QUOTE_HASH_MISMATCH", `/${label}/quoteHash`, `Pasaj "${passage.id}" alıntı özeti alıntı metniyle eşleşmiyor.`));
 			continue;
 		}
-		const artifact = artifacts.get(passage.snapshotId);
-		if (!artifact) continue;
-		const match = checkPassageAgainstArtifact({ passage, artifact, snapshot: snapshotRecord.record, diagnostics, warnings });
+		const artifactEntry = artifacts.get(passage.snapshotId);
+		if (!artifactEntry) continue;
+		const match = checkPassageAgainstArtifact({ passage, artifactEntry, snapshot: snapshotRecord.record, diagnostics, warnings });
 		passageMatches.set(passage.id, match);
 	}
 
@@ -368,6 +390,11 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 		}
 		return entry;
 	};
+
+	let supportsCount = 0;
+	let contradictsCount = 0;
+	let doesNotAddressCount = 0;
+	let unassessableCount = 0;
 
 	for (const assessment of bundle.assessments) {
 		const label = `assessments/${assessment.id}`;
@@ -491,8 +518,17 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 		}
 
 		const rollup = ensureRollup(assessment.claimId);
-		if (assessment.assessment === "unassessable") rollup.unassessable += 1;
-		else if (assessment.verdict) rollup[assessment.verdict] += 1;
+		if (assessment.assessment === "unassessable") {
+			rollup.unassessable += 1;
+			unassessableCount += 1;
+		} else if (assessment.verdict) {
+			rollup[assessment.verdict] += 1;
+			if (assessment.assessment === "assessed") {
+				if (assessment.verdict === "supports") supportsCount += 1;
+				else if (assessment.verdict === "contradicts") contradictsCount += 1;
+				else if (assessment.verdict === "does_not_address") doesNotAddressCount += 1;
+			}
+		}
 
 		assessmentChecks.push({
 			assessmentId: assessment.id,
@@ -518,12 +554,12 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 		passages: bundle.passages.length,
 		claims: bundle.claims.length,
 		assessments: bundle.assessments.length,
-		supports: bundle.assessments.filter((item) => item.assessment === "assessed" && item.verdict === "supports").length,
-		contradicts: bundle.assessments.filter((item) => item.assessment === "assessed" && item.verdict === "contradicts").length,
-		doesNotAddress: bundle.assessments.filter((item) => item.assessment === "assessed" && item.verdict === "does_not_address").length,
-		unassessable: bundle.assessments.filter((item) => item.assessment === "unassessable").length,
+		supports: supportsCount,
+		contradicts: contradictsCount,
+		doesNotAddress: doesNotAddressCount,
+		unassessable: unassessableCount,
 		criticalWithoutSupport,
-		staleValidatedPaths: collectStaleValidatedPaths(document.absolute, documentDigest),
+		staleValidatedPaths: skipStaleCheck ? [] : collectStaleValidatedPaths(document.absolute, documentDigest),
 	};
 
 	result.bundle = bundle;
@@ -741,7 +777,8 @@ export function renderVerificationMarkdown(result) {
 	else {
 		lines.push("Aynı iddia için destek ve çelişki birlikte kayıtlıysa iddia doğrulanmış sonuç sayılmaz; iki taraf da aşağıda görünür.", "");
 		tableFor(contradicted);
-		const disputedClaimIds = new Set(contradicted.map((item) => item.claimId).filter((claimId) => supported.some((row) => row.claimId === claimId)));
+		const supportedClaimIds = new Set(supported.map((row) => row.claimId));
+		const disputedClaimIds = new Set(contradicted.map((item) => item.claimId).filter((claimId) => supportedClaimIds.has(claimId)));
 		if (disputedClaimIds.size > 0) {
 			lines.push(`Tartışmalı iddialar: ${[...disputedClaimIds].map((id) => `\`${id}\``).join(", ")}.`, "");
 		}

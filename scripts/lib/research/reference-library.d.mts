@@ -109,6 +109,8 @@ export interface FormatReferenceEntryOptions {
 
 export interface ResolveCitekeysOptions {
 	appendBibliography?: boolean;
+	probeOnly?: boolean;
+	skipSourceCitations?: boolean;
 	startingIndex?: number;
 	existingCitekeyToIndex?: Record<string, number>;
 	style?: import("./csl-formatter.mjs").CslStyle | string | null;

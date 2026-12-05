@@ -4,9 +4,23 @@
 // JSON'u zaman zaman markdown çitine sarabilir, sondaki virgül bırakabilir veya
 // enum büyük/küçük harfini bozabilir. Bu modül şema doğrulaması öncesi mekanik
 // temizliği yapar ve kalan hataları kısa onarım yönergesine dönüştürür.
+import { Compile } from "typebox/compile";
 import { Value } from "typebox/value";
 
 import { stripBom } from "./workspace.mjs";
+
+const compiledValidatorCache = new WeakMap();
+const UNION_CONST_MSG_RE = /must be equal to constant|expected union value|must match a schema in anyOf|must match exactly one schema/iu;
+
+function checkWithCompiledSchema(schema, value) {
+	if (!schema || typeof schema !== "object") return Value.Check(schema, value);
+	let compiled = compiledValidatorCache.get(schema);
+	if (!compiled) {
+		compiled = Compile(schema);
+		compiledValidatorCache.set(schema, compiled);
+	}
+	return compiled.Check(value);
+}
 
 /** String içindeki karakterlere dokunmadan sondaki virgülleri temizler. */
 function stripTrailingCommas(json) {
@@ -241,6 +255,9 @@ function extractAllowedLiterals(schemaNode) {
  * bildirime dönüştürür.
  */
 export function formatRepairFeedback(schema, value, maxErrors = 12) {
+	if (checkWithCompiledSchema(schema, value)) {
+		return { ok: true, errors: [], feedback: "" };
+	}
 	const allErrors = [...Value.Errors(schema, value)];
 	if (allErrors.length === 0) {
 		return { ok: true, errors: [], feedback: "" };
@@ -268,7 +285,7 @@ export function formatRepairFeedback(schema, value, maxErrors = 12) {
 	const unionConstPaths = new Set();
 	const countConstByPath = new Map();
 	for (const item of raw) {
-		if (/must be equal to constant|expected union value|must match a schema in anyOf|must match exactly one schema/iu.test(item.message)) {
+		if (UNION_CONST_MSG_RE.test(item.message)) {
 			countConstByPath.set(item.path, (countConstByPath.get(item.path) ?? 0) + 1);
 		}
 	}
@@ -295,7 +312,7 @@ export function formatRepairFeedback(schema, value, maxErrors = 12) {
 		}
 		if (
 			unionConstPaths.has(item.path)
-			&& /must be equal to constant|expected union value|must match a schema in anyOf|must match exactly one schema/iu.test(item.message)
+			&& UNION_CONST_MSG_RE.test(item.message)
 		) {
 			if (emittedUnionPaths.has(item.path)) continue;
 			emittedUnionPaths.add(item.path);

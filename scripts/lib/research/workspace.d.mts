@@ -24,6 +24,7 @@ export declare function resolveWorkspacePath(input: {
 	target: string;
 	label?: string;
 	mustExist?: boolean;
+	rootAlreadyResolved?: boolean;
 }): ResolvedWorkspacePath;
 export declare function toWorkspaceRelative(workspaceRoot: string, absolute: string): string;
 export declare function ensureDir(path: string): string;

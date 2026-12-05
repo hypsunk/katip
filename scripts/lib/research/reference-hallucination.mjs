@@ -129,7 +129,7 @@ export function computeTitleSimilarity(a, b) {
 	for (const tok of tokA) {
 		if (tokB.has(tok)) intersection += 1;
 	}
-	const union = new Set([...tokA, ...tokB]).size;
+	const union = tokA.size + tokB.size - intersection;
 	const jaccard = union > 0 ? intersection / union : 0;
 	const dice = diceBigramSimilarity(normA, normB);
 	return Number((0.55 * jaccard + 0.45 * dice).toFixed(4));

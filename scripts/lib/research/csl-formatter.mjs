@@ -57,52 +57,108 @@ const HTML_ENTITY_MAP = {
 	"&#8212;": "\u2014", "&mdash;": "\u2014",
 };
 
-const MAX_IEEE_PRE_PAD = 500;
-let cslCiteCtor = null;
+const PUBLISHER_PRIMARY_TYPES = new Set(["thesis", "book", "report"]);
+const NEED_COLLAPSE_WS_RE = /[^\S ]| {2}/u;
+const WS_MULTI_RE = /\s+/gu;
+const WS_SPLIT_RE = /\s+/u;
+const YEAR_4_RE = /\b(\d{4})\b/u;
+const INITIALS_TOKEN_RE = /^(?:[A-ZÇĞİÖŞÜ]\.?){1,3}$/u;
+const STYLE_SEP_RE = /[\s_]+/gu;
+const ISO_DATE_RE = /^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?/u;
+const PAGE_DASH_RE = /--+/gu;
+const PAGE_DUP_RE = /^([^\s\u2013-]+)[\u2013-]\1$/u;
+const HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*(?:\s+[^<>]*)?\/?>/giu;
+const HTML_ENTITY_RE = /&(?:amp|lt|gt|quot|apos|nbsp|ndash|mdash);|&#(?:38|60|62|34|39|160|8211|8212|x27);/giu;
+const TYPE_CONF_RE = /(inproceedings|proceedings|conference|symposium|workshop|meeting\s*paper|speech)/u;
+const TYPE_THESIS_RE = /(?:(?<![\p{L}\p{N}_])(?:thesis|tezi?)(?![\p{L}\p{N}_])|phdthesis|mastersthesis|dissertation|yuksek lisans|tipta uzmanlik|doktora)/u;
+const TYPE_CASE_REVIEW_RE = /(case[\s-]*report|book[\s-]*review|review[\s-]*book)/u;
+const TYPE_CHAPTER_RE = /(book-chapter|incollection|inbook|chapter)/u;
+const TYPE_BOOK_RE = /(book|monograph)/u;
+const TYPE_PREPRINT_RE = /(preprint|posted-content|working[\s-]*paper)/u;
+const TYPE_REPORT_RE = /(report|techreport|trial|interventional|observational)/u;
+const TYPE_WEB_RE = /(webpage|website|online)/u;
+const TYPE_ARTICLE_RE = /(article|journal|review|editorial|letter|makale|derleme)/u;
+const VENUE_CONF_RE = /(proceedings|conference|symposium|workshop|kongre|sempozyum|konferans)/u;
+const VENUE_YOK_RE = /(yök\s*tez|yoktez)/u;
+const VENUE_ZENODO_RE = /(zenodo|datacite)/u;
 
-function ensureCslAssetsRegistered() {
-	if (cslCiteCtor) return cslCiteCtor;
-	const requireFromHere = createRequire(import.meta.url);
-	const { Cite, plugins } = requireFromHere("@citation-js/core");
-	requireFromHere("@citation-js/plugin-csl");
-	const cslDir = join(import.meta.dirname, "csl");
-	const config = plugins.config.get("@csl");
-	if (!config?.styles || !config?.locales) {
-		throw new ResearchError("E_CSL_INIT", "@citation-js/plugin-csl yapılandırması yüklenemedi.");
+const CSL_LRU_LIMIT = 2048;
+const clusterLru = new Map();
+const singleRefLru = new Map();
+let cslRuntime = null;
+
+function lruGet(cache, key) {
+	const hit = cache.get(key);
+	if (hit === undefined) return undefined;
+	cache.delete(key);
+	cache.set(key, hit);
+	return hit;
+}
+
+function lruSet(cache, key, value) {
+	if (cache.has(key)) {
+		cache.delete(key);
+	} else if (cache.size >= CSL_LRU_LIMIT) {
+		cache.delete(cache.keys().next().value);
 	}
-	for (const { name, file } of Object.values(BUNDLED_STYLE_TEMPLATES)) {
-		if (!config.styles.has(name)) {
-			config.styles.add(name, readFileSync(join(cslDir, file), "utf8"));
+	cache.set(key, value);
+}
+
+function ensureCslAssetsRegistered(style, locale) {
+	if (!cslRuntime) {
+		const requireFromHere = createRequire(import.meta.url);
+		const { plugins } = requireFromHere("@citation-js/core");
+		requireFromHere("@citation-js/plugin-csl");
+		const config = plugins.config.get("@csl");
+		if (!config?.styles || !config?.locales) {
+			throw new ResearchError("E_CSL_INIT", "@citation-js/plugin-csl yapılandırması yüklenemedi.");
 		}
+		cslRuntime = {
+			outputFormat: plugins.output.format.bind(plugins.output),
+			config,
+			cslDir: join(import.meta.dirname, "csl"),
+			loadedStyles: new Set(),
+			loadedLocales: new Set(),
+		};
 	}
-	for (const [locale, file] of Object.entries(BUNDLED_LOCALE_FILES)) {
-		const xml = readFileSync(join(cslDir, file), "utf8");
-		config.locales.add(locale, xml);
+	const styleKey = style === "numeric" ? "apa" : style;
+	const styleSpec = BUNDLED_STYLE_TEMPLATES[styleKey];
+	if (styleSpec && !cslRuntime.loadedStyles.has(styleKey)) {
+		if (!cslRuntime.config.styles.has(styleSpec.name)) {
+			cslRuntime.config.styles.add(styleSpec.name, readFileSync(join(cslRuntime.cslDir, styleSpec.file), "utf8"));
+		}
+		cslRuntime.loadedStyles.add(styleKey);
+	}
+	const localeFile = BUNDLED_LOCALE_FILES[locale];
+	if (localeFile && !cslRuntime.loadedLocales.has(locale)) {
+		const xml = readFileSync(join(cslRuntime.cslDir, localeFile), "utf8");
+		cslRuntime.config.locales.add(locale, xml);
 		const shortLang = locale.split("-")[0];
-		if (shortLang && !config.locales.has(shortLang)) config.locales.add(shortLang, xml);
+		if (shortLang && !cslRuntime.config.locales.has(shortLang)) cslRuntime.config.locales.add(shortLang, xml);
+		cslRuntime.loadedLocales.add(locale);
 	}
-	cslCiteCtor = Cite;
-	return cslCiteCtor;
+	return cslRuntime;
 }
 
 function cleanString(value) {
 	if (typeof value === "number" && Number.isFinite(value)) return String(value);
 	if (typeof value !== "string") return null;
-	const cleaned = value.replace(/\r?\n/gu, " ").replace(/\s+/gu, " ").trim();
-	return cleaned.length > 0 ? cleaned : null;
+	const trimmed = value.trim();
+	if (trimmed.length === 0) return null;
+	return NEED_COLLAPSE_WS_RE.test(trimmed) ? trimmed.replace(WS_MULTI_RE, " ") : trimmed;
 }
 
 function parseYear(value) {
 	if (typeof value === "number" && Number.isInteger(value) && value >= 1000 && value <= 3000) return value;
 	if (typeof value !== "string") return null;
-	const match = value.match(/\b(\d{4})\b/u);
+	const match = YEAR_4_RE.exec(value);
 	if (!match) return null;
 	const year = Number.parseInt(match[1], 10);
 	return year >= 1000 && year <= 3000 ? year : null;
 }
 
 function isInitialsToken(token) {
-	return /^(?:[A-ZÇĞİÖŞÜ]\.?){1,3}$/u.test(token);
+	return INITIALS_TOKEN_RE.test(token);
 }
 
 /** Atıf stili adını kanonik CSL stiline (`apa` | `isnad` | `ieee` | `numeric` | `vancouver`) normalleştirir. */
@@ -110,7 +166,7 @@ export function normalizeCitationStyle(raw, fallback = "apa") {
 	if (raw === null || raw === undefined || String(raw).trim() === "") {
 		return STYLE_ALIASES.get(String(fallback).trim().toLowerCase()) ?? "apa";
 	}
-	const key = foldTurkish(String(raw)).trim().toLowerCase().replace(/[\s_]+/gu, "-");
+	const key = foldTurkish(String(raw)).trim().toLowerCase().replace(STYLE_SEP_RE, "-");
 	const matched = STYLE_ALIASES.get(key);
 	if (matched) return matched;
 	throw new ResearchError(
@@ -154,7 +210,7 @@ export function parseCslAuthorName(raw) {
 		return family && given ? { family, given } : { literal: family || given || text };
 	}
 
-	const parts = text.split(/\s+/u).filter(Boolean);
+	const parts = text.split(WS_SPLIT_RE).filter(Boolean);
 	if (parts.length <= 1 || parts.length > 5) return { literal: text };
 
 	const [first, last] = [parts[0], parts[parts.length - 1]];
@@ -193,24 +249,24 @@ function inferCslType(record) {
 
 	if (rawType) {
 		const foldedType = foldTurkish(rawType);
-		if (/(inproceedings|proceedings|conference|symposium|workshop|meeting\s*paper|speech)/u.test(foldedType)) return "paper-conference";
-		if (/(?:(?<![\p{L}\p{N}_])(?:thesis|tezi?)(?![\p{L}\p{N}_])|phdthesis|mastersthesis|dissertation|yuksek lisans|tipta uzmanlik|doktora)/u.test(foldedType)) return "thesis";
-		if (/(dataset)/u.test(foldedType)) return "dataset";
-		if (/(software)/u.test(foldedType)) return "software";
-		if (/(case[\s-]*report|book[\s-]*review|review[\s-]*book)/u.test(foldedType)) return "article-journal";
-		if (/(book-chapter|incollection|inbook|chapter)/u.test(foldedType)) return "chapter";
-		if (/(book|monograph)/u.test(foldedType)) return "book";
-		if (/(preprint|posted-content|working[\s-]*paper)/u.test(foldedType)) return "article";
-		if (/(report|techreport|trial|interventional|observational)/u.test(foldedType)) return "report";
-		if (/(webpage|website|online)/u.test(foldedType)) return "webpage";
-		if (/(article|journal|review|editorial|letter|makale|derleme)/u.test(foldedType)) return "article-journal";
+		if (TYPE_CONF_RE.test(foldedType)) return "paper-conference";
+		if (TYPE_THESIS_RE.test(foldedType)) return "thesis";
+		if (foldedType.includes("dataset")) return "dataset";
+		if (foldedType.includes("software")) return "software";
+		if (TYPE_CASE_REVIEW_RE.test(foldedType)) return "article-journal";
+		if (TYPE_CHAPTER_RE.test(foldedType)) return "chapter";
+		if (TYPE_BOOK_RE.test(foldedType)) return "book";
+		if (TYPE_PREPRINT_RE.test(foldedType)) return "article";
+		if (TYPE_REPORT_RE.test(foldedType)) return "report";
+		if (TYPE_WEB_RE.test(foldedType)) return "webpage";
+		if (TYPE_ARTICLE_RE.test(foldedType)) return "article-journal";
 	}
 	if (venue) {
-		if (/(proceedings|conference|symposium|workshop|kongre|sempozyum|konferans)/u.test(venue)) return "paper-conference";
+		if (VENUE_CONF_RE.test(venue)) return "paper-conference";
 		if (PREPRINT_VENUE_RE.test(venue)) return "article";
-		if (/(yök\s*tez|yoktez)/u.test(venue)) return "thesis";
-		if (/(clinicaltrials)/u.test(venue)) return "report";
-		if (/(zenodo|datacite)/u.test(venue)) return "document";
+		if (VENUE_YOK_RE.test(venue)) return "thesis";
+		if (venue.includes("clinicaltrials")) return "report";
+		if (VENUE_ZENODO_RE.test(venue)) return "document";
 		return "article-journal";
 	}
 	return "document";
@@ -239,7 +295,7 @@ function extractAccessed(record) {
 	}
 	const text = cleanString(raw);
 	if (!text) return null;
-	const isoMatch = text.match(/^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?/u);
+	const isoMatch = ISO_DATE_RE.exec(text);
 	if (isoMatch) {
 		const parts = [Number.parseInt(isoMatch[1], 10), Number.parseInt(isoMatch[2], 10)];
 		if (isoMatch[3]) parts.push(Number.parseInt(isoMatch[3], 10));
@@ -270,7 +326,6 @@ export function recordToCslItem(record, id) {
 	const accessed = extractAccessed(rec);
 	if (accessed) item.accessed = accessed;
 
-	const PUBLISHER_PRIMARY_TYPES = new Set(["thesis", "book", "report"]);
 	const containerTitle = cleanString(rec["container-title"] ?? rec.venue ?? rec.journal ?? rec["collection-title"]);
 	const publisher = cleanString(rec.publisher);
 	if (PUBLISHER_PRIMARY_TYPES.has(item.type)) {
@@ -301,7 +356,7 @@ export function recordToCslItem(record, id) {
 	if (issue) item.issue = issue;
 
 	const rawPage = cleanString(rec.page ?? rec.pages);
-	const page = rawPage ? rawPage.replace(/--+/gu, "\u2013").replace(/^([^\s\u2013-]+)[\u2013-]\1$/u, "$1") : null;
+	const page = rawPage ? rawPage.replace(PAGE_DASH_RE, "\u2013").replace(PAGE_DUP_RE, "$1") : null;
 	if (page) item.page = page;
 
 	const rawDoi = cleanString(rec.DOI ?? rec.doi) ?? (rec.doiUrl ? normalizeDoi(rec.doiUrl) : null);
@@ -325,28 +380,73 @@ export function recordToCslItem(record, id) {
 
 function cleanCslOutput(text) {
 	if (typeof text !== "string") return "";
-	return text
-		.replace(/<\/?[a-z][a-z0-9-]*(?:\s+[^<>]*)?\/?>/giu, "")
-		.replace(/&(?:amp|lt|gt|quot|apos|nbsp|ndash|mdash);|&#(?:38|60|62|34|39|160|8211|8212|x27);/giu, (e) => HTML_ENTITY_MAP[e.toLowerCase()] ?? e)
-		.replace(/\u00A0/gu, " ")
-		.replace(/\r?\n/gu, " ")
-		.replace(/\s+/gu, " ")
-		.trim();
+	let out = text;
+	if (out.includes("<")) out = out.replace(HTML_TAG_RE, "");
+	if (out.includes("&")) out = out.replace(HTML_ENTITY_RE, (e) => HTML_ENTITY_MAP[e.toLowerCase()] ?? e);
+	const trimmed = out.trim();
+	return NEED_COLLAPSE_WS_RE.test(trimmed) ? trimmed.replace(WS_MULTI_RE, " ") : trimmed;
 }
 
 function lookupIndex(indexMap, item, record) {
-	if (!indexMap) return null;
-	const candidates = [item?.id, item?.["citation-key"], cleanString(record?.citekey), cleanString(record?.id)].filter(Boolean);
-	const entries = indexMap instanceof Map ? [...indexMap.entries()] : typeof indexMap === "object" ? Object.entries(indexMap) : [];
-	for (const key of candidates) {
-		const exact = indexMap instanceof Map ? indexMap.get(key) : indexMap[key];
+	if (!indexMap || typeof indexMap !== "object") return null;
+	const isMap = indexMap instanceof Map;
+	const c0 = item?.id;
+	const c1 = item?.["citation-key"];
+	const c2 = cleanString(record?.citekey);
+	const c3 = cleanString(record?.id);
+	const candidates = [];
+	if (c0) candidates.push(c0);
+	if (c1 && c1 !== c0) candidates.push(c1);
+	if (c2 && c2 !== c0 && c2 !== c1) candidates.push(c2);
+	if (c3 && c3 !== c0 && c3 !== c1 && c3 !== c2) candidates.push(c3);
+	if (candidates.length === 0) return null;
+	for (let i = 0; i < candidates.length; i += 1) {
+		const key = candidates[i];
+		const exact = isMap ? indexMap.get(key) : Object.hasOwn(indexMap, key) ? indexMap[key] : undefined;
 		if (Number.isInteger(exact) && exact >= 1) return exact;
 	}
-	const lowerSet = new Set(candidates.map((k) => k.toLowerCase()));
-	for (const [k, v] of entries) {
-		if (typeof k === "string" && lowerSet.has(k.toLowerCase()) && Number.isInteger(v) && v >= 1) return v;
+	const lowerSet = new Set();
+	for (let i = 0; i < candidates.length; i += 1) lowerSet.add(candidates[i].toLowerCase());
+	if (isMap) {
+		for (const [k, v] of indexMap) {
+			if (typeof k === "string" && lowerSet.has(k.toLowerCase()) && Number.isInteger(v) && v >= 1) return v;
+		}
+	} else {
+		for (const k in indexMap) {
+			if (Object.hasOwn(indexMap, k) && lowerSet.has(k.toLowerCase())) {
+				const v = indexMap[k];
+				if (Number.isInteger(v) && v >= 1) return v;
+			}
+		}
 	}
 	return null;
+}
+
+function prepareLightweightIds(rawItems) {
+	const list = Array.isArray(rawItems) ? rawItems : rawItems ? [rawItems] : [];
+	const seenExplicit = new Set();
+	const usedIds = new Set();
+	const prepared = [];
+	for (let i = 0; i < list.length; i += 1) {
+		const raw = list[i];
+		if (!raw || typeof raw !== "object") continue;
+		const explicitId = cleanString(raw.id ?? raw.citekey ?? raw["citation-key"]);
+		if (explicitId) {
+			const lower = explicitId.toLowerCase();
+			if (seenExplicit.has(lower)) continue;
+			seenExplicit.add(lower);
+		}
+		let assignedId = explicitId ?? `ref-${i + 1}`;
+		let suffix = 2;
+		while (usedIds.has(assignedId.toLowerCase())) {
+			assignedId = `${explicitId ?? "ref"}-${suffix}`;
+			suffix += 1;
+		}
+		usedIds.add(assignedId.toLowerCase());
+		const citekey = cleanString(raw.citekey ?? raw["citation-key"]);
+		prepared.push({ raw, csl: citekey ? { id: assignedId, "citation-key": citekey } : { id: assignedId } });
+	}
+	return prepared;
 }
 
 function prepareCslItems(rawItems) {
@@ -392,64 +492,53 @@ function formatNumericCluster(prepared, indexMap) {
 	return indices.length > 0 ? `[${indices.join(", ")}]` : "";
 }
 
-function formatNumberedCslCluster(style, prepared, locale, indexMap) {
-	const Cite = ensureCslAssetsRegistered();
-	const templateName = BUNDLED_STYLE_TEMPLATES[style].name;
+function collapseVancouverRanges(sortedNums) {
+	const parts = [];
+	for (let i = 0; i < sortedNums.length;) {
+		let end = i;
+		while (end + 1 < sortedNums.length && sortedNums[end + 1] === sortedNums[end] + 1) {
+			end += 1;
+		}
+		const runLen = end - i + 1;
+		if (runLen >= 3) {
+			parts.push(`${sortedNums[i]}\u2013${sortedNums[end]}`);
+		} else {
+			for (let k = i; k <= end; k += 1) parts.push(String(sortedNums[k]));
+		}
+		i = end + 1;
+	}
+	return parts.join(", ");
+}
+
+function formatNumberedCslCluster(style, prepared, indexMap) {
+	let sortedNums;
 	if (!indexMap) {
-		const cslItems = prepared.map((p) => p.csl);
-		const cite = new Cite(cslItems);
-		return cleanCslOutput(
-			cite.format("citation", {
-				template: templateName,
-				lang: locale,
-				format: "text",
-				entry: cslItems.map((item) => item.id),
-			}),
-		);
-	}
-
-	const slotToItem = new Map();
-	const targetIds = [];
-	let maxIndex = 0;
-	for (const { raw, csl } of prepared) {
-		const idx = lookupIndex(indexMap, csl, raw);
-		if (idx !== null) {
-			slotToItem.set(idx, csl);
-			if (idx > maxIndex) maxIndex = idx;
-			targetIds.push(csl.id);
+		sortedNums = new Array(prepared.length);
+		for (let i = 0; i < prepared.length; i += 1) sortedNums[i] = i + 1;
+	} else {
+		const numSet = new Set();
+		let unmappedCount = 0;
+		let maxIndex = 0;
+		for (let i = 0; i < prepared.length; i += 1) {
+			const { raw, csl } = prepared[i];
+			const idx = lookupIndex(indexMap, csl, raw);
+			if (idx !== null) {
+				numSet.add(idx);
+				if (idx > maxIndex) maxIndex = idx;
+			} else {
+				unmappedCount += 1;
+			}
 		}
-	}
-	for (const { raw, csl } of prepared) {
-		if (lookupIndex(indexMap, csl, raw) === null) {
+		for (let u = 0; u < unmappedCount; u += 1) {
 			maxIndex += 1;
-			slotToItem.set(maxIndex, csl);
-			targetIds.push(csl.id);
+			numSet.add(maxIndex);
 		}
+		sortedNums = [...numSet].sort((a, b) => a - b);
 	}
-	if (maxIndex > MAX_IEEE_PRE_PAD) {
-		const sortedNums = [...slotToItem.keys()].sort((a, b) => a - b);
-		return style === "vancouver"
-			? `(${sortedNums.join(", ")})`
-			: sortedNums.map((n) => `[${n}]`).join(", ");
-	}
-
-	const allItems = [];
-	const citationsPre = [];
-	for (let pos = 1; pos <= maxIndex; pos += 1) {
-		const item = slotToItem.get(pos) ?? { id: `__katip_pad_${pos}`, type: "document", title: String(pos) };
-		allItems.push(item);
-		citationsPre.push({ citationItems: [{ id: item.id }], properties: { noteIndex: 0 } });
-	}
-	const cite = new Cite(allItems);
-	return cleanCslOutput(
-		cite.format("citation", {
-			template: templateName,
-			lang: locale,
-			format: "text",
-			entry: targetIds,
-			citationsPre,
-		}),
-	);
+	// `ieee.csl`: collapse yok, `[n], [m]`. `vancouver.csl`: collapse="citation-number", `(n–m)` (>=3 ardışık).
+	return style === "vancouver"
+		? `(${collapseVancouverRanges(sortedNums)})`
+		: sortedNums.map((n) => `[${n}]`).join(", ");
 }
 
 /**
@@ -459,25 +548,32 @@ function formatNumberedCslCluster(style, prepared, locale, indexMap) {
 export function formatCitationCluster(items, options = {}) {
 	const style = normalizeCitationStyle(options?.style, "apa");
 	const locale = normalizeCslLocale(options?.locale);
+	if (style === "numeric" || style === "ieee" || style === "vancouver") {
+		const preparedIds = prepareLightweightIds(items);
+		if (preparedIds.length === 0) return "";
+		return style === "numeric"
+			? formatNumericCluster(preparedIds, options?.indexMap)
+			: formatNumberedCslCluster(style, preparedIds, options?.indexMap);
+	}
 	const prepared = prepareCslItems(items);
 	if (prepared.length === 0) return "";
 
-	if (style === "numeric") return formatNumericCluster(prepared, options?.indexMap);
-	const Cite = ensureCslAssetsRegistered();
-	if (style === "ieee" || style === "vancouver") {
-		return formatNumberedCslCluster(style, prepared, locale, options?.indexMap);
-	}
-
 	const cslItems = prepared.map((p) => p.csl);
-	const cite = new Cite(cslItems);
-	return cleanCslOutput(
-		cite.format("citation", {
+	const cacheKey = `${style}\0${locale}\0${JSON.stringify(cslItems)}`;
+	const cached = lruGet(clusterLru, cacheKey);
+	if (cached !== undefined) return cached;
+
+	const { outputFormat } = ensureCslAssetsRegistered(style, locale);
+	const formatted = cleanCslOutput(
+		outputFormat("citation", cslItems, {
 			template: BUNDLED_STYLE_TEMPLATES[style].name,
 			lang: locale,
 			format: "text",
 			entry: cslItems.map((item) => item.id),
 		}),
 	);
+	lruSet(clusterLru, cacheKey, formatted);
+	return formatted;
 }
 
 function orderByIndexMap(prepared, indexMap) {
@@ -503,15 +599,14 @@ export function formatBibliography(items, options = {}) {
 	const prepared = prepareCslItems(items);
 	if (prepared.length === 0) return { style, locale, entries: [], text: "" };
 
-	const Cite = ensureCslAssetsRegistered();
+	const { outputFormat } = ensureCslAssetsRegistered(style, locale);
 	const isAppearanceOrdered = style === "ieee" || style === "numeric" || style === "vancouver";
 	const ordered = isAppearanceOrdered ? orderByIndexMap(prepared, options?.indexMap) : prepared;
 	const cslItems = ordered.map((p) => p.csl);
 	const template = style === "numeric" ? BUNDLED_STYLE_TEMPLATES.apa.name : BUNDLED_STYLE_TEMPLATES[style].name;
 	const nosort = isAppearanceOrdered ? true : options?.nosort === true;
 
-	const cite = new Cite(cslItems);
-	const pairs = cite.format("bibliography", { template, lang: locale, format: "text", asEntryArray: true, nosort });
+	const pairs = outputFormat("bibliography", cslItems, { template, lang: locale, format: "text", asEntryArray: true, nosort });
 	const entries = pairs.map(([entryId, rawText], idx) => ({
 		id: String(entryId),
 		index: idx + 1,
@@ -528,5 +623,21 @@ export function formatBibliography(items, options = {}) {
 /** Tek bir kayıt için seçili CSL stilinde biçimlendirilmiş kaynakça satırı döndürür. */
 export function formatSingleReference(entry, options = {}) {
 	if (!entry || typeof entry !== "object") return "";
-	return formatBibliography([entry], options).entries[0]?.text ?? "";
+	const style = normalizeCitationStyle(options?.style, "apa");
+	const locale = normalizeCslLocale(options?.locale);
+	const prepared = prepareCslItems([entry]);
+	if (prepared.length === 0) return "";
+	const cslItem = prepared[0].csl;
+	const cacheKey = `${style}\0${locale}\0${JSON.stringify(cslItem)}`;
+	const cached = lruGet(singleRefLru, cacheKey);
+	if (cached !== undefined) return cached;
+
+	const { outputFormat } = ensureCslAssetsRegistered(style, locale);
+	const template = style === "numeric" ? BUNDLED_STYLE_TEMPLATES.apa.name : BUNDLED_STYLE_TEMPLATES[style].name;
+	const isAppearanceOrdered = style === "ieee" || style === "numeric" || style === "vancouver";
+	const nosort = isAppearanceOrdered ? true : options?.nosort === true;
+	const pairs = outputFormat("bibliography", [cslItem], { template, lang: locale, format: "text", asEntryArray: true, nosort });
+	const formatted = pairs[0] ? cleanCslOutput(pairs[0][1]) : "";
+	lruSet(singleRefLru, cacheKey, formatted);
+	return formatted;
 }

@@ -3,7 +3,7 @@
 // Dosyalar atomik bir küme değildir; başarı otoritesi son `published`
 // manifestidir. Kesinti hâlinde yeniden çalıştırma yalnız eksik dosyaları
 // tamamlar ve kullanıcı düzenlemelerini ezmez.
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 import { RUN_SCHEMA_VERSION, lastStepFor, readRun, stepFor, runPaths, verificationCoversDraft, withRunClaim } from "./store.mjs";
@@ -12,7 +12,7 @@ import {
 	buildDoiIntegrityResult,
 	defaultRetractionWatchCachePath,
 	normalizeIntegrityDoi,
-	retractionWatchIndexFromCsv,
+	readCachedRetractionWatchIndex,
 	verifyReferencesIntegrity,
 } from "./doi-integrity.mjs";
 import { validateEvidenceBundleSync } from "./evidence.mjs";
@@ -59,7 +59,7 @@ function buildSnapshot(state, files) {
 		schemaVersion: RUN_SCHEMA_VERSION,
 		slug: state.slug,
 		attempt: state.activeAttempt,
-		digest: sha256(JSON.stringify(entries.map(([key, content]) => [key, sha256(content)]))),
+		digest: sha256(JSON.stringify(payload.map(({ key, hash }) => [key, hash]))),
 		files: payload,
 	};
 }
@@ -157,7 +157,8 @@ function assertValidatedEvidence({ workspaceRoot, state, verifyJson, final }) {
 	if (!validated || typeof validated !== "object" || Array.isArray(validated)) {
 		throw new ResearchError("E_EVIDENCE_VALIDATION_INVALID", `Kanıt doğrulama dosyası nesne değil: ${path}`);
 	}
-	if (validated.documentDigest !== sha256(final)) {
+	const finalDigest = sha256(final);
+	if (validated.documentDigest !== finalDigest) {
 		throw new ResearchError("E_EVIDENCE_DIGEST_MISMATCH", "Kanıt doğrulaması yayınlanacak final belgeye bağlı değil; yeniden doğrulayın.");
 	}
 	if (validated.verdict !== "PASS" && validated.verdict !== "PASS WITH NOTES") {
@@ -168,29 +169,31 @@ function assertValidatedEvidence({ workspaceRoot, state, verifyJson, final }) {
 		throw new ResearchError("E_EVIDENCE_VALIDATION_INVALID", "Kanıt doğrulama dosyası `bundle` taşımıyor.");
 	}
 	// Beyan edilen verdict/summary'ye güvenme: bundle'ı motorun kendi kanıt
-	// doğrulayıcısıyla, yayınlanacak final metne karşı yeniden doğrula.
+	// doğrulayıcısıyla, yayınlanacak final metne karşı bellek içinde yeniden doğrula.
 	const checkDocument = `outputs/.drafts/${state.slug}-publish-check.md`;
 	const checkProposal = `outputs/.drafts/${state.slug}-publish-check.claims.proposed.json`;
-	const finalText = final.replace(/^\uFEFF/u, "");
+	const finalText = final.charCodeAt(0) === 0xfeff ? final.slice(1) : final;
 	const proposal = {
 		schemaVersion: 1,
-		documentDigest: sha256(finalText),
+		documentDigest: finalText === final ? finalDigest : sha256(finalText),
 		sources: bundle.sources,
 		snapshots: bundle.snapshots,
 		passages: bundle.passages,
 		claims: bundle.claims,
 		assessments: bundle.assessments,
 	};
-	writeFileAtomicSync(join(workspaceRoot, checkDocument), finalText);
-	writeFileAtomicSync(join(workspaceRoot, checkProposal), JSON.stringify(proposal));
 	let checked;
 	try {
-		checked = validateEvidenceBundleSync({ workspace: workspaceRoot, documentPath: checkDocument, proposalPath: checkProposal });
+		checked = validateEvidenceBundleSync({
+			workspace: workspaceRoot,
+			documentPath: checkDocument,
+			proposalPath: checkProposal,
+			documentText: finalText,
+			proposal,
+			skipStaleCheck: true,
+		});
 	} catch (error) {
 		throw new ResearchError("E_EVIDENCE_VALIDATION_INVALID", `Kanıt paketi yeniden doğrulanamadı: ${error instanceof Error ? error.message : String(error)}`);
-	} finally {
-		try { unlinkSync(join(workspaceRoot, checkDocument)); } catch {}
-		try { unlinkSync(join(workspaceRoot, checkProposal)); } catch {}
 	}
 	if (checked.diagnostics.length > 0 || checked.verdict === "BLOCKED") {
 		throw new ResearchError("E_EVIDENCE_VALIDATION_INVALID", `Kanıt paketi geçersiz: ${checked.diagnostics.map((item) => item.code).join(", ") || checked.verdict}`);
@@ -262,7 +265,7 @@ export async function checkRetractedSourcesOffline(sources, options = {}) {
 export function applyOfflineRetractionWatchSync(sources, cachePath = defaultRetractionWatchCachePath()) {
 	if (!Array.isArray(sources) || sources.length === 0 || !existsSync(cachePath)) return sources;
 	let index;
-	try { index = retractionWatchIndexFromCsv(readFileSync(cachePath, "utf8")); } catch { return sources; }
+	try { index = readCachedRetractionWatchIndex(cachePath); } catch { return sources; }
 	if (index.size === 0) return sources;
 	return sources.map((src) => {
 		if (!src || typeof src !== "object" || src.integrity === "retracted") return src;
@@ -332,6 +335,7 @@ export async function publishRun(input) {
 		) {
 			throw new ResearchError("E_PUBLICATION_CONFLICT", "Tamamlanmamış bir yayın niyeti farklı içerikle duruyor; önce onu inceleyin.");
 		}
+		const snapshotHashByKey = new Map(snapshot.files.map((item) => [item.key, item.hash]));
 		fresh.pendingPublication = {
 			digest: snapshot.digest,
 			snapshotRef,
@@ -340,7 +344,7 @@ export async function publishRun(input) {
 			reviewDigest: steps.review.commitHash,
 			targets: publicationTargets(workspaceRoot, fresh.slug).map((target) => {
 				const content = files[target.key];
-				return { key: target.key, path: toWorkspaceRelative(workspaceRoot, target.path), hash: sha256(content) };
+				return { key: target.key, path: toWorkspaceRelative(workspaceRoot, target.path), hash: snapshotHashByKey.get(target.key) ?? sha256(content) };
 			}),
 		};
 		return fresh;
@@ -353,11 +357,12 @@ export async function publishRun(input) {
 	// 3) Tüm hedefleri önce denetle; yalnızca eksik veya önceki motor çıktısı (revize sonrası)
 	// olan dosyaları atomik yaz. Kullanıcı düzenlemeleri asla ezilmez.
 	const isPostReviseRepublish = Boolean(state.published && state.activeAttempt > state.published.attempt);
+	const expectedHashByKey = new Map(snapshot.files.map((item) => [item.key, item.hash]));
 	const writePlan = [];
 	for (const target of publicationTargets(workspaceRoot, state.slug)) {
-		const resolved = resolveWorkspacePath({ workspaceRoot, target: target.path, label: `yayın hedefi ${target.key}` });
+		const resolved = resolveWorkspacePath({ workspaceRoot, target: target.path, label: `yayın hedefi ${target.key}`, rootAlreadyResolved: true });
 		const content = files[target.key];
-		const expected = sha256(content);
+		const expected = expectedHashByKey.get(target.key) ?? sha256(content);
 		if (existsSync(resolved.absolute)) {
 			const existingHash = sha256(readFileSync(resolved.absolute, "utf8"));
 			if (existingHash === expected) {
@@ -812,17 +817,14 @@ export function buildPublicationFiles(workspace, slug) {
 		const rendered = renderResearchReport({
 			...renderBase,
 			channelStats: pinnedChannelStats ?? mergedChannelStats,
+			...(pinnedChannelStats ? { provenanceChannelStats: mergedChannelStats } : {}),
 		});
 		let finalMarkdown = rendered.final;
-		let provenanceMarkdown = rendered.provenance;
-		if (pinnedChannelStats) {
-			provenanceMarkdown = renderResearchReport({
-				...renderBase,
-				channelStats: mergedChannelStats,
-			}).provenance;
-		} else if (
-			typeof validatedEvidence?.documentDigest === "string"
-			&& sha256(finalMarkdown) !== validatedEvidence.documentDigest
+		const provenanceMarkdown = rendered.provenance;
+		if (
+			!pinnedChannelStats
+			&& typeof validatedEvidence?.documentDigest === "string"
+			&& rendered.digest !== validatedEvidence.documentDigest
 			&& Array.isArray(inventory?.channelStats)
 		) {
 			// Eski (channelStatsSnapshot içermeyen) koşularda yalnız channelStats farkından kaynaklanan digest sapmasını çöz.
@@ -830,7 +832,7 @@ export function buildPublicationFiles(workspace, slug) {
 				...renderBase,
 				channelStats: inventory.channelStats,
 			});
-			if (sha256(legacyCandidate.final) === validatedEvidence.documentDigest) {
+			if (legacyCandidate.digest === validatedEvidence.documentDigest) {
 				finalMarkdown = legacyCandidate.final;
 			}
 		}

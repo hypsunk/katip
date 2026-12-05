@@ -117,62 +117,142 @@ function artifactUnits(artifact) {
 	return [];
 }
 
+const EXTRA_WS_RE = /[\s\u00A0\u200B\uFEFF]/u;
+const SMART_DQUOTE_RE = /[“”„‟]/gu;
+const SMART_SQUOTE_RE = /[‘’‚‛]/gu;
+const SMART_DASH_RE = /[–—]/gu;
+const WS_COLLAPSE_RE = /\s+/gu;
+const artifactNormUnitCache = new WeakMap();
+const artifactCompareCache = new WeakMap();
+
+function isAsciiWs(code) {
+	return code === 32 || (code >= 9 && code <= 13);
+}
+
+function isEscapableAscii(code) {
+	return code === 37 || code === 95 || code === 38 || code === 123 || code === 125 || code === 35 || code === 36;
+}
+
+function unitCacheKey(unit) {
+	const loc = unit.locatorBase;
+	if (loc.kind === "page_text") return `p:${loc.page}`;
+	if (loc.kind === "section_text") return `s:${loc.section}`;
+	return "t";
+}
+
+function getCachedNormalizedUnit(artifact, unit) {
+	if (!artifact || typeof artifact !== "object") return normalizeWithIndexMap(unit.text);
+	let map = artifactNormUnitCache.get(artifact);
+	if (!map) {
+		map = new Map();
+		artifactNormUnitCache.set(artifact, map);
+	}
+	const key = unitCacheKey(unit);
+	const hit = map.get(key);
+	if (hit && hit.text === unit.text) return hit.mapped;
+	const mapped = normalizeWithIndexMap(unit.text);
+	map.set(key, { text: unit.text, mapped });
+	return mapped;
+}
+
+function getCachedCompareUnit(artifact, unit) {
+	if (!artifact || typeof artifact !== "object") return normalizeForComparison(unit.text);
+	let map = artifactCompareCache.get(artifact);
+	if (!map) {
+		map = new Map();
+		artifactCompareCache.set(artifact, map);
+	}
+	const key = unitCacheKey(unit);
+	const hit = map.get(key);
+	if (hit && hit.text === unit.text) return hit.norm;
+	const norm = normalizeForComparison(unit.text);
+	map.set(key, { text: unit.text, norm });
+	return norm;
+}
+
 function normalizeWithIndexMap(text) {
-	const chars = [];
+	const len = text.length;
+	const parts = [];
 	const origStart = [];
 	const origEnd = [];
 	let pendingSpaceStart = -1;
 	let pendingSpaceEnd = -1;
 	const flushSpace = () => {
-		if (pendingSpaceStart >= 0 && chars.length > 0) {
-			chars.push(" ");
+		if (pendingSpaceStart >= 0 && origStart.length > 0) {
+			parts.push(" ");
 			origStart.push(pendingSpaceStart);
 			origEnd.push(pendingSpaceEnd);
 		}
 		pendingSpaceStart = -1;
 		pendingSpaceEnd = -1;
 	};
-	for (let i = 0; i < text.length; ) {
+	for (let i = 0; i < len; ) {
+		const code = text.charCodeAt(i);
+		if (code < 128) {
+			if (isAsciiWs(code)) {
+				if (pendingSpaceStart < 0) pendingSpaceStart = i;
+				pendingSpaceEnd = i + 1;
+				i += 1;
+				continue;
+			}
+			if (code === 92) {
+				let slashEnd = i + 1;
+				while (slashEnd < len && text.charCodeAt(slashEnd) === 92) slashEnd += 1;
+				if (slashEnd < len && isEscapableAscii(text.charCodeAt(slashEnd))) {
+					flushSpace();
+					parts.push(text[slashEnd]);
+					origStart.push(i);
+					origEnd.push(slashEnd + 1);
+					i = slashEnd + 1;
+					continue;
+				}
+			}
+			flushSpace();
+			const runStart = i;
+			while (i < len) {
+				const c = text.charCodeAt(i);
+				if (c >= 128 || isAsciiWs(c) || c === 92) break;
+				origStart.push(i);
+				origEnd.push(i + 1);
+				i += 1;
+			}
+			if (i === runStart) {
+				parts.push("\\");
+				origStart.push(i);
+				origEnd.push(i + 1);
+				i += 1;
+			} else {
+				parts.push(text.slice(runStart, i));
+			}
+			continue;
+		}
 		const cp = text.codePointAt(i);
 		const step = cp > 0xffff ? 2 : 1;
-		const rawCh = text.slice(i, i + step);
-		if (rawCh === "\u00AD") {
+		if (cp === 0x00ad) {
 			i += step;
 			continue;
 		}
-		if (/[\s\u00A0\u200B\uFEFF]/u.test(rawCh)) {
+		const rawCh = text.slice(i, i + step);
+		if (cp === 0x00a0 || cp === 0x200b || cp === 0xfeff || EXTRA_WS_RE.test(rawCh)) {
 			if (pendingSpaceStart < 0) pendingSpaceStart = i;
 			pendingSpaceEnd = i + step;
 			i += step;
 			continue;
 		}
-		if (rawCh === "\\") {
-			let slashEnd = i;
-			while (slashEnd < text.length && text[slashEnd] === "\\") slashEnd += 1;
-			const escapedCh = text[slashEnd];
-			if (escapedCh && /[%_&{}#$]/u.test(escapedCh)) {
-				flushSpace();
-				chars.push(escapedCh);
-				origStart.push(i);
-				origEnd.push(slashEnd + 1);
-				i = slashEnd + 1;
-				continue;
-			}
-		}
 		flushSpace();
 		const mapped = rawCh
 			.normalize("NFC")
-			.replace(/[“”„‟]/gu, '"')
-			.replace(/[‘’‚‛]/gu, "'")
-			.replace(/[–—]/gu, "-");
+			.replace(SMART_DQUOTE_RE, '"')
+			.replace(SMART_SQUOTE_RE, "'")
+			.replace(SMART_DASH_RE, "-");
 		for (const outCh of mapped) {
-			chars.push(outCh);
+			parts.push(outCh);
 			origStart.push(i);
 			origEnd.push(i + step);
 		}
 		i += step;
 	}
-	return { normalized: chars.join(""), origStart, origEnd };
+	return { normalized: parts.join(""), origStart, origEnd };
 }
 
 function formatMatchSnippet(unitText, start, end, radius = 40) {
@@ -180,9 +260,9 @@ function formatMatchSnippet(unitText, start, end, radius = 40) {
 	const afterEnd = Math.min(unitText.length, end + radius);
 	const prefix = beforeStart > 0 ? "…" : "";
 	const suffix = afterEnd < unitText.length ? "…" : "";
-	const before = unitText.slice(beforeStart, start).replace(/\s+/gu, " ");
-	const matched = unitText.slice(start, end).replace(/\s+/gu, " ");
-	const after = unitText.slice(end, afterEnd).replace(/\s+/gu, " ");
+	const before = unitText.slice(beforeStart, start).replace(WS_COLLAPSE_RE, " ");
+	const matched = unitText.slice(start, end).replace(WS_COLLAPSE_RE, " ");
+	const after = unitText.slice(end, afterEnd).replace(WS_COLLAPSE_RE, " ");
 	return `${prefix}${before}«${matched}»${after}${suffix}`;
 }
 
@@ -286,70 +366,72 @@ export function locateQuoteInArtifact(artifact, quote, options = {}) {
 		}
 		return buildAmbiguousResult(matches, false);
 	}
-	const normQuote = normalizeWithIndexMap(quoteText.trim()).normalized;
-	if (options.allowNormalizedSnap === true && normQuote.length > 0) {
-		const snapMatches = [];
-		for (const unit of units) {
-			const mapped = normalizeWithIndexMap(unit.text);
-			let from = 0;
-			while (from <= mapped.normalized.length - normQuote.length) {
-				const idx = mapped.normalized.indexOf(normQuote, from);
-				if (idx < 0) break;
-				const start = mapped.origStart[idx];
-				const end = mapped.origEnd[idx + normQuote.length - 1];
-				const canonicalQuote = unit.text.slice(start, end);
-				snapMatches.push({
-					locator: { ...unit.locatorBase, start, end },
-					canonicalQuote,
-					unitText: unit.text,
-				});
-				from = idx + 1;
+	if (options.allowNormalizedSnap === true) {
+		const normQuote = normalizeWithIndexMap(quoteText.trim()).normalized;
+		if (normQuote.length > 0) {
+			const snapMatches = [];
+			for (const unit of units) {
+				const mapped = getCachedNormalizedUnit(artifact, unit);
+				let from = 0;
+				while (from <= mapped.normalized.length - normQuote.length) {
+					const idx = mapped.normalized.indexOf(normQuote, from);
+					if (idx < 0) break;
+					const start = mapped.origStart[idx];
+					const end = mapped.origEnd[idx + normQuote.length - 1];
+					const canonicalQuote = unit.text.slice(start, end);
+					snapMatches.push({
+						locator: { ...unit.locatorBase, start, end },
+						canonicalQuote,
+						unitText: unit.text,
+					});
+					from = idx + 1;
+				}
 			}
-		}
-		if (snapMatches.length === 1) {
-			if (hasOccurrence && occurrence >= snapMatches.length) {
-				return {
-					ok: false,
-					reason: `Belirtilen occurrence (${occurrence}) geçersiz; yalnızca 1 normalize eşleşme bulundu (geçerli aralık: 0..0).`,
-					matchCount: 1,
-				};
-			}
-			const hit = snapMatches[0];
-			return {
-				ok: true,
-				locator: hit.locator,
-				quoteHash: sha256(hit.canonicalQuote),
-				canonicalQuote: hit.canonicalQuote,
-				normalizedMatch: true,
-			};
-		}
-		if (snapMatches.length > 1) {
-			if (hasOccurrence) {
-				if (occurrence >= snapMatches.length) {
+			if (snapMatches.length === 1) {
+				if (hasOccurrence && occurrence >= snapMatches.length) {
 					return {
 						ok: false,
-						reason: `Belirtilen occurrence (${occurrence}) sınır dışında; ${snapMatches.length} normalize eşleşme bulundu (geçerli aralık: 0..${snapMatches.length - 1}). ${formatAmbiguousReason(snapMatches, true)}`,
-						matchCount: snapMatches.length,
+						reason: `Belirtilen occurrence (${occurrence}) geçersiz; yalnızca 1 normalize eşleşme bulundu (geçerli aralık: 0..0).`,
+						matchCount: 1,
 					};
 				}
-				const hit = snapMatches[occurrence];
+				const hit = snapMatches[0];
 				return {
 					ok: true,
 					locator: hit.locator,
 					quoteHash: sha256(hit.canonicalQuote),
 					canonicalQuote: hit.canonicalQuote,
 					normalizedMatch: true,
-					occurrence,
-					matchCount: snapMatches.length,
 				};
 			}
-			return buildAmbiguousResult(snapMatches, true);
+			if (snapMatches.length > 1) {
+				if (hasOccurrence) {
+					if (occurrence >= snapMatches.length) {
+						return {
+							ok: false,
+							reason: `Belirtilen occurrence (${occurrence}) sınır dışında; ${snapMatches.length} normalize eşleşme bulundu (geçerli aralık: 0..${snapMatches.length - 1}). ${formatAmbiguousReason(snapMatches, true)}`,
+							matchCount: snapMatches.length,
+						};
+					}
+					const hit = snapMatches[occurrence];
+					return {
+						ok: true,
+						locator: hit.locator,
+						quoteHash: sha256(hit.canonicalQuote),
+						canonicalQuote: hit.canonicalQuote,
+						normalizedMatch: true,
+						occurrence,
+						matchCount: snapMatches.length,
+					};
+				}
+				return buildAmbiguousResult(snapMatches, true);
+			}
 		}
 	}
 	const normalizedQuote = normalizeForComparison(quoteText);
 	if (normalizedQuote.length > 0) {
 		for (const unit of units) {
-			if (normalizeForComparison(unit.text).includes(normalizedQuote)) {
+			if (getCachedCompareUnit(artifact, unit).includes(normalizedQuote)) {
 				return {
 					ok: false,
 					reason: "Alıntı birebir eşleşmedi (boşluk/NFC farkı var); snapshot metnindeki birebir yazımı kullanın.",

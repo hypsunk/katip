@@ -98,9 +98,11 @@ export function readChannelReceipts({ workspace, slug, runId, since }) {
 	const path = join(resolve(workspace), CHANNEL_LEDGER_RELATIVE);
 	if (!existsSync(path)) return [];
 	const sinceMs = typeof since === "string" ? Date.parse(since) : Number.NaN;
+	const canPrefilterRunId = typeof runId === "string" && runId.length > 0 && /^[\x20-\x21\x23-\x5b\x5d-\x7e]+$/.test(runId);
 	const entries = [];
 	for (const line of readFileSync(path, "utf8").split("\n")) {
 		if (!line.trim()) continue;
+		if (canPrefilterRunId && !line.includes(runId)) continue;
 		let entry;
 		try {
 			entry = JSON.parse(line);
@@ -117,8 +119,9 @@ export function readChannelReceipts({ workspace, slug, runId, since }) {
 			entries.push(entry);
 			continue;
 		}
-		if (entry.run == null && Number.isFinite(sinceMs) && Number.isFinite(Date.parse(entry.ts)) && Date.parse(entry.ts) >= sinceMs) {
-			entries.push(entry);
+		if (entry.run == null && Number.isFinite(sinceMs)) {
+			const tsMs = Date.parse(entry.ts);
+			if (Number.isFinite(tsMs) && tsMs >= sinceMs) entries.push(entry);
 		}
 	}
 	return entries;

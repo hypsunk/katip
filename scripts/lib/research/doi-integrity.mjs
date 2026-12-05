@@ -41,6 +41,10 @@ const CROSSREF_BATCH_MAX_ATTEMPTS = 3;
 const CROSSREF_RETRY_BASE_DELAY_MS = 1000;
 const CROSSREF_RETRY_MAX_DELAY_MS = 10_000;
 const DOI_LESS_CONCURRENCY = 3;
+const OPENALEX_BATCH_CONCURRENCY = 2;
+const EUROPE_PMC_BATCH_CONCURRENCY = 2;
+const JOURNAL_VALIDATION_CONCURRENCY = 4;
+const RW_DATE_RE = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/;
 
 export class IntegrityRequestError extends Error {
 	constructor(message, status, retryAfterMs) {
@@ -265,7 +269,11 @@ export async function fetchCrossrefBatch(dois, options = {}) {
 
 	if (lastError) {
 		if (isHttpStatus(lastError, 400)) {
-			for (const d of batchDois) { const msg = await fetchCrossrefMessage(d, options); if (msg) map.set(d.toLowerCase(), msg); }
+			await runWithConcurrency(batchDois, CROSSREF_BATCH_CONCURRENCY, async (d) => {
+				if (options.signal?.aborted) throw options.signal.reason ?? new Error("Aborted");
+				const msg = await fetchCrossrefMessage(d, options);
+				if (msg) map.set(d.toLowerCase(), msg);
+			});
 			return map;
 		}
 		throw new Error(`Crossref toplu kaydı alınamadı (${batchDois.length} DOI). ${errMsg(lastError)}`);
@@ -350,7 +358,9 @@ export async function fetchOpenAlexDoiBatch(dois, options = {}) {
 	if (!dois.length) return map;
 	const mailto = stringValue(options.mailto);
 	const apiKey = stringValue(options.openAlexApiKey) ?? stringValue(process.env.OPENALEX_API_KEY);
-	for (const chunk of chunkArray(dois, OPENALEX_DOI_CHUNK_SIZE)) {
+	const chunks = chunkArray(dois, OPENALEX_DOI_CHUNK_SIZE);
+	await runWithConcurrency(chunks, OPENALEX_BATCH_CONCURRENCY, async (chunk) => {
+		if (options.signal?.aborted) throw options.signal.reason ?? new Error("Aborted");
 		const url = new URL(`${OPENALEX_BASE}/works`);
 		url.search = new URLSearchParams({
 			filter: `doi:${chunk.map((d) => `https://doi.org/${d}`).join("|")}`,
@@ -362,18 +372,18 @@ export async function fetchOpenAlexDoiBatch(dois, options = {}) {
 		const safeUrl = new URL(url.toString());
 		if (safeUrl.searchParams.has("api_key")) safeUrl.searchParams.set("api_key", "[redacted]");
 		options.endpoints?.push(safeUrl.toString());
-		const payload = await fetchJson(url, {
+		const payload = await runPaced(options.pacer, 150, () => fetchJson(url, {
 			fetchFn: options.fetchFn,
 			timeoutMs: options.timeoutMs,
 			signal: options.signal,
 			headers: crossrefHeaders(mailto),
-		});
+		}));
 		for (const work of arrayValue(recordValue(payload).results)) {
 			const msg = convertOpenAlexWorkToCrossrefMessage(work);
 			const key = stringValue(msg.DOI)?.toLowerCase();
 			if (key) map.set(key, msg);
 		}
-	}
+	});
 	return map;
 }
 
@@ -532,45 +542,135 @@ export async function downloadRetractionWatch(cachePath, options = {}) {
 	} finally { clearTimeout(timeout); }
 }
 
-function parseCsv(text) {
-	const rows = [];
-	let row = [], field = "", quoted = false;
-	for (let i = 0; i < text.length; i += 1) {
-		const ch = text[i];
-		if (quoted) {
-			if (ch === '"' && text[i + 1] === '"') { field += '"'; i += 1; }
-			else if (ch === '"') quoted = false;
-			else field += ch;
-		} else if (ch === '"') quoted = true;
-		else if (ch === ",") { row.push(field); field = ""; }
-		else if (ch === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
-		else if (ch !== "\r") field += ch;
-	}
-	if (field || row.length) { row.push(field); rows.push(row); }
-	return rows;
-}
-
 function retractionWatchDate(value) {
 	if (!value) return undefined;
-	const m = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/.exec(value.trim());
-	return m ? `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}` : value.trim() || undefined;
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	const m = RW_DATE_RE.exec(trimmed);
+	return m ? `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}` : trimmed;
+}
+
+/** Tek geçişte yalnızca istenen sütunları dilimleyerek okuyan akışlı CSV tarayıcısı. */
+function scanCsvRow(text, startPos, wantedCols, outCells) {
+	const len = text.length;
+	let i = startPos;
+	let colIdx = 0;
+	let hasAny = false;
+	while (i < len) {
+		const capture = wantedCols === null || wantedCols.has(colIdx);
+		let value = "";
+		let quoted = false;
+		let segStart = i;
+		let fieldHasChars = false;
+		let endedOnComma = false;
+		while (i < len) {
+			const code = text.charCodeAt(i);
+			if (quoted) {
+				if (code === 34) {
+					if (text.charCodeAt(i + 1) === 34) {
+						if (capture) value += text.slice(segStart, i + 1);
+						i += 2;
+						segStart = i;
+						fieldHasChars = true;
+						continue;
+					}
+					if (capture && i > segStart) value += text.slice(segStart, i);
+					quoted = false;
+					i += 1;
+					segStart = i;
+					continue;
+				}
+				fieldHasChars = true;
+				i += 1;
+				continue;
+			}
+			if (code === 34) {
+				if (capture && i > segStart) value += text.slice(segStart, i);
+				quoted = true;
+				i += 1;
+				segStart = i;
+				continue;
+			}
+			if (code === 44) {
+				if (capture && i > segStart) value += text.slice(segStart, i);
+				if (wantedCols === null) outCells.push(value);
+				else if (capture) outCells[colIdx] = value;
+				hasAny = true;
+				endedOnComma = true;
+				colIdx += 1;
+				i += 1;
+				segStart = i;
+				break;
+			}
+			if (code === 10) {
+				if (capture && i > segStart) value += text.slice(segStart, i);
+				if (wantedCols === null) outCells.push(value);
+				else if (capture) outCells[colIdx] = value;
+				return { nextPos: i + 1, hasRow: true };
+			}
+			if (code === 13) {
+				if (capture && i > segStart) value += text.slice(segStart, i);
+				i += 1;
+				segStart = i;
+				continue;
+			}
+			fieldHasChars = true;
+			i += 1;
+		}
+		if (i >= len) {
+			if (endedOnComma) {
+				if (wantedCols === null) outCells.push("");
+				else if (wantedCols.has(colIdx)) outCells[colIdx] = "";
+				return { nextPos: i, hasRow: true };
+			}
+			if (capture && i > segStart) value += text.slice(segStart, i);
+			if (fieldHasChars || hasAny) {
+				if (wantedCols === null) outCells.push(value);
+				else if (capture) outCells[colIdx] = value;
+				return { nextPos: i, hasRow: true };
+			}
+			return { nextPos: i, hasRow: false };
+		}
+	}
+	return { nextPos: len, hasRow: false };
 }
 
 export function retractionWatchIndexFromCsv(text) {
-	const rows = parseCsv(text);
-	const header = (rows.shift() ?? []).map((cell) => cell.replace(/^\uFEFF/, "").trim().toLowerCase());
+	const index = new Map();
+	if (typeof text !== "string" || text.length === 0) return index;
+	const headerRaw = [];
+	const first = scanCsvRow(text, 0, null, headerRaw);
+	if (!first.hasRow) return index;
+	const header = headerRaw.map((cell) => cell.replace(/^\uFEFF/, "").trim().toLowerCase());
 	const col = (...names) => header.findIndex((c) => names.includes(c));
 	const doiCol = col("originalpaperdoi");
-	const index = new Map();
 	if (doiCol === -1) return index;
-	const [reasonCol, natureCol, noticeDoiCol, dateCol] = [col("reason"), col("retractionnature"), col("retractiondoi"), col("retractiondate", "date")];
-	const cell = (row, pos) => (pos < 0 ? undefined : stringValue(row[pos]));
-	for (const row of rows) {
-		const rawDoi = cell(row, doiCol);
+	const reasonCol = col("reason");
+	const natureCol = col("retractionnature");
+	const noticeDoiCol = col("retractiondoi");
+	const dateCol = col("retractiondate", "date");
+	const wantedCols = new Set([doiCol]);
+	if (reasonCol >= 0) wantedCols.add(reasonCol);
+	if (natureCol >= 0) wantedCols.add(natureCol);
+	if (noticeDoiCol >= 0) wantedCols.add(noticeDoiCol);
+	if (dateCol >= 0) wantedCols.add(dateCol);
+	const cellBuf = {};
+	const readCell = (pos) => (pos < 0 ? undefined : stringValue(cellBuf[pos]));
+	let pos = first.nextPos;
+	while (pos < text.length) {
+		cellBuf[doiCol] = undefined;
+		if (reasonCol >= 0) cellBuf[reasonCol] = undefined;
+		if (natureCol >= 0) cellBuf[natureCol] = undefined;
+		if (noticeDoiCol >= 0) cellBuf[noticeDoiCol] = undefined;
+		if (dateCol >= 0) cellBuf[dateCol] = undefined;
+		const step = scanCsvRow(text, pos, wantedCols, cellBuf);
+		pos = step.nextPos;
+		if (!step.hasRow) break;
+		const rawDoi = readCell(doiCol);
 		const doi = rawDoi ? (normalizeIntegrityDoi(rawDoi) ?? rawDoi.toLowerCase()) : undefined;
 		if (!doi) continue;
-		const reason = cell(row, reasonCol), nature = cell(row, natureCol);
-		const noticeDoi = cell(row, noticeDoiCol)?.toLowerCase(), date = retractionWatchDate(cell(row, dateCol));
+		const reason = readCell(reasonCol), nature = readCell(natureCol);
+		const noticeDoi = readCell(noticeDoiCol)?.toLowerCase(), date = retractionWatchDate(readCell(dateCol));
 		const nextEntry = { ...(reason ? { reason } : {}), ...(nature ? { nature } : {}), ...(noticeDoi ? { noticeDoi } : {}), ...(date ? { date } : {}) };
 		const prevEntry = index.get(doi);
 		const prevRank = prevEntry?.nature ? (STATUS_RANK[noticeStatus(prevEntry.nature)] ?? 0) : -1;
@@ -584,13 +684,24 @@ let retractionWatchMemo;
 const rwOutcome = (index, cachePath, fromCache, note) => ({ index, loaded: Boolean(index), count: index?.size ?? 0, cachePath, fromCache, ...(note ? { note } : {}) });
 
 function readCachedIndex(cachePath) {
-	const stat = statSync(cachePath);
-	if (retractionWatchMemo && retractionWatchMemo.path === cachePath && retractionWatchMemo.mtimeMs === stat.mtimeMs && retractionWatchMemo.size === stat.size) {
+	const stat = statSync(cachePath, { bigint: true });
+	if (
+		retractionWatchMemo &&
+		retractionWatchMemo.path === cachePath &&
+		retractionWatchMemo.mtimeNs === stat.mtimeNs &&
+		retractionWatchMemo.size === stat.size &&
+		retractionWatchMemo.ino === stat.ino
+	) {
 		return retractionWatchMemo.index;
 	}
 	const index = retractionWatchIndexFromCsv(readFileSync(cachePath, "utf8"));
-	retractionWatchMemo = { index, path: cachePath, mtimeMs: stat.mtimeMs, size: stat.size };
+	retractionWatchMemo = { index, path: cachePath, mtimeNs: stat.mtimeNs, size: stat.size, ino: stat.ino };
 	return index;
+}
+
+/** Yerel Retraction Watch CSV dosyasını `(path, mtime, size, ino)` önbelleğiyle senkron okur. */
+export function readCachedRetractionWatchIndex(cachePath) {
+	return readCachedIndex(cachePath);
 }
 
 const WINDOWS_ROOTED_PATH_RE = /^[A-Za-z]:[\\/]/u;
@@ -888,16 +999,17 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 
 		const runEuropePmc = async () => {
 			if (!checkEuropePmc || !europePmcDois.length) return;
-			for (const chunk of chunkArray(europePmcDois, europePmcBatchSize)) {
+			const chunks = chunkArray(europePmcDois, europePmcBatchSize);
+			await runWithConcurrency(chunks, EUROPE_PMC_BATCH_CONCURRENCY, async (chunk) => {
 				throwIfAborted();
 				try {
-					const batchMap = await fetchEuropePmcBatch(chunk, { fetchFn, timeoutMs: europePmcTimeoutMs, synonym: "FALSE", signal });
+					const batchMap = await runPaced(options.pacer, 150, () => fetchEuropePmcBatch(chunk, { fetchFn, timeoutMs: europePmcTimeoutMs, synonym: "FALSE", signal }));
 					for (const doi of chunk) europePmcMap.set(doi, { state: "ok", result: batchMap.get(doi) });
 				} catch (error) {
 					const msg = errMsg(error);
 					for (const doi of chunk) { europePmcErrors += 1; europePmcMap.set(doi, { state: "error", error: msg }); }
 				}
-			}
+			});
 		};
 
 		const runDoiLess = async () => {
@@ -930,19 +1042,40 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		not_found: "notFound", unverified: "unverified", metadata_mismatch: "metadataMismatch",
 	};
 	const results = [];
-	const journalOpts = { offlineOnly, checkJournalStatus, fetchFn, mailto, timeoutMs, pacer: options.pacer };
+	const journalLookupCache = new Map();
+	const journalOpts = { offlineOnly, checkJournalStatus, fetchFn, mailto, timeoutMs, pacer: options.pacer, signal, lookupCache: journalLookupCache };
+	const journalResultsByIdx = new Map();
+	if (checkJournals) {
+		const journalTasks = [];
+		for (const item of prepared) {
+			if (!item.doi) {
+				if (item.entry.issn || item.entry.ISSN || (checkJournalStatus && !offlineOnly && (item.entry.venue || item.entry.journal))) {
+					journalTasks.push({ idx: item.idx, entry: item.entry, message: undefined, opts: journalOpts });
+				}
+			} else {
+				const cr = crossrefMap.get(item.doi);
+				if (cr?.message || item.entry.issn || item.entry.ISSN) {
+					journalTasks.push({ idx: item.idx, entry: item.entry, message: cr?.message, opts: { ...journalOpts, registry: cr?.registry, doi: item.doi } });
+				}
+			}
+		}
+		if (journalTasks.length > 0) {
+			const concurrency = !offlineOnly && checkJournalStatus ? JOURNAL_VALIDATION_CONCURRENCY : 1;
+			await runWithConcurrency(journalTasks, concurrency, async (task) => {
+				throwIfAborted();
+				journalResultsByIdx.set(task.idx, await validateEntryJournal(task.entry, task.message, task.opts));
+			});
+		}
+	}
 
 	for (const item of prepared) {
 		if (!item.doi) {
 			const fuzzy = doiLessMap.get(item.idx);
 			const notices = [];
-			let journalCheck;
-			if (checkJournals && (item.entry.issn || item.entry.ISSN || (checkJournalStatus && !offlineOnly && (item.entry.venue || item.entry.journal)))) {
-				journalCheck = await validateEntryJournal(item.entry, undefined, journalOpts);
-				if (!journalCheck.ok) {
-					summary.journalWarnings += 1;
-					for (const issue of journalCheck.issues) notices.push({ type: issue.code, label: issue.message, source: "journal-validation" });
-				}
+			const journalCheck = journalResultsByIdx.get(item.idx);
+			if (journalCheck && !journalCheck.ok) {
+				summary.journalWarnings += 1;
+				for (const issue of journalCheck.issues) notices.push({ type: issue.code, label: issue.message, source: "journal-validation" });
 			}
 			if (!fuzzy) {
 				summary.unverified += 1;
@@ -1000,14 +1133,12 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 			}
 		}
 		let journalCheck;
-		if (checkJournals && (cr?.message || item.entry.issn || item.entry.ISSN)) {
-			const jRes = await validateEntryJournal(item.entry, cr?.message, { ...journalOpts, registry: cr?.registry, doi: item.doi });
-			if (!jRes.ok || jRes.claimedVenue || jRes.rawIssn || jRes.crossrefJournal) {
-				journalCheck = jRes;
-				if (!jRes.ok) {
-					summary.journalWarnings += 1;
-					for (const issue of jRes.issues) notices.push({ type: issue.code, label: issue.message, source: "journal-validation" });
-				}
+		const jRes = journalResultsByIdx.get(item.idx);
+		if (jRes && (!jRes.ok || jRes.claimedVenue || jRes.rawIssn || jRes.crossrefJournal)) {
+			journalCheck = jRes;
+			if (!jRes.ok) {
+				summary.journalWarnings += 1;
+				for (const issue of jRes.issues) notices.push({ type: issue.code, label: issue.message, source: "journal-validation" });
 			}
 		}
 		summary[summaryKey[status]] += 1;

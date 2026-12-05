@@ -11,12 +11,25 @@ const HASH_REF_RE = /(?:^|[\s(,#])#(\d+)\b/gu;
 const PAREN_GROUP_RE = /\(([^()]{3,240})\)/gu;
 const NARRATIVE_CITE_RE = /(?<![\p{L}\p{N}_])((?:(?:van|von|de|del|della|di|da|du|la|le|der|den|ter|ten)\s+){0,2}\p{Lu}[\p{L}'’\-]+(?:\s+(?:ve|&|and)\s+(?:(?:van|von|de|del|della|di|da|du|la|le|der|den|ter|ten)\s+){0,2}\p{Lu}[\p{L}'’\-]+|\s+(?:vd\.|et\s+al\.|ve\s+ark\.))?)(?:['’]\p{L}+)?\s*\(\s*((?:1[89]|20)\d{2}[a-z]?(?:\s*,\s*(?:1[89]|20)\d{2}[a-z]?)*)(?:[^()]{0,40})\)/gu;
 
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/u;
+const MD_IMG_RE = /!\[[^\]]*\]\([^)]*\)/gu;
+const MD_LINK_RE = /\[([^\]]*)\]\([^)]*\)/gu;
+const YEAR_SINGLE_RE = /\b(?:1[89]|20)\d{2}[a-z]?\b/u;
+const TABLE_SEP_CELL_RE = /^:?-{3,}:?$/u;
+const buildCaptionPatterns = (kind) => [
+	new RegExp(`^\\s*(?:>\\s*)?(?:#{1,6}\\s+)?(?:\\*\\*|__|\\*|_)\\s*(?:${kind})\\s+(\\d+)(?:\\s*[.:—–-])?\\s*(?:\\*\\*|__|\\*|_)(?:\\s|$|[.:—–-])`, "iu"),
+	new RegExp(`^\\s*(?:>\\s*)?(?:#{1,6}\\s+)?(?:${kind})\\s+(\\d+)\\s*[.:—–-](?:\\s|$)`, "iu"),
+	new RegExp(`^\\s*#{1,6}\\s+(?:${kind})\\s+(\\d+)\\s*$`, "iu"),
+];
+const FIG_CAPTION_PATTERNS = buildCaptionPatterns("Şekil|Figure");
+const TBL_CAPTION_PATTERNS = buildCaptionPatterns("Tablo|Table");
+
 function foldTr(text) {
 	return String(text ?? "").toLocaleLowerCase("tr-TR").replace(/\s+/gu, " ").trim();
 }
 
 function stepFence(line, fence) {
-	const match = line.match(/^ {0,3}(`{3,}|~{3,})/u);
+	const match = FENCE_RE.exec(line);
 	if (!match) return { fence, toggled: false };
 	const mark = match[1];
 	if (!fence) return { fence: { char: mark[0], len: mark.length }, toggled: true };
@@ -25,6 +38,7 @@ function stepFence(line, fence) {
 }
 
 function stripInlineCode(line) {
+	if (!line.includes("`")) return line;
 	let out = "";
 	for (let i = 0; i < line.length;) {
 		if (line[i] !== "`") { out += line[i]; i += 1; continue; }
@@ -264,7 +278,7 @@ function extractBodyHashNumbers(bodyText) {
 }
 
 function extractAuthorYearCitations(bodyText) {
-	const scrubbed = bodyText.replace(/!\[[^\]]*\]\([^)]*\)/gu, " ").replace(/\[([^\]]*)\]\([^)]*\)/gu, "$1");
+	const scrubbed = bodyText.replace(MD_IMG_RE, " ").replace(MD_LINK_RE, "$1");
 	const citations = [];
 	const pushSegment = (authorPart, years) => {
 		const folded = foldTr(authorPart.replace(/[.,;:]+/gu, " "));
@@ -275,7 +289,7 @@ function extractAuthorYearCitations(bodyText) {
 	for (const match of scrubbed.matchAll(PAREN_GROUP_RE)) {
 		for (const seg of match[1].split(";")) {
 			const years = [...seg.matchAll(YEAR_RE)].map((m) => m[1]);
-			const idx = years.length > 0 ? seg.search(/\b(?:1[89]|20)\d{2}[a-z]?\b/u) : -1;
+			const idx = years.length > 0 ? seg.search(YEAR_SINGLE_RE) : -1;
 			if (idx > 0) pushSegment(seg.slice(0, idx), years);
 		}
 	}
@@ -286,23 +300,39 @@ function extractAuthorYearCitations(bodyText) {
 	return citations;
 }
 
-function isAuthorYearCited(entry, citations) {
-	if (!entry.surnameFolded || !entry.year) return false;
-	const baseYear = entry.year.slice(0, 4);
-	const isMulti = entry.surnameFolded.includes(" ");
-	const phraseRe = isMulti ? new RegExp(`(?:^|\\s)${entry.surnameFolded.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?:$|\\s)`, "u") : null;
-	return citations.some((c) => (c.year === entry.year || c.baseYear === baseYear)
-		&& (isMulti ? phraseRe.test(c.folded) : c.words.has(entry.surnameFolded)));
+function indexCitationsByBaseYear(citations) {
+	const byYear = new Map();
+	for (let i = 0; i < citations.length; i += 1) {
+		const c = citations[i];
+		let list = byYear.get(c.baseYear);
+		if (!list) {
+			list = [];
+			byYear.set(c.baseYear, list);
+		}
+		list.push(c);
+	}
+	return byYear;
 }
 
-function matchLineCaption(line, kind) {
-	const patterns = [
-		new RegExp(`^\\s*(?:>\\s*)?(?:#{1,6}\\s+)?(?:\\*\\*|__|\\*|_)\\s*(?:${kind})\\s+(\\d+)(?:\\s*[.:—–-])?\\s*(?:\\*\\*|__|\\*|_)(?:\\s|$|[.:—–-])`, "iu"),
-		new RegExp(`^\\s*(?:>\\s*)?(?:#{1,6}\\s+)?(?:${kind})\\s+(\\d+)\\s*[.:—–-](?:\\s|$)`, "iu"),
-		new RegExp(`^\\s*#{1,6}\\s+(?:${kind})\\s+(\\d+)\\s*$`, "iu"),
-	];
-	for (const re of patterns) {
-		const m = re.exec(line);
+function isAuthorYearCited(entry, citationsByYear) {
+	if (!entry.surnameFolded || !entry.year) return false;
+	const baseYear = entry.year.slice(0, 4);
+	const bucket = citationsByYear.get(baseYear);
+	if (!bucket || bucket.length === 0) return false;
+	const isMulti = entry.surnameFolded.includes(" ");
+	const phraseRe = isMulti ? new RegExp(`(?:^|\\s)${entry.surnameFolded.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?:$|\\s)`, "u") : null;
+	for (let i = 0; i < bucket.length; i += 1) {
+		const c = bucket[i];
+		if ((c.year === entry.year || c.baseYear === baseYear) && (isMulti ? phraseRe.test(c.folded) : c.words.has(entry.surnameFolded))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function matchLineCaption(line, patterns) {
+	for (let i = 0; i < patterns.length; i += 1) {
+		const m = patterns[i].exec(line);
 		if (m) return { num: Number.parseInt(m[1], 10), endIdx: m[0].length };
 	}
 	return null;
@@ -316,7 +346,7 @@ function isTableRow(line) {
 function isTableSeparator(line) {
 	if (!isTableRow(line)) return false;
 	const cells = line.trim().replace(/^\|/u, "").replace(/\|$/u, "").split("|").map((c) => c.trim());
-	return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/u.test(c));
+	return cells.length > 0 && cells.every((c) => TABLE_SEP_CELL_RE.test(c));
 }
 
 function countMarkdownTables(lines) {
@@ -334,21 +364,26 @@ function countMarkdownTables(lines) {
 function extractFiguresAndTables(bodyLines) {
 	const figureCaptions = [], tableCaptions = [], figureRefs = new Set(), tableRefs = new Set();
 	for (const line of bodyLines) {
-		for (const m of line.matchAll(IMG_FIG_CAPTION_RE)) {
-			const n = Number.parseInt(m[1], 10);
-			if (n > 0) figureCaptions.push(n);
+		const hasImg = line.includes("![");
+		if (hasImg) {
+			for (const m of line.matchAll(IMG_FIG_CAPTION_RE)) {
+				const n = Number.parseInt(m[1], 10);
+				if (n > 0) figureCaptions.push(n);
+			}
 		}
-		let forFig = line.replace(/!\[[^\]]*\]\([^)]*\)/gu, " ");
+		let forFig = hasImg ? line.replace(MD_IMG_RE, " ") : line;
 		let forTbl = forFig;
-		const figCap = matchLineCaption(forFig, "Şekil|Figure");
+		const figCap = matchLineCaption(forFig, FIG_CAPTION_PATTERNS);
 		if (figCap && figCap.num > 0) { figureCaptions.push(figCap.num); forFig = forFig.slice(figCap.endIdx); }
-		const tblCap = matchLineCaption(forTbl, "Tablo|Table");
+		const tblCap = matchLineCaption(forTbl, TBL_CAPTION_PATTERNS);
 		if (tblCap && tblCap.num > 0) { tableCaptions.push(tblCap.num); forTbl = forTbl.slice(tblCap.endIdx); }
-		for (const m of forFig.replace(/\[([^\]]*)\]\([^)]*\)/gu, "$1").matchAll(FIG_REF_RE)) {
+		const figText = forFig.includes("[") ? forFig.replace(MD_LINK_RE, "$1") : forFig;
+		for (const m of figText.matchAll(FIG_REF_RE)) {
 			const n = Number.parseInt(m[1], 10);
 			if (n > 0) figureRefs.add(n);
 		}
-		for (const m of forTbl.replace(/\[([^\]]*)\]\([^)]*\)/gu, "$1").matchAll(TABLE_REF_RE)) {
+		const tblText = forTbl.includes("[") ? forTbl.replace(MD_LINK_RE, "$1") : forTbl;
+		for (const m of tblText.matchAll(TABLE_REF_RE)) {
 			const n = Number.parseInt(m[1], 10);
 			if (n > 0) tableRefs.add(n);
 		}
@@ -419,10 +454,10 @@ export function checkDocumentConsistency(markdown, options = {}) {
 	}
 
 	// c) Yetim (kullanılmayan) kaynakça girdileri
-	const authorYearCitations = extractAuthorYearCitations(bodyText);
+	const authorYearCitationsByYear = indexCitationsByBaseYear(extractAuthorYearCitations(bodyText));
 	const orphanReferences = [];
 	for (const entry of bibEntries) {
-		const cited = (entry.number !== null && (bracketCitedNumbers.has(entry.number) || hashCitedNumbers.has(entry.number))) || isAuthorYearCited(entry, authorYearCitations);
+		const cited = (entry.number !== null && (bracketCitedNumbers.has(entry.number) || hashCitedNumbers.has(entry.number))) || isAuthorYearCited(entry, authorYearCitationsByYear);
 		if (!cited) {
 			orphanReferences.push(entry.label);
 			const desc = entry.number !== null ? `[${entry.number}]` : `"${entry.label}"`;

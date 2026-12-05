@@ -4,11 +4,32 @@ import { foldTurkish } from "./identity.mjs";
 
 const DIACRITIC_RE = /[çğıİöşüÇĞÖŞÜ\u00C0-\u024F]/u;
 const ORG_WORD_RE = /\b(?:university|universitesi|üniversitesi|institute|enstitusu|enstitüsü|consortium|group|organization|organisation|association|committee|foundation|hospital|hastanesi|center|centre|ministry|bakanligi|bakanlığı|society|council|laboratory|laboratuvari|laboratuvarı|collaboration|network|project|initiative|team|study\s+group)\b/iu;
+const NEED_COLLAPSE_WS_RE = /[^\S ]| {2}/u;
+const WS_MULTI_RE = /\s+/gu;
+const WS_SPLIT_RE = /\s+/u;
+const PAREN_RE = /\s*\([^)]*\)/gu;
+const DOT_COMMA_HYPHEN_RE = /[.,-]+/gu;
+const NON_LETTER_RE = /[^\p{L}]/gu;
+const NON_ALNUM_RE = /[^\p{L}\p{N}]/gu;
+const NON_ALNUM_SPACE_RE = /[^\p{L}\p{N}\s]/gu;
+const COMPACT_STRIP_RE = /[\s.,-]/gu;
+const UPPER_2_3_RE = /^[\p{Lu}]{2,3}$/u;
+const UPPER_1_3_RE = /^[\p{Lu}]{1,3}$/u;
+const UPPER_1_RE = /^\p{Lu}$/u;
+const TR_UPPER_HINT_RE = /[ĞŞÇ]/u;
+const CVC_TR_RE = /^[^AEIİOÖUÜ][AEIİOÖUÜ][^AEIİOÖUÜ]$/u;
+const CVV_TR_RE = /^[^AEIİOÖUÜ][AEIİOÖUÜ]{2}$/u;
+const DOT_RE = /\./gu;
+const PARSE_CACHE_LIMIT = 4096;
+const parsedNameCache = new Map();
+const parsedCandidatesCache = new Map();
+const AMBIGUOUS_MATCH = Symbol("ambiguous");
 
 function cleanStr(value) {
 	if (typeof value !== "string") return undefined;
-	const trimmed = value.replace(/\s+/gu, " ").trim();
-	return trimmed.length > 0 ? trimmed : undefined;
+	const trimmed = value.trim();
+	if (trimmed.length === 0) return undefined;
+	return NEED_COLLAPSE_WS_RE.test(trimmed) ? trimmed.replace(WS_MULTI_RE, " ") : trimmed;
 }
 
 function asObj(value) {
@@ -42,7 +63,8 @@ export function normalizeOrcid(value) {
 }
 
 function stripParenthetical(name) {
-	return name.replace(/\s*\([^)]*\)/gu, " ").replace(/\s+/gu, " ").trim();
+	if (!name.includes("(")) return name;
+	return name.replace(PAREN_RE, " ").replace(WS_MULTI_RE, " ").trim();
 }
 
 function isOrganizationName(name) {
@@ -51,25 +73,90 @@ function isOrganizationName(name) {
 
 function splitGivenTokens(rawGiven) {
 	const tokens = [];
-	const parts = rawGiven
-		.replace(/[.,]+/gu, " ")
-		.replace(/-/gu, " ")
-		.trim()
-		.split(/\s+/u)
-		.filter(Boolean);
-	for (const part of parts) {
+	const cleaned = rawGiven.replace(DOT_COMMA_HYPHEN_RE, " ").trim();
+	if (!cleaned) return tokens;
+	const parts = cleaned.split(WS_SPLIT_RE);
+	for (let i = 0; i < parts.length; i += 1) {
+		const part = parts[i];
+		if (!part) continue;
 		// Bitişik baş harfler: "JP", "AB", "ÖA" (tamamı büyük harf, 2-3 karakter)
-		if (/^[\p{Lu}]{2,3}$/u.test(part)) {
-			for (const ch of [...part]) {
-				const folded = foldTurkish(ch).replace(/[^\p{L}]/gu, "");
+		if (UPPER_2_3_RE.test(part)) {
+			for (const ch of part) {
+				const folded = foldTurkish(ch).replace(NON_LETTER_RE, "");
 				if (folded) tokens.push(folded);
 			}
 			continue;
 		}
-		const folded = foldTurkish(part).replace(/[^\p{L}]/gu, "");
+		const folded = foldTurkish(part).replace(NON_LETTER_RE, "");
 		if (folded) tokens.push(folded);
 	}
 	return tokens;
+}
+
+function countFullGiven(givenTokens) {
+	let count = 0;
+	for (let i = 0; i < givenTokens.length; i += 1) {
+		if (givenTokens[i].length >= 2) count += 1;
+	}
+	return count;
+}
+
+function parseAuthorNameUncached(cleaned) {
+	const base = stripParenthetical(cleaned);
+	if (!base) return null;
+	if (isOrganizationName(base)) {
+		return { raw: cleaned, family: foldTurkish(base).replace(NON_ALNUM_SPACE_RE, " ").replace(WS_MULTI_RE, " ").trim(), givenTokens: [], isOrg: true, isCommaFormat: false, fullGivenCount: 0 };
+	}
+
+	const commaIdx = base.indexOf(",");
+	if (commaIdx > 0) {
+		const family = foldTurkish(base.slice(0, commaIdx).trim()).replace(NON_ALNUM_RE, "");
+		const givenTokens = splitGivenTokens(base.slice(commaIdx + 1).trim());
+		if (family) return { raw: cleaned, family, givenTokens, isOrg: false, isCommaFormat: true, fullGivenCount: countFullGiven(givenTokens) };
+	}
+
+	const rawTokens = base.split(WS_SPLIT_RE);
+	if (rawTokens.length === 1) {
+		const single = foldTurkish(rawTokens[0]).replace(NON_ALNUM_RE, "");
+		return single ? { raw: cleaned, family: single, givenTokens: [], isOrg: false, isCommaFormat: false, fullGivenCount: 0 } : null;
+	}
+
+	const lastRaw = rawTokens[rawTokens.length - 1];
+	const firstRaw = rawTokens[0];
+	// PubMed / Europe PMC biçimi: "Gupta A", "Lugo JP", "Yuenyongviwat V", "Yılmaz Ö"
+	const lastNoDots = lastRaw.includes(".") ? lastRaw.replace(DOT_RE, "") : lastRaw;
+	const firstNoDots = firstRaw.includes(".") ? firstRaw.replace(DOT_RE, "") : firstRaw;
+	const looksLikeUpperSurname =
+		lastNoDots.length === 3 &&
+		!lastRaw.includes(".") &&
+		(TR_UPPER_HINT_RE.test(lastNoDots) || CVC_TR_RE.test(lastNoDots) || CVV_TR_RE.test(lastNoDots));
+	if (
+		rawTokens.length === 2 &&
+		firstNoDots.length >= 2 &&
+		!firstRaw.endsWith(".") &&
+		UPPER_1_3_RE.test(lastNoDots) &&
+		!UPPER_1_RE.test(firstNoDots) &&
+		!looksLikeUpperSurname
+	) {
+		const family = foldTurkish(firstRaw).replace(NON_ALNUM_RE, "");
+		const givenTokens = splitGivenTokens(lastRaw);
+		if (family) return { raw: cleaned, family, givenTokens, isOrg: false, isCommaFormat: false, fullGivenCount: countFullGiven(givenTokens) };
+	}
+
+	const family = foldTurkish(lastRaw).replace(NON_ALNUM_RE, "");
+	const givenTokens = splitGivenTokens(rawTokens.length === 2 ? firstRaw : rawTokens.slice(0, -1).join(" "));
+	return family ? { raw: cleaned, family, givenTokens, isOrg: false, isCommaFormat: false, fullGivenCount: countFullGiven(givenTokens) } : null;
+}
+
+function parseAuthorNameCached(name) {
+	const cleaned = cleanStr(name);
+	if (!cleaned) return null;
+	const hit = parsedNameCache.get(cleaned);
+	if (hit !== undefined) return hit;
+	const parsed = parseAuthorNameUncached(cleaned);
+	if (parsedNameCache.size >= PARSE_CACHE_LIMIT) parsedNameCache.clear();
+	parsedNameCache.set(cleaned, parsed);
+	return parsed;
 }
 
 /**
@@ -78,97 +165,8 @@ function splitGivenTokens(rawGiven) {
  * `"Yüksel, Oğuzhan"`, `"A. B. Demir"`, `"Gupta A"`, `"Lugo JP"`.
  */
 export function parseAuthorName(name) {
-	const cleaned = cleanStr(name);
-	if (!cleaned) return null;
-	const base = stripParenthetical(cleaned);
-	if (!base) return null;
-	const isOrg = isOrganizationName(base);
-	if (isOrg) {
-		return {
-			raw: cleaned,
-			family: foldTurkish(base).replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/gu, " ").trim(),
-			givenTokens: [],
-			isOrg: true,
-			isCommaFormat: false,
-			fullGivenCount: 0,
-		};
-	}
-
-	const commaIdx = base.indexOf(",");
-	if (commaIdx > 0) {
-		const left = base.slice(0, commaIdx).trim();
-		const right = base.slice(commaIdx + 1).trim();
-		const family = foldTurkish(left).replace(/[^\p{L}\p{N}]/gu, "");
-		const givenTokens = splitGivenTokens(right);
-		if (family) {
-			return {
-				raw: cleaned,
-				family,
-				givenTokens,
-				isOrg: false,
-				isCommaFormat: true,
-				fullGivenCount: givenTokens.filter((t) => t.length >= 2).length,
-			};
-		}
-	}
-
-	const rawTokens = base.split(/\s+/u).filter(Boolean);
-	if (rawTokens.length === 1) {
-		const single = foldTurkish(rawTokens[0]).replace(/[^\p{L}\p{N}]/gu, "");
-		if (!single) return null;
-		return {
-			raw: cleaned,
-			family: single,
-			givenTokens: [],
-			isOrg: false,
-			isCommaFormat: false,
-			fullGivenCount: 0,
-		};
-	}
-
-	const lastRaw = rawTokens[rawTokens.length - 1];
-	const firstRaw = rawTokens[0];
-	// PubMed / Europe PMC biçimi: "Gupta A", "Lugo JP", "Yuenyongviwat V", "Yılmaz Ö"
-	const lastNoDots = lastRaw.replace(/\./gu, "");
-	const firstNoDots = firstRaw.replace(/\./gu, "");
-	const looksLikeUpperSurname =
-		lastNoDots.length === 3 &&
-		!lastRaw.includes(".") &&
-		(/[ĞŞÇ]/u.test(lastNoDots) || /^[^AEIİOÖUÜ][AEIİOÖUÜ][^AEIİOÖUÜ]$/u.test(lastNoDots) || /^[^AEIİOÖUÜ][AEIİOÖUÜ]{2}$/u.test(lastNoDots));
-	const lastIsTrailingInitials =
-		rawTokens.length === 2 &&
-		firstNoDots.length >= 2 &&
-		!firstRaw.endsWith(".") &&
-		/^[\p{Lu}]{1,3}$/u.test(lastNoDots) &&
-		!/^\p{Lu}$/u.test(firstNoDots) &&
-		!looksLikeUpperSurname;
-
-	if (lastIsTrailingInitials) {
-		const family = foldTurkish(firstRaw).replace(/[^\p{L}\p{N}]/gu, "");
-		const givenTokens = splitGivenTokens(lastRaw);
-		if (family) {
-			return {
-				raw: cleaned,
-				family,
-				givenTokens,
-				isOrg: false,
-				isCommaFormat: false,
-				fullGivenCount: givenTokens.filter((t) => t.length >= 2).length,
-			};
-		}
-	}
-
-	const family = foldTurkish(lastRaw).replace(/[^\p{L}\p{N}]/gu, "");
-	const givenTokens = splitGivenTokens(rawTokens.slice(0, -1).join(" "));
-	if (!family) return null;
-	return {
-		raw: cleaned,
-		family,
-		givenTokens,
-		isOrg: false,
-		isCommaFormat: false,
-		fullGivenCount: givenTokens.filter((t) => t.length >= 2).length,
-	};
+	const parsed = parseAuthorNameCached(name);
+	return parsed ? { ...parsed, givenTokens: [...parsed.givenTokens] } : null;
 }
 
 function givenTokensCompatible(tokensA, tokensB) {
@@ -276,9 +274,9 @@ function normalizeProfileCandidate(input) {
 }
 
 function nameQualityScore(name) {
-	const parsed = parseAuthorName(name);
+	const parsed = parseAuthorNameCached(name);
 	const hasDiacritics = DIACRITIC_RE.test(name) ? 1 : 0;
-	const compactLen = name.replace(/[\s.,-]/gu, "").length;
+	const compactLen = name.replace(COMPACT_STRIP_RE, "").length;
 	if (!parsed) return [0, 0, hasDiacritics, compactLen];
 	const nonComma = parsed.isCommaFormat ? 0 : 1;
 	const givenCount = parsed.givenTokens.length;
@@ -316,55 +314,113 @@ export function pickBestCanonicalName(candidates) {
  * aksi halde `foldTurkish` tabanlı soyad + ad/baş harf uyumluluğunu kontrol eder.
  */
 function parseAuthorCandidates(name) {
-	const primary = parseAuthorName(name);
-	if (!primary) return [];
+	const cleaned = cleanStr(name);
+	if (!cleaned) return [];
+	const hit = parsedCandidatesCache.get(cleaned);
+	if (hit !== undefined) return hit;
+	const primary = parseAuthorNameCached(cleaned);
+	if (!primary) {
+		if (parsedCandidatesCache.size >= PARSE_CACHE_LIMIT) parsedCandidatesCache.clear();
+		parsedCandidatesCache.set(cleaned, []);
+		return [];
+	}
 	const out = [primary];
-	if (primary.isOrg || primary.isCommaFormat) return out;
-	const base = stripParenthetical(cleanStr(name) ?? "");
-	const parts = base.split(/\s+/u).filter(Boolean);
-	if (parts.length !== 2) return out;
-	const [firstRaw, lastRaw] = parts;
-	if (firstRaw.endsWith(".") || lastRaw.includes(".") || firstRaw.length < 2 || !/^[\p{Lu}]{2,3}$/u.test(lastRaw)) return out;
-	if (primary.fullGivenCount > 0 && /[ĞŞÇ]/u.test(lastRaw)) return out;
-	const altFamily = primary.fullGivenCount > 0 ? foldTurkish(firstRaw).replace(/[^\p{L}\p{N}]/gu, "") : foldTurkish(lastRaw).replace(/[^\p{L}\p{N}]/gu, "");
-	const altGiven = primary.fullGivenCount > 0 ? splitGivenTokens(lastRaw) : splitGivenTokens(firstRaw);
-	if (altFamily && altFamily !== primary.family) {
-		out.push({ raw: primary.raw, family: altFamily, givenTokens: altGiven, isOrg: false, isCommaFormat: false, fullGivenCount: altGiven.filter((t) => t.length >= 2).length, isAlt: true });
+	if (!primary.isOrg && !primary.isCommaFormat) {
+		const base = stripParenthetical(cleaned);
+		const parts = base.split(WS_SPLIT_RE);
+		if (parts.length === 2) {
+			const [firstRaw, lastRaw] = parts;
+			if (
+				!firstRaw.endsWith(".") &&
+				!lastRaw.includes(".") &&
+				firstRaw.length >= 2 &&
+				UPPER_2_3_RE.test(lastRaw) &&
+				!(primary.fullGivenCount > 0 && TR_UPPER_HINT_RE.test(lastRaw))
+			) {
+				const altFamily =
+					primary.fullGivenCount > 0
+						? foldTurkish(firstRaw).replace(NON_ALNUM_RE, "")
+						: foldTurkish(lastRaw).replace(NON_ALNUM_RE, "");
+				const altGiven = primary.fullGivenCount > 0 ? splitGivenTokens(lastRaw) : splitGivenTokens(firstRaw);
+				if (altFamily && altFamily !== primary.family) {
+					out.push({
+						raw: primary.raw,
+						family: altFamily,
+						givenTokens: altGiven,
+						isOrg: false,
+						isCommaFormat: false,
+						fullGivenCount: countFullGiven(altGiven),
+						isAlt: true,
+					});
+				}
+			}
+		}
+	}
+	if (parsedCandidatesCache.size >= PARSE_CACHE_LIMIT) parsedCandidatesCache.clear();
+	parsedCandidatesCache.set(cleaned, out);
+	return out;
+}
+
+function candidateListsMatch(candsA, candsB, allowSurnameOnly) {
+	for (let i = 0; i < candsA.length; i += 1) {
+		const parsedA = candsA[i];
+		for (let j = 0; j < candsB.length; j += 1) {
+			const parsedB = candsB[j];
+			if ((parsedA.isAlt && parsedB.fullGivenCount === 0) || (parsedB.isAlt && parsedA.fullGivenCount === 0)) continue;
+			if (parsedA.isAlt && parsedA.fullGivenCount === 0 && parsedB.givenTokens.length < parsedA.givenTokens.length) continue;
+			if (parsedB.isAlt && parsedB.fullGivenCount === 0 && parsedA.givenTokens.length < parsedB.givenTokens.length) continue;
+			if (parsedNamesMatch(parsedA, parsedB, allowSurnameOnly)) return true;
+		}
+	}
+	return false;
+}
+
+function collectProfileCandidates(profile) {
+	const primary = parseAuthorCandidates(profile.canonicalName);
+	if (profile.aliases.length === 0) return primary;
+	const out = [...primary];
+	for (let i = 0; i < profile.aliases.length; i += 1) {
+		const aliasCands = parseAuthorCandidates(profile.aliases[i]);
+		for (let j = 0; j < aliasCands.length; j += 1) out.push(aliasCands[j]);
 	}
 	return out;
+}
+
+function profilesMatch(profA, profB, allowSurnameOnly) {
+	if (profA.orcid && profB.orcid) {
+		return profA.orcid === profB.orcid;
+	}
+	const candsA = collectProfileCandidates(profA);
+	if (candsA.length === 0) return false;
+	const candsB = collectProfileCandidates(profB);
+	if (candsB.length === 0) return false;
+	return candidateListsMatch(candsA, candsB, allowSurnameOnly);
 }
 
 export function authorsMatch(a, b, options = {}) {
 	const profA = normalizeProfileCandidate(a);
 	const profB = normalizeProfileCandidate(b);
 	if (!profA || !profB) return false;
-	if (profA.orcid && profB.orcid) {
-		return profA.orcid === profB.orcid;
-	}
-	const namesA = [profA.canonicalName, ...profA.aliases];
-	const namesB = [profB.canonicalName, ...profB.aliases];
-	for (const nameA of namesA) {
-		const candsA = parseAuthorCandidates(nameA);
-		for (const parsedA of candsA) {
-			for (const nameB of namesB) {
-				for (const parsedB of parseAuthorCandidates(nameB)) {
-					if ((parsedA.isAlt && parsedB.fullGivenCount === 0) || (parsedB.isAlt && parsedA.fullGivenCount === 0)) continue;
-					if (parsedA.isAlt && parsedA.fullGivenCount === 0 && parsedB.givenTokens.length < parsedA.givenTokens.length) continue;
-					if (parsedB.isAlt && parsedB.fullGivenCount === 0 && parsedA.givenTokens.length < parsedB.givenTokens.length) continue;
-					if (parsedNamesMatch(parsedA, parsedB, Boolean(options.allowSurnameOnly))) return true;
-				}
-			}
-		}
-	}
-	return false;
+	return profilesMatch(profA, profB, Boolean(options.allowSurnameOnly));
 }
 
 function mergeTwoProfiles(target, incoming) {
-	const names = [target.canonicalName, ...target.aliases, incoming.canonicalName, ...incoming.aliases];
+	const sameCanon = incoming.canonicalName === target.canonicalName;
+	if (sameCanon && incoming.aliases.length === 0 && (!incoming.orcid || target.orcid)) {
+		return target;
+	}
 	const uniqueNames = [];
-	for (const n of names) {
+	const pushUnique = (n) => {
 		const c = cleanStr(n);
 		if (c && !uniqueNames.includes(c)) uniqueNames.push(c);
+	};
+	pushUnique(target.canonicalName);
+	for (let i = 0; i < target.aliases.length; i += 1) pushUnique(target.aliases[i]);
+	const beforeCount = uniqueNames.length;
+	pushUnique(incoming.canonicalName);
+	for (let i = 0; i < incoming.aliases.length; i += 1) pushUnique(incoming.aliases[i]);
+	if (uniqueNames.length === beforeCount && (!incoming.orcid || target.orcid)) {
+		return target;
 	}
 	const canonicalName = pickBestCanonicalName(uniqueNames);
 	const orcid = target.orcid ?? incoming.orcid;
@@ -378,7 +434,7 @@ function mergeTwoProfiles(target, incoming) {
 function pushOrMergeProfile(list, candidate) {
 	if (!candidate) return;
 	for (let i = 0; i < list.length; i += 1) {
-		if (authorsMatch(list[i], candidate)) {
+		if (profilesMatch(list[i], candidate, false)) {
 			list[i] = mergeTwoProfiles(list[i], candidate);
 			return;
 		}
@@ -493,9 +549,55 @@ export function unifyAuthors(authorListsOrProfiles) {
 }
 
 function isInitialOnlyProfile(profile) {
-	const parsed = parseAuthorName(profile.canonicalName);
+	const parsed = parseAuthorNameCached(profile.canonicalName);
 	if (!parsed || parsed.isOrg) return false;
 	return parsed.givenTokens.length > 0 && parsed.fullGivenCount === 0;
+}
+
+function collectUniqueFamilies(cands) {
+	if (cands.length === 0) return [];
+	if (cands.length === 1) return [cands[0].family];
+	const families = [cands[0].family];
+	for (let i = 1; i < cands.length; i += 1) {
+		const fam = cands[i].family;
+		if (!families.includes(fam)) families.push(fam);
+	}
+	return families;
+}
+
+function indexClusterFamilies(byFamily, cluster, families) {
+	for (let i = 0; i < families.length; i += 1) {
+		const fam = families[i];
+		if (cluster.familySet.has(fam)) continue;
+		cluster.familySet.add(fam);
+		let bucket = byFamily.get(fam);
+		if (!bucket) {
+			bucket = [];
+			byFamily.set(fam, bucket);
+		}
+		bucket.push(cluster);
+	}
+}
+
+function findClusterMatch(byFamily, profEntry) {
+	const { families, cands } = profEntry;
+	let firstMatch = null;
+	for (let i = 0; i < families.length; i += 1) {
+		const bucket = byFamily.get(families[i]);
+		if (!bucket) continue;
+		for (let j = 0; j < bucket.length; j += 1) {
+			const cluster = bucket[j];
+			if (cluster === firstMatch) continue;
+			if (candidateListsMatch(cluster.cands, cands, false)) {
+				if (firstMatch === null) {
+					firstMatch = cluster;
+				} else {
+					return AMBIGUOUS_MATCH;
+				}
+			}
+		}
+	}
+	return firstMatch;
 }
 
 /**
@@ -509,73 +611,92 @@ function isInitialOnlyProfile(profile) {
 export function canonicalizeCorpusAuthors(records) {
 	if (!Array.isArray(records) || records.length === 0) return Array.isArray(records) ? [...records] : [];
 
-	const perRecordProfiles = records.map((rec) => extractAuthorProfiles(rec));
+	const perRecordEntries = records.map((rec) =>
+		extractAuthorProfiles(rec).map((prof) => {
+			const cands = collectProfileCandidates(prof);
+			return {
+				prof,
+				cands,
+				families: collectUniqueFamilies(cands),
+				isInitialOnly: isInitialOnlyProfile(prof),
+			};
+		}),
+	);
 
 	// Aşama 1: ORCID ve tam ad kümelerini oluştur.
-	const fullClusters = [];
+	const fullByFamily = new Map();
 	const orcidToCluster = new Map();
 
-	const addToCluster = (cluster, prof) => {
+	const createCluster = (entry, byFamily, includeOrcid) => {
+		const cluster = {
+			canonicalName: entry.prof.canonicalName,
+			...(includeOrcid && entry.prof.orcid ? { orcid: entry.prof.orcid } : {}),
+			aliases: [...entry.prof.aliases],
+			cands: [...entry.cands],
+			nameSet: new Set([entry.prof.canonicalName, ...entry.prof.aliases]),
+			familySet: new Set(),
+		};
+		indexClusterFamilies(byFamily, cluster, entry.families);
+		return cluster;
+	};
+
+	const appendNameCands = (cluster, name) => {
+		if (cluster.nameSet.has(name)) return;
+		cluster.nameSet.add(name);
+		for (const c of parseAuthorCandidates(name)) cluster.cands.push(c);
+	};
+	const addToCluster = (cluster, entry, byFamily) => {
+		const { prof } = entry;
+		if (cluster.nameSet.has(prof.canonicalName) && prof.aliases.every((a) => cluster.nameSet.has(a))) {
+			if (!cluster.orcid && prof.orcid) cluster.orcid = prof.orcid;
+			return;
+		}
 		const updated = mergeTwoProfiles(cluster, prof);
 		cluster.canonicalName = updated.canonicalName;
 		cluster.orcid = updated.orcid;
 		cluster.aliases = updated.aliases;
+		appendNameCands(cluster, prof.canonicalName);
+		for (const alias of prof.aliases) appendNameCands(cluster, alias);
+		indexClusterFamilies(byFamily, cluster, entry.families);
 	};
 
-	// Önce ORCID taşıyan tüm yazarları ORCID kümelerine yerleştir.
-	for (const profList of perRecordProfiles) {
-		for (const prof of profList) {
-			if (!prof.orcid) continue;
-			const existing = orcidToCluster.get(prof.orcid);
-			if (existing) {
-				addToCluster(existing, prof);
-			} else {
-				const cluster = { canonicalName: prof.canonicalName, orcid: prof.orcid, aliases: [...prof.aliases] };
-				orcidToCluster.set(prof.orcid, cluster);
-				fullClusters.push(cluster);
+	for (const entries of perRecordEntries) {
+		for (const entry of entries) {
+			if (!entry.prof.orcid) continue;
+			const existing = orcidToCluster.get(entry.prof.orcid);
+			if (existing) addToCluster(existing, entry, fullByFamily);
+			else orcidToCluster.set(entry.prof.orcid, createCluster(entry, fullByFamily, true));
+		}
+	}
+	for (const entries of perRecordEntries) {
+		for (const entry of entries) {
+			if (entry.prof.orcid || entry.isInitialOnly) continue;
+			const match = findClusterMatch(fullByFamily, entry);
+			if (match === null) createCluster(entry, fullByFamily, false);
+			else if (match !== AMBIGUOUS_MATCH) addToCluster(match, entry, fullByFamily);
+		}
+	}
+	const initByFamily = new Map();
+	for (const entries of perRecordEntries) {
+		for (const entry of entries) {
+			if (entry.prof.orcid || !entry.isInitialOnly) continue;
+			const match = findClusterMatch(fullByFamily, entry);
+			if (match === null) {
+				const initMatch = findClusterMatch(initByFamily, entry);
+				if (initMatch === null) createCluster(entry, initByFamily, false);
+				else if (initMatch !== AMBIGUOUS_MATCH) addToCluster(initMatch, entry, initByFamily);
+			} else if (match !== AMBIGUOUS_MATCH) {
+				addToCluster(match, entry, fullByFamily);
 			}
 		}
 	}
 
-	// Sonra ORCID'siz tam adları (veya kurum adlarını) tek anlamlı eşleşen kümeye bağla ya da yeni küme aç.
-	for (const profList of perRecordProfiles) {
-		for (const prof of profList) {
-			if (prof.orcid || isInitialOnlyProfile(prof)) continue;
-			const matches = fullClusters.filter((c) => authorsMatch(c, prof));
-			if (matches.length === 1) {
-				addToCluster(matches[0], prof);
-			} else if (matches.length === 0) {
-				fullClusters.push({ canonicalName: prof.canonicalName, aliases: [...prof.aliases] });
-			}
-		}
-	}
-
-	// Aşama 2: ORCID'siz baş harfli profilleri değerlendir (yalnızca tek anlamlı eşleşme varsa birleştir).
-	const initialClusters = [];
-	for (const profList of perRecordProfiles) {
-		for (const prof of profList) {
-			if (prof.orcid || !isInitialOnlyProfile(prof)) continue;
-			const matches = fullClusters.filter((c) => authorsMatch(c, prof));
-			if (matches.length === 1) {
-				addToCluster(matches[0], prof);
-			} else if (matches.length === 0) {
-				const initMatches = initialClusters.filter((c) => authorsMatch(c, prof));
-				if (initMatches.length === 1) {
-					addToCluster(initMatches[0], prof);
-				} else if (initMatches.length === 0) {
-					initialClusters.push({ canonicalName: prof.canonicalName, aliases: [...prof.aliases] });
-				}
-			}
-		}
-	}
-
-	const resolveProfile = (prof) => {
+	const resolveProfile = (entry) => {
+		const { prof } = entry;
 		const buildResolved = (hit, includeOrcid) => {
-			const aliases = new Set([
-				...hit.aliases,
-				...prof.aliases,
-				...(prof.canonicalName !== hit.canonicalName ? [prof.canonicalName] : []),
-			]);
+			const aliases = new Set(hit.aliases);
+			for (let i = 0; i < prof.aliases.length; i += 1) aliases.add(prof.aliases[i]);
+			if (prof.canonicalName !== hit.canonicalName) aliases.add(prof.canonicalName);
 			aliases.delete(hit.canonicalName);
 			return {
 				canonicalName: hit.canonicalName,
@@ -587,14 +708,14 @@ export function canonicalizeCorpusAuthors(records) {
 			const hit = orcidToCluster.get(prof.orcid);
 			if (hit) return buildResolved(hit, true);
 		}
-		const fullMatches = fullClusters.filter((c) => authorsMatch(c, prof));
-		if (fullMatches.length === 1) {
-			return buildResolved(fullMatches[0], true);
+		const fullMatch = findClusterMatch(fullByFamily, entry);
+		if (fullMatch !== null && fullMatch !== AMBIGUOUS_MATCH) {
+			return buildResolved(fullMatch, true);
 		}
-		if (fullMatches.length === 0 && isInitialOnlyProfile(prof)) {
-			const initMatches = initialClusters.filter((c) => authorsMatch(c, prof));
-			if (initMatches.length === 1) {
-				return buildResolved(initMatches[0], false);
+		if (fullMatch === null && entry.isInitialOnly) {
+			const initMatch = findClusterMatch(initByFamily, entry);
+			if (initMatch !== null && initMatch !== AMBIGUOUS_MATCH) {
+				return buildResolved(initMatch, false);
 			}
 		}
 		return {
@@ -606,11 +727,11 @@ export function canonicalizeCorpusAuthors(records) {
 
 	return records.map((rec, index) => {
 		if (!rec || typeof rec !== "object") return rec;
-		const profList = perRecordProfiles[index];
-		if (profList.length === 0) return rec;
+		const entries = perRecordEntries[index];
+		if (entries.length === 0) return rec;
 		const resolved = [];
-		for (const prof of profList) {
-			pushOrMergeProfile(resolved, resolveProfile(prof));
+		for (let i = 0; i < entries.length; i += 1) {
+			pushOrMergeProfile(resolved, resolveProfile(entries[i]));
 		}
 		return {
 			...rec,

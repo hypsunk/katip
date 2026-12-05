@@ -58,6 +58,14 @@ export function claimDirectoryFor(plansDirectory, slug) {
 	return join(plansDirectory, `${slug}-claims`);
 }
 
+const DIGITS_ONLY_RE = /^\d+$/;
+
+function extractClaimGeneration(name, prefix, suffix) {
+	if (!name.startsWith(prefix) || !name.endsWith(suffix)) return null;
+	const mid = name.slice(prefix.length, name.length - suffix.length);
+	return mid.length > 0 && DIGITS_ONLY_RE.test(mid) ? mid : null;
+}
+
 /** Claim dizinini tarar: kullanılmış generation'lar, kapanmış işaretler ve canlı sahipler. */
 function scanClaims(claimDirectory, slug, currentRevision) {
 	let entries;
@@ -66,22 +74,21 @@ function scanClaims(claimDirectory, slug, currentRevision) {
 	} catch {
 		return { maxGeneration: 0, busyGenerations: [], unresolved: [] };
 	}
-	const claimPattern = new RegExp(`^${escapeRegExp(slug)}-g(\\d+)${escapeRegExp(CLAIM_SUFFIX)}$`, "u");
-	const closedPattern = new RegExp(`^${escapeRegExp(slug)}-g(\\d+)${escapeRegExp(CLOSED_SUFFIX)}$`, "u");
+	const prefix = `${slug}-g`;
 	const closedGenerations = new Set();
 	for (const entry of entries) {
-		const closedMatch = closedPattern.exec(entry);
-		if (closedMatch) closedGenerations.add(closedMatch[1]);
+		const gen = extractClaimGeneration(entry, prefix, CLOSED_SUFFIX);
+		if (gen !== null) closedGenerations.add(gen);
 	}
 	const busyGenerations = [];
 	const unresolved = [];
 	let maxGeneration = 0;
 	for (const entry of entries) {
-		const match = claimPattern.exec(entry);
-		if (!match) continue;
-		const generation = Number.parseInt(match[1], 10);
+		const genStr = extractClaimGeneration(entry, prefix, CLAIM_SUFFIX);
+		if (genStr === null) continue;
+		const generation = Number.parseInt(genStr, 10);
 		maxGeneration = Math.max(maxGeneration, generation);
-		if (closedGenerations.has(match[1])) continue;
+		if (closedGenerations.has(genStr)) continue;
 		let token;
 		try {
 			token = parseToken(readJsonFile(join(claimDirectory, entry), { label: "claim" }));
