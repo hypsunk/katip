@@ -1,5 +1,6 @@
 import { XMLParser } from "fast-xml-parser";
 
+import { extractDirectChildXmlBlocks, findRootXmlElementStart } from "./database-utils.js";
 import { ScienceDatabaseRequestError } from "./science-database-http.js";
 
 const SECTION_TEXT_SNIPPET_CHARS = 1_200;
@@ -40,7 +41,6 @@ const MONTH_MAP: Record<string, string> = Object.assign(Object.create(null) as R
 	dec: "12",
 });
 const TAG_BLOCK_RE_CACHE = new Map<string, RegExp>();
-const DIRECT_CHILD_TOKEN_RE = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE\b(?:\[[\s\S]*?\]|[^>])*>|<(\/?)(?:[a-zA-Z_][\w.-]*:)?([a-zA-Z_][\w.-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\/?)>/g;
 
 function getTagTokenRegex(tagName: string): RegExp {
 	let re = TAG_BLOCK_RE_CACHE.get(tagName);
@@ -52,57 +52,13 @@ function getTagTokenRegex(tagName: string): RegExp {
 	return re;
 }
 
-function extractDirectChildBlocks(parentXml: string, tagName: string, maxBlocks = Number.POSITIVE_INFINITY): string[] {
-	if (maxBlocks <= 0) return [];
-	DIRECT_CHILD_TOKEN_RE.lastIndex = 0;
-	const openMatch = DIRECT_CHILD_TOKEN_RE.exec(parentXml);
-	if (!openMatch || openMatch[0].charCodeAt(1) === 33 || openMatch[0].charCodeAt(1) === 63 || openMatch[1] === "/" || openMatch[3] === "/") {
-		return [];
-	}
-	const blocks: string[] = [];
-	let depth = 0;
-	let captureStart = -1;
-	let m: RegExpExecArray | null;
-	while ((m = DIRECT_CHILD_TOKEN_RE.exec(parentXml)) !== null) {
-		const c1 = m[0].charCodeAt(1);
-		if (c1 === 33 || c1 === 63) continue;
-		const isClose = m[1] === "/";
-		const name = m[2];
-		const isSelfClosing = m[3] === "/";
-		if (isSelfClosing) {
-			if (depth === 0 && name === tagName) {
-				blocks.push(m[0]);
-				if (blocks.length >= maxBlocks) break;
-			}
-			continue;
-		}
-		if (!isClose) {
-			if (depth === 0 && name === tagName) captureStart = m.index;
-			depth += 1;
-		} else {
-			if (depth === 0) break;
-			depth -= 1;
-			if (depth === 0 && captureStart >= 0) {
-				blocks.push(parentXml.slice(captureStart, m.index + m[0].length));
-				captureStart = -1;
-				if (blocks.length >= maxBlocks) break;
-			}
-		}
-	}
-	return blocks;
-}
+const extractDirectChildBlocks = extractDirectChildXmlBlocks;
 
 function extractRootElementBlock(xml: string, tagName: string): string | undefined {
-	DIRECT_CHILD_TOKEN_RE.lastIndex = 0;
-	let m: RegExpExecArray | null;
-	while ((m = DIRECT_CHILD_TOKEN_RE.exec(xml)) !== null) {
-		const c1 = m[0].charCodeAt(1);
-		if (c1 === 33 || c1 === 63) continue;
-		if (m[1] === "/" || m[2] !== tagName) return undefined;
-		if (m[3] === "/") return m[0];
-		return extractTopLevelBlocks(xml.slice(m.index), tagName, 1)[0];
-	}
-	return undefined;
+	const root = findRootXmlElementStart(xml, tagName);
+	if (!root) return undefined;
+	if (root.selfClosing !== null) return root.selfClosing;
+	return extractTopLevelBlocks(xml.slice(root.index), tagName, 1)[0];
 }
 
 function collapseWhitespace(value: string | undefined): string | undefined {

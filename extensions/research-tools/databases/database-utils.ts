@@ -150,13 +150,13 @@ export function reconstructInvertedAbstract(
 	return joined.trim() ? joined : undefined;
 }
 
-const HEAD_SCAN_RE = /<!--[\s\S]*?-->|<(script|style)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\/?)>|<\/head\s*>/gi;
+const HEAD_SCAN_RE = /<!--[\s\S]*?-->|<(script|style)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\/?)>|<\/head\s*>|<[a-zA-Z](?:"[^"]*"|'[^']*'|[^>"'])*>/gi;
 const CLOSE_SCRIPT_RE = /<\/script\s*>/gi;
 const CLOSE_STYLE_RE = /<\/style\s*>/gi;
 
 /**
  * Returns the index of the first real `</head>` tag outside HTML comments,
- * `<script>`, and `<style>` blocks, or `-1` if none exists.
+ * quoted tag attributes, `<script>`, and `<style>` blocks, or `-1` if none exists.
  */
 export function findHtmlHeadEnd(html: string): number {
 	HEAD_SCAN_RE.lastIndex = 0;
@@ -174,7 +174,76 @@ export function findHtmlHeadEnd(html: string): number {
 			HEAD_SCAN_RE.lastIndex = closeRe.lastIndex;
 			continue;
 		}
-		return match.index;
+		if (full.charCodeAt(1) === 47) return match.index; // </head>
 	}
 	return -1;
+}
+
+// Disjoint-first-char token regex: avoids exponential backtracking on malformed/unclosed DOCTYPE or tag inputs.
+const DIRECT_XML_TOKEN_RE = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE\b(?:"[^"]*"|'[^']*'|\[(?:"[^"]*"|'[^']*'|[^\]"'])*\]|[^>"'[\]])*>|<(\/?)(?:[a-zA-Z_][\w.-]*:)?([a-zA-Z_][\w.-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\/?)>/g;
+
+/**
+ * Extracts direct-child XML element blocks matching `tagName` (case-sensitive,
+ * optional namespace prefix) inside `parentXml`, skipping comments, CDATA, PIs,
+ * DOCTYPE subsets, and deeper descendant elements in linear time.
+ */
+export function extractDirectChildXmlBlocks(
+	parentXml: string,
+	tagName: string,
+	maxBlocks = Number.POSITIVE_INFINITY,
+	keepSelfClosing = true,
+): string[] {
+	if (maxBlocks <= 0) return [];
+	DIRECT_XML_TOKEN_RE.lastIndex = 0;
+	const openMatch = DIRECT_XML_TOKEN_RE.exec(parentXml);
+	if (!openMatch || openMatch[0].charCodeAt(1) === 33 || openMatch[0].charCodeAt(1) === 63 || openMatch[1] === "/" || openMatch[3] === "/") {
+		return [];
+	}
+	const blocks: string[] = [];
+	let depth = 0;
+	let captureStart = -1;
+	let m: RegExpExecArray | null;
+	while ((m = DIRECT_XML_TOKEN_RE.exec(parentXml)) !== null) {
+		const c1 = m[0].charCodeAt(1);
+		if (c1 === 33 || c1 === 63) continue;
+		const isClose = m[1] === "/";
+		const name = m[2];
+		const isSelfClosing = m[3] === "/";
+		if (isSelfClosing) {
+			if (depth === 0 && name === tagName) {
+				blocks.push(keepSelfClosing ? m[0] : "");
+				if (blocks.length >= maxBlocks) break;
+			}
+			continue;
+		}
+		if (!isClose) {
+			if (depth === 0 && name === tagName) captureStart = m.index;
+			depth += 1;
+		} else {
+			if (depth === 0) break;
+			depth -= 1;
+			if (depth === 0 && captureStart >= 0) {
+				blocks.push(parentXml.slice(captureStart, m.index + m[0].length));
+				captureStart = -1;
+				if (blocks.length >= maxBlocks) break;
+			}
+		}
+	}
+	return blocks;
+}
+
+/**
+ * Returns the first root XML element slice if and only if the document's root
+ * element local name equals `tagName` (case-sensitive).
+ */
+export function findRootXmlElementStart(xml: string, tagName: string): { index: number; selfClosing: string | null } | undefined {
+	DIRECT_XML_TOKEN_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = DIRECT_XML_TOKEN_RE.exec(xml)) !== null) {
+		const c1 = m[0].charCodeAt(1);
+		if (c1 === 33 || c1 === 63) continue;
+		if (m[1] === "/" || m[2] !== tagName) return undefined;
+		return { index: m.index, selfClosing: m[3] === "/" ? m[0] : null };
+	}
+	return undefined;
 }

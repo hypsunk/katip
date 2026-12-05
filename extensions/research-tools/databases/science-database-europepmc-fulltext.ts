@@ -2,7 +2,7 @@ export type EuropePmcFullTextSearchParams = { limit?: number; query: string; sig
 
 import { XMLParser } from "fast-xml-parser";
 
-import { mapWithConcurrency } from "./database-utils.js";
+import { extractDirectChildXmlBlocks, mapWithConcurrency } from "./database-utils.js";
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, fetchEuropePmcText } from "./science-database-europepmc-http.js";
 import { ScienceDatabaseRequestError } from "./science-database-http.js";
 
@@ -486,8 +486,11 @@ function parseJats(xml: string): Record<string, unknown> {
 	}
 	const counts = countJatsElements(article);
 	const body = recordValue(findFirst(article, "body"));
-	const bodyXml = extractTopLevelXmlBlocks(trimmed, "body", 1)[0] ?? "";
-	const rawSecBlocks = bodyXml ? extractTopLevelXmlBlocks(bodyXml, "sec") : [];
+	const articleXml = extractTopLevelXmlBlocks(trimmed, "article", 1)[0] ?? trimmed;
+	const bodyXml = extractDirectChildXmlBlocks(articleXml, "body", 1, false)[0]
+		?? extractTopLevelXmlBlocks(articleXml, "body", 1)[0]
+		?? "";
+	const rawSecBlocks = bodyXml ? extractDirectChildXmlBlocks(bodyXml, "sec", Number.POSITIVE_INFINITY, false) : [];
 	const sectionNodes = arrayValue(body.sec);
 	const sections = sectionNodes.length
 		? sectionNodes.map((section, index) => {

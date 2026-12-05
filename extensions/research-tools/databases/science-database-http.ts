@@ -145,16 +145,22 @@ export function requestSignal(signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_
 	return controller.signal;
 }
 
-const NATIVE_CODE_FETCH_RE = /^function\s+fetch\s*\([^)]*\)\s*\{\s*\[native code\]\s*\}$/;
-const LAZY_UNDICI_FETCH_RE = /\blazyUndici\(\)\.fetch\b/;
+const JS_COMMENT_RE = /\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+const NATIVE_FETCH_BODY_PATTERNS: readonly RegExp[] = [
+	/^function fetch\([^)]*\) \{ \[native code\] \}$/,
+	/^function fetch\(input, init = undefined\) \{ if \(!fetchImpl\) \{ const undiciModule = require\(['"]internal\/deps\/undici\/undici['"]\); fetchImpl = undiciModule\.fetch; \} return fetchImpl\(input, init\); \}$/,
+	/^(?:async )?function fetch\(input(?:, init(?: = undefined)?)?\) \{ return lazyUndici\(\)\.fetch\(input, init\); \}$/,
+	/^(?:async )?function fetch\(input(?:, init(?: = undefined)?)?\) \{ return require\(['"]internal\/deps\/undici\/undici['"]\)\.fetch\(input, init\); \}$/,
+];
 
 function isNodeNativeFetch(fn: unknown): boolean {
 	if (typeof fn !== "function" || fn.name !== "fetch" || "mock" in fn) return false;
 	try {
-		const src = Function.prototype.toString.call(fn);
-		return src.includes("internal/deps/undici/undici")
-			|| LAZY_UNDICI_FETCH_RE.test(src)
-			|| NATIVE_CODE_FETCH_RE.test(src);
+		const normalized = Function.prototype.toString.call(fn)
+			.replace(JS_COMMENT_RE, "")
+			.replace(/\s+/g, " ")
+			.trim();
+		return NATIVE_FETCH_BODY_PATTERNS.some((pattern) => pattern.test(normalized));
 	} catch {
 		return false;
 	}

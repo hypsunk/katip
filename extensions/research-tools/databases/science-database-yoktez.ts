@@ -224,7 +224,8 @@ function stripTrailingCommas(json: string): string {
 	return parts.join("");
 }
 
-const CARD_BOUNDARY_TOKEN_RE = /<!--[\s\S]*?-->|<(\/?)(div|script)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\/?)>|<[a-zA-Z][^>"']*(?:"[^"]*"|'[^']*'|[^>"'])*>/gi;
+const CARD_BOUNDARY_TOKEN_RE = /<!--[\s\S]*?-->|<(\/?)(div|script)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\/?)>|<[a-zA-Z](?:"[^"]*"|'[^']*'|[^>"'])*>/gi;
+const CARD_CLOSE_SCRIPT_RE = /<\/script\s*>/gi;
 
 function trimLastCardSegment(segment: string): string {
 	// Skip past the opening `<div ...>` tag's quoted attributes so `<script` inside an attribute never truncates the card.
@@ -257,8 +258,13 @@ function trimLastCardSegment(segment: string): string {
 				depth -= 1;
 				if (depth === 0) return segment.slice(0, match.index + match[0].length);
 			}
-		} else if (!isClose && firstScriptIdx < 0) {
-			firstScriptIdx = match.index;
+		} else if (!isClose) {
+			if (firstScriptIdx < 0) firstScriptIdx = match.index;
+			if (match[3] !== "/") {
+				CARD_CLOSE_SCRIPT_RE.lastIndex = CARD_BOUNDARY_TOKEN_RE.lastIndex;
+				if (!CARD_CLOSE_SCRIPT_RE.exec(segment)) break;
+				CARD_BOUNDARY_TOKEN_RE.lastIndex = CARD_CLOSE_SCRIPT_RE.lastIndex;
+			}
 		}
 	}
 	return firstScriptIdx >= 0 ? segment.slice(0, firstScriptIdx) : segment;

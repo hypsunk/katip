@@ -506,20 +506,78 @@ describe("v1.0.0 database bugfixes (BUG-DB-1..16)", () => {
 		const inBody = `<html><head><title>x</title></head><body><meta name="citation_title" content="Body Title"></body></html>`;
 		assert.equal(parseDergiParkArticle(inBody, "https://dergipark.org.tr/tr/pub/x/1", "10.1234/c").title, "Body Title");
 
+		const attrClose = `<html><head><meta name="description" content="</head>"><meta name="citation_title" content="Attr Title"></head><body></body></html>`;
+		assert.equal(parseDergiParkArticle(attrClose, "https://dergipark.org.tr/tr/pub/x/1", "10.1234/d").title, "Attr Title");
+
 		assert.ok(findHtmlHeadEnd(`<head><!-- </head> --></head>`) > 20);
 	});
 
-	it("BUG-DB-13: YÖK Tez parseCards preserves last card containing <script inside attribute/text", () => {
+	it("BUG-DB-13: YÖK Tez parseCards preserves last card with <script attr, inline <script> containing </div>, and linear time on unclosed tags", () => {
 		const html = `<script>var referenceData = {"1": {"meta": {"author": "Ayşe", "year": 2024}}};</script>
 			<div class="result-card" data-note="<script>x</script>" data-index="1" data-kayitno="k1" data-tezno="t1">
+				<script>var s = "</div>";</script>
 				<div class="card-title">XSS &lt;script&gt; Detection</div>
 				<div class="card-info"><strong>Tez No:</strong> 123456</div>
 			</div>
 			<script>var trailing = '<div class="card-info">ignore</div>';</script>`;
 		const cards = parseCards(html);
 		assert.equal(cards.length, 1);
+		assert.equal(cards[0]?.title, "XSS <script> Detection");
 		assert.equal(cards[0]?.tezNo, "123456");
 		assert.equal(cards[0]?.author, "Ayşe");
+
+		// Linear-time guard on 25k unclosed tag inside last card (no O(N^2) backtracking)
+		const t0 = performance.now();
+		parseCards(`<div class="result-card" data-index="1" data-kayitno="k" data-tezno="t"><a ${"x".repeat(25_000)}`);
+		assert.ok(performance.now() - t0 < 250, "parseCards showed quadratic backtracking on unclosed tag");
+	});
+
+	it("review hardening: linear-time DOCTYPE parsing, anchored native fetch check, and Europe PMC direct-child <sec> slicing", async () => {
+		// 1. No exponential ReDoS on pathological unclosed DOCTYPE subset + valid DOCTYPE with quoted ]/> inside entity
+		const evilDoctype = `<!DOCTYPE ${"[]".repeat(5_000)}<article><front/><body/></article>`;
+		const t0 = performance.now();
+		try { parseJatsPermissionsXml(evilDoctype); } catch { /* fast-xml-parser rejects malformed DOCTYPE */ }
+		assert.ok(performance.now() - t0 < 250, "parseJatsPermissionsXml showed exponential DOCTYPE backtracking");
+		const quotedDoctype = `<!DOCTYPE article [<!ENTITY x "]>">]><article><front><article-meta><permissions><copyright-statement>© 2025 DTD</copyright-statement></permissions></article-meta></front><body/></article>`;
+		assert.equal(parseJatsPermissionsXml(quotedDoctype).copyright.statement, "© 2025 DTD");
+
+		// 2. Comment mentioning internal/deps/undici/undici does NOT spoof isNodeNativeFetch
+		const origFetch = globalThis.fetch;
+		let spoofCalled = false;
+		async function fetch(): Promise<Response> {
+			// wraps internal/deps/undici/undici
+			spoofCalled = true;
+			return new Response("spoof-ok", { status: 200 });
+		}
+		globalThis.fetch = fetch as typeof globalThis.fetch;
+		try {
+			const res = await dbFetch("http://127.0.0.1:1/never-hit");
+			assert.equal(spoofCalled, true);
+			assert.equal(await res.text(), "spoof-ok");
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+
+		// 3. Europe PMC parseJats ignores nested <boxed-text><sec> when slicing direct-child body <sec>
+		const epmcBoxed = `<article><front><article-meta><article-id pub-id-type="pmcid">PMC777</article-id><title-group><article-title>T</article-title></title-group></article-meta></front><body><p>Lead</p><boxed-text><sec><title>Box</title><p>Inside box</p></sec></boxed-text><sec><title>Real</title><p>Real body</p></sec></body></article>`;
+		await withEnv({ KATIP_NO_REQUEST_PACING: "1" }, async () => {
+			await withMockFetch(async (u) => {
+				if (String(u).includes("/search?")) {
+					return new Response(JSON.stringify({ resultList: { result: [{ pmcid: "PMC777", isOpenAccess: "Y" }] } }), {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					});
+				}
+				return new Response(epmcBoxed, { status: 200, headers: { "content-type": "application/xml" } });
+			}, async () => {
+				const out = await searchEuropePmcFullText({ query: "fulltext:PMC777", limit: 1 });
+				const row = (out.results as Array<Record<string, unknown>>)[0]!;
+				const secs = row.sections as Array<{ title?: string; textSnippet?: string }>;
+				assert.equal(secs.length, 1);
+				assert.equal(secs[0]?.title, "Real");
+				assert.match(secs[0]?.textSnippet ?? "", /Real body/);
+			});
+		});
 	});
 
 	it("BUG-DB-14: searchCitedBy omits explicit undefined own keys on merged rows and does not steal conflicting title keys", async () => {
