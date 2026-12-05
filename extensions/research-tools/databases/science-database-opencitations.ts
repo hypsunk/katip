@@ -1,5 +1,5 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
-import { combineAdapterSignal } from "./adapter-signal.js";
+import { combineAdapterSignal, currentAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { createStartPacer } from "./request-pacer.js";
 import { dbFetch, parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
@@ -294,20 +294,23 @@ async function fetchOpenCitationsArray(url: URL, signal?: AbortSignal): Promise<
 	const headers: Record<string, string> = { accept: "application/json" };
 	if (token) headers.authorization = token;
 
+	const callerSignal = currentAdapterSignal(signal);
 	for (let attempt = 0; ; attempt += 1) {
+		if (callerSignal?.aborted) throw abortError(callerSignal);
 		let retryMs: number | undefined;
 		const result = await openCitationsPacer(OPENCITATIONS_MIN_GAP_MS, async () => {
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+			const effectiveSignal = combineAdapterSignal(controller.signal, callerSignal);
 			try {
 				const response = await dbFetch(url, {
 					headers,
-					signal: combineAdapterSignal(controller.signal, signal),
+					signal: effectiveSignal,
 				});
 				if (!response.ok) {
 					const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
 					await response.body?.cancel();
-					if (response.status === 429 && attempt === 0) {
+					if (response.status === 429 && attempt === 0 && !effectiveSignal.aborted) {
 						const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
 						if (wait <= MAX_RETRY_MS) {
 							retryMs = wait;
@@ -349,7 +352,7 @@ async function fetchOpenCitationsArray(url: URL, signal?: AbortSignal): Promise<
 			}
 		});
 		if (result !== undefined) return result;
-		if (retryMs !== undefined) await sleep(retryMs, signal);
+		if (retryMs !== undefined) await sleep(retryMs, callerSignal);
 	}
 }
 

@@ -2,7 +2,7 @@ import { XMLParser } from "fast-xml-parser";
 
 import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
-import { mapWithConcurrency, reconstructInvertedAbstract } from "./database-utils.js";
+import { findHtmlHeadEnd, mapWithConcurrency, reconstructInvertedAbstract } from "./database-utils.js";
 import { createRequestPacer, createStartPacer, pacingDisabled } from "./request-pacer.js";
 import { dbFetch, parseRetryAfterMs } from "./science-database-http.js";
 
@@ -136,11 +136,8 @@ const META_TAG_RE = /<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>/gi;
 const META_NAME_RE = /\sname=(?:"([^"]*)"|'([^']*)')/i;
 const META_CONTENT_RE = /\scontent=(?:"([^"]*)"|'([^']*)')/i;
 
-// Single-pass extraction of `<meta name=... content=...>` tags (scoped to `<head>` when present).
-function extractMetaMap(html: string): Map<string, string[]> {
-	const headEnd = html.search(/<\/head>/i);
-	const scope = headEnd >= 0 ? html.slice(0, headEnd) : html;
-	const map = new Map<string, string[]>();
+// Single-pass extraction of `<meta name=... content=...>` tags (scoped to `<head>` when present, falling back to body).
+function collectMetas(scope: string, map: Map<string, string[]>): void {
 	META_TAG_RE.lastIndex = 0;
 	let match: RegExpExecArray | null;
 	while ((match = META_TAG_RE.exec(scope)) !== null) {
@@ -156,6 +153,13 @@ function extractMetaMap(html: string): Map<string, string[]> {
 		if (!list) map.set(key, [value]);
 		else if (!list.includes(value)) list.push(value);
 	}
+}
+
+function extractMetaMap(html: string): Map<string, string[]> {
+	const headEnd = findHtmlHeadEnd(html);
+	const map = new Map<string, string[]>();
+	collectMetas(headEnd >= 0 ? html.slice(0, headEnd) : html, map);
+	if (headEnd >= 0 && map.size === 0) collectMetas(html.slice(headEnd), map);
 	return map;
 }
 
@@ -379,7 +383,7 @@ async function fetchOaiRecord(identifier: string, abstractChars = ABSTRACT_CHARS
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 		try {
-			const response = await fetch(url, {
+			const response = await dbFetch(url, {
 				headers: { accept: "application/xml,text/xml", "user-agent": "KATIP (https://github.com/hypsunk/katip)" },
 				signal: combineAdapterSignal(controller.signal),
 			});

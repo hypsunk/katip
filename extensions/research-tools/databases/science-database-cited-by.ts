@@ -496,12 +496,13 @@ function mergeIntoCluster(target: CitedByRecord, incoming: CitedByRecord): void 
 	for (const src of incoming.citedBySources) {
 		if (!target.citedBySources.includes(src)) target.citedBySources.push(src);
 	}
-	target.doi ??= incoming.doi;
-	target.doiUrl ??= incoming.doiUrl ?? doiUrlOf(target.doi);
-	target.arxivId ??= incoming.arxivId;
-	target.pmid ??= incoming.pmid;
-	target.pmcid ??= incoming.pmcid;
-	target.title ??= incoming.title;
+	if (target.doi === undefined && incoming.doi !== undefined) target.doi = incoming.doi;
+	const nextDoiUrl = target.doiUrl ?? incoming.doiUrl ?? doiUrlOf(target.doi);
+	if (nextDoiUrl !== undefined) target.doiUrl = nextDoiUrl;
+	if (target.arxivId === undefined && incoming.arxivId !== undefined) target.arxivId = incoming.arxivId;
+	if (target.pmid === undefined && incoming.pmid !== undefined) target.pmid = incoming.pmid;
+	if (target.pmcid === undefined && incoming.pmcid !== undefined) target.pmcid = incoming.pmcid;
+	if (target.title === undefined && incoming.title !== undefined) target.title = incoming.title;
 
 	if (incoming.authors.length > 0 && (
 		target.authors.length === 0
@@ -515,7 +516,7 @@ function mergeIntoCluster(target: CitedByRecord, incoming: CitedByRecord): void 
 	if (incoming.publicationDate && (!target.publicationDate || incoming.publicationDate.length > target.publicationDate.length)) {
 		target.publicationDate = incoming.publicationDate;
 	}
-	target.venue ??= incoming.venue;
+	if (target.venue === undefined && incoming.venue !== undefined) target.venue = incoming.venue;
 	if (incoming.citationCount !== undefined) {
 		target.citationCount = target.citationCount === undefined
 			? incoming.citationCount
@@ -524,10 +525,13 @@ function mergeIntoCluster(target: CitedByRecord, incoming: CitedByRecord): void 
 	if (incoming.isInfluential === true) target.isInfluential = true;
 	else if (target.isInfluential === undefined && incoming.isInfluential === false) target.isInfluential = false;
 
-	target.intents = mergeUniqueStrings(target.intents, incoming.intents);
-	target.contexts = mergeUniqueStrings(target.contexts, incoming.contexts);
-	target.openAccessPdf ??= incoming.openAccessPdf;
-	target.url ??= incoming.url ?? target.doiUrl;
+	const nextIntents = mergeUniqueStrings(target.intents, incoming.intents);
+	if (nextIntents !== undefined) target.intents = nextIntents;
+	const nextContexts = mergeUniqueStrings(target.contexts, incoming.contexts);
+	if (nextContexts !== undefined) target.contexts = nextContexts;
+	if (target.openAccessPdf === undefined && incoming.openAccessPdf !== undefined) target.openAccessPdf = incoming.openAccessPdf;
+	const nextUrl = target.url ?? incoming.url ?? target.doiUrl;
+	if (nextUrl !== undefined) target.url = nextUrl;
 }
 
 function cleanCitedByRecord(record: CitedByRecord): CitedByRecord {
@@ -590,7 +594,16 @@ function mergeCitingRows(rows: NormalizedCitingRow[]): { duplicates: number; rec
 		for (let mi = 1; mi < matchingIndices.length; mi += 1) {
 			const secondaryIdx = matchingIndices[mi]!;
 			const secondary = clusters[secondaryIdx];
-			if (!secondary || !identifiersCompatible(primary, secondary)) continue;
+			if (!secondary) continue;
+			if (!identifiersCompatible(primary, secondary)) {
+				for (const key of keys) {
+					if (key.startsWith("title:") && keyToCluster.get(key) === secondaryIdx) {
+						ambiguousTitleKeys.add(key);
+						keyToCluster.delete(key);
+					}
+				}
+				continue;
+			}
 			mergeIntoCluster(primary, secondary);
 			clusters[secondaryIdx] = undefined;
 			const secKeys = clusterKeys[secondaryIdx];

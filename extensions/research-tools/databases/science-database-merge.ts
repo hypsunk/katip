@@ -5,6 +5,7 @@ import {
 	authorsMatch,
 	canonicalizeCorpusAuthors,
 	extractAuthorProfiles,
+	parseAuthorName,
 	unifyAuthors,
 	type AuthorProfile,
 } from "../../../scripts/lib/research/author-identity.mjs";
@@ -159,26 +160,29 @@ export type MergedRecord = Record<string, unknown> & {
 
 const TR_COLLATOR = new Intl.Collator("tr");
 
+const AUTHOR_PAREN_RE = /\s*\([^)]*\)/gu;
+const AUTHOR_WS_RE = /\s+/u;
+const AUTHOR_NON_ALNUM_RE = /[^\p{L}\p{N}]/gu;
+const AUTHOR_UPPER_2_3_RE = /^[\p{Lu}]{2,3}$/u;
+
 function surnameTokensOf(profile: AuthorProfile): string[] {
 	const out: string[] = [];
-	const pushToken = (rawToken: string, minLen = 1): void => {
-		const key = rawToken
-			.replace(/[.,;]+$/g, "")
-			.normalize("NFKD")
-			.replace(/[\u0300-\u036f]/g, "")
-			.replace(/ı/g, "i")
-			.replace(/İ/g, "i")
-			.toLowerCase();
-		if (key.length >= minLen && !out.includes(key)) out.push(key);
+	const pushKey = (key: string): void => {
+		if (key && !out.includes(key)) out.push(key);
 	};
 	const addName = (raw: string | undefined): void => {
-		const trimmed = (raw ?? "").trim();
-		if (!trimmed) return;
-		if (trimmed.includes(",")) { pushToken(trimmed.split(",")[0]!.trim(), 1); return; }
-		const firstSpace = trimmed.indexOf(" ");
-		if (firstSpace < 0) { pushToken(trimmed, 1); return; }
-		pushToken(trimmed.slice(0, firstSpace), 1);
-		pushToken(trimmed.slice(trimmed.lastIndexOf(" ") + 1), 1);
+		if (!raw) return;
+		const parsed = parseAuthorName(raw);
+		if (!parsed) return;
+		pushKey(parsed.family);
+		if (!parsed.isOrg && !parsed.isCommaFormat) {
+			const base = raw.includes("(") ? raw.replace(AUTHOR_PAREN_RE, " ").trim() : raw.trim();
+			const parts = base.split(AUTHOR_WS_RE);
+			if (parts.length === 2 && !parts[0]!.endsWith(".") && !parts[1]!.includes(".") && AUTHOR_UPPER_2_3_RE.test(parts[1]!)) {
+				pushKey(foldTurkish(parts[0]!).replace(AUTHOR_NON_ALNUM_RE, ""));
+				pushKey(foldTurkish(parts[1]!).replace(AUTHOR_NON_ALNUM_RE, ""));
+			}
+		}
 	};
 	addName(profile.canonicalName);
 	for (const alias of profile.aliases ?? []) addName(alias);
@@ -199,40 +203,45 @@ function mergeAuthorsOnRecord(
 		return;
 	}
 	const useIndex = targetProfiles.length * incomingProfiles.length > 36;
-	let byOrcid: Map<string, AuthorProfile> | undefined;
-	let byFamily: Map<string, AuthorProfile[]> | undefined;
+	let byOrcid: Map<string, number> | undefined;
+	let byFamily: Map<string, number[]> | undefined;
 	if (useIndex) {
 		byOrcid = new Map();
 		byFamily = new Map();
-		for (const iProf of incomingProfiles) {
-			if (iProf.orcid && !byOrcid.has(iProf.orcid)) byOrcid.set(iProf.orcid, iProf);
+		for (let idx = 0; idx < incomingProfiles.length; idx += 1) {
+			const iProf = incomingProfiles[idx]!;
+			if (iProf.orcid && !byOrcid.has(iProf.orcid)) byOrcid.set(iProf.orcid, idx);
 			for (const key of surnameTokensOf(iProf)) {
 				const bucket = byFamily.get(key);
-				if (bucket) bucket.push(iProf);
-				else byFamily.set(key, [iProf]);
+				if (bucket) bucket.push(idx);
+				else byFamily.set(key, [idx]);
 			}
 		}
 	}
 	const enriched = targetProfiles.map((tProf) => {
 		let match: AuthorProfile | undefined;
 		if (useIndex) {
+			let bestIdx = incomingProfiles.length;
 			if (tProf.orcid) {
-				const oHit = byOrcid!.get(tProf.orcid);
-				if (oHit && authorsMatch(tProf, oHit)) match = oHit;
+				const oIdx = byOrcid!.get(tProf.orcid);
+				if (oIdx !== undefined && authorsMatch(tProf, incomingProfiles[oIdx]!)) bestIdx = oIdx;
 			}
-			if (!match) {
-				const seen = new Set<AuthorProfile>();
-				for (const key of surnameTokensOf(tProf)) {
-					const bucket = byFamily!.get(key);
-					if (!bucket) continue;
-					for (const iProf of bucket) {
-						if (seen.has(iProf)) continue;
-						seen.add(iProf);
-						if (authorsMatch(tProf, iProf)) { match = iProf; break; }
+			const seen = new Set<number>();
+			for (const key of surnameTokensOf(tProf)) {
+				const bucket = byFamily!.get(key);
+				if (!bucket) continue;
+				for (let bi = 0; bi < bucket.length; bi += 1) {
+					const idx = bucket[bi]!;
+					if (idx >= bestIdx) break;
+					if (seen.has(idx)) continue;
+					seen.add(idx);
+					if (authorsMatch(tProf, incomingProfiles[idx]!)) {
+						bestIdx = idx;
+						break;
 					}
-					if (match) break;
 				}
 			}
+			if (bestIdx < incomingProfiles.length) match = incomingProfiles[bestIdx];
 		} else {
 			match = incomingProfiles.find((iProf) => authorsMatch(tProf, iProf));
 		}

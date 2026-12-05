@@ -244,7 +244,7 @@ function findFirst(value: unknown, key: string): unknown {
 	return undefined;
 }
 
-const SECTION_BY_TYPE: Record<string, string> = {
+const SECTION_BY_TYPE: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
 	conclusion: "conclusion",
 	conclusions: "conclusion",
 	discussion: "discussion",
@@ -252,7 +252,7 @@ const SECTION_BY_TYPE: Record<string, string> = {
 	introduction: "introduction",
 	methods: "methods",
 	results: "results",
-};
+});
 
 const TAG_TOKEN_RE_CACHE = new Map<string, RegExp>();
 const EXCLUDED_JATS_TAGS = ["fig", "table-wrap", "ref-list"] as const;
@@ -261,7 +261,7 @@ const EXCLUDED_JATS_TAG_SET = new Set<string>(EXCLUDED_JATS_TAGS);
 function getTagTokenRe(tagName: string): RegExp {
 	let re = TAG_TOKEN_RE_CACHE.get(tagName);
 	if (!re) {
-		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}(?=[\\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\\/?)>`, "gi");
+		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-zA-Z_][\\w.-]*:)?${tagName}(?=[\\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\\/?)>`, "g");
 		TAG_TOKEN_RE_CACHE.set(tagName, re);
 	}
 	re.lastIndex = 0;

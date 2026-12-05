@@ -145,7 +145,23 @@ export function requestSignal(signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_
 	return controller.signal;
 }
 
-const ORIGINAL_FETCH = globalThis.fetch;
+const NATIVE_CODE_FETCH_RE = /^function\s+fetch\s*\([^)]*\)\s*\{\s*\[native code\]\s*\}$/;
+const LAZY_UNDICI_FETCH_RE = /\blazyUndici\(\)\.fetch\b/;
+
+function isNodeNativeFetch(fn: unknown): boolean {
+	if (typeof fn !== "function" || fn.name !== "fetch" || "mock" in fn) return false;
+	try {
+		const src = Function.prototype.toString.call(fn);
+		return src.includes("internal/deps/undici/undici")
+			|| LAZY_UNDICI_FETCH_RE.test(src)
+			|| NATIVE_CODE_FETCH_RE.test(src);
+	} catch {
+		return false;
+	}
+}
+
+let lastCheckedFetch: unknown = globalThis.fetch;
+let lastCheckedFetchNative = isNodeNativeFetch(lastCheckedFetch);
 const AGENT_POOL_OPTIONS = {
 	connections: 16,
 	keepAliveTimeout: 30_000,
@@ -168,11 +184,13 @@ let cachedProxyAgent: unknown;
 
 function currentProxyEnvKey(): string {
 	const e = process.env;
-	const hp = e.HTTP_PROXY || e.http_proxy || "";
-	const hsp = e.HTTPS_PROXY || e.https_proxy || "";
-	if (!hp && !hsp) return "";
-	const np = e.NO_PROXY || e.no_proxy || "";
-	return `${hp}\0${hsp}\0${np}`;
+	const lhp = e.http_proxy;
+	const uhp = e.HTTP_PROXY;
+	const lhsp = e.https_proxy;
+	const uhsp = e.HTTPS_PROXY;
+	if (!lhp && !uhp && !lhsp && !uhsp) return "";
+	const tag = (v: string | undefined): string => (v === undefined ? "\x01" : v);
+	return `${tag(lhp)}\0${tag(uhp)}\0${tag(lhsp)}\0${tag(uhsp)}\0${tag(e.no_proxy)}\0${tag(e.NO_PROXY)}`;
 }
 
 function loadUndiciRuntime(): Promise<UndiciRuntime | undefined> {
@@ -191,12 +209,17 @@ function loadUndiciRuntime(): Promise<UndiciRuntime | undefined> {
 /**
  * Pooled HTTP fetch backed by a lazy undici v8 Agent (30s keep-alive,
  * `pipelining: 1`, `allowH2: false`, proxy-aware) whenever `globalThis.fetch`
- * is unmodified. Falls straight through to `globalThis.fetch` if a caller or
- * test has stubbed/mocked it.
+ * is Node's unmodified built-in fetch. Falls straight through to `globalThis.fetch`
+ * if a caller or test has stubbed/mocked it (including prior to module import),
+ * or if `input` is a `globalThis.Request` (which undici v8 rejects as cross-realm).
  */
 export async function dbFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
 	const activeFetch = globalThis.fetch;
-	if (activeFetch !== ORIGINAL_FETCH || activeFetch.name !== "fetch" || "mock" in activeFetch) {
+	if (activeFetch !== lastCheckedFetch) {
+		lastCheckedFetch = activeFetch;
+		lastCheckedFetchNative = isNodeNativeFetch(activeFetch);
+	}
+	if (!lastCheckedFetchNative || (typeof Request === "function" && input instanceof Request)) {
 		return activeFetch(input, init);
 	}
 	const runtime = await loadUndiciRuntime();
@@ -205,10 +228,11 @@ export async function dbFetch(input: string | URL | Request, init?: RequestInit)
 	let dispatcher: unknown;
 	if (proxyKey) {
 		if (cachedProxyKey !== proxyKey || !cachedProxyAgent) {
+			const nextAgent = new runtime.EnvHttpProxyAgent({ ...AGENT_POOL_OPTIONS });
 			const previous = cachedProxyAgent as { close?: () => Promise<void> } | undefined;
-			previous?.close?.().catch(() => {});
 			cachedProxyKey = proxyKey;
-			cachedProxyAgent = new runtime.EnvHttpProxyAgent({ ...AGENT_POOL_OPTIONS });
+			cachedProxyAgent = nextAgent;
+			previous?.close?.().catch(() => {});
 		}
 		dispatcher = cachedProxyAgent;
 	} else {
@@ -416,8 +440,19 @@ function loadGateState(gate: QuotaGate): QuotaState {
 }
 
 function persistGateState(gate: QuotaGate, next: QuotaState): void {
-	writeQuotaState(gate.statePath, next);
-	gate.state = next;
+	let merged = next;
+	try {
+		const disk = readQuotaState(gate.statePath);
+		const lastStartedAt = Math.max(disk.lastStartedAt, next.lastStartedAt);
+		const cooldownUntil = Math.max(disk.cooldownUntil, next.cooldownUntil);
+		if (lastStartedAt !== next.lastStartedAt || cooldownUntil !== next.cooldownUntil) {
+			merged = { lastStartedAt, cooldownUntil };
+		}
+	} catch {
+		/* dosya henüz yok veya geçici okuma hatası; eldeki değer yazılır */
+	}
+	writeQuotaState(gate.statePath, merged);
+	gate.state = merged;
 }
 
 // Bekleme süresi kilit altında, gerçek başlangıç anı yazılmadan önce hesaplanır:
@@ -537,6 +572,7 @@ export async function fetchSemanticScholar(url: URL, signal?: AbortSignal, optio
 	if (pacingDisabled()) return semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, undefined, signal, options);
 	return semanticScholarPacer(0, () => {
 		if (signal?.aborted) throw abortError(signal);
+		if (pacingDisabled()) return semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, undefined, signal, options);
 		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, gate, signal, options));
 	});
 }
@@ -548,6 +584,7 @@ export async function postSemanticScholar(url: URL, body: unknown, signal?: Abor
 	if (pacingDisabled()) return semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, undefined, signal, options);
 	return semanticScholarPacer(0, () => {
 		if (signal?.aborted) throw abortError(signal);
+		if (pacingDisabled()) return semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, undefined, signal, options);
 		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, gate, signal, options));
 	});
 }

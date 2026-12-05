@@ -25,7 +25,7 @@ const orderedTextParser = new XMLParser({
 const JATS_BLOCK_TAGS = new Set(["p", "title", "sec", "tr", "td", "th", "li", "list-item", "caption", "label", "def", "term", "break", "br"]);
 const JATS_EXCLUDED_TAGS = new Set(["fig", "table-wrap", "ref-list"]);
 const NON_PRIMARY_ABSTRACT_TYPES = new Set(["graphical", "toc", "key-points", "teaser"]);
-const MONTH_MAP: Record<string, string> = {
+const MONTH_MAP: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
 	jan: "01",
 	feb: "02",
 	mar: "03",
@@ -38,17 +38,77 @@ const MONTH_MAP: Record<string, string> = {
 	oct: "10",
 	nov: "11",
 	dec: "12",
-};
+});
 const TAG_BLOCK_RE_CACHE = new Map<string, RegExp>();
+const DIRECT_CHILD_TOKEN_RE = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE\b(?:\[[\s\S]*?\]|[^>])*>|<(\/?)(?:[a-zA-Z_][\w.-]*:)?([a-zA-Z_][\w.-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\/?)>/g;
 
 function getTagTokenRegex(tagName: string): RegExp {
 	let re = TAG_BLOCK_RE_CACHE.get(tagName);
 	if (!re) {
-		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}(?=[\\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\\/?)>`, "gi");
+		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-zA-Z_][\\w.-]*:)?${tagName}(?=[\\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\\/?)>`, "g");
 		TAG_BLOCK_RE_CACHE.set(tagName, re);
 	}
 	re.lastIndex = 0;
 	return re;
+}
+
+function extractDirectChildBlocks(parentXml: string, tagName: string, maxBlocks = Number.POSITIVE_INFINITY): string[] {
+	if (maxBlocks <= 0) return [];
+	DIRECT_CHILD_TOKEN_RE.lastIndex = 0;
+	const openMatch = DIRECT_CHILD_TOKEN_RE.exec(parentXml);
+	if (!openMatch || openMatch[0].charCodeAt(1) === 33 || openMatch[0].charCodeAt(1) === 63 || openMatch[1] === "/" || openMatch[3] === "/") {
+		return [];
+	}
+	const blocks: string[] = [];
+	let depth = 0;
+	let captureStart = -1;
+	let m: RegExpExecArray | null;
+	while ((m = DIRECT_CHILD_TOKEN_RE.exec(parentXml)) !== null) {
+		const c1 = m[0].charCodeAt(1);
+		if (c1 === 33 || c1 === 63) continue;
+		const isClose = m[1] === "/";
+		const name = m[2];
+		const isSelfClosing = m[3] === "/";
+		if (isSelfClosing) {
+			if (depth === 0 && name === tagName) {
+				blocks.push(m[0]);
+				if (blocks.length >= maxBlocks) break;
+			}
+			continue;
+		}
+		if (!isClose) {
+			if (depth === 0 && name === tagName) captureStart = m.index;
+			depth += 1;
+		} else {
+			if (depth === 0) break;
+			depth -= 1;
+			if (depth === 0 && captureStart >= 0) {
+				blocks.push(parentXml.slice(captureStart, m.index + m[0].length));
+				captureStart = -1;
+				if (blocks.length >= maxBlocks) break;
+			}
+		}
+	}
+	return blocks;
+}
+
+function extractRootElementBlock(xml: string, tagName: string): string | undefined {
+	DIRECT_CHILD_TOKEN_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = DIRECT_CHILD_TOKEN_RE.exec(xml)) !== null) {
+		const c1 = m[0].charCodeAt(1);
+		if (c1 === 33 || c1 === 63) continue;
+		if (m[1] === "/" || m[2] !== tagName) return undefined;
+		if (m[3] === "/") return m[0];
+		return extractTopLevelBlocks(xml.slice(m.index), tagName, 1)[0];
+	}
+	return undefined;
+}
+
+function collapseWhitespace(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	const collapsed = value.replace(/\s+/g, " ").trim();
+	return collapsed || undefined;
 }
 
 function extractTopLevelBlocks(xml: string, tagName: string, maxBlocks = Number.POSITIVE_INFINITY): string[] {
@@ -235,12 +295,12 @@ function parseAuthors(value: unknown): Array<Record<string, unknown>> {
 function resolveInlineTitle(rawTitle: unknown, rawXmlBlock: string | undefined, orderedNode: unknown): string | undefined {
 	if (orderedNode !== undefined) return orderedTextValue(orderedNode);
 	if (rawTitle === undefined || rawTitle === null) return undefined;
-	if (!hasInlineChildTags(rawTitle)) return textValue(rawTitle);
+	if (!hasInlineChildTags(rawTitle)) return collapseWhitespace(textValue(rawTitle));
 	if (rawXmlBlock) {
-		const frag = extractTopLevelBlocks(rawXmlBlock, "ArticleTitle", 1)[0];
+		const frag = extractDirectChildBlocks(rawXmlBlock, "ArticleTitle", 1)[0];
 		if (frag) return parseOrderedFragmentText(frag, "ArticleTitle");
 	}
-	return textValue(rawTitle);
+	return collapseWhitespace(textValue(rawTitle));
 }
 
 function resolveInlineAbstractParts(rawAbstractText: unknown, rawXmlBlock: string | undefined, orderedAbstract: unknown): string[] {
@@ -252,10 +312,10 @@ function resolveInlineAbstractParts(rawAbstractText: unknown, rawXmlBlock: strin
 	const items = listValue(rawAbstractText);
 	if (!items.length) return [];
 	if (!items.some(hasInlineChildTags)) {
-		return items.map((part) => textValue(part)).filter((part): part is string => Boolean(part));
+		return items.map((part) => collapseWhitespace(textValue(part))).filter((part): part is string => Boolean(part));
 	}
 	if (rawXmlBlock) {
-		const absFrag = extractTopLevelBlocks(rawXmlBlock, "Abstract", 1)[0];
+		const absFrag = extractDirectChildBlocks(rawXmlBlock, "Abstract", 1)[0];
 		if (absFrag) {
 			const parsed = orderedChildren(orderedTextParser.parse(absFrag), "Abstract")[0];
 			return orderedChildren(parsed, "AbstractText")
@@ -263,7 +323,7 @@ function resolveInlineAbstractParts(rawAbstractText: unknown, rawXmlBlock: strin
 				.filter((part): part is string => Boolean(part));
 		}
 	}
-	return items.map((part) => textValue(part)).filter((part): part is string => Boolean(part));
+	return items.map((part) => collapseWhitespace(textValue(part))).filter((part): part is string => Boolean(part));
 }
 
 function parsePubmedArticle(value: unknown, orderedArticle: unknown, rawBlock?: string): Record<string, unknown> {
@@ -275,7 +335,8 @@ function parsePubmedArticle(value: unknown, orderedArticle: unknown, rawBlock?: 
 	const orderedCitation = orderedArticle !== undefined ? orderedChildren(orderedArticle, "MedlineCitation")[0] : undefined;
 	const orderedContent = orderedCitation !== undefined ? orderedChildren(orderedCitation, "Article")[0] : undefined;
 	const orderedAbstract = orderedContent !== undefined ? orderedChildren(orderedContent, "Abstract")[0] : undefined;
-	const articleBlock = rawBlock ? (extractTopLevelBlocks(rawBlock, "Article", 1)[0] ?? rawBlock) : undefined;
+	const citationBlock = rawBlock ? extractDirectChildBlocks(rawBlock, "MedlineCitation", 1)[0] : undefined;
+	const articleBlock = citationBlock ? extractDirectChildBlocks(citationBlock, "Article", 1)[0] : undefined;
 	const abstractParts = resolveInlineAbstractParts(recordValue(article.Abstract).AbstractText, articleBlock, orderedAbstract);
 	const publicationTypes = listValue(recordValue(article.PublicationTypeList).PublicationType)
 		.map((item) => textValue(item))
@@ -321,7 +382,7 @@ function parsePubmedBookArticle(value: unknown, orderedBook: unknown, rawBlock?:
 	const book = recordValue(doc.Book);
 	const orderedDoc = orderedBook !== undefined ? orderedChildren(orderedBook, "BookDocument")[0] : undefined;
 	const orderedAbstract = orderedDoc !== undefined ? orderedChildren(orderedDoc, "Abstract")[0] : undefined;
-	const docBlock = rawBlock ? (extractTopLevelBlocks(rawBlock, "BookDocument", 1)[0] ?? rawBlock) : undefined;
+	const docBlock = rawBlock ? extractDirectChildBlocks(rawBlock, "BookDocument", 1)[0] : undefined;
 	const abstractParts = resolveInlineAbstractParts(recordValue(doc.Abstract).AbstractText, docBlock, orderedAbstract);
 	const pmid = textValue(doc.PMID);
 	const identifiers: Record<string, string> = pmid ? { pmid } : {};
@@ -436,11 +497,14 @@ function assertNotHtmlJats(xml: string): string {
 	return trimmed;
 }
 
-/** Lightweight permissions-only parser for `copyrightStatus()`: slices `<front>` to skip parsing body & back references. */
+/** Lightweight permissions-only parser for `copyrightStatus()`: slices root `<article>`'s direct `<front>` to skip body & back references. */
 export function parseJatsPermissionsXml(xml: string): { license: Record<string, unknown>; copyright: Record<string, unknown> } {
 	const trimmed = assertNotHtmlJats(xml);
-	const frontBlock = extractTopLevelBlocks(trimmed, "front", 1)[0];
-	const parsed = recordValue(xmlParser.parse(frontBlock ? `<article>${frontBlock}</article>` : trimmed));
+	const articleBlock = extractRootElementBlock(trimmed, "article");
+	const frontBlock = articleBlock ? extractDirectChildBlocks(articleBlock, "front", 1)[0] : undefined;
+	const parsed = articleBlock
+		? recordValue(xmlParser.parse(frontBlock ? `<article>${frontBlock}</article>` : "<article/>"))
+		: recordValue(xmlParser.parse(trimmed));
 	const article = recordValue(parsed.article);
 	const meta = recordValue(recordValue(article.front)["article-meta"]);
 	const { permissions, type: licenseType, url: licenseUrl, isOpenAccess } = selectJatsLicense(meta);
@@ -455,9 +519,10 @@ export function parseJatsPermissionsXml(xml: string): { license: Record<string, 
 
 export function parseFullTextXml(xml: string, pmcid: string, fallback: Record<string, unknown> = {}): Record<string, unknown> {
 	const trimmed = assertNotHtmlJats(xml);
-	const frontBlock = extractTopLevelBlocks(trimmed, "front", 1)[0];
-	const bodyBlock = extractTopLevelBlocks(trimmed, "body", 1)[0];
-	const useSlices = Boolean(frontBlock || bodyBlock);
+	const articleBlock = extractRootElementBlock(trimmed, "article");
+	const frontBlock = articleBlock ? extractDirectChildBlocks(articleBlock, "front", 1)[0] : undefined;
+	const bodyBlock = articleBlock ? extractDirectChildBlocks(articleBlock, "body", 1)[0] : undefined;
+	const useSlices = Boolean(articleBlock && (frontBlock || bodyBlock));
 	const parsed = recordValue(xmlParser.parse(frontBlock ? `<article>${frontBlock}</article>` : useSlices ? "<article/>" : trimmed));
 	const article = recordValue(parsed.article);
 	const meta = recordValue(recordValue(article.front)["article-meta"]);
@@ -468,7 +533,7 @@ export function parseFullTextXml(xml: string, pmcid: string, fallback: Record<st
 
 	if (useSlices) {
 		if (bodyBlock) {
-			const secBlocks = extractTopLevelBlocks(bodyBlock, "sec");
+			const secBlocks = extractDirectChildBlocks(bodyBlock, "sec");
 			if (secBlocks.length) {
 				for (let index = 0; index < secBlocks.length && sections.length < MAX_SECTIONS_RETURNED; index += 1) {
 					const secNode = orderedChildren(orderedTextParser.parse(secBlocks[index]!), "sec")[0];
@@ -485,10 +550,11 @@ export function parseFullTextXml(xml: string, pmcid: string, fallback: Record<st
 			}
 		}
 		if (frontBlock) {
-			const metaBlock = extractTopLevelBlocks(frontBlock, "article-meta", 1)[0] ?? frontBlock;
-			const titleBlock = extractTopLevelBlocks(metaBlock, "article-title", 1)[0];
+			const metaBlock = extractDirectChildBlocks(frontBlock, "article-meta", 1)[0];
+			const titleGroupBlock = metaBlock ? extractDirectChildBlocks(metaBlock, "title-group", 1)[0] : undefined;
+			const titleBlock = titleGroupBlock ? extractDirectChildBlocks(titleGroupBlock, "article-title", 1)[0] : undefined;
 			if (titleBlock) orderedTitle = parseOrderedFragmentText(titleBlock, "article-title");
-			const absBlocks = extractTopLevelBlocks(metaBlock, "abstract");
+			const absBlocks = metaBlock ? extractDirectChildBlocks(metaBlock, "abstract") : [];
 			if (absBlocks.length) {
 				const orderedAbstracts = orderedElements(orderedTextParser.parse(`<r>${absBlocks.join("")}</r>`), "r")
 					.flatMap((root) => orderedElements(root.children, "abstract"));
@@ -556,23 +622,19 @@ export function copyrightOnlyFromPubmedXml(xml: string): Map<string, string | un
 	if (!xml.includes("CopyrightInformation")) return map;
 	for (const block of extractTopLevelBlocks(xml, "PubmedArticle")) {
 		if (!block.includes("CopyrightInformation")) continue;
-		const citation = extractTopLevelBlocks(block, "MedlineCitation", 1)[0];
-		const pmidFrag = citation ? extractTopLevelBlocks(citation, "PMID", 1)[0] : undefined;
+		const citation = extractDirectChildBlocks(block, "MedlineCitation", 1)[0];
+		const pmidFrag = citation ? extractDirectChildBlocks(citation, "PMID", 1)[0] : undefined;
 		const pmid = pmidFrag ? textValue(recordValue(xmlParser.parse(pmidFrag)).PMID) : undefined;
-		const pubmedData = extractTopLevelBlocks(block, "PubmedData", 1)[0];
-		let resolvedPmid = pmid;
-		if (pubmedData) {
-			const refIdx = pubmedData.search(/<(?:[a-z_][\w.-]*:)?ReferenceList(?=[\s/>])/i);
-			const ownPubmedData = refIdx >= 0 ? pubmedData.slice(0, refIdx) : pubmedData;
-			const idListFrag = extractTopLevelBlocks(ownPubmedData, "ArticleIdList", 1)[0];
-			const idMatch = idListFrag
-				? /<(?:[a-z_][\w.-]*:)?ArticleId\b[^>]*\bIdType\s*=\s*(?:"pubmed"|'pubmed')[^>]*>([^<]+)<\/(?:[a-z_][\w.-]*:)?ArticleId>/i.exec(idListFrag)
-				: null;
-			if (idMatch?.[1]?.trim()) resolvedPmid = idMatch[1].trim();
-		}
+		const pubmedData = extractDirectChildBlocks(block, "PubmedData", 1)[0];
+		const idListFrag = pubmedData ? extractDirectChildBlocks(pubmedData, "ArticleIdList", 1)[0] : undefined;
+		const resolvedPmid = parseArticleIds({
+			MedlineCitation: pmid ? { PMID: pmid } : {},
+			PubmedData: idListFrag ? recordValue(xmlParser.parse(idListFrag)) : {},
+		}).pmid;
 		if (!resolvedPmid) continue;
-		const abstractFrag = citation ? extractTopLevelBlocks(citation, "Abstract", 1)[0] : undefined;
-		const copyFrag = abstractFrag ? extractTopLevelBlocks(abstractFrag, "CopyrightInformation", 1)[0] : undefined;
+		const articleFrag = citation ? extractDirectChildBlocks(citation, "Article", 1)[0] : undefined;
+		const abstractFrag = articleFrag ? extractDirectChildBlocks(articleFrag, "Abstract", 1)[0] : undefined;
+		const copyFrag = abstractFrag ? extractDirectChildBlocks(abstractFrag, "CopyrightInformation", 1)[0] : undefined;
 		const copyright = copyFrag ? textValue(recordValue(xmlParser.parse(copyFrag)).CopyrightInformation) : undefined;
 		if (copyright) map.set(resolvedPmid, copyright);
 	}

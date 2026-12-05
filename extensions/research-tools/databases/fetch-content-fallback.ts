@@ -44,8 +44,33 @@ import {
 import { pmcIdFromUrl } from "./fetch-content-pubmed.js";
 import type { BrowserFetcher, BrowserFetchOutcome } from "./fetch-web-browser.js";
 import { fetchSemanticScholar } from "./science-database-http.js";
-let browserModulePromise: Promise<typeof import("./fetch-web-browser.js")> | undefined;
-const loadBrowserModule = () => (browserModulePromise ??= import("./fetch-web-browser.js"));
+type BrowserModule = typeof import("./fetch-web-browser.js");
+let browserModuleLoader: () => Promise<BrowserModule> = () => import("./fetch-web-browser.js");
+let browserModulePromise: Promise<BrowserModule> | undefined;
+const loadBrowserModule = (): Promise<BrowserModule> => {
+	if (!browserModulePromise) {
+		browserModulePromise = browserModuleLoader().catch((error) => {
+			browserModulePromise = undefined;
+			throw error;
+		});
+	}
+	return browserModulePromise;
+};
+
+/** Closes the shared fetch browser only if the lazy browser module was previously loaded. */
+export async function closeFetchBrowserIfLoaded(): Promise<void> {
+	const pending = browserModulePromise;
+	if (!pending) return;
+	try {
+		const mod = await pending;
+		await mod.closeFetchBrowser();
+	} catch { /* tarayıcı modülü yüklenemedi veya zaten kapalı */ }
+}
+
+export function setBrowserModuleLoaderForTests(loader?: () => Promise<BrowserModule>): void {
+	browserModuleLoader = loader ?? (() => import("./fetch-web-browser.js"));
+	browserModulePromise = undefined;
+}
 
 export { validateFallbackUrl, type DnsLookupFn };
 
@@ -363,10 +388,8 @@ async function runScraplingValidated(
 			continue;
 		}
 		const finalUrl = res.finalUrl || currentUrl;
-		if (finalUrl !== currentUrl) {
-			const post = await validateFallbackUrl(finalUrl, lookup);
-			if (!post.ok) { safeUnlink(res.tempPdfPath); return { ok: false, ssrfReason: post.reason }; }
-		}
+		const post = await validateFallbackUrl(finalUrl, lookup);
+		if (!post.ok) { safeUnlink(res.tempPdfPath); return { ok: false, ssrfReason: post.reason }; }
 		return { ok: true, res, finalUrl };
 	}
 	return { ok: false };
@@ -806,9 +829,18 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 		};
 		const browserReadEnv = options.readEnv ? (key: string) => options.readEnv!(key) ?? (key === "NODE_TEST_CONTEXT" ? process.env.NODE_TEST_CONTEXT : undefined) : undefined;
 		let browserRunnerPromise: Promise<BrowserFetcher | undefined> | undefined;
-		const getBrowser = (): Promise<BrowserFetcher | undefined> => (browserRunnerPromise ??= options.runBrowser
-			? Promise.resolve(options.runBrowser)
-			: loadBrowserModule().then((m) => (m.fetchBrowserEnabled(browserReadEnv) ? m.fetchViaRealBrowser : undefined)));
+		const getBrowser = (): Promise<BrowserFetcher | undefined> => {
+			if (!browserRunnerPromise) {
+				browserRunnerPromise = (options.runBrowser
+					? Promise.resolve(options.runBrowser)
+					: loadBrowserModule().then((m) => (m.fetchBrowserEnabled(browserReadEnv) ? m.fetchViaRealBrowser : undefined))
+				).catch((error) => {
+					browserRunnerPromise = undefined;
+					throw error;
+				});
+			}
+			return browserRunnerPromise;
+		};
 		let browserChain: Promise<unknown> = Promise.resolve();
 		let mutated = false;
 		await mapWithConcurrency(candidates, 3, async ({ index, wafReason: preWaf, wafChecked }) => {
@@ -971,7 +1003,14 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 			if (tier1Repaired) return;
 
 			let browserFailure: string | undefined;
-			const runBrowser = shouldTryBrowserFallback({ url, wafReason, previousError, enabled: true }) ? await getBrowser() : undefined;
+			let runBrowser: BrowserFetcher | undefined;
+			if (shouldTryBrowserFallback({ url, wafReason, previousError, enabled: true })) {
+				try {
+					runBrowser = await getBrowser();
+				} catch (error) {
+					browserFailure = error instanceof Error ? error.message : String(error);
+				}
+			}
 			if (runBrowser) {
 				const browserPreflight = await validateFallbackUrl(url, options.lookup);
 				if (!browserPreflight.ok) {

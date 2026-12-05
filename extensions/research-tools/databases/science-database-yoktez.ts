@@ -224,6 +224,46 @@ function stripTrailingCommas(json: string): string {
 	return parts.join("");
 }
 
+const CARD_BOUNDARY_TOKEN_RE = /<!--[\s\S]*?-->|<(\/?)(div|script)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\/?)>|<[a-zA-Z][^>"']*(?:"[^"]*"|'[^']*'|[^>"'])*>/gi;
+
+function trimLastCardSegment(segment: string): string {
+	// Skip past the opening `<div ...>` tag's quoted attributes so `<script` inside an attribute never truncates the card.
+	let quote = 0;
+	let openEnd = -1;
+	for (let i = 0; i < segment.length; i += 1) {
+		const code = segment.charCodeAt(i);
+		if (quote !== 0) {
+			if (code === quote) quote = 0;
+		} else if (code === 34 || code === 39) {
+			quote = code;
+		} else if (code === 62) {
+			openEnd = i + 1;
+			break;
+		}
+	}
+	if (openEnd < 0) return segment;
+	CARD_BOUNDARY_TOKEN_RE.lastIndex = openEnd;
+	let depth = 1;
+	let firstScriptIdx = -1;
+	let match: RegExpExecArray | null;
+	while ((match = CARD_BOUNDARY_TOKEN_RE.exec(segment)) !== null) {
+		const tag = match[2];
+		if (!tag) continue;
+		const isClose = match[1] === "/";
+		if (tag.length === 3) { // "div"
+			if (match[3] === "/") continue;
+			if (!isClose) depth += 1;
+			else {
+				depth -= 1;
+				if (depth === 0) return segment.slice(0, match.index + match[0].length);
+			}
+		} else if (!isClose && firstScriptIdx < 0) {
+			firstScriptIdx = match.index;
+		}
+	}
+	return firstScriptIdx >= 0 ? segment.slice(0, firstScriptIdx) : segment;
+}
+
 export function parseCards(html: string): YokTezCard[] {
 	const meta = parseReferenceData(html);
 	const cards: YokTezCard[] = [];
@@ -231,8 +271,7 @@ export function parseCards(html: string): YokTezCard[] {
 	for (let si = 0; si < segments.length; si += 1) {
 		let segment = segments[si]!;
 		if (si === segments.length - 1) {
-			const scriptIdx = segment.search(/<script\b/i);
-			if (scriptIdx >= 0) segment = segment.slice(0, scriptIdx);
+			segment = trimLastCardSegment(segment);
 		}
 		const index = segment.match(/\bdata-index=["'](\d+)["']/i)?.[1];
 		const kayitNo = segment.match(/\bdata-kayitno=["']([^"']+)["']/i)?.[1];
