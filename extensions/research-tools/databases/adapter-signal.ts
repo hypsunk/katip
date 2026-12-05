@@ -9,8 +9,12 @@ export function runWithAdapterSignal<T>(signal: AbortSignal | undefined, fn: () 
 	return signalStore.run(signal, fn);
 }
 
+export function currentAdapterSignal(explicit?: AbortSignal): AbortSignal | undefined {
+	return explicit ?? signalStore.getStore();
+}
+
 export function combineAdapterSignal(local: AbortSignal, explicit?: AbortSignal): AbortSignal {
-	const external = explicit ?? signalStore.getStore();
+	const external = currentAdapterSignal(explicit);
 	if (!external) return local;
 	return AbortSignal.any([local, external]);
 }

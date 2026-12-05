@@ -1,5 +1,5 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
-import { combineAdapterSignal } from "./adapter-signal.js";
+import { combineAdapterSignal, currentAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { mapWithConcurrency } from "./database-utils.js";
 import { createStartPacer } from "./request-pacer.js";
@@ -261,16 +261,18 @@ async function fetchZenodoJson(
 	};
 	if (token) headers.authorization = `Bearer ${token}`;
 
+	const callerSignal = currentAdapterSignal(signal);
 	for (let attempt = 0; ; attempt += 1) {
-		if (signal?.aborted) throw abortError(signal);
+		if (callerSignal?.aborted) throw abortError(callerSignal);
 		let retryMs: number | undefined;
 		const outcome = await zenodoPacer(ZENODO_MIN_GAP_MS, async () => {
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+			const effectiveSignal = combineAdapterSignal(controller.signal, callerSignal);
 			try {
 				const response = await dbFetch(url, {
 					headers,
-					signal: combineAdapterSignal(controller.signal, signal),
+					signal: effectiveSignal,
 				});
 				if (allowNotFound && response.status === 404) {
 					await response.body?.cancel();
@@ -279,7 +281,7 @@ async function fetchZenodoJson(
 				if (!response.ok) {
 					const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
 					await response.body?.cancel();
-					if (response.status === 429 && attempt === 0) {
+					if (response.status === 429 && attempt === 0 && !effectiveSignal.aborted) {
 						const wait = retryAfterMs ?? DEFAULT_RETRY_MS;
 						if (wait <= MAX_RETRY_MS) {
 							retryMs = wait;
@@ -318,7 +320,7 @@ async function fetchZenodoJson(
 			}
 		});
 		if (outcome !== undefined) return outcome;
-		if (retryMs !== undefined) await sleep(retryMs, signal);
+		if (retryMs !== undefined) await sleep(retryMs, callerSignal);
 	}
 }
 
@@ -436,12 +438,20 @@ export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<s
 		const maxAvailable = totalCount !== undefined ? Math.min(maxPages, Math.ceil(totalCount / pageSize)) : maxPages;
 		const extraPages: number[] = [];
 		for (let p = 2; p <= maxAvailable; p += 1) extraPages.push(p);
-		const extraFetched = await mapWithConcurrency(extraPages, 3, async (page) => {
+		const extraFetched = await mapWithConcurrency(extraPages, 3, async (page): Promise<
+			| { ok: true; url: string; hits: unknown[] }
+			| { ok: false; error: unknown }
+		> => {
 			const url = buildPageUrl(page);
-			const fetched = await fetchZenodoJson(url, false, params.signal, token);
-			return { url: url.toString(), hits: arrayValue(recordValue(fetched.payload?.hits).hits) };
+			try {
+				const fetched = await fetchZenodoJson(url, false, params.signal, token);
+				return { ok: true, url: url.toString(), hits: arrayValue(recordValue(fetched.payload?.hits).hits) };
+			} catch (error) {
+				return { ok: false, error };
+			}
 		});
 		for (const pageData of extraFetched) {
+			if (!pageData.ok) throw pageData.error;
 			endpoints.push(pageData.url);
 			for (const item of pageData.hits) {
 				const normalized = normalizeZenodoRecord(item, abstractChars);

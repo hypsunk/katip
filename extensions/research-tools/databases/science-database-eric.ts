@@ -1,5 +1,5 @@
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
-import { combineAdapterSignal } from "./adapter-signal.js";
+import { combineAdapterSignal, currentAdapterSignal } from "./adapter-signal.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
 import { parseRetryAfterMs, REQUEST_TIMEOUT_MS, ScienceDatabaseRequestError } from "./science-database-http.js";
@@ -298,13 +298,14 @@ function normalizeEricDoc(rawDoc: unknown, abstractChars: number): Record<string
 }
 
 async function fetchEricJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
+	const callerSignal = currentAdapterSignal(signal);
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
 		let retryable = false;
 		let waitMs = retryDelayMs;
 		const parsed = await ericPacer(ERIC_MIN_GAP_MS, async () => {
 			const controller = new AbortController();
-			const effectiveSignal = combineAdapterSignal(controller.signal, signal);
+			const effectiveSignal = combineAdapterSignal(controller.signal, callerSignal);
 			const timer = setTimeout(() => controller.abort(), timeoutMs);
 			try {
 				const response = await fetch(url, {
@@ -320,7 +321,7 @@ async function fetchEricJson(url: URL, signal?: AbortSignal): Promise<Record<str
 						retryAfterMs,
 					);
 					waitMs = retryAfterMs ?? retryDelayMs;
-					retryable = !signal?.aborted && RETRY_STATUSES.has(response.status) && attempt < MAX_ATTEMPTS && waitMs <= MAX_SERVER_RETRY_MS;
+					retryable = !effectiveSignal.aborted && RETRY_STATUSES.has(response.status) && attempt < MAX_ATTEMPTS && waitMs <= MAX_SERVER_RETRY_MS;
 					return undefined;
 				}
 				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
@@ -347,8 +348,8 @@ async function fetchEricJson(url: URL, signal?: AbortSignal): Promise<Record<str
 			}
 		});
 		if (parsed !== undefined) return parsed;
-		if (!retryable) break;
-		await sleep(waitMs, signal);
+		if (!retryable || callerSignal?.aborted) break;
+		await sleep(waitMs, callerSignal);
 	}
 	throw lastError;
 }

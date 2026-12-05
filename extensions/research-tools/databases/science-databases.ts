@@ -556,16 +556,33 @@ async function semanticScholarByArxivIds(ids: string[], signal?: AbortSignal): P
 			batchUrl.searchParams.set("fields", SEMANTIC_SCHOLAR_FIELDS);
 			endpoints.push(batchUrl.toString());
 			const batchIds = targets.map((id) => `ARXIV:${id.replace(/v\d+$/, "")}`);
-			const payload = await postSemanticScholar(batchUrl, { ids: batchIds }, signal);
-			const items = Array.isArray(payload) ? payload : [];
-			for (let i = 0; i < targets.length; i += 1) {
-				const item = items[i];
-				const mapped = item ? semanticScholarRecord(item) : [];
-				if (mapped.length) results.push(...mapped);
-				else notFound.push(targets[i]!);
+			let fallbackToSingle = false;
+			try {
+				const payload = await postSemanticScholar(batchUrl, { ids: batchIds }, signal);
+				if (!Array.isArray(payload)) {
+					throw new ScienceDatabaseRequestError("Semantic Scholar toplu arXiv yanıtı beklenen dizi biçiminde değil.", 502);
+				}
+				for (let i = 0; i < targets.length; i += 1) {
+					const item = payload[i];
+					const mapped = item ? semanticScholarRecord(item) : [];
+					if (mapped.length) results.push(...mapped);
+					else notFound.push(targets[i]!);
+				}
+			} catch (error) {
+				if (error instanceof ScienceDatabaseRequestError && error.status === 404) {
+					notFound.push(...targets);
+				} else if (error instanceof ScienceDatabaseRequestError && error.status === 400) {
+					fallbackToSingle = true;
+				} else {
+					throw error;
+				}
 			}
+			if (!fallbackToSingle) {
+				return { schema: "katip.scienceDatabaseSearch.v1", source: "semanticscholar", query: ids.join(","), not_found: notFound, results, provenance: { endpoints } };
+			}
+		} else {
+			return { schema: "katip.scienceDatabaseSearch.v1", source: "semanticscholar", query: ids.join(","), not_found: notFound, results, provenance: { endpoints } };
 		}
-		return { schema: "katip.scienceDatabaseSearch.v1", source: "semanticscholar", query: ids.join(","), not_found: notFound, results, provenance: { endpoints } };
 	}
 	for (const id of targets) {
 		if (signal?.aborted) break;

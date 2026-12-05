@@ -1,5 +1,5 @@
 import { normalizeArxivId, normalizeDoi, normalizePmcid, normalizePmid } from "../../../scripts/lib/research/identity.mjs";
-import { combineAdapterSignal } from "./adapter-signal.js";
+import { combineAdapterSignal, currentAdapterSignal } from "./adapter-signal.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
@@ -322,9 +322,11 @@ async function fetchOpenAireJson(url: URL, signal?: AbortSignal): Promise<Record
 	const token = readDatabaseEnv("OPENAIRE_API_TOKEN");
 	const minGapMs = token ? MIN_GAP_AUTH_MS : MIN_GAP_ANON_MS;
 
+	const callerSignal = currentAdapterSignal(signal);
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
 		let retryable = false;
+		let attemptAborted = false;
 		let waitMs = retryDelayMs;
 		const headers: Record<string, string> = {
 			accept: "application/json",
@@ -333,7 +335,7 @@ async function fetchOpenAireJson(url: URL, signal?: AbortSignal): Promise<Record
 		};
 		const parsed = await openAirePacer(minGapMs, async () => {
 			const controller = new AbortController();
-			const effectiveSignal = combineAdapterSignal(controller.signal, signal);
+			const effectiveSignal = combineAdapterSignal(controller.signal, callerSignal);
 			const timer = setTimeout(() => controller.abort(), timeoutMs);
 			try {
 				const response = await fetch(url, { headers, signal: effectiveSignal });
@@ -349,7 +351,8 @@ async function fetchOpenAireJson(url: URL, signal?: AbortSignal): Promise<Record
 						retryAfterMs,
 					);
 					waitMs = retryAfterMs ?? retryDelayMs;
-					retryable = response.status === 429 && waitMs <= MAX_SERVER_RETRY_MS;
+					attemptAborted = effectiveSignal.aborted;
+					retryable = !attemptAborted && response.status === 429 && waitMs <= MAX_SERVER_RETRY_MS;
 					return undefined;
 				}
 				const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
@@ -387,8 +390,8 @@ async function fetchOpenAireJson(url: URL, signal?: AbortSignal): Promise<Record
 			}
 		});
 		if (parsed !== undefined) return parsed;
-		if (signal?.aborted || !retryable || attempt === MAX_ATTEMPTS) break;
-		await sleep(waitMs, signal);
+		if (attemptAborted || callerSignal?.aborted || !retryable || attempt === MAX_ATTEMPTS) break;
+		await sleep(waitMs, callerSignal);
 	}
 	throw lastError;
 }

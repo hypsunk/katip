@@ -261,16 +261,19 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 							for (let i = 0; i < epmcDois.length; i += EUROPE_PMC_BATCH_CHUNK_SIZE) {
 								chunks.push(epmcDois.slice(i, i + EUROPE_PMC_BATCH_CHUNK_SIZE));
 							}
-							const parts = await mapWithConcurrency(chunks, 3, (chunk) =>
-								fetchEuropePmcBatch(chunk, {
-									endpoints,
+							const parts = await mapWithConcurrency(chunks, 3, async (chunk) => {
+								const localEndpoints: string[] = [];
+								const part = await fetchEuropePmcBatch(chunk, {
+									endpoints: localEndpoints,
 									fetchPostJsonFn: (url, formParams) => fetchEuropePmcPostJson(url, { ...formParams, synonym: "FALSE" }, signal),
 									signal,
 									timeoutMs: epmcTimeoutMs,
-								}),
-							);
+								});
+								return { localEndpoints, part };
+							});
 							const merged = new Map<string, Record<string, unknown>>();
-							for (const part of parts) {
+							for (const { localEndpoints, part } of parts) {
+								endpoints.push(...localEndpoints);
 								for (const [k, v] of part) merged.set(k, v);
 							}
 							return merged;
