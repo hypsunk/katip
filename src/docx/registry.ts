@@ -215,11 +215,13 @@ export async function exportLiteraturDocx(
 		| { ok: true; result: DocxPluginExportResult }
 		| { ok: false; error: { pluginId: DocxPluginId; error: string } };
 
+	const builtinKaeuPath = resolve(options.appRoot, "metadata", "docx-profiles", "kaeu.yaml");
+
 	const runPlugin = async (pluginId: DocxPluginId): Promise<SlotOutcome> => {
 		try {
 			if (pluginId === "kaeu") {
 				const kaeuProfile =
-					loadedProfile.id === "kaeu"
+					loadedProfile.sourcePath === builtinKaeuPath
 						? loadedProfile
 						: loadDocxProfile({
 								profile: "kaeu",
@@ -319,9 +321,9 @@ export async function exportLiteraturDocx(
 	};
 
 	const dergiIdx = options.formats.indexOf("dergipark");
-	const mustWaitForPrismaPng =
+	const mustIsolateDergiparkPrisma =
 		dergiIdx !== -1 &&
-		dergiIdx < options.formats.length - 1 &&
+		options.formats.length > 1 &&
 		hasAnyPrismaCount(ir.prisma) &&
 		!existsSync(prismaImgPath) &&
 		!existsSync(join(workspaceRoot, "outputs", `${ir.slug}-prisma.png`));
@@ -329,14 +331,15 @@ export async function exportLiteraturDocx(
 	let outcomes: SlotOutcome[];
 	if (options.formats.length === 1) {
 		outcomes = [await runPlugin(options.formats[0])];
-	} else if (mustWaitForPrismaPng) {
-		// Preserve exact PRISMA PNG dependency: run entries up to & including dergipark concurrently first,
-		// then run entries listed after dergipark concurrently once `<slug>-prisma.png` has been produced.
-		const before = options.formats.slice(0, dergiIdx + 1);
+	} else if (mustIsolateDergiparkPrisma) {
+		// Isolate dergipark when generating a missing `<slug>-prisma.png` so sibling plugins never race
+		// against PNG creation (deterministic ordering before vs after dergipark, no partial/EBUSY reads).
+		const before = options.formats.slice(0, dergiIdx);
 		const after = options.formats.slice(dergiIdx + 1);
-		const firstWave = await Promise.all(before.map(runPlugin));
-		const secondWave = await Promise.all(after.map(runPlugin));
-		outcomes = [...firstWave, ...secondWave];
+		const beforeOutcomes = before.length > 0 ? await Promise.all(before.map(runPlugin)) : [];
+		const dergiOutcome = await runPlugin("dergipark");
+		const afterOutcomes = after.length > 0 ? await Promise.all(after.map(runPlugin)) : [];
+		outcomes = [...beforeOutcomes, dergiOutcome, ...afterOutcomes];
 	} else {
 		outcomes = await Promise.all(options.formats.map(runPlugin));
 	}

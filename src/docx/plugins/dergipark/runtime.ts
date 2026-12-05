@@ -47,6 +47,8 @@ function probeEnvKey(): string {
 		process.env.PATHEXT ?? "",
 		process.env.VIRTUAL_ENV ?? "",
 		process.env.CONDA_PREFIX ?? "",
+		process.env.PYTHONPATH ?? "",
+		process.env.PYTHONHOME ?? "",
 	].join("\0");
 }
 

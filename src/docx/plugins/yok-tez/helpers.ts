@@ -101,7 +101,10 @@ export function createYokTheme(profile: DocxProfile, defaultRunColor?: string): 
 const INLINE_TOKEN_RE = /(\[([^\]]+)\]\((https?:\/\/[^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*|_([^_]+)_)/gu;
 const HAS_INLINE_SYNTAX_RE = /[*`_[]/u;
 
-/** Strips run properties that match `w:docDefaults` and explicit `false` bold/italics to cut redundant OOXML `<w:rPr>` bloat. */
+/**
+ * Strips run properties matching `w:docDefaults` and omits explicit `bold: false` / `italics: false`
+ * to cut redundant OOXML `<w:rPr>` bloat (assumes a non-bold, non-italic base paragraph style such as `Normal`/plain `para()`).
+ */
 export function compactRunStyle(style: InlineStyle, theme: YokTheme): InlineStyle {
 	const out: InlineStyle = {};
 	if (style.font && style.font !== theme.fontBody) out.font = style.font;

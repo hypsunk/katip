@@ -44,11 +44,17 @@ const TURKISH_CHAR_RE = /[ğüşıöçĞÜŞİÖÇ]/u;
 const NUMERIC_ENTITY_RE = /&#(?:x([0-9a-fA-F]+)|(\d+));/gu;
 const SEQ_INSTR_RE = /^SEQ\s+/iu;
 const REF_INSTR_RE = /^REF\s+/iu;
-const DOCUMENT_OPEN_RE = /<w:document\b/u;
-const BODY_OPEN_RE = /<w:body(\b[^>]*)>/u;
-const ATTR_ORIENT_RE = /\bw:orient=["']([^"']+)["']/u;
-const ATTR_W_RE = /\bw:w=["']([^"']+)["']/u;
-const ATTR_H_RE = /\bw:h=["']([^"']+)["']/u;
+const DOCUMENT_OPEN_RE = /<w:document(?=[\s/>])/u;
+const BODY_OPEN_RE = /<w:body((?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*)>/u;
+const ATTR_VAL_RE = /\bw:val=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_ORIENT_RE = /\bw:orient=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_W_RE = /\bw:w=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_H_RE = /\bw:h=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_FMT_RE = /\bw:fmt=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_INSTR_RE = /\bw:instr=(?:"([^"]*)"|'([^']*)')/u;
+const ATTR_FLDCHARTYPE_RE = /\bw:fldCharType=(?:"(begin|separate|end)"|'(begin|separate|end)')/u;
+const COMMENT_OR_PI_RE = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>/gu;
+const HAS_ELEMENT_TAG_RE = /<[A-Za-z_]/u;
 
 const FRESH_SETTINGS_XML = [
 	'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
@@ -58,9 +64,18 @@ const FRESH_SETTINGS_XML = [
 	"",
 ].join("\n");
 
-// Single-pass token scanner for <w:body> (and fields across document.xml).
+// Single-pass token scanner for <w:body> (comments/CDATA/PIs + tracked-change containers + quote-aware attributes).
 const BODY_TOKEN_RE =
-	/<(\/)?w:(tbl|txbxContent|sdtContent)(?=[\s/>])[^>]*>|<w:bookmarkStart\b|<w:pStyle\b[^>]*\bw:val=["']([^"']+)["']|<w:pgSz\b([^>]*)\/?>|<w:pgNumType\b[^>]*\bw:fmt=["']([^"']+)["']|<w:fldSimple\b[^>]*\bw:instr=["']([^"']+)["']|<w:fldChar\b[^>]*\bw:fldCharType=["'](begin|separate|end)["'][^>]*\/?>|<w:instrText\b[^>]*>([\s\S]*?)<\/w:instrText>|>([^<]+)</gu;
+	/<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<(\/)?w:(tbl|txbxContent|sdtContent|pPrChange|sectPrChange)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<w:bookmarkStart(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<w:pStyle(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:pgSz(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:pgNumType(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:fldSimple(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:fldChar(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|<w:instrText(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>|>([^<]+)</gu;
+
+// Full tag-aware fallback tokenizer used only when an unmatched tag contains a quoted `>` inside an attribute value.
+const STRICT_TOKEN_RE =
+	/<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<(\/)?([A-Za-z_][\w:.-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>|([^<]+)/gu;
+
+function readAttr(attrs: string, re: RegExp): string | undefined {
+	const m = re.exec(attrs);
+	return m ? (m[1] ?? m[2]) : undefined;
+}
 
 function isXmlRecord(val: unknown): val is XmlRecord {
 	return Boolean(val) && typeof val === "object" && !Array.isArray(val);
@@ -189,6 +204,123 @@ interface BodyScanStats {
 	bookmarkCount: number;
 }
 
+const NESTED_CONTAINERS = new Set([
+	"w:tbl",
+	"w:txbxContent",
+	"w:sdtContent",
+	"w:pPrChange",
+	"w:sectPrChange",
+]);
+
+function scanBodyXmlStrict(bodyXml: string): BodyScanStats {
+	let turkishCharsPresent = false;
+	let textLen = 0;
+	let hasAnyChunk = false;
+	let tableCount = 0;
+	let headingCount = 0;
+	let landscapeSections = 0;
+	const pageNumberFormats: string[] = [];
+	let seqFieldCount = 0;
+	let refFieldCount = 0;
+	let bookmarkCount = 0;
+	let nestedDepth = 0;
+	let inInstrText = false;
+	const fieldStack: Array<{ collecting: boolean; buffer: string }> = [];
+
+	const countInstr = (rawInstr: string): void => {
+		const instr = (rawInstr.includes("&#") ? decodeNumericEntities(rawInstr) : rawInstr).trim();
+		if (SEQ_INSTR_RE.test(instr)) seqFieldCount += 1;
+		else if (REF_INSTR_RE.test(instr)) refFieldCount += 1;
+	};
+	const recordText = (chunk: string): void => {
+		if (!chunk) return;
+		if (inInstrText) {
+			const top = fieldStack[fieldStack.length - 1];
+			if (top && top.collecting) top.buffer += chunk;
+		}
+		if (!turkishCharsPresent && containsTurkishChar(chunk)) turkishCharsPresent = true;
+		if (textLen < 20) {
+			const trimmed = chunk.trim();
+			if (trimmed.length > 0) {
+				textLen += (hasAnyChunk ? 1 : 0) + trimmed.length;
+				hasAnyChunk = true;
+			}
+		}
+	};
+
+	STRICT_TOKEN_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = STRICT_TOKEN_RE.exec(bodyXml)) !== null) {
+		if (m[1] !== undefined) {
+			recordText(m[1]);
+			continue;
+		}
+		if (m[5] !== undefined) {
+			recordText(m[5]);
+			continue;
+		}
+		const tagName = m[3];
+		if (!tagName) continue;
+		const isClose = m[2] === "/";
+		const tagAttrs = m[4] ?? "";
+		const selfClosing = tagAttrs.trimEnd().endsWith("/");
+		if (NESTED_CONTAINERS.has(tagName)) {
+			if (!isClose) {
+				if (tagName === "w:tbl") tableCount += 1;
+				if (!selfClosing) nestedDepth += 1;
+			} else if (nestedDepth > 0) {
+				nestedDepth -= 1;
+			}
+		} else if (tagName === "w:instrText") {
+			if (!isClose && !selfClosing) inInstrText = true;
+			else if (isClose) inInstrText = false;
+		} else if (!isClose) {
+			if (tagName === "w:bookmarkStart") bookmarkCount += 1;
+			else if (tagName === "w:pStyle" && nestedDepth === 0) {
+				const rawVal = readAttr(tagAttrs, ATTR_VAL_RE);
+				if (rawVal) {
+					const val = rawVal.includes("&#") ? decodeNumericEntities(rawVal) : rawVal;
+					if (HEADING_STYLE_RE.test(val)) headingCount += 1;
+				}
+			} else if (tagName === "w:pgSz" && nestedDepth === 0) {
+				const orient = readAttr(tagAttrs, ATTR_ORIENT_RE);
+				const w = Number(readAttr(tagAttrs, ATTR_W_RE) ?? 0);
+				const h = Number(readAttr(tagAttrs, ATTR_H_RE) ?? 0);
+				if (orient === "landscape" || (w > 0 && h > 0 && w > h)) landscapeSections += 1;
+			} else if (tagName === "w:pgNumType" && nestedDepth === 0) {
+				const fmt = readAttr(tagAttrs, ATTR_FMT_RE);
+				if (fmt !== undefined) pageNumberFormats.push(fmt);
+			} else if (tagName === "w:fldSimple") {
+				const instr = readAttr(tagAttrs, ATTR_INSTR_RE);
+				if (instr) countInstr(instr);
+			} else if (tagName === "w:fldChar") {
+				const ct = readAttr(tagAttrs, ATTR_FLDCHARTYPE_RE);
+				if (ct === "begin") fieldStack.push({ collecting: true, buffer: "" });
+				else if (ct === "separate") {
+					const top = fieldStack[fieldStack.length - 1];
+					if (top) top.collecting = false;
+				} else if (ct === "end") {
+					const completed = fieldStack.pop();
+					if (completed && completed.buffer.trim().length > 0) countInstr(completed.buffer);
+				}
+			}
+		}
+	}
+
+	return {
+		hasBody: true,
+		turkishCharsPresent,
+		hasMinimumText: textLen >= 20,
+		tableCount,
+		headingCount,
+		landscapeSections,
+		pageNumberFormats,
+		seqFieldCount,
+		refFieldCount,
+		bookmarkCount,
+	};
+}
+
 function scanDocumentXml(docXml: string): BodyScanStats {
 	const empty: BodyScanStats = {
 		hasBody: false,
@@ -202,16 +334,20 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 		refFieldCount: 0,
 		bookmarkCount: 0,
 	};
-	if (!DOCUMENT_OPEN_RE.test(docXml)) return empty;
-	const openMatch = BODY_OPEN_RE.exec(docXml);
+	const docScan = docXml.includes("<!--") || docXml.includes("<?")
+		? docXml.replace(COMMENT_OR_PI_RE, (tok) => " ".repeat(tok.length))
+		: docXml;
+	if (!DOCUMENT_OPEN_RE.test(docScan)) return empty;
+	const openMatch = BODY_OPEN_RE.exec(docScan);
 	if (!openMatch) return empty;
 	const attrs = openMatch[1] ?? "";
 	if (attrs.trimEnd().endsWith("/")) return empty;
 	const bodyStart = openMatch.index + openMatch[0].length;
-	const bodyEnd = docXml.lastIndexOf("</w:body>");
+	const bodyEnd = docScan.lastIndexOf("</w:body>");
 	if (bodyEnd < bodyStart) return empty;
 	const bodyXml = docXml.slice(bodyStart, bodyEnd);
-	if (!bodyXml.includes("<") && attrs.trim().length === 0) return empty;
+	const probeBody = docScan.slice(bodyStart, bodyEnd);
+	if (!HAS_ELEMENT_TAG_RE.test(probeBody) && attrs.trim().length === 0) return empty;
 
 	let turkishCharsPresent = false;
 	let textLen = 0;
@@ -227,7 +363,7 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 	const fieldStack: Array<{ collecting: boolean; buffer: string }> = [];
 
 	const countInstr = (rawInstr: string): void => {
-		const instr = rawInstr.trim();
+		const instr = (rawInstr.includes("&#") ? decodeNumericEntities(rawInstr) : rawInstr).trim();
 		if (SEQ_INSTR_RE.test(instr)) seqFieldCount += 1;
 		else if (REF_INSTR_RE.test(instr)) refFieldCount += 1;
 	};
@@ -249,10 +385,15 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 	BODY_TOKEN_RE.lastIndex = 0;
 	let match: RegExpExecArray | null;
 	while ((match = BODY_TOKEN_RE.exec(bodyXml)) !== null) {
-		const isClose = match[1] === "/";
-		const containerTag = match[2];
+		const full = match[0];
+		// Skip XML comments (<!--...-->) and processing instructions (<?...?>) without side effects.
+		if (full.charCodeAt(0) === 60 && (full.charCodeAt(1) === 33 || full.charCodeAt(1) === 63)) {
+			if (match[1] !== undefined) recordText(match[1]); // CDATA payload
+			continue;
+		}
+		const containerTag = match[3];
 		if (containerTag !== undefined) {
-			const full = match[0];
+			const isClose = match[2] === "/";
 			const selfClosing = full.charCodeAt(full.length - 2) === 47; // '/'
 			if (!isClose) {
 				if (containerTag === "tbl") tableCount += 1;
@@ -262,40 +403,48 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 			}
 			continue;
 		}
-		if (match[3] !== undefined) {
-			if (nestedDepth === 0 && HEADING_STYLE_RE.test(match[3])) {
-				headingCount += 1;
+		if (match[4] !== undefined) {
+			if (nestedDepth === 0) {
+				const rawStyle = readAttr(match[4], ATTR_VAL_RE);
+				if (rawStyle) {
+					const val = rawStyle.includes("&#") ? decodeNumericEntities(rawStyle) : rawStyle;
+					if (HEADING_STYLE_RE.test(val)) headingCount += 1;
+				}
 			}
 			continue;
 		}
-		if (match[4] !== undefined) {
+		if (match[5] !== undefined) {
 			if (nestedDepth === 0) {
-				const pgAttrs = match[4];
-				const orient = ATTR_ORIENT_RE.exec(pgAttrs)?.[1];
-				const w = Number(ATTR_W_RE.exec(pgAttrs)?.[1] ?? 0);
-				const h = Number(ATTR_H_RE.exec(pgAttrs)?.[1] ?? 0);
+				const pgAttrs = match[5];
+				const orient = readAttr(pgAttrs, ATTR_ORIENT_RE);
+				const w = Number(readAttr(pgAttrs, ATTR_W_RE) ?? 0);
+				const h = Number(readAttr(pgAttrs, ATTR_H_RE) ?? 0);
 				if (orient === "landscape" || (w > 0 && h > 0 && w > h)) {
 					landscapeSections += 1;
 				}
 			}
 			continue;
 		}
-		if (match[5] !== undefined) {
-			if (nestedDepth === 0) pageNumberFormats.push(match[5]);
-			continue;
-		}
 		if (match[6] !== undefined) {
-			countInstr(match[6]);
+			if (nestedDepth === 0) {
+				const fmt = readAttr(match[6], ATTR_FMT_RE);
+				if (fmt !== undefined) pageNumberFormats.push(fmt);
+			}
 			continue;
 		}
 		if (match[7] !== undefined) {
-			const charType = match[7];
+			const instr = readAttr(match[7], ATTR_INSTR_RE);
+			if (instr) countInstr(instr);
+			continue;
+		}
+		if (match[8] !== undefined) {
+			const charType = readAttr(match[8], ATTR_FLDCHARTYPE_RE);
 			if (charType === "begin") {
 				fieldStack.push({ collecting: true, buffer: "" });
 			} else if (charType === "separate") {
 				const top = fieldStack[fieldStack.length - 1];
 				if (top) top.collecting = false;
-			} else {
+			} else if (charType === "end") {
 				const completed = fieldStack.pop();
 				if (completed && completed.buffer.trim().length > 0) {
 					countInstr(completed.buffer);
@@ -303,20 +452,31 @@ function scanDocumentXml(docXml: string): BodyScanStats {
 			}
 			continue;
 		}
-		if (match[8] !== undefined) {
-			const chunk = match[8];
-			const top = fieldStack[fieldStack.length - 1];
-			if (top && top.collecting) top.buffer += chunk;
-			recordText(chunk);
-			continue;
-		}
 		if (match[9] !== undefined) {
-			// Step back 1 char so the trailing '<' can begin the next XML tag match.
-			BODY_TOKEN_RE.lastIndex -= 1;
-			recordText(match[9]);
+			if (!match[9].trimEnd().endsWith("/")) {
+				const closeIdx = bodyXml.indexOf("</w:instrText>", BODY_TOKEN_RE.lastIndex);
+				if (closeIdx !== -1) {
+					const inner = bodyXml.slice(BODY_TOKEN_RE.lastIndex, closeIdx);
+					if (inner.includes("<!--") || inner.includes("<![CDATA[") || inner.includes("<?")) {
+						return scanBodyXmlStrict(bodyXml);
+					}
+					const top = fieldStack[fieldStack.length - 1];
+					if (top && top.collecting) top.buffer += inner;
+					recordText(inner);
+					BODY_TOKEN_RE.lastIndex = closeIdx + "</w:instrText>".length;
+				}
+			}
 			continue;
 		}
-		// Only remaining alternative is <w:bookmarkStart\b
+		if (match[10] !== undefined) {
+			// If an unmatched tag held a quoted `>` inside an attribute value, valid XML 1.0 guarantees
+			// its real closing `>` appears before the next `<`, triggering our strict tag-aware scanner.
+			if (match[10].includes(">")) return scanBodyXmlStrict(bodyXml);
+			BODY_TOKEN_RE.lastIndex -= 1;
+			recordText(match[10]);
+			continue;
+		}
+		// Only remaining alternative is <w:bookmarkStart ...>
 		bookmarkCount += 1;
 	}
 

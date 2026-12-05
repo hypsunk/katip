@@ -430,8 +430,19 @@ def render_prisma_flowchart(prisma: dict[str, Any], out_path: Path) -> None:
     )
 
     plt.tight_layout(pad=0.3)
-    fig.savefig(str(out_path), dpi=300, bbox_inches="tight", facecolor="#FFFFFF")
-    plt.close(fig)
+    tmp_path = out_path.with_name(f".{out_path.stem}.{os.getpid()}.tmp{out_path.suffix}")
+    try:
+        fig.savefig(str(tmp_path), format="png", dpi=300, bbox_inches="tight", facecolor="#FFFFFF")
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        plt.close(fig)
 
 
 # ---------------------------------------------------------------------------
@@ -1124,8 +1135,8 @@ def _add_booktabs_table(
     spacing_el.set(qn("w:after"), "0")
     spacing_el.set(qn("w:line"), "252")
     spacing_el.set(qn("w:lineRule"), "auto")
-    body_ppr_tpl.append(jc_left)
     body_ppr_tpl.append(spacing_el)
+    body_ppr_tpl.append(jc_left)
 
     body_rpr_tpl = OxmlElement("w:rPr")
     rfonts_el = OxmlElement("w:rFonts")
@@ -1896,6 +1907,8 @@ def main() -> None:
     parser.add_argument("--blind-ir", required=False, help="İsteğe bağlı kör hakemlik IR JSON dosya yolu")
     parser.add_argument("--blind-out", required=False, help="İsteğe bağlı kör hakemlik çıktı DOCX dosya yolu")
     args = parser.parse_args()
+    if bool(args.blind_ir) != bool(args.blind_out):
+        parser.error("--blind-ir ve --blind-out bayrakları birlikte belirtilmelidir.")
 
     ir_path = Path(args.ir)
     out_docx = Path(args.out)

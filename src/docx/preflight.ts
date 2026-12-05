@@ -545,7 +545,7 @@ export function createBlindReviewIr(ir: DocxIr): BlindReviewRedactionResult {
 	return { ir: cloned, redactionCount, redactedFields: [...redactedFields] };
 }
 
-function stripXmlTags(xml: string, rules: ReadonlyArray<readonly [string, RegExp]>, stripped: string[]): string {
+function stripXmlTags(xml: string, rules: ReadonlyArray<readonly [string, RegExp]>, stripped: Set<string>): string {
 	let next = xml;
 	for (const [tag, tagRegex] of rules) {
 		tagRegex.lastIndex = 0;
@@ -555,7 +555,7 @@ function stripXmlTags(xml: string, rules: ReadonlyArray<readonly [string, RegExp
 			cleared = true;
 			return `<${name}/>`;
 		});
-		if (cleared) stripped.push(tag);
+		if (cleared) stripped.add(tag);
 	}
 	return next;
 }
@@ -563,13 +563,13 @@ function stripXmlTags(xml: string, rules: ReadonlyArray<readonly [string, RegExp
 /** DOCX arşivindeki docProps/core.xml ve docProps/app.xml kimlik etiketlerini atomik olarak temizler. */
 export async function stripDocxCoreMetadata(docxPath: string): Promise<StripDocxMetadataResult> {
 	const rawBuf = readFileSync(docxPath);
-	const stripped: string[] = [];
+	const strippedSet = new Set<string>();
 	const transforms = new Map<string, (raw: string | null) => string | null>([
 		[
 			"docProps/core.xml",
 			(rawXml) => {
 				if (rawXml === null) return null;
-				const updatedXml = stripXmlTags(rawXml, CORE_XML_STRIP_RULES, stripped);
+				const updatedXml = stripXmlTags(rawXml, CORE_XML_STRIP_RULES, strippedSet);
 				if (updatedXml !== rawXml) {
 					const validation = XMLValidator.validate(updatedXml);
 					if (validation !== true) {
@@ -583,7 +583,7 @@ export async function stripDocxCoreMetadata(docxPath: string): Promise<StripDocx
 			"docProps/app.xml",
 			(rawXml) => {
 				if (rawXml === null) return null;
-				const updatedXml = stripXmlTags(rawXml, APP_XML_STRIP_RULES, stripped);
+				const updatedXml = stripXmlTags(rawXml, APP_XML_STRIP_RULES, strippedSet);
 				if (updatedXml !== rawXml) {
 					const validation = XMLValidator.validate(updatedXml);
 					if (validation !== true) {
@@ -596,6 +596,7 @@ export async function stripDocxCoreMetadata(docxPath: string): Promise<StripDocx
 	]);
 
 	const { buffer: outBuffer, changed } = await patchZipEntriesFast(rawBuf, transforms);
+	const stripped = [...strippedSet];
 	if (!changed) return { stripped };
 
 	const tmpPath = `${docxPath}.${process.pid}.${Date.now()}.tmp`;
