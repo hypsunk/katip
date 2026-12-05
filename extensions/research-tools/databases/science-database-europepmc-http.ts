@@ -7,7 +7,7 @@
 // tekrarlanmaz, ortak HTTP katmanından gelir.
 
 import { combineAdapterSignal } from "./adapter-signal.js";
-import { dbFetch, parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { dbFetch, parseRetryAfterMs, ScienceDatabaseRequestError } from "./science-database-http.js";
 import { pacingDisabled } from "./request-pacer.js";
 
 const NEVER_ABORTED = new AbortController().signal;
@@ -23,7 +23,7 @@ const DEFAULT_RETRY_DELAY_MS = 2_000;
 const MAX_SERVER_RETRY_MS = 10_000;
 const MAX_ATTEMPTS = 2;
 const DEFAULT_MIN_GAP_MS = 150;
-const DEFAULT_MAX_CONCURRENT = 3;
+const DEFAULT_MAX_CONCURRENT = 6;
 const RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
 const NO_EXTRA_STATUSES: ReadonlySet<number> = new Set<number>();
 
@@ -44,6 +44,15 @@ export function setEuropePmcTransportForTests(options: {
 	retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 	minGapMs = options.minGapMs ?? DEFAULT_MIN_GAP_MS;
 	maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
+}
+
+export type EuropePmcRequestOptions = { timeoutMs?: number };
+
+function resolveAttemptTimeoutMs(override?: number): number {
+	if (typeof override === "number" && Number.isFinite(override) && override > 0) {
+		return timeoutMs !== DEFAULT_TIMEOUT_MS ? Math.min(override, timeoutMs) : override;
+	}
+	return timeoutMs;
 }
 
 type Failure = { error: unknown; retryable: boolean; waitMs: number };
@@ -172,16 +181,22 @@ async function attempt<T>(
 	accept: string,
 	acceptStatuses: ReadonlySet<number>,
 	read: (response: Response) => Promise<T>,
-	init: { method?: "GET" | "POST"; contentType?: string; body?: string; signal?: AbortSignal } = {},
+	init: { method?: "GET" | "POST"; contentType?: string; body?: string; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<Outcome<T>> {
-	const hasNativeTimeout = typeof (AbortSignal as unknown as { timeout?: unknown }).timeout === "function";
-	let done: AbortController | undefined;
-	if (!hasNativeTimeout) {
-		done = new AbortController();
-		const caller = init.signal;
-		if (caller?.aborted) done.abort(caller.reason);
-		else caller?.addEventListener("abort", () => done!.abort(caller.reason), { once: true, signal: done.signal });
+	const caller = init.signal;
+	if (caller?.aborted) {
+		return { failure: { error: abortErrorFor(caller), retryable: false, waitMs: 0 } };
 	}
+	const attemptTimeoutMs = resolveAttemptTimeoutMs(init.timeoutMs);
+	const controller = new AbortController();
+	const onCallerAbort = (): void => {
+		controller.abort(abortErrorFor(caller!));
+	};
+	caller?.addEventListener("abort", onCallerAbort, { once: true });
+	const timer = setTimeout(() => {
+		controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+	}, attemptTimeoutMs);
+	(timer as { unref?: () => void }).unref?.();
 	try {
 		const headers: Record<string, string> = { accept, "user-agent": USER_AGENT };
 		if (init.contentType) headers["content-type"] = init.contentType;
@@ -189,7 +204,7 @@ async function attempt<T>(
 			method: init.method ?? "GET",
 			headers,
 			...(init.body !== undefined ? { body: init.body } : {}),
-			signal: requestSignal(done ? done.signal : init.signal, timeoutMs),
+			signal: controller.signal,
 		});
 		if (response.ok || acceptStatuses.has(response.status)) return { value: await read(response) };
 		await response.body?.cancel();
@@ -197,11 +212,12 @@ async function attempt<T>(
 	} catch (error) {
 		return { failure: failureFor(error) };
 	} finally {
-		done?.abort();
+		clearTimeout(timer);
+		caller?.removeEventListener("abort", onCallerAbort);
 	}
 }
 
-// En fazla iki deneme. Eşzamanlılık havuzu (en fazla 3 istek) ve başlangıç
+// En fazla iki deneme. Eşzamanlılık havuzu (varsayılan en fazla 6 istek) ve başlangıç
 // aralığı korunur; retry beklemesi sırasında slot serbest bırakılır ki kardeş
 // kanallar (europepmc/biorxiv/medrxiv) tek yavaş çağrı yüzünden bloklanmasın.
 async function send<T>(
@@ -209,7 +225,7 @@ async function send<T>(
 	accept: string,
 	read: (response: Response) => Promise<T>,
 	acceptStatuses: ReadonlySet<number> = NO_EXTRA_STATUSES,
-	init: { method?: "GET" | "POST"; contentType?: string; body?: string; signal?: AbortSignal } = {},
+	init: { method?: "GET" | "POST"; contentType?: string; body?: string; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<T> {
 	const combinedCaller = combineAdapterSignal(NEVER_ABORTED, init.signal);
 	const effectiveSignal = combinedCaller === NEVER_ABORTED ? undefined : combinedCaller;
@@ -304,13 +320,22 @@ async function readEuropePmcJson(response: Response): Promise<Record<string, unk
 	return recordValue(parsed);
 }
 
-export async function fetchEuropePmcJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
-	const payload = await send(url, "application/json", readEuropePmcJson, NO_EXTRA_STATUSES, { signal });
+export async function fetchEuropePmcJson(
+	url: URL,
+	signal?: AbortSignal,
+	options?: EuropePmcRequestOptions,
+): Promise<Record<string, unknown>> {
+	const payload = await send(url, "application/json", readEuropePmcJson, NO_EXTRA_STATUSES, { signal, timeoutMs: options?.timeoutMs });
 	assertNoErrorEnvelope(payload);
 	return payload;
 }
 
-export async function fetchEuropePmcPostJson(url: URL, formParams: Record<string, string>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+export async function fetchEuropePmcPostJson(
+	url: URL,
+	formParams: Record<string, string>,
+	signal?: AbortSignal,
+	options?: EuropePmcRequestOptions,
+): Promise<Record<string, unknown>> {
 	const payload = await send(
 		url,
 		"application/json",
@@ -321,6 +346,7 @@ export async function fetchEuropePmcPostJson(url: URL, formParams: Record<string
 			contentType: "application/x-www-form-urlencoded",
 			body: new URLSearchParams(formParams).toString(),
 			signal,
+			timeoutMs: options?.timeoutMs,
 		},
 	);
 	assertNoErrorEnvelope(payload);
@@ -329,7 +355,11 @@ export async function fetchEuropePmcPostJson(url: URL, formParams: Record<string
 
 // fullTextXML 404'ü kayıt yokluğudur; çağıranlar bunu `xml_not_available`
 // durumuna eşler, hata saymaz.
-export async function fetchEuropePmcText(url: URL, signal?: AbortSignal): Promise<{ status: number; text?: string }> {
+export async function fetchEuropePmcText(
+	url: URL,
+	signal?: AbortSignal,
+	options?: EuropePmcRequestOptions,
+): Promise<{ status: number; text?: string }> {
 	return send(
 		url,
 		"application/xml,text/xml,*/*",
@@ -341,6 +371,6 @@ export async function fetchEuropePmcText(url: URL, signal?: AbortSignal): Promis
 			return { status: response.status, text: await response.text() };
 		},
 		NOT_FOUND_STATUSES,
-		{ signal },
+		{ signal, timeoutMs: options?.timeoutMs },
 	);
 }

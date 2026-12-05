@@ -45,8 +45,8 @@ const EXTRA_ENGLISH_CHANNELS = new Set<string>([
 const MULTILINGUAL_GLOBAL_CHANNELS = new Set<string>(["openalex", "crossref", "doaj"]);
 const YEAR_FLAG_SET = new Set<string>(YEAR_FLAG_CHANNELS);
 const DATE_BOUND_FORMATS: Record<string, { defaultFrom: number; sep: string }> = {
-	biorxiv: { defaultFrom: 2000, sep: "-" },
-	medrxiv: { defaultFrom: 2000, sep: "-" },
+	biorxiv: { defaultFrom: 2013, sep: "-" },
+	medrxiv: { defaultFrom: 2019, sep: "-" },
 	pubmed: { defaultFrom: 1900, sep: "/" },
 };
 const DEFAULT_LIMIT_PER_CHANNEL = 8;

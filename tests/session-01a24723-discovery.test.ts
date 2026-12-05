@@ -288,7 +288,7 @@ describe("session 01a24723 — Groups B + E discovery, preprints & prompts regre
 			(err: unknown) =>
 				err instanceof Error
 				&& err.name === "TimeoutError"
-				&& /medrxiv isteği zaman aşımına uğradı \(40 ms\)/u.test(err.message),
+				&& /medrxiv \(Europe PMC\) isteği zaman aşımına uğradı \(40 ms\)/u.test(err.message),
 		);
 		assert.ok(Date.now() - started < 1_000, "topic request must abort promptly without retrying past preprint timeout");
 		assert.equal(topicAttempts, 1, "timed-out topic signal must stop Europe PMC retry loop");
