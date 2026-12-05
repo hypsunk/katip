@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.3"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.3-f59e0b?style=flat-square" alt="Sürüm 0.9.3" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.4"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.4-f59e0b?style=flat-square" alt="Sürüm 0.9.4" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v093-yenilikleri">Yenilikler</a> ·
+  <a href="#v094-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,20 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.9.3 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v0.9.4 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v0.9.3 Yenilikleri
+## v0.9.4 Yenilikleri
 
-Açılış performansında uçtan uca hızlandırma ve Windows Terminal ConPTY ekran düzeltmesi — **1.571 geçen test** ve **0 TypeScript / mimari ihlal** ile doğrulandı:
+WAF/doğrulama duvarları veya okunamayan PDF/belge yanıtlarına takılan `fetch_content` istekleri için PDF ve HTML kurtaran yerel Chrome/Edge (CDP) yedeği — **1.606 test** (**1.603 geçti, 3 atlandı**) ve **0 TypeScript / mimari ihlal** ile doğrulandı:
 
-- **Splash + Pi Eşzamanlı Başlatma (~21–25× Daha Hızlı Geçiş):** Splash oynarken Pi arka planda IPC geçidi (`src/pi/splash-gate.ts`) arkasında hazır bekler; splash sonrası ana TUI ekranına geçiş **~3,7–4,2 sn → ~150–180 ms**'ye indi. Güvenilmeyen `.pi`/`.agents/skills` çalışma alanlarında otomatik sıralı geri dönüş korunur.
-- **Önceden Derlenmiş ve Kod Bölünmüş Uzantılar (~4,5× Pi RPC Hızlanması):** `npm run build` artık Pi uzantılarını `dist/extensions/{research-tools,docx-export}.js` olarak önceden derleyip kod böler; ağır bağımlılık zincirleri tembel yüklenir ve `header.ts` saf JS `PATH` taraması + 2 sn TTL önbelleği kullanır (**5 uzantı yüklemesi: 3.278 ms → 746 ms**).
-- **Splash Öncesi CLI Hızlandırma (~25× Sıcak Başlangıç):** Sıcak CLI başlangıcı **~1,2–1,5 sn → 53 ms**'ye düşürüldü; eski `~/.katip/agent/settings.json` uzantı yolları otomatik göç ettirilir, IDE ortamında PowerShell atlanır, saf JS `PATH` taraması kullanılır ve `buildPiEnv` `??` hatası giderildi.
-- **Windows Terminal ConPTY Tam Ekran / Alt-Screen Düzeltmesi:** Pencere büyütme (`maximizePromise`) splash ve Pi başlamadan önce tamamlanır, `waitForResize()` içindeki `_refreshSize()` ile 600 ms sabit bekleme kaldırıldı ve splash sırasında elle boyut değişiminde `win32` alt-screen kırpılması önlendi.
+- **Yerel Chrome/Edge + CDP Yedeği (PDF + HTML):** Doğrudan HTTP, akademik HTML alternatifi, `octet-stream` PDF kontrolü ve Scrapling sonrası tetikleme kapısı (`fetch-content-browser-gate.ts`) uyduğunda URL ekran dışı Chrome/Edge penceresinde (`--window-position=-32000,-32000`) açılır; üçüncü taraf çözüm servisi yoktur, yerel kod (`fetch-web-browser.ts`) algılanan Turnstile widget'ına en çok 5 otomatik CDP tıklaması gönderip yanıtı bekler. PDF kurtarmada **256 MiB** tavanlı tarayıcı içi akışlı `fetch()` ve çerez kapsamlı Node HTTP indirmesi (`%PDF-` doğrulamasıyla) birlikte kullanılır; HTML yanıtlarında ise DOM/Node çıktısı 2xx, WAF ve SSRF denetiminden geçirilir.
+- **Kalıcı Profil, Dinamik Linux Xvfb ve Yaşam Döngüsü:** Profil `~/.katip/.state/fetch-browser/profile` altında saklanır ve çerezler yeniden kullanılır; Linux'ta `DISPLAY` yoksa boş bir Xvfb ekranı dinamik olarak seçilir (`:99` tabanlı tarama, sabit değil). CDP bağlantısı `127.0.0.1` ile sınırlandırılır; oturum boşta kapanır ve Pi `session_shutdown`/çıkış/sinyal anında süreç ağacı temizlenir.
+- **URL Başına Kesin Hata ve Durum Tanısı:** Her URL'nin gerçek hatası `details.urlErrors` ile indeks hizalı taşınıp sonuç kartında gösterilir; `katip ara durum` ve `katip tani` birleşik `fetch-browser-env.ts` durum satırını raporlar.
+- **Ortam Değişkenleri:** `KATIP_FETCH_BROWSER` (`0` kapatır), `KATIP_FETCH_BROWSER_HEADLESS`, `KATIP_FETCH_BROWSER_PROFILE`, `KATIP_FETCH_BROWSER_PORT` (`9222` ve geçersiz değerler otomatik boş `127.0.0.1` portuyla değiştirilir), `KATIP_FETCH_BROWSER_TIMEOUT_MS`, `KATIP_FETCH_BROWSER_MAX_PDF_MB`, `KATIP_CHROME_PATH` (`PUPPETEER_EXECUTABLE_PATH` diğer adı) ve yalnızca kısıtlı kapsayıcılar için `KATIP_CHROME_NO_SANDBOX`.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -433,7 +433,7 @@ Etkileşimli KATIP TUI içinde geçerlidir (istediğiniz zaman `/kisayollar` yaz
   ├── metadata/                    # Komut kataloğu (commands.mjs) ve 5 yerleşik DOCX YAML profili
   ├── assets/                      # Üst kapak görseli (banner.jpg) ve 12 koyu/açık SVG diyagramı
   ├── docs/                        # Ayrıntılı DOCX dışa aktarma belgeleri
-  ├── tests/                       # Birim ve entegrasyon testleri (node:test, 1.571 test)
+  ├── tests/                       # Birim ve entegrasyon testleri (node:test, 1.606 test)
   └── outputs/ papers/ notes/      # Üretilen çalışma alanı çıktıları (git dışı)
   ```
 </details>
@@ -465,4 +465,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.3`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.4`

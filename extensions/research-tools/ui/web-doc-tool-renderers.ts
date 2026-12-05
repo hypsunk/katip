@@ -48,6 +48,53 @@ function extractText(result: { content?: { type?: string; text?: string }[] }): 
 	return block?.text ?? "";
 }
 
+type UrlFetchFailure = { url: string; error: string };
+
+function resolveUrlFetchFailures(details: RenderDetails | undefined, text: string): UrlFetchFailure[] {
+	const urls = Array.isArray(details?.urls)
+		? details.urls.map((u) => (typeof u === "string" ? u.trim() : ""))
+		: [];
+	const failures: UrlFetchFailure[] = [];
+	const push = (url: unknown, error: unknown): void => {
+		const reason = typeof error === "string" ? error.trim() : "";
+		if (!reason) return;
+		failures.push({ url: typeof url === "string" ? url.trim() : "", error: reason });
+	};
+	const raw = details?.urlErrors;
+	if (Array.isArray(raw)) {
+		raw.forEach((entry, index) => {
+			if (entry === null || entry === undefined) return;
+			if (typeof entry === "string") {
+				push(urls[index] ?? "", entry);
+				return;
+			}
+			const rec = asRecord(entry);
+			if (rec) push(rec.url ?? urls[index] ?? "", rec.error ?? rec.message ?? rec.reason);
+		});
+	} else if (raw && typeof raw === "object") {
+		for (const [url, error] of Object.entries(raw)) push(url, error);
+	}
+	if (failures.length > 0) return failures;
+	let inFetchedHeader = false;
+	for (const line of text.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (trimmed === "---") break;
+		if (/^##\s+Fetched URLs$/i.test(trimmed)) {
+			inFetchedHeader = true;
+			continue;
+		}
+		if (inFetchedHeader && /^##\s+/.test(trimmed)) break;
+		if (!trimmed.startsWith("- ")) continue;
+		const marker = ": Error - ";
+		const at = trimmed.indexOf(marker, 2);
+		if (at <= 2) continue;
+		const url = trimmed.slice(2, at).trim();
+		const error = trimmed.slice(at + marker.length).trim();
+		if (url && error) failures.push({ url, error });
+	}
+	return failures;
+}
+
 function isNoisyPreviewLine(line: string, skipProvider = false): boolean {
 	const trimmed = line.trim();
 	if (!trimmed) return true;
@@ -456,23 +503,56 @@ function renderFetchContentResult(
 	const details = asRecord((result as { details?: unknown }).details);
 	const text = extractText(result);
 	const hasError = Boolean(context.isError || result.isError || details?.error);
+	const urlFailures = resolveUrlFetchFailures(details, text);
+	const firstUrlFailure = urlFailures[0];
+	const failureByUrl = new Map<string, string>();
+	for (const failure of urlFailures) {
+		if (failure.url && !failureByUrl.has(failure.url)) failureByUrl.set(failure.url, failure.error);
+	}
 
 	if (hasError) {
-		const msg = typeof details?.error === "string" ? details.error : text.split("\n").find((l) => l.trim()) ?? "İçerik alınamadı";
+		const detailsError = typeof details?.error === "string" ? details.error.trim() : "";
+		const msg =
+			detailsError ||
+			firstUrlFailure?.error ||
+			text.split("\n").map((l) => l.trim()).find(Boolean) ||
+			"İçerik alınamadı";
 		const urls = Array.isArray(details?.urls)
 			? details.urls.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
 			: extractUrlList(context.args ?? {});
-		const lines = [
-			...urls.slice(0, 6).map((u) => theme.fg("dim", `▸ ${clip(u, 96)}`)),
-			...summarizeLines(text, theme, 10),
-		];
+		const lines: string[] = [];
+		const shownUrls = new Set<string>();
+		for (const u of urls.slice(0, 6)) {
+			shownUrls.add(u.trim());
+			const reason = failureByUrl.get(u.trim());
+			lines.push(theme.fg("dim", `▸ ${clip(u, 96)}${reason ? ` — ${clip(reason, 72)}` : ""}`));
+		}
+		for (const failure of urlFailures) {
+			if (failure.url && shownUrls.has(failure.url)) continue;
+			if (failure.url) shownUrls.add(failure.url);
+			lines.push(
+				theme.fg(
+					"dim",
+					failure.url ? `▸ ${clip(failure.url, 72)} — ${clip(failure.error, 96)}` : `▸ ${clip(failure.error, 120)}`,
+				),
+			);
+		}
+		lines.push(...summarizeLines(text, theme, 10));
 		const diagLines = extractCleanPreviewLines(text, 2, 92).map((l) => theme.fg("dim", l));
 		const previewLines: string[] = [];
-		for (const u of urls.slice(0, diagLines.length > 0 ? 1 : 2)) {
-			previewLines.push(theme.fg("dim", `▸ ${formatShortUrl(u, 72)}`));
+		const previewUrl = firstUrlFailure?.url || urls[0];
+		if (previewUrl) {
+			previewLines.push(theme.fg("dim", `▸ ${formatShortUrl(previewUrl, 72)}`));
+		}
+		const previewReason =
+			firstUrlFailure?.error ??
+			text.split("\n").map((l) => clip(l, 92)).find((l) => l && !/^#+\s/.test(l));
+		if (previewReason) {
+			previewLines.push(theme.fg("dim", clip(previewReason, 92)));
 		}
 		for (const d of diagLines) {
 			if (previewLines.length >= 2) break;
+			if (previewReason && d.includes(clip(previewReason, 92))) continue;
 			previewLines.push(d);
 		}
 		return buildFilledResultCard(
@@ -538,10 +618,30 @@ function renderFetchContentResult(
 				theme.fg("warning", `⚠ ${failed}/${urlCount} bağlantıdan içerik alınamadı (erişim engeli veya zaman aşımı olabilir)`),
 			);
 		}
-		const detailLines = [
-			...urls.slice(0, 8).map((u) => theme.fg("dim", `▸ ${clip(u, 96)}`)),
-			...summarizeLines(text, theme, 10),
-		];
+		if (failed > 0 && firstUrlFailure) {
+			const reasonPrefix = firstUrlFailure.url ? `${formatShortUrl(firstUrlFailure.url, 56)}: ` : "";
+			previewLines.push(theme.fg("dim", `⤷ ${reasonPrefix}${clip(firstUrlFailure.error, 64)}`));
+		}
+		const detailLines: string[] = [];
+		const shownUrls = new Set<string>();
+		for (const u of urls.slice(0, 8)) {
+			shownUrls.add(u.trim());
+			const reason = failed > 0 ? failureByUrl.get(u.trim()) : undefined;
+			detailLines.push(theme.fg("dim", `▸ ${clip(u, 96)}${reason ? ` — ${clip(reason, 72)}` : ""}`));
+		}
+		if (failed > 0) {
+			for (const failure of urlFailures) {
+				if (failure.url && shownUrls.has(failure.url)) continue;
+				if (failure.url) shownUrls.add(failure.url);
+				detailLines.push(
+					theme.fg(
+						"dim",
+						failure.url ? `▸ ${clip(failure.url, 72)} — ${clip(failure.error, 96)}` : `▸ ${clip(failure.error, 120)}`,
+					),
+				);
+			}
+		}
+		detailLines.push(...summarizeLines(text, theme, 10));
 		return buildFilledResultCard(head, detailLines, expanded, context.durationMs, theme, style, pad, previewLines);
 	}
 

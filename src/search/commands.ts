@@ -7,6 +7,7 @@ import {
 	type PiWebAccessConfig,
 	type PiWebSearchProvider,
 } from "../pi/web-access.js";
+import { formatFetchBrowserStatus } from "../config/fetch-browser-env.js";
 import { printInfo } from "../ui/terminal.js";
 
 export function searchSetUsage(): string {
@@ -26,6 +27,7 @@ export function printSearchStatus(status = getPiWebAccessStatus()): void {
 	}
 	printInfo(`fetch_content UA: ${status.fetchUserAgent ?? "paket varsayılanı (bazı sitelerde 403)"}`);
 	printInfo(`fetch_content yedeği: ${status.remoteHostedFetchEnabled ? "uzak sağlayıcılar açık (Jina vb.)" : "yalnız yerel HTTP (JS sayfaları ve 403 için yedek kapalı)"}`);
+	printInfo(formatFetchBrowserStatus());
 	const fetchHint = fetchContentSetupHint(status);
 	if (fetchHint) printInfo(`İpucu: ${fetchHint}`);
 	printInfo(`Yapılandırma yolu: ${status.configPath}${configPathSuffix}`);

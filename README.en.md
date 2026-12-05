@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.3"><img src="https://img.shields.io/badge/version-0.9.3-f59e0b?style=flat-square" alt="Version 0.9.3" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v0.9.4"><img src="https://img.shields.io/badge/version-0.9.4-f59e0b?style=flat-square" alt="Version 0.9.4" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v093">What's New</a> ·
+  <a href="#whats-new-in-v094">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,20 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.3 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v0.9.4 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v0.9.3
+## What's New in v0.9.4
 
-End-to-end startup acceleration and Windows Terminal ConPTY resize fix — verified with **1,571 passing tests** and **0 TypeScript / architecture violations**:
+Local Chrome/Edge (CDP) fallback recovering both PDF and HTML for `fetch_content` requests blocked by WAF/challenge walls or unreadable document responses — verified with **1,606 tests** (**1,603 passed, 3 skipped**) and **0 TypeScript / architecture violations**:
 
-- **Concurrent Splash + Pi Startup (~21–25× Faster Handoff):** Pi warms up in parallel behind an IPC gate (`src/pi/splash-gate.ts`) while the splash screen renders, cutting post-splash transition to the main TUI from **~3.7–4.2 s → ~150–180 ms** while automatically falling back to sequential startup on untrusted `.pi`/`.agents/skills` workspaces.
-- **Pre-Bundled, Code-Split Extensions (~4.5× Faster Pi RPC Boot):** `npm run build` now pre-bundles and code-splits Pi extensions into `dist/extensions/{research-tools,docx-export}.js`; heavy dependency chains load lazily and `header.ts` switches to pure-JS `PATH` scanning with a 2 s TTL cache (**5 extensions load in 746 ms vs 3,278 ms**).
-- **Pre-Splash CLI Fast Path (~25× Faster Warm Launch):** Warm CLI startup drops from **~1.2–1.5 s → 53 ms** with automatic migration of legacy `~/.katip/agent/settings.json` extension paths, PowerShell bypass inside IDE terminals, pure-JS `PATH` lookup, and a `buildPiEnv` `??` precedence fix.
-- **Windows Terminal ConPTY Maximize / Alt-Screen Clipping Fix:** `maximizePromise` completes before splash and Pi launch, `_refreshSize()` inside `waitForResize()` eliminates the fixed 600 ms wait, and manual resize during splash resets the `win32` alt-screen cleanly without clipping.
+- **Local Chrome/Edge + CDP Fallback (PDF + HTML):** After direct HTTP, academic HTML alternate URL, `octet-stream` PDF magic-byte check, and Scrapling, when the gate (`fetch-content-browser-gate.ts`) matches, the URL opens in an offscreen Chrome/Edge window (`--window-position=-32000,-32000`). No third-party solving service is used; local code (`fetch-web-browser.ts`) polls challenge state and dispatches up to 5 automated CDP mouse clicks to detected Turnstile widget elements while waiting for clearance. PDF recovery pairs in-page streaming `fetch()` (capped at **256 MiB**) with cookie-scoped Node HTTP download fallback (verified via `%PDF-` magic bytes); HTML recovery validates rendered DOM/Node output for HTTP 2xx, WAF/challenge markers, and SSRF.
+- **Persistent Profile, Dynamic Linux Xvfb &amp; Lifecycle Safety:** The profile lives under `~/.katip/.state/fetch-browser/profile` so cookies are reused across calls; on headless Linux without `DISPLAY`, a free Xvfb display is selected dynamically (probing from `:99`, not hardcoded). CDP binds to `127.0.0.1`; idle sessions close automatically and browser process trees are terminated on Pi `session_shutdown`, exit, and signals.
+- **Per-URL Errors &amp; Diagnostics:** Each URL's underlying error is preserved with aligned indexing in `details.urlErrors` and displayed in the result card; `katip ara durum` and `katip tani` report unified browser status from `src/config/fetch-browser-env.ts`.
+- **Environment Flags:** `KATIP_FETCH_BROWSER` (`0` disables), `KATIP_FETCH_BROWSER_HEADLESS`, `KATIP_FETCH_BROWSER_PROFILE`, `KATIP_FETCH_BROWSER_PORT` (`9222` and out-of-range values fall back to a random free `127.0.0.1` port), `KATIP_FETCH_BROWSER_TIMEOUT_MS`, `KATIP_FETCH_BROWSER_MAX_PDF_MB`, `KATIP_CHROME_PATH` (plus `PUPPETEER_EXECUTABLE_PATH` alias), and `KATIP_CHROME_NO_SANDBOX` (restricted containers only; disables the OS sandbox).
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -436,7 +436,7 @@ Available inside the interactive KATIP TUI (run `/kisayollar` anytime). On macOS
   ├── metadata/                    # Command catalog (commands.mjs) & 5 built-in DOCX YAML profiles
   ├── assets/                      # Hero banner (banner.jpg) & 12 dark/light SVG diagrams
   ├── docs/                        # Extended DOCX export documentation
-  ├── tests/                       # Unit & integration test suite (node:test, 1,571 tests)
+  ├── tests/                       # Unit & integration test suite (node:test, 1,606 tests)
   └── outputs/ papers/ notes/      # Generated workspace artifacts (gitignored)
   ```
 </details>
@@ -468,4 +468,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.3`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v0.9.4`

@@ -11,8 +11,9 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 
+import { resolveChromeExecutablePath } from "../../../dist/config/fetch-browser-env.js";
 import { getKatipStateDir } from "../../../dist/config/paths.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { registerScidbBrowserCloser } from "./scidb-browser-lifecycle.js";
@@ -43,27 +44,6 @@ const debug = (...parts: unknown[]): void => {
 	if (readDatabaseEnv("KATIP_SCIDB_BROWSER_DEBUG") === "1") console.error("[scidb-browser]", ...parts);
 };
 const CHALLENGE = /DDoS-Guard|Checking your browser|are you are robot|altcha/i;
-
-const CHROME_CANDIDATES: Partial<Record<NodeJS.Platform, string[]>> = {
-	win32: [
-		"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-		"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-		"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-		"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-	],
-	darwin: [
-		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-		"/Applications/Chromium.app/Contents/MacOS/Chromium",
-	],
-	linux: ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge"],
-};
-
-const PATH_COMMANDS: Partial<Record<NodeJS.Platform, string[]>> = {
-	win32: ["chrome.exe", "msedge.exe"],
-	darwin: [],
-	linux: ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"],
-};
 
 const sleep = async (ms: number): Promise<void> => {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -135,19 +115,7 @@ export function sanitizeChromeProfilePreferences(profileDir: string): void {
 }
 
 export function resolveChromePath(env: NodeJS.ProcessEnv = process.env, exists = existsSync): string | undefined {
-	for (const key of ["KATIP_CHROME_PATH", "PUPPETEER_EXECUTABLE_PATH"]) {
-		const configured = (env === process.env ? readDatabaseEnv(key) : env[key])?.trim();
-		if (configured && exists(configured)) return configured;
-	}
-	const candidates = CHROME_CANDIDATES[process.platform] ?? [];
-	const known = candidates.find((candidate) => exists(candidate));
-	if (known) return known;
-	const dirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean);
-	for (const name of PATH_COMMANDS[process.platform] ?? []) {
-		const match = dirs.map((dir) => join(dir, name)).find((candidate) => exists(candidate));
-		if (match) return match;
-	}
-	return undefined;
+	return resolveChromeExecutablePath(env, exists, env === process.env ? { readKey: readDatabaseEnv } : undefined);
 }
 
 function browserStateDir(): string {

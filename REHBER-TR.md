@@ -158,7 +158,7 @@ Tarayıcı açılamayan ortamlarda (CI veya arayüzsüz sunucular) elle çerez y
 | Değişken | Etki |
 | --- | --- |
 | `KATIP_SCIDB_BROWSER=0` | Otomatik tarayıcıyı kapatır; yalnızca `ANNAS_ARCHIVE_COOKIE` kullanır |
-| `KATIP_CHROME_PATH` | Chrome/Edge çalıştırılabilir dosyasının tam yolu |
+| `KATIP_CHROME_PATH` | Chrome/Edge çalıştırılabilir dosyasının tam yolu (SciDB ve Web Getir ortak) |
 | `KATIP_SCIDB_BROWSER_HEADLESS=0` | Varsayılan sessiz `--headless=new` yerine simge durumuna küçültülmüş tarayıcı penceresi kullanır (`KATIP_SCIDB_BROWSER_IDLE_MS` ile boşta kapanma süresi ayarlanabilir; varsayılan `15000` ms) |
 
 ---
@@ -201,6 +201,38 @@ Tarayıcı açılamayan ortamlarda (CI veya arayüzsüz sunucular) elle çerez y
   ```
 
   `allowRemoteHostedProviders: true` gizlilik ödünüdür: yalnız yerel HTTP başarısız olduğunda URL Jina'ya iletilir; özel/kurum içi adresler SSRF korumasıyla yine engellenir. `katip ara durum` iki ayarın etkin değerini gösterir.
+
+### Gerçek tarayıcı yedeği (Cloudflare/Turnstile)
+
+`fetch_content` yedek sırası şöyledir: doğrudan HTTP → akademik HTML alternatif URL'si (`htmlAltUrl`) → kurtarılabilir `application/octet-stream` PDF sihirli bayt kontrolü (`isRecoverableOctetStream`) → yerel Scrapling HTTP/TLS (`Fetcher.get`, kuruluysa) → yerel Chrome/Edge (CDP) → 2. kademe (Tier-2) resmî akademik API üstveri/özet yedeği.
+
+Tarayıcı adımı (`fetch-content-browser-gate.ts`) SSRF, alan adı politikası, `HTTP 404`/`410`, yerel geri döngü (`127.0.0.1`/`localhost`/`::1`) gibi kurtarılamaz hatalarda asla çalışmaz. Yalnız şu koşullardan biri sağlandığında tetiklenir:
+- `wafReason` tespit edilmesi (ham yanıt, `htmlAltUrl` veya Scrapling çıktısında),
+- `PDF extraction failed` veya `Invalid PDF structure` hatası,
+- `Blocked by Cloudflare` veya `Client Challenge` hatası,
+- Belge benzeri yollarda (`.pdf` uzantısı veya `/download/`, `/article-file/`, `/pdf/`, `/epdf/`, `/bitstream/`, `/fulltext/`, `/full-text/` segmentleri) `HTTP 403`, `406` veya `202` yanıtı.
+
+Haricî bir CAPTCHA çözüm servisi veya token taklidi kullanılmaz; ancak yerel `fetch-web-browser.ts` kodu salt pasif değildir: ekran dışı pencerede doğrulama durumunu yoklar, algılanan `.cf-turnstile` / `challenges.cloudflare.com` widget alanına en çok 5 kez otomatik CDP fare tıklaması (`Input.dispatchMouseEvent`) gönderir ve zaman aşımı içinde `cf-turnstile-response` / duvarın kalkmasını bekler. Çerezler kalıcı profilde saklanır.
+
+Yedek hem **PDF** hem **HTML** kurtarır ve iki indirme yolunu birlikte kullanır:
+- **PDF — tarayıcı içi akışlı `fetch()`:** Hedef kökünü (`/`) ısıttıktan sonra `credentials: "include"` ile yanıt gövdesini akış hâlinde okur, ilk 5 baytta `%PDF-` sihirli baytlarını doğrular (uyumsuz veya aşırı büyük akışı erken iptal eder) ve en fazla **256 MiB** sınırına kadar parçalı base64 aktarır. Doğrulama geçildiğinde (`challengePassed`) ilk yol olarak denenir; ayrıca PDF görünümlü yanıtlarda veya Node HTML doğrulama sayfası döndüğünde yedek olarak çalışır.
+- **PDF — çerez kapsamlı Node HTTP indirmesi:** Tarayıcıdan alınan çerezler ve `navigator.userAgent` ile `fetchPdfByMagicBytes` çalıştırır (`KATIP_FETCH_BROWSER_MAX_PDF_MB` sınırı, `%PDF-` doğrulaması). Çapraz kaynak (konak/port) ve HTTPS→HTTP yönlendirmelerinde `Cookie` başlığı büyük/küçük harf duyarsız temizlenir. Doğrulama geçilmediğinde ilk yol, tarayıcı içi `fetch()` başarısız olduğunda yedek yoldur.
+- **HTML kurtarma:** Çerez kapsamlı Node HTML indirmesi (varsayılan 2 MB sınırı) ve işlenmiş DOM anlık görüntüsü (en fazla 5 MiB UTF-8) karşılaştırılır; 2xx dışı durumlar, ham HTML/Markdown WAF kalıpları ve SSRF ihlalleri (fail-closed, akademik API'ye düşmeden) reddedilir.
+
+| Değişken | Varsayılan | Etki |
+| --- | --- | --- |
+| `KATIP_FETCH_BROWSER` | `1` | `0` yedeği tamamen kapatır (`NODE_TEST_CONTEXT` altında da kapalıdır) |
+| `KATIP_FETCH_BROWSER_HEADLESS` | `0` | `0` = ekran dışı pencere; `1` = `--headless=new` (bazı doğrulama sayfalarında başarısız olabilir) |
+| `KATIP_FETCH_BROWSER_PROFILE` | `~/.katip/.state/fetch-browser/profile` | Kalıcı profil dizini (`~` genişletilir; varsayılan `KATIP_HOME` altındadır) |
+| `KATIP_FETCH_BROWSER_PORT` | `0` | CDP portu; yalnızca `127.0.0.1` (loopback) üzerine bağlanır. `0`, `9222` ve `1`–`65535` dışı/geçersiz değerler yok sayılır ve rastgele boş bir `127.0.0.1` portu seçilir |
+| `KATIP_FETCH_BROWSER_TIMEOUT_MS` | `60000` | Doğrulama/indirme zaman aşımı bütçesi (ms); `5000`–`180000` aralığına kırpılır |
+| `KATIP_FETCH_BROWSER_MAX_PDF_MB` | `25` | En büyük PDF boyutu (MB); `1`–`1024` aralığına kırpılır (tarayıcı içi akışlı `fetch()` 256 MiB ile sınırlıdır) |
+| `KATIP_CHROME_PATH` | otomatik | SciDB ile ortak Chrome/Edge yolu; `PUPPETEER_EXECUTABLE_PATH` diğer adı da tanınır |
+| `KATIP_CHROME_NO_SANDBOX` | `0` | `1` yapılırsa Chrome'a `--no-sandbox` eklenir; **işletim sistemi sandbox korumasını devre dışı bırakır**, yalnızca bunu gerektiren kısıtlı kapsayıcı ortamlarında kullanın |
+
+Başarısızlık veya zaman aşımı durumunda yedek başarı taklidi yapmaz; diğer URL'ler işlenmeye devam eder ve `fetch-web-browser.ts` ilgili URL için HTTP durum kodu eklemeden kesin hata metnini (`details.urlErrors` içinde) döndürür: doğrulama geçilemezse `"Cloudflare doğrulaması tarayıcıda geçilemedi."`, doğrulama sonrası indirme yeniden doğrulama duvarı dönerse `"Cloudflare doğrulaması tarayıcıda geçildi ama indirme yine doğrulama duvarı döndü."`, süre dolarsa `"Tarayıcı isteği zaman aşımına uğradı."` (`"İstek iptal edildi."` haricî iptalde; `"HTTP <durum> döndü."` yalnızca Node HTML isteği 2xx dışı yanıt verdiğinde). Chrome bulunamazsa durum `katip ara durum` ve `katip tani` çıktısındaki durum satırında gösterilir.
+
+Varsayılan ekran dışı pencere konumu (`--window-position=-32000,-32000`) yalnızca Windows'a özgü değildir; `KATIP_FETCH_BROWSER_HEADLESS=0` iken **tüm platformlarda** uygulanır (Windows'ta ayrıca `windowsHide: true` ile başlatılır). Linux'ta pencereli mod için X sunucusu gerekir; `DISPLAY` yoksa Xvfb varsa `/tmp/.X<n>-lock` ve `/tmp/.X11-unix/X<n>` kontrol edilerek `:99` ve üzerinden boş bir ekran **dinamik olarak** seçilir (sabit `:99` değil, erken çıkışta 3 denemeye kadar); Xvfb yoksa kurun veya `KATIP_FETCH_BROWSER_HEADLESS=1` ayarlayın. Profil varsayılan olarak `KATIP_HOME` altında saklanır.
 
 ---
 

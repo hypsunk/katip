@@ -278,7 +278,7 @@ export function isPaywalledAbstractLandingPage(markdown: string, rawHtml?: strin
 }
 
 const PDF_MAGIC = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]); // %PDF-
-const MAX_DIRECT_PDF_BYTES = 25 * 1024 * 1024;
+export const MAX_DIRECT_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_HTML_BYTES = 2_000_000;
 const MAX_REDIRECT_HOPS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -307,35 +307,35 @@ async function fetchWithValidatedRedirects(
 	options: {
 		fetchApi: typeof fetch;
 		headers: Record<string, string>;
+		cookieScopeHost?: string;
 		validateUrl: (u: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>;
 		signal: AbortSignal;
 		maxHops?: number;
 	},
-): Promise<
-	| { ok: true; response: Response; finalUrl: string }
-	| { ok: false; ssrfReason?: string; reason?: string }
-> {
+): Promise<{ ok: true; response: Response; finalUrl: string } | { ok: false; ssrfReason?: string; reason?: string }> {
 	const maxHops = options.maxHops ?? MAX_REDIRECT_HOPS;
+	const startParsed = URL.canParse(startUrl) ? new URL(startUrl) : undefined;
+	const scopeHost = options.cookieScopeHost?.trim().toLowerCase() || startParsed?.hostname.toLowerCase();
+	const startIsHttps = startParsed ? startParsed.protocol === "https:" : /^https:/i.test(startUrl.trim());
+	const hasCookie = Object.keys(options.headers).some((key) => key.toLowerCase() === "cookie");
+	const strippedHeaders = hasCookie
+		? Object.fromEntries(Object.entries(options.headers).filter(([key]) => key.toLowerCase() !== "cookie"))
+		: options.headers;
 	let currentUrl = startUrl;
 	for (let hop = 0; hop <= maxHops; hop += 1) {
 		const check = await options.validateUrl(currentUrl);
 		if (!check.ok) return { ok: false, ssrfReason: check.reason };
-		const resp = await options.fetchApi(currentUrl, {
-			headers: options.headers,
-			redirect: "manual",
-			signal: options.signal,
-		});
+		const hopUrl = URL.canParse(currentUrl) ? new URL(currentUrl) : undefined;
+		const samePort = !startParsed || hopUrl?.hostname.toLowerCase() !== startParsed.hostname.toLowerCase() || hopUrl.port === startParsed.port;
+		const scoped = !scopeHost || !hasCookie || (hopUrl?.hostname.toLowerCase() === scopeHost && samePort && !(startIsHttps && hopUrl.protocol !== "https:"));
+		const resp = await options.fetchApi(currentUrl, { headers: scoped ? options.headers : strippedHeaders, redirect: "manual", signal: options.signal });
 		if (REDIRECT_STATUSES.has(resp.status)) {
 			await resp.body?.cancel().catch(() => {});
 			const location = resp.headers.get("location")?.trim();
 			if (!location) return { ok: false, reason: "redirect_missing_location" };
 			if (hop >= maxHops) return { ok: false, reason: "too_many_redirects" };
 			let nextUrl: string;
-			try {
-				nextUrl = new URL(location, currentUrl).toString();
-			} catch {
-				return { ok: false, reason: "redirect_invalid_url" };
-			}
+			try { nextUrl = new URL(location, currentUrl).toString(); } catch { return { ok: false, reason: "redirect_invalid_url" }; }
 			const nextCheck = await options.validateUrl(nextUrl);
 			if (!nextCheck.ok) return { ok: false, ssrfReason: nextCheck.reason };
 			currentUrl = nextUrl;
@@ -344,10 +344,7 @@ async function fetchWithValidatedRedirects(
 		const finalUrl = resp.url || currentUrl;
 		if (finalUrl !== currentUrl) {
 			const post = await options.validateUrl(finalUrl);
-			if (!post.ok) {
-				await resp.body?.cancel().catch(() => {});
-				return { ok: false, ssrfReason: post.reason };
-			}
+			if (!post.ok) { await resp.body?.cancel().catch(() => {}); return { ok: false, ssrfReason: post.reason }; }
 		}
 		return { ok: true, response: resp, finalUrl };
 	}
@@ -367,6 +364,8 @@ export async function fetchPdfByMagicBytes(
 		validateUrl: (u: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>;
 		signal?: AbortSignal;
 		maxBytes?: number;
+		headers?: Record<string, string>;
+		cookieScopeHost?: string;
 	},
 ): Promise<
 	| { ok: true; status: number; finalUrl: string; contentType: string; bytes: Uint8Array }
@@ -382,7 +381,10 @@ export async function fetchPdfByMagicBytes(
 	try {
 		const fetched = await fetchWithValidatedRedirects(rawUrl, {
 			fetchApi: options.fetchApi,
-			headers: { accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.5", "user-agent": options.userAgent },
+			headers: {
+				accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.5", "user-agent": options.userAgent, ...(options.headers ?? {}),
+			},
+			cookieScopeHost: options.cookieScopeHost,
 			validateUrl: options.validateUrl,
 			signal: controller.signal,
 		});
@@ -746,6 +748,8 @@ export async function fetchNormalizedHtmlPage(
 		validateUrl: (rawUrl: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>;
 		signal?: AbortSignal;
 		maxBytes?: number;
+		headers?: Record<string, string>;
+		cookieScopeHost?: string;
 	},
 ): Promise<
 	| { ok: true; status: number; finalUrl: string; contentType: string; cfMitigated: string; body: string }
@@ -762,9 +766,9 @@ export async function fetchNormalizedHtmlPage(
 		const fetched = await fetchWithValidatedRedirects(htmlUrl, {
 			fetchApi: options.fetchApi,
 			headers: {
-				accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-				"user-agent": options.userAgent,
+				accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", "user-agent": options.userAgent, ...(options.headers ?? {}),
 			},
+			cookieScopeHost: options.cookieScopeHost,
 			validateUrl: options.validateUrl,
 			signal: controller.signal,
 		});

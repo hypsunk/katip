@@ -12,6 +12,7 @@ import { registerDocxFallback } from "./research-tools/providers/docx-fallback.j
 import { installKatipEditor, installKatipWorkingIndicator } from "./research-tools/ui/editor.js";
 import { registerPubMedFetchFallback } from "./research-tools/databases/fetch-content-pubmed.js";
 import { registerWebFetchFallback } from "./research-tools/databases/fetch-content-fallback.js";
+import { closeFetchBrowser } from "./research-tools/databases/fetch-web-browser.js";
 import { hideCommandsFromAutocomplete, hiddenCommandNames } from "./research-tools/ui/command-filter.js";
 import { createKatipCommandAutocomplete } from "./research-tools/ui/command-autocomplete.js";
 import { registerKatipCommandWizard } from "./research-tools/ui/command-wizard.js";
@@ -73,6 +74,7 @@ export default function researchTools(pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", () => {
 		void closeScidbBrowserIfOpen();
+		void closeFetchBrowser();
 	});
 
 	registerAlphaTools(pi);

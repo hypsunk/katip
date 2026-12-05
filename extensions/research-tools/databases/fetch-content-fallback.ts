@@ -18,7 +18,6 @@ import {
 	ARXIV_TABLE_ENRICHMENT_HEADING,
 	collectInputUrls,
 	deriveAcademicHtmlFallbackUrl,
-	DOMAIN_POLICY_ERROR_PATTERNS,
 	extractInstitutionalTitleQuery,
 	extractLatexmlTablesMarkdown,
 	extractRawErrorFromContent,
@@ -36,7 +35,18 @@ import {
 	validateFallbackUrl,
 	type DnsLookupFn,
 } from "./fetch-content-helpers.js";
+import {
+	NON_RECOVERABLE_ERRORS,
+	RECOVERABLE_ERRORS,
+	shouldTryBrowserFallback,
+} from "./fetch-content-browser-gate.js";
 import { pmcIdFromUrl } from "./fetch-content-pubmed.js";
+import {
+	fetchBrowserEnabled,
+	fetchViaRealBrowser,
+	type BrowserFetcher,
+	type BrowserFetchOutcome,
+} from "./fetch-web-browser.js";
 import { fetchSemanticScholar } from "./science-database-http.js";
 
 export { validateFallbackUrl, type DnsLookupFn };
@@ -48,39 +58,6 @@ const SCRAPLING_TIMEOUT_MS = 25_000;
 const API_TIMEOUT_MS = 15_000;
 const MAX_FALLBACK_URLS = 8;
 const ABSTRACT_HEADING = "Akademik API kaydı — özet ve üstveri; tam metin değil";
-
-const NON_RECOVERABLE_ERRORS = [
-	/^Blocked internal /i,
-	...DOMAIN_POLICY_ERROR_PATTERNS,
-	/^Refused cross-origin redirect/i,
-	/^Authenticated fetch refused/i,
-	/^Only HTTP and HTTPS URLs/i,
-	/^URL must include a hostname/i,
-	/^Unsupported content type/i,
-	/^Response too large/i,
-	/^PDF extraction is disabled/i,
-	/^Image fetching is disabled/i,
-	/^Failed to parse /i,
-	/^HTTP (404|410)\b/i,
-	/\b127\.0\.0\.1\b/,
-	/\blocalhost\b/i,
-	/(?:^|[\s[\]()])::1(?=$|[\s[\]():/])/,
-];
-
-const RECOVERABLE_ERRORS = [
-	/\bHTTP\s+(403|406|202)\b/i,
-	/Client Challenge/i,
-	/Extracted content appears incomplete/i,
-	/Blocked by Cloudflare/i,
-	/PDF extraction failed/i,
-	/Invalid PDF structure/i,
-	/JavaScript-rendered/i,
-	/content loads dynamically/i,
-	/fetch failed/i,
-	/UND_ERR_CONNECT_TIMEOUT/i,
-	/ETIMEDOUT/i,
-	/ECONNRESET/i,
-];
 
 const SCRAPLING_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_SCRAPLING_REDIRECT_HOPS = 5;
@@ -162,6 +139,7 @@ export type WebFetchFallbackOptions = {
 	lookup?: DnsLookupFn;
 	probeScrapling?: () => ScraplingProbeResult;
 	runScrapling?: ScraplingRunner;
+	runBrowser?: BrowserFetcher;
 	fetchApi?: typeof fetch;
 	readEnv?: (key: string) => string | undefined;
 };
@@ -845,6 +823,10 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 		const probe = options.runScrapling ? { available: true, pythonCommand: "injected" } : (options.probeScrapling ?? probeScraplingAvailable)();
 		const runScrapling: ScraplingRunner | undefined = options.runScrapling
 			?? (probe.available && probe.pythonCommand ? (u, s) => runScraplingPython(probe.pythonCommand!, u, s) : undefined);
+		const browserReadEnv = options.readEnv
+			? (key: string) => options.readEnv!(key) ?? (key === "NODE_TEST_CONTEXT" ? process.env.NODE_TEST_CONTEXT : undefined)
+			: undefined;
+		const runBrowser: BrowserFetcher | undefined = options.runBrowser ?? (fetchBrowserEnabled(browserReadEnv) ? fetchViaRealBrowser : undefined);
 
 		let mutated = false;
 		for (const index of candidateIndexes) {
@@ -1005,6 +987,107 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 			}
 			if (tier1Repaired) continue;
 
+			let browserFailure: string | undefined;
+			if (shouldTryBrowserFallback({ url, wafReason, previousError, enabled: Boolean(runBrowser) })) {
+				const browserPreflight = await validateFallbackUrl(url, options.lookup);
+				if (!browserPreflight.ok) {
+					entries[index] = { ...entry, url, content: "", error: `Tarayıcı yedeği SSRF engeli (${browserPreflight.reason}).` };
+					mutated = true;
+					continue;
+				}
+				let outcome: BrowserFetchOutcome;
+				try {
+					outcome = await runBrowser!(url, {
+						signal,
+						validateUrl: (u) => validateFallbackUrl(u, options.lookup),
+					});
+				} catch (error) {
+					outcome = { ok: false, reason: error instanceof Error ? error.message : String(error), challengeDetected: false };
+				}
+				if (outcome.ok && outcome.kind === "pdf") {
+					const finalCheck = await validateFallbackUrl(outcome.finalUrl, options.lookup);
+					if (!finalCheck.ok) {
+						entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${finalCheck.reason}).` };
+						mutated = true;
+						continue;
+					}
+					let tempPdfPath: string | undefined;
+					let writeError: string | undefined;
+					try {
+						const pdfDir = join(tmpdir(), "pi-web-pdf");
+						mkdirSync(pdfDir, { recursive: true, mode: 0o700 });
+						tempPdfPath = join(pdfDir, `katip-pdf-${randomUUID()}.pdf`);
+						writeFileSync(tempPdfPath, outcome.bytes, { flag: "wx", mode: 0o600 });
+					} catch (error) {
+						safeUnlink(tempPdfPath);
+						tempPdfPath = undefined;
+						writeError = error instanceof Error ? error.message : String(error);
+					}
+					if (tempPdfPath) {
+						entries[index] = {
+							...entry, url: outcome.finalUrl, title: stringField(entry, "title") ?? outcome.finalUrl,
+							content: `PDF indirildi (%PDF- doğrulandı, ${outcome.bytes.byteLength} bayt; tarayıcı): ${tempPdfPath}\nMetni ayrıştırmak için document_parse aracını kullanın.`,
+							error: null, status: outcome.status, mimeType: "application/pdf",
+							provenance: {
+								endpoints: [outcome.finalUrl],
+								note: outcome.challengePassed
+									? "Cloudflare/JS duvarı gerçek Chrome ile geçildi; PDF %PDF- sihirli baytlarıyla doğrulandı."
+									: "PDF gerçek Chrome tarayıcı oturumuyla indirildi ve %PDF- sihirli baytlarıyla doğrulandı.",
+							},
+						};
+						mutated = tier1Repaired = true;
+					} else {
+						browserFailure = `PDF diske yazılamadı: ${writeError ?? "bilinmeyen hata"}`;
+					}
+				} else if (outcome.ok && outcome.kind === "html") {
+					const finalCheck = await validateFallbackUrl(outcome.finalUrl, options.lookup);
+					if (!finalCheck.ok) {
+						entries[index] = { ...entry, url, content: "", error: `Yönlendirme sonrası SSRF engeli (${finalCheck.reason}).` };
+						mutated = true;
+						continue;
+					}
+					const rawWaf = detectWafOrCaptcha({ status: outcome.status, contentType: outcome.contentType, body: outcome.html });
+					const non2xx = typeof outcome.status === "number" && (outcome.status < 200 || outcome.status >= 300);
+					if (rawWaf) {
+						wafReason = rawWaf;
+						browserFailure = `tarayıcı yanıtında WAF/CAPTCHA sürdü (${rawWaf})`;
+					} else if (non2xx) {
+						browserFailure = `tarayıcı HTTP ${outcome.status} döndürdü`;
+					} else {
+						const extracted = htmlToReadableMarkdown(outcome.html, stringField(entry, "title") ?? outcome.finalUrl);
+						const mdWaf = detectWafOrCaptcha({ status: outcome.status, body: extracted.markdown });
+						if (mdWaf) {
+							wafReason = mdWaf;
+							browserFailure = `tarayıcı yanıtında WAF/CAPTCHA sürdü (${mdWaf})`;
+						} else if (extracted.markdown.length >= MIN_HEALTHY_HTML_CHARS && !isBoilerplateShell(extracted.markdown)) {
+							const paywalledLanding = isPaywalledAbstractLandingPage(extracted.markdown, outcome.html);
+							entries[index] = {
+								...entry, url: outcome.finalUrl, title: extracted.title, content: extracted.markdown, error: null,
+								status: outcome.status, mimeType: outcome.contentType || "text/html",
+								contentScope: paywalledLanding ? "abstract" : "fulltext",
+								provenance: {
+									endpoints: [outcome.finalUrl],
+									note: outcome.challengePassed
+										? (paywalledLanding
+											? "Cloudflare/JS duvarı gerçek Chrome ile geçildi; sayfa ödeme duvarlı özet/giriş sayfasıdır (tam metin değil)."
+											: "Cloudflare/JS duvarı gerçek Chrome ile geçildi; sayfa içeriği tarayıcı oturumundan alındı.")
+										: (paywalledLanding
+											? "Sayfa gerçek Chrome tarayıcı oturumuyla alındı; ödeme duvarlı özet/giriş sayfasıdır (tam metin değil)."
+											: "Sayfa içeriği gerçek Chrome tarayıcı oturumuyla alındı."),
+								},
+							};
+							mutated = tier1Repaired = true;
+						} else {
+							browserFailure = "tarayıcıdan gelen HTML okunabilir içerik üretmedi";
+						}
+					}
+				} else if (!outcome.ok) {
+					browserFailure = outcome.reason;
+					if (outcome.challengeDetected && !wafReason) wafReason = "Cloudflare Turnstile/challenge";
+				}
+			}
+			if (tier1Repaired) continue;
+
 			const instTitle = isBoilerplateShell(rawContent) || previousError ? extractInstitutionalTitleQuery(url) : undefined;
 			const academicId = extractAcademicIdentifier(url) ?? (instTitle ? { kind: "title" as const, title: instTitle } : undefined);
 			if (academicId) {
@@ -1024,7 +1107,22 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 			if (wafReason) {
 				const reason = `Sayfa WAF/CAPTCHA koruması arkasında (${wafReason}); CAPTCHA atlanmadı.`;
 				const cleanPrev = previousError ? stripPiWebFallbackOptions(previousError).cleaned : undefined;
-				entries[index] = { ...entry, url, content: "", error: cleanPrev ? `${reason} Önceki hata: ${cleanPrev}` : reason };
+				const browserNote = browserFailure ? ` Tarayıcı yedeği: ${browserFailure}` : "";
+				entries[index] = { ...entry, url, content: "", error: `${cleanPrev ? `${reason} Önceki hata: ${cleanPrev}` : reason}${browserNote}` };
+				mutated = true;
+				continue;
+			}
+
+			if (previousError && browserFailure) {
+				const cleanPrev = stripPiWebFallbackOptions(previousError).cleaned;
+				let pdfTarget = /PDF extraction failed|Invalid PDF structure/i.test(previousError);
+				if (!pdfTarget) {
+					try { pdfTarget = new URL(url).pathname.toLowerCase().endsWith(".pdf"); } catch { /* yok say */ }
+				}
+				entries[index] = {
+					...entry, url, content: "",
+					error: `${pdfTarget ? "PDF içeriği alınamadı" : "Sayfa içeriği alınamadı"}; gerçek Chrome tarayıcı yedeği de başarısız oldu (${browserFailure}). Önceki hata: ${cleanPrev}`,
+				};
 				mutated = true;
 				continue;
 			}
@@ -1051,6 +1149,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 		const details: Record<string, unknown> = { ...(asRecord(event.details) ?? {}) };
 		for (const k of ["responseId", "truncated", "totalBytes", "totalLines", "shownBytes", "shownLines"]) delete details[k];
 		details.urls = entries.map((e) => stringField(e, "url") ?? "");
+		details.urlErrors = entries.map((e) => stringField(e, "error") ?? null);
 		details.urlCount = entries.length;
 		details.successful = successful;
 		details.totalChars = totalChars;

@@ -11,6 +11,7 @@ import {
 } from "../../scripts/lib/research/doi-integrity.mjs";
 import { verifyAlphaAuthStatus } from "../alpha-auth-status.js";
 import { GLOBAL_RESEARCH_ENV_KEYS, type ProjectEnvContext } from "../config/env-file.js";
+import { formatFetchBrowserStatus, getFetchBrowserConfig } from "../config/fetch-browser-env.js";
 import {
 	formatPiWebAccessDoctorLines,
 	formatScraplingDoctorLine,
@@ -160,7 +161,7 @@ export type KatipStatusSnapshot = {
 
 export async function collectStatusSnapshot(options: DoctorOptions): Promise<KatipStatusSnapshot> {
 	const pandocPath = resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS);
-	const browserPath = process.env.PUPPETEER_EXECUTABLE_PATH ?? resolveBrowser();
+	const browserPath = getFetchBrowserConfig().chromePath ?? resolveBrowser();
 	const missingPiBits = validatePiInstallation(options.appRoot);
 	const webStatus = getPiWebAccessStatus();
 	const modelStatus = buildModelStatusSnapshotFromRecords(
@@ -278,7 +279,7 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 	const supportedModels = await getSupportedModelRecords(options.authPath);
 	const modelStatus = await collectStatusSnapshot(options);
 	const pandocPath = resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS);
-	const browserPath = process.env.PUPPETEER_EXECUTABLE_PATH ?? resolveBrowser();
+	const browserPath = getFetchBrowserConfig().chromePath ?? resolveBrowser();
 	const missingPiBits = validatePiInstallation(options.appRoot);
 
 	cliIntro("KATIP Tanısı");
@@ -371,6 +372,7 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 		(shellPath || findWindowsBash()?.path ? cliLog.success : cliLog.warn)(`Bash: ${bashInfo}`);
 	}
 	(browserPath ? cliLog.success : cliLog.warn)(`Tarayıcı önizleme ortamı: ${browserPath ?? "eksik"}`);
+	cliLog.info(formatFetchBrowserStatus());
 	for (const line of formatPiWebAccessDoctorLines()) {
 		cliLog.info(line);
 	}
