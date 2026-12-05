@@ -69,10 +69,107 @@ function safeLimit(value: number | undefined): number {
 	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
 }
 
+function stripTrailingHighSurrogate(text: string): string {
+	const last = text.length > 0 ? text.charCodeAt(text.length - 1) : 0;
+	return last >= 0xd800 && last <= 0xdbff ? text.slice(0, -1) : text;
+}
+
 function truncateText(value: string | undefined, limit: number): string | undefined {
 	if (!value) return undefined;
 	const clean = value.replace(/\s+/g, " ").trim();
-	return clean.length > limit ? `${clean.slice(0, limit).trimEnd()}...` : clean;
+	if (clean.length <= limit) return clean;
+	const slice = clean.slice(0, limit);
+	const nextChar = clean.charAt(limit);
+	if (nextChar && !/[\s.,;:!?)\]}]/.test(nextChar)) {
+		const lastSpace = slice.lastIndexOf(" ");
+		if (lastSpace >= Math.floor(limit * 0.6)) {
+			return `${stripTrailingHighSurrogate(slice.slice(0, lastSpace).trimEnd())}...`;
+		}
+	}
+	return `${stripTrailingHighSurrogate(slice.trimEnd())}...`;
+}
+
+function findXmlTagEnd(xml: string, openIndex: number): number {
+	let quote = 0;
+	for (let i = openIndex + 1; i < xml.length; i += 1) {
+		const code = xml.charCodeAt(i);
+		if (quote !== 0) { if (code === quote) quote = 0; continue; }
+		if (code === 34 || code === 39) quote = code;
+		else if (code === 62) return i;
+	}
+	return -1;
+}
+
+function skipWsAndComments(xml: string, start: number): number {
+	let pos = start;
+	while (pos < xml.length) {
+		const c = xml.charCodeAt(pos);
+		if (c === 32 || c === 9 || c === 10 || c === 13) { pos += 1; continue; }
+		if (xml.startsWith("<!--", pos)) {
+			const end = xml.indexOf("-->", pos + 4);
+			if (end < 0) return xml.length;
+			pos = end + 3;
+			continue;
+		}
+		break;
+	}
+	return pos;
+}
+
+function consumeLeadingXmlElement(xml: string, start: number, targetLocal: string): { inner: string; nextPos: number } | undefined {
+	if (xml.charCodeAt(start) !== 60 || xml.charCodeAt(start + 1) === 47 || xml.charCodeAt(start + 1) === 33) return undefined;
+	const openEnd = findXmlTagEnd(xml, start);
+	if (openEnd < 0) return undefined;
+	const nameMatch = /^<(?:[a-zA-Z_][\w.-]*:)?([a-zA-Z_][\w.-]*)(?=[\s/>])/.exec(xml.slice(start, openEnd + 1));
+	if (!nameMatch || nameMatch[1]!.toLowerCase() !== targetLocal) return undefined;
+	if (xml.charCodeAt(openEnd - 1) === 47) return { inner: "", nextPos: openEnd + 1 };
+	let depth = 1;
+	let pos = openEnd + 1;
+	while (pos < xml.length) {
+		const lt = xml.indexOf("<", pos);
+		if (lt < 0) return undefined;
+		if (xml.startsWith("<!--", lt)) { const end = xml.indexOf("-->", lt + 4); if (end < 0) return undefined; pos = end + 3; continue; }
+		if (xml.startsWith("<![CDATA[", lt)) { const end = xml.indexOf("]]>", lt + 9); if (end < 0) return undefined; pos = end + 3; continue; }
+		const tagEnd = findXmlTagEnd(xml, lt);
+		if (tagEnd < 0) return undefined;
+		const m = /^<(\/?)(?:[a-zA-Z_][\w.-]*:)?([a-zA-Z_][\w.-]*)(?=[\s/>])/.exec(xml.slice(lt, tagEnd + 1));
+		if (m && m[2]!.toLowerCase() === targetLocal && xml.charCodeAt(tagEnd - 1) !== 47) {
+			depth += m[1] === "/" ? -1 : 1;
+			if (depth === 0) return { inner: xml.slice(openEnd + 1, lt), nextPos: tagEnd + 1 };
+		}
+		pos = tagEnd + 1;
+	}
+	return undefined;
+}
+
+function combineLabelAndTitle(label: string | undefined, title: string | undefined): string | undefined {
+	const cleanLabel = label?.trim() || undefined;
+	const cleanTitle = title?.trim() || undefined;
+	if (!cleanLabel) return cleanTitle;
+	if (!cleanTitle) return cleanLabel;
+	if (cleanTitle.toLowerCase().startsWith(cleanLabel.toLowerCase())) {
+		const after = cleanTitle.charAt(cleanLabel.length);
+		if (!after || /[\s.):]/.test(after)) return cleanTitle;
+	}
+	return `${cleanLabel} ${cleanTitle}`;
+}
+
+/** `<sec>` başındaki doğrudan `<label>` ve `<title>` düğümlerini ayıklar ve gövdeden çıkarır. */
+function stripLeadingSectionHeader(rawBlock: string): { label?: string; title?: string; bodyFragment: string } {
+	const openEnd = rawBlock.startsWith("<") ? findXmlTagEnd(rawBlock, 0) : -1;
+	if (openEnd < 0 || rawBlock.charCodeAt(openEnd - 1) === 47) return { bodyFragment: "" };
+	let cursor = skipWsAndComments(rawBlock, openEnd + 1);
+	let label: string | undefined;
+	for (;;) {
+		const lbl = consumeLeadingXmlElement(rawBlock, cursor, "label");
+		if (!lbl) break;
+		if (!label) label = stripJatsMarkup(lbl.inner) || undefined;
+		cursor = skipWsAndComments(rawBlock, lbl.nextPos);
+	}
+	const ttl = consumeLeadingXmlElement(rawBlock, cursor, "title");
+	const title = ttl ? (stripJatsMarkup(ttl.inner) || undefined) : undefined;
+	if (ttl) cursor = ttl.nextPos;
+	return { label, title, bodyFragment: rawBlock.slice(cursor) };
 }
 
 function stripPrefix(query: string): string {
@@ -497,22 +594,25 @@ function parseJats(xml: string): Record<string, unknown> {
 			const record = recordValue(section);
 			const hasRaw = index < rawSecBlocks.length;
 			const rawBlock = hasRaw ? rawSecBlocks[index]! : undefined;
-			const directTitle = rawBlock
-				? /^<(?:[a-z_][\w.-]*:)?sec\b[^>]*>(?:\s*<(?:[a-z_][\w.-]*:)?label\b[^>]*>[\s\S]*?<\/(?:[a-z_][\w.-]*:)?label>)*\s*<(?:[a-z_][\w.-]*:)?title\b[^>]*>([\s\S]*?)<\/(?:[a-z_][\w.-]*:)?title>/i.exec(rawBlock)?.[1]
-				: undefined;
-			const title = truncateText(
-				directTitle !== undefined ? stripJatsMarkup(directTitle) : rawBlock === "" ? undefined : nodeText(record.title),
-				240,
-			);
+			const header = rawBlock ? stripLeadingSectionHeader(rawBlock) : undefined;
+			const rawHeading = rawBlock !== undefined
+				? (rawBlock ? combineLabelAndTitle(header?.label, header?.title) : undefined)
+				: combineLabelAndTitle(nodeText(record.label), nodeText(record.title));
+			const title = truncateText(rawHeading, 240);
 			const text = rawBlock !== undefined
-				? (rawBlock ? stripJatsMarkup(rawBlock, EXCLUDED_JATS_TAGS) : "")
-				: nodeText(record, EXCLUDED_JATS_TAG_SET);
+				? (header?.bodyFragment ? stripJatsMarkup(header.bodyFragment, EXCLUDED_JATS_TAGS) : "")
+				: nodeText(
+					Object.fromEntries(Object.entries(record).filter(([key]) => key !== "label" && key !== "title")),
+					EXCLUDED_JATS_TAG_SET,
+				);
+			const truncated = text.length > SECTION_TEXT_SNIPPET_CHARS;
 			return {
 				index,
 				title,
 				secType: stringValue(record["@_sec-type"]),
 				imrad: classifySection(title, stringValue(record["@_sec-type"])),
 				charCount: text.length,
+				truncated,
 				textSnippet: text ? truncateText(text, SECTION_TEXT_SNIPPET_CHARS) : undefined,
 			};
 		})
@@ -525,6 +625,7 @@ function parseJats(xml: string): Record<string, unknown> {
 				secType: undefined,
 				imrad: "other",
 				charCount: bodyText.length,
+				truncated: bodyText.length > SECTION_TEXT_SNIPPET_CHARS,
 				textSnippet: truncateText(bodyText, SECTION_TEXT_SNIPPET_CHARS),
 			}];
 		})();
@@ -547,6 +648,7 @@ function parseJats(xml: string): Record<string, unknown> {
 			title: section.title,
 			imrad: section.imrad,
 			charCount: section.charCount,
+			truncated: section.truncated,
 		})),
 		sections: sections.slice(0, MAX_SECTIONS_RETURNED),
 		figureCaptions,

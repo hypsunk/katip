@@ -13,35 +13,19 @@ import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-cod
 
 import { findWindowsPython } from "../../../dist/pi/runtime.js";
 import { KATIP_RECOMMENDED_FETCH_USER_AGENT } from "../../../dist/pi/web-access.js";
+import { KATIP_VERSION } from "../shared.js";
 import { readDatabaseEnv } from "./database-env.js";
 import { mapWithConcurrency, reconstructInvertedAbstract } from "./database-utils.js";
 import {
-	ARXIV_TABLE_ENRICHMENT_HEADING,
-	collectInputUrls,
-	deriveAcademicHtmlFallbackUrl,
-	extractInstitutionalTitleQuery,
-	extractLatexmlTablesMarkdown,
-	extractRawErrorFromContent,
-	fetchNormalizedHtmlPage,
-	fetchPdfByMagicBytes,
-	isBoilerplateShell,
-	isPaywalledAbstractLandingPage,
-	isRecoverableOctetStream,
-	needsArxivTableEnrichment,
-	PDF_STUB_PATTERNS,
-	safeDecodeURIComponent,
-	safeFromCodePoint,
-	stripPiWebFallbackOptions,
-	titleOverlapRatio,
-	validateFallbackUrl,
-	type DnsLookupFn,
+	ARXIV_TABLE_ENRICHMENT_HEADING, collectInputUrls, deriveAcademicHtmlFallbackUrl,
+	extractInstitutionalTitleQuery, extractLatexmlTablesMarkdown, extractRawErrorFromContent,
+	fetchNormalizedHtmlPage, fetchPdfByMagicBytes, isBoilerplateShell, isPaywalledAbstractLandingPage,
+	isRecoverableOctetStream, needsArxivTableEnrichment, PDF_STUB_PATTERNS, safeDecodeURIComponent,
+	safeFromCodePoint, stripPiWebFallbackOptions, titleOverlapRatio, validateFallbackUrl,
+	validateUrlHostnameSync, type DnsLookupFn,
 } from "./fetch-content-helpers.js";
-import {
-	NON_RECOVERABLE_ERRORS,
-	RECOVERABLE_ERRORS,
-	shouldTryBrowserFallback,
-} from "./fetch-content-browser-gate.js";
-import { pmcIdFromUrl } from "./fetch-content-pubmed.js";
+import { NON_RECOVERABLE_ERRORS, RECOVERABLE_ERRORS, shouldTryBrowserFallback } from "./fetch-content-browser-gate.js";
+import { annotateSummaryPdfStubs, buildRepairedFetchDetails, pmcIdFromUrl, rebuildBoundedFetchText } from "./fetch-content-pubmed.js";
 import type { BrowserFetcher, BrowserFetchOutcome } from "./fetch-web-browser.js";
 import { fetchSemanticScholar } from "./science-database-http.js";
 type BrowserModule = typeof import("./fetch-web-browser.js");
@@ -90,7 +74,7 @@ const ACADEMIC_HOSTS = new Set([
 	"www.sciencedirect.com", "sciencedirect.com", "onlinelibrary.wiley.com",
 	"link.springer.com", "www.mdpi.com", "mdpi.com", "www.semanticscholar.org",
 	"semanticscholar.org", "academic.oup.com", "www.tandfonline.com",
-	"journals.sagepub.com", "www.nature.com", "www.cambridge.org", "doi.org", "dx.doi.org",
+	"journals.sagepub.com", "www.nature.com", "nature.com", "www.cambridge.org", "doi.org", "dx.doi.org",
 	"chemrxiv.org", "eartharxiv.org", "osf.io", "zenodo.org", "www.zenodo.org",
 	"figshare.com", "ndownloader.figshare.com", "hal.science", "api.lens.org", "www.lens.org",
 	"metrics-api.dimensions.ai", "app.dimensions.ai", "pub.orcid.org", "orcid.org",
@@ -129,42 +113,22 @@ const SCRAPLING_FETCH_SCRIPT = [
 type FetchEntry = Record<string, unknown>;
 export type ScraplingProbeResult = { available: boolean; pythonCommand: string | null };
 export type ScraplingFetchResponse = {
-	ok: boolean;
-	status?: number;
-	finalUrl?: string;
-	location?: string;
-	contentType?: string;
-	cfMitigated?: string;
-	body?: string;
-	tempPdfPath?: string | null;
-	error?: string;
+	ok: boolean; status?: number; finalUrl?: string; location?: string; contentType?: string;
+	cfMitigated?: string; body?: string; tempPdfPath?: string | null; error?: string;
 };
 export type ScraplingRunner = (url: string, signal?: AbortSignal) => Promise<ScraplingFetchResponse | null>;
 export type AcademicIdentifier =
-	| { kind: "doi"; doi: string }
-	| { kind: "ssrn"; id: string; inferredDoi: string }
-	| { kind: "ieee"; id: string }
-	| { kind: "pii"; id: string }
-	| { kind: "clinicaltrials"; id: string }
-	| { kind: "url"; url: string }
-	| { kind: "title"; title: string };
+	| { kind: "doi"; doi: string } | { kind: "ssrn"; id: string; inferredDoi: string }
+	| { kind: "ieee"; id: string } | { kind: "pii"; id: string } | { kind: "clinicaltrials"; id: string }
+	| { kind: "oup"; url: string; journal: string; articleCode: string; volume?: string; issue?: string; page?: string; assetId?: string }
+	| { kind: "url"; url: string } | { kind: "title"; title: string };
 export type AcademicMetadataRecord = {
-	title: string;
-	authors: string[];
-	venue?: string;
-	year?: number;
-	doi?: string;
-	abstract?: string;
-	oaPdfUrl?: string;
-	endpoints: string[];
+	title: string; authors: string[]; venue?: string; year?: number; doi?: string;
+	abstract?: string; oaPdfUrl?: string; oaUrl?: string; endpoints: string[];
 };
 export type WebFetchFallbackOptions = {
-	lookup?: DnsLookupFn;
-	probeScrapling?: () => ScraplingProbeResult;
-	runScrapling?: ScraplingRunner;
-	runBrowser?: BrowserFetcher;
-	fetchApi?: typeof fetch;
-	readEnv?: (key: string) => string | undefined;
+	lookup?: DnsLookupFn; probeScrapling?: () => ScraplingProbeResult; runScrapling?: ScraplingRunner;
+	runBrowser?: BrowserFetcher; fetchApi?: typeof fetch; readEnv?: (key: string) => string | undefined;
 };
 
 let cachedScraplingProbe: ScraplingProbeResult | undefined;
@@ -420,11 +384,59 @@ function cleanDoi(raw: string): string {
 	return stripUnbalancedClosers(decoded).replace(/[.,;]+$/, "").trim();
 }
 
-/** Akademik URL'den DOI, SSRN, IEEE, ScienceDirect PII veya akademik URL kimliği çıkarır. */
-export function extractAcademicIdentifier(rawUrl: string): AcademicIdentifier | undefined {
-	let parsed: URL;
-	try { parsed = new URL(rawUrl); } catch { return undefined; }
+const MAX_IDENTIFIER_URL_LENGTH = 2_048;
+const OUP_ARTICLE_PDF_RE = /^\/([a-z0-9-]{2,32})\/(?:advance-)?article-pdf\/(?:([^/]{1,20})\/([^/]{1,20})\/([^/]{1,32})\/)?(\d{4,16})\/([a-z0-9._-]{4,48})\.pdf$/i;
+const NATURE_ARTICLE_SLUG_RE = /^\/articles\/([sdn][a-z0-9-]{5,40})(?:\.pdf)?\/?$/i;
+
+const buildCrossrefUserAgent = (mailto?: string): string =>
+	mailto ? `KATIP/${KATIP_VERSION} (mailto:${mailto})` : `KATIP/${KATIP_VERSION} (https://github.com/hypsunk/katip)`;
+
+function dedupeAuthors(raw: Iterable<string | undefined>, limit = 12): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		const clean = item?.replace(/\s+/g, " ").trim();
+		const key = clean?.toLowerCase();
+		if (!clean || !key || seen.has(key)) continue;
+		seen.add(key);
+		out.push(clean);
+		if (out.length >= limit) break;
+	}
+	return out;
+}
+
+const parseHttpUrl = (rawUrl: string): URL | undefined => {
+	try { const u = new URL(rawUrl); return u.protocol === "http:" || u.protocol === "https:" ? u : undefined; } catch { return undefined; }
+};
+const isDoiLandingUrl = (rawUrl: string): boolean => {
+	const host = parseHttpUrl(rawUrl)?.hostname.toLowerCase();
+	return host === "doi.org" || host === "dx.doi.org";
+};
+function isLikelyPdfUrl(rawUrl: string): boolean {
+	const parsed = parseHttpUrl(rawUrl);
+	if (!parsed) return false;
 	const host = parsed.hostname.toLowerCase();
+	if (host === "doi.org" || host === "dx.doi.org") return false;
+	const p = parsed.pathname.toLowerCase();
+	return /\.pdf(?:\/|$)/.test(p) || /\/(?:pdf|epdf|pdfdirect|article-pdf|download-pdf|pdfdownload)(?:\/|$)/.test(p)
+		|| /[?&](?:format|type|download)=pdf\b/i.test(parsed.search) || parsed.searchParams.get("pdf") === "true";
+}
+
+function classifyOaLinks(pdfCandidates: Array<string | undefined>, landingCandidates: Array<string | undefined>): { oaPdfUrl?: string; oaUrl?: string } {
+	let oaPdfUrl: string | undefined;
+	let oaUrl: string | undefined;
+	for (const c of pdfCandidates) { if (c && parseHttpUrl(c)) { if (!isDoiLandingUrl(c)) oaPdfUrl ??= c; else oaUrl ??= c; } }
+	for (const c of landingCandidates) { if (c && parseHttpUrl(c)) { if (isLikelyPdfUrl(c)) oaPdfUrl ??= c; else oaUrl ??= c; } }
+	return { oaPdfUrl, oaUrl };
+}
+
+/** Akademik URL'den DOI, SSRN, IEEE, ScienceDirect PII, OUP PDF veya akademik URL kimliği çıkarır. */
+export function extractAcademicIdentifier(rawUrl: string): AcademicIdentifier | undefined {
+	if (!rawUrl || rawUrl.length > MAX_IDENTIFIER_URL_LENGTH) return undefined;
+	const checked = validateUrlHostnameSync(rawUrl);
+	if (!checked.ok) return undefined;
+	const parsed = checked.url;
+	const host = checked.hostname;
 	const path = parsed.pathname;
 
 	if (host === "papers.ssrn.com" || host === "ssrn.com" || host.endsWith(".ssrn.com")) {
@@ -447,6 +459,16 @@ export function extractAcademicIdentifier(rawUrl: string): AcademicIdentifier | 
 	if (doiMatch?.[1]) {
 		const doi = cleanDoi(doiMatch[1]);
 		if (/^10\.\d{4,9}\/\S+$/.test(doi)) return { kind: "doi", doi };
+	}
+	if (host === "academic.oup.com") {
+		const oup = OUP_ARTICLE_PDF_RE.exec(path);
+		if (oup?.[1] && oup[6]) {
+			return {
+				kind: "oup", url: `${parsed.origin}${path}`, journal: oup[1].toLowerCase(), articleCode: oup[6],
+				...(oup[2] ? { volume: oup[2] } : {}), ...(oup[3] ? { issue: oup[3] } : {}),
+				...(oup[4] ? { page: oup[4] } : {}), ...(oup[5] ? { assetId: oup[5] } : {}),
+			};
+		}
 	}
 	return ACADEMIC_HOSTS.has(host) ? { kind: "url", url: `${parsed.origin}${parsed.pathname}${parsed.search}` } : undefined;
 }
@@ -482,25 +504,87 @@ function scrubEndpoint(rawUrl: string): string {
 	} catch { return rawUrl; }
 }
 
+function parseCrossrefItem(item: Record<string, unknown>, fallbackDoi?: string): Omit<AcademicMetadataRecord, "endpoints" | "title"> & { title?: string } {
+	const titles = Array.isArray(item.title) ? item.title : [];
+	const title = typeof titles[0] === "string" && titles[0].trim() ? titles[0].trim() : undefined;
+	const authors = dedupeAuthors(
+		(Array.isArray(item.author) ? item.author : []).map((a) => {
+			const rec = asRecord(a);
+			return stringField(rec, "name") ?? [stringField(rec, "given"), stringField(rec, "family")].filter(Boolean).join(" ").trim();
+		}),
+	);
+	const rawAbs = stringField(item, "abstract");
+	const container = Array.isArray(item["container-title"]) ? item["container-title"] : [];
+	const venue = typeof container[0] === "string" && container[0].trim() ? container[0].trim() : undefined;
+	const dateParts = Array.isArray(asRecord(item.issued)?.["date-parts"]) ? (asRecord(item.issued)!["date-parts"] as unknown[])[0] : undefined;
+	const year = Array.isArray(dateParts) && typeof dateParts[0] === "number" ? dateParts[0] : undefined;
+	return { title, authors, venue, year, doi: stringField(item, "DOI") ?? fallbackDoi, abstract: rawAbs ? stripHtmlToText(rawAbs) : undefined };
+}
+
+function parseEuropePmcItem(item: Record<string, unknown>, fallbackDoi?: string): Omit<AcademicMetadataRecord, "endpoints" | "title"> & { title?: string } {
+	const rawAbs = stringField(item, "abstractText");
+	const ftEntries = (Array.isArray(asRecord(item.fullTextUrlList)?.fullTextUrl) ? (asRecord(item.fullTextUrlList)!.fullTextUrl as unknown[]) : []).map(asRecord);
+	const rawPdf = stringField(ftEntries.find((i) => stringField(i, "documentStyle")?.toLowerCase() === "pdf"), "url");
+	const rawOaHtml = stringField(ftEntries.find((i) => stringField(i, "availabilityCode")?.toUpperCase() === "OA" && stringField(i, "documentStyle")?.toLowerCase() !== "pdf"), "url");
+	const { oaPdfUrl, oaUrl } = classifyOaLinks([rawPdf], [rawOaHtml]);
+	const venue = stringField(item, "journalTitle") ?? stringField(asRecord(asRecord(item.journalInfo)?.journal), "title");
+	return {
+		title: stringField(item, "title"), authors: dedupeAuthors(stringField(item, "authorString")?.split(/,\s*/) ?? []),
+		venue, year: numberField(item, "pubYear"), doi: stringField(item, "doi") ?? fallbackDoi,
+		abstract: rawAbs ? stripHtmlToText(rawAbs) : undefined, oaPdfUrl, oaUrl,
+	};
+}
+
+function matchesOupEuropePmcItem(item: Record<string, unknown>, id: Extract<AcademicIdentifier, { kind: "oup" }>): boolean {
+	const code = id.articleCode.toLowerCase();
+	const isAlnumCode = /[a-z]/.test(code) && code.length >= 5;
+	const ftEntries = Array.isArray(asRecord(item.fullTextUrlList)?.fullTextUrl) ? (asRecord(item.fullTextUrlList)!.fullTextUrl as unknown[]) : [];
+	if (ftEntries.some((raw) => { const u = parseHttpUrl(stringField(asRecord(raw), "url") ?? ""); return u?.hostname.toLowerCase() === "academic.oup.com" && u.pathname.toLowerCase().includes(`/${code}.pdf`); })) return true;
+	const doi = stringField(item, "doi")?.toLowerCase();
+	if (!doi?.endsWith(`/${code}`)) return false;
+	const ji = asRecord(item.journalInfo);
+	const vol = stringField(ji, "volume") ?? stringField(item, "journalVolume");
+	const iss = stringField(ji, "issue") ?? stringField(item, "issue");
+	const pg = stringField(item, "pageInfo");
+	if (isAlnumCode) return !id.volume || !vol || vol === id.volume;
+	return Boolean(id.volume && id.page && vol === id.volume && (!id.issue || !iss || iss === id.issue) && (pg === id.page || pg?.startsWith(`${id.page}-`)));
+}
+
+function matchesOupCrossrefItem(item: Record<string, unknown>, id: Extract<AcademicIdentifier, { kind: "oup" }>): boolean {
+	const code = id.articleCode.toLowerCase();
+	const isAlnumCode = /[a-z]/.test(code) && code.length >= 5;
+	const doi = stringField(item, "DOI")?.toLowerCase();
+	const links = Array.isArray(item.link) ? item.link : [];
+	const linkUrls = links.map((l) => parseHttpUrl(stringField(asRecord(l), "URL") ?? "")).filter((u): u is URL => Boolean(u));
+	const primaryUrl = parseHttpUrl(stringField(asRecord(asRecord(item.resource)?.primary), "URL") ?? "");
+	const oupUrls = [...(primaryUrl ? [primaryUrl] : []), ...linkUrls].filter((u) => u.hostname.toLowerCase() === "academic.oup.com");
+	if (oupUrls.some((u) => u.pathname.toLowerCase().includes(`/${code}.pdf`))) return true;
+	const isOupHosted = oupUrls.length > 0 || Boolean(doi?.startsWith("10.1093/"));
+	if (!isOupHosted) return false;
+	const vol = stringField(item, "volume");
+	const pg = stringField(item, "page");
+	const sameJournal = Boolean(doi?.includes(`/${id.journal}/`) || oupUrls.some((u) => u.pathname.toLowerCase().startsWith(`/${id.journal}/`)));
+	const volPageOk = Boolean(id.volume && id.issue && id.page && vol === id.volume && stringField(item, "issue") === id.issue && (pg === id.page || pg?.startsWith(`${id.page}-`) || stringField(item, "article-number") === id.page));
+	if (doi?.endsWith(`/${code}`)) return isAlnumCode ? (!id.volume || !vol || vol === id.volume) : (sameJournal && volPageOk);
+	return sameJournal && volPageOk;
+}
+
 function parseOpenAlexWork(work: Record<string, unknown>, endpoint: string): AcademicMetadataRecord | undefined {
 	const title = stringField(work, "display_name") ?? stringField(work, "title");
 	if (!title) return undefined;
-	const authors = (Array.isArray(work.authorships) ? work.authorships : [])
-		.map((item) => stringField(asRecord(asRecord(item)?.author), "display_name"))
-		.filter((name): name is string => Boolean(name))
-		.slice(0, 12);
+	const authors = dedupeAuthors(
+		(Array.isArray(work.authorships) ? work.authorships : []).map((item) => stringField(asRecord(asRecord(item)?.author), "display_name")),
+	);
 	const primary = asRecord(work.primary_location);
 	const bestOa = asRecord(work.best_oa_location);
+	const openAccess = asRecord(work.open_access);
+	const oaLanding = openAccess?.is_oa === false ? undefined : stringField(openAccess, "oa_url");
+	const { oaPdfUrl, oaUrl } = classifyOaLinks([stringField(bestOa, "pdf_url"), stringField(primary, "pdf_url")], [oaLanding]);
 	const rawDoi = stringField(work, "doi");
 	return {
-		title,
-		authors,
-		venue: stringField(asRecord(primary?.source), "display_name"),
-		year: numberField(work, "publication_year"),
+		title, authors, venue: stringField(asRecord(primary?.source), "display_name"), year: numberField(work, "publication_year"),
 		doi: rawDoi ? rawDoi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "") : undefined,
-		abstract: reconstructInvertedAbstract(work.abstract_inverted_index),
-		oaPdfUrl: stringField(bestOa, "pdf_url") ?? stringField(primary, "pdf_url") ?? stringField(asRecord(work.open_access), "oa_url"),
-		endpoints: [scrubEndpoint(endpoint)],
+		abstract: reconstructInvertedAbstract(work.abstract_inverted_index), oaPdfUrl, oaUrl, endpoints: [scrubEndpoint(endpoint)],
 	};
 }
 
@@ -586,32 +670,49 @@ export async function fetchAcademicApiMetadata(
 	} else if (!merged && identifier.kind === "pii") {
 		await tryOpenAlex(`https://api.openalex.org/works?filter=ids.pii:${encodeURIComponent(identifier.id)}&per-page=1`);
 		if (!merged) {
-			const mailto = readEnv("CROSSREF_MAILTO") ?? readEnv("UNPAYWALL_EMAIL");
-			const ua = mailto ? `KATIP/0.7 (mailto:${mailto})` : "KATIP/0.7 (https://github.com/hypsunk/katip)";
+			const ua = buildCrossrefUserAgent(readEnv("CROSSREF_MAILTO") ?? readEnv("UNPAYWALL_EMAIL"));
 			const crAltUrl = `https://api.crossref.org/works?filter=alternative-id:${encodeURIComponent(identifier.id)}&rows=1`;
 			const crPayload = await fetchJsonWithTimeout(crAltUrl, fetchApi, { "user-agent": ua }, options.signal);
-			const crItem = asRecord((Array.isArray(asRecord(crPayload?.message)?.items) ? (asRecord(crPayload?.message)!.items as unknown[])[0] : undefined));
-			const crDoi = stringField(crItem, "DOI");
-			if (crItem && crDoi) {
+			const crItem = asRecord(Array.isArray(asRecord(crPayload?.message)?.items) ? (asRecord(crPayload?.message)!.items as unknown[])[0] : undefined);
+			if (crItem && stringField(crItem, "DOI")) {
 				addEndpoint(crAltUrl);
-				const titles = Array.isArray(crItem.title) ? crItem.title : [];
-				const crTitle = typeof titles[0] === "string" && titles[0].trim() ? titles[0].trim() : undefined;
-				const crAuthors = (Array.isArray(crItem.author) ? crItem.author : [])
-					.map((a) => [stringField(asRecord(a), "given"), stringField(asRecord(a), "family")].filter(Boolean).join(" ").trim())
-					.filter(Boolean).slice(0, 12);
-				const rawAbs = stringField(crItem, "abstract");
-				const container = Array.isArray(crItem["container-title"]) ? crItem["container-title"] : [];
-				const crVenue = typeof container[0] === "string" && container[0].trim() ? container[0].trim() : undefined;
-				const dateParts = Array.isArray(asRecord(crItem.issued)?.["date-parts"]) ? (asRecord(crItem.issued)!["date-parts"] as unknown[])[0] : undefined;
-				const crYear = Array.isArray(dateParts) && typeof dateParts[0] === "number" ? dateParts[0] : undefined;
-				if (crTitle) {
-					merged = { title: crTitle, authors: crAuthors, venue: crVenue, year: crYear, doi: crDoi, abstract: rawAbs ? stripHtmlToText(rawAbs) : undefined, endpoints };
-				}
+				const parsed = parseCrossrefItem(crItem);
+				if (parsed.title) merged = { ...parsed, title: parsed.title, endpoints };
 			}
 		}
 		if (!merged) await tryOpenAlex(`https://api.openalex.org/works?search=${encodeURIComponent(identifier.id)}&per-page=1`);
+	} else if (!merged && identifier.kind === "oup") {
+		const epmcOupUrl = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(identifier.articleCode)}&format=json&resultType=core&pageSize=5`;
+		const epmcList = asRecord((await fetchJsonWithTimeout(epmcOupUrl, fetchApi, {}, options.signal))?.resultList);
+		const epmcHit = (Array.isArray(epmcList?.result) ? epmcList.result : []).map(asRecord).find((it): it is Record<string, unknown> => Boolean(it && matchesOupEuropePmcItem(it, identifier)));
+		if (epmcHit) {
+			addEndpoint(epmcOupUrl);
+			const parsed = parseEuropePmcItem(epmcHit);
+			if (parsed.title) merged = { ...parsed, title: parsed.title, endpoints };
+		}
+		if (!merged) {
+			const ua = buildCrossrefUserAgent(readEnv("CROSSREF_MAILTO") ?? readEnv("UNPAYWALL_EMAIL"));
+			const crOupUrl = `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(identifier.articleCode)}&rows=5`;
+			const crPayload = await fetchJsonWithTimeout(crOupUrl, fetchApi, { "user-agent": ua }, options.signal);
+			const items = Array.isArray(asRecord(crPayload?.message)?.items) ? (asRecord(crPayload?.message)!.items as unknown[]) : [];
+			const match = items.map(asRecord).find((it): it is Record<string, unknown> => Boolean(it && matchesOupCrossrefItem(it, identifier)));
+			if (match) {
+				addEndpoint(crOupUrl);
+				const parsed = parseCrossrefItem(match);
+				if (parsed.title) merged = { ...parsed, title: parsed.title, endpoints };
+			}
+		}
 	} else if (!merged && identifier.kind === "url") {
-		await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(identifier.url)}&per-page=1`);
+		if (isLikelyPdfUrl(identifier.url)) {
+			const htmlAlt = deriveAcademicHtmlFallbackUrl(identifier.url);
+			if (htmlAlt) await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(htmlAlt)}&per-page=1`);
+			if (!merged) {
+				const u = parseHttpUrl(identifier.url.split("?")[0]!);
+				const slug = u && (u.hostname === "nature.com" || u.hostname === "www.nature.com") ? NATURE_ARTICLE_SLUG_RE.exec(u.pathname)?.[1] : undefined;
+				if (slug) await tryOpenAlex(`https://api.openalex.org/works/https://doi.org/${encodeURIComponent(`10.1038/${slug}`)}`);
+			}
+		}
+		if (!merged) await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(identifier.url)}&per-page=1`);
 	} else if (!merged && identifier.kind === "title") {
 		const url = `https://api.openalex.org/works?search=${encodeURIComponent(identifier.title)}&per-page=3`;
 		const payload = await fetchJsonWithTimeout(withKey(url), fetchApi, {}, options.signal);
@@ -630,8 +731,7 @@ export async function fetchAcademicApiMetadata(
 	const unpaywallEmail = activeDoi ? readEnv("UNPAYWALL_EMAIL") : undefined;
 	const crUrl = activeDoi && (!merged || !merged.abstract) ? `https://api.crossref.org/works/${encodeURIComponent(activeDoi)}` : undefined;
 	const upUrl = activeDoi && unpaywallEmail && (!merged || !merged.oaPdfUrl) ? `https://api.unpaywall.org/v2/${encodeURIComponent(activeDoi)}?email=${encodeURIComponent(unpaywallEmail)}` : undefined;
-	const crMailto = crUrl ? (readEnv("CROSSREF_MAILTO") ?? unpaywallEmail) : undefined;
-	const crUa = crMailto ? `KATIP/0.6 (mailto:${crMailto})` : "KATIP/0.6 (https://github.com/hypsunk/katip)";
+	const crUa = buildCrossrefUserAgent(crUrl ? (readEnv("CROSSREF_MAILTO") ?? unpaywallEmail) : undefined);
 	const [crPayload, up] = await Promise.all([
 		crUrl ? fetchJsonWithTimeout(crUrl, fetchApi, { "user-agent": crUa }, options.signal) : Promise.resolve(undefined),
 		upUrl ? fetchJsonWithTimeout(upUrl, fetchApi, {}, options.signal) : Promise.resolve(undefined),
@@ -639,26 +739,16 @@ export async function fetchAcademicApiMetadata(
 	const msg = asRecord(crPayload?.message);
 	if (msg && crUrl && activeDoi) {
 		addEndpoint(crUrl);
-		const titles = Array.isArray(msg.title) ? msg.title : [];
-		const crTitle = typeof titles[0] === "string" && titles[0].trim() ? titles[0].trim() : undefined;
-		const crAuthors = (Array.isArray(msg.author) ? msg.author : [])
-			.map((a) => [stringField(asRecord(a), "given"), stringField(asRecord(a), "family")].filter(Boolean).join(" ").trim())
-			.filter(Boolean).slice(0, 12);
-		const rawAbs = stringField(msg, "abstract");
-		const crAbstract = rawAbs ? stripHtmlToText(rawAbs) : undefined;
-		const container = Array.isArray(msg["container-title"]) ? msg["container-title"] : [];
-		const crVenue = typeof container[0] === "string" && container[0].trim() ? container[0].trim() : undefined;
-		const dateParts = Array.isArray(asRecord(msg.issued)?.["date-parts"]) ? (asRecord(msg.issued)!["date-parts"] as unknown[])[0] : undefined;
-		const crYear = Array.isArray(dateParts) && typeof dateParts[0] === "number" ? dateParts[0] : undefined;
-		if (merged) merged = { ...merged, abstract: merged.abstract ?? crAbstract, venue: merged.venue ?? crVenue, year: merged.year ?? crYear, authors: merged.authors.length ? merged.authors : crAuthors, endpoints };
-		else if (crTitle) merged = { title: crTitle, authors: crAuthors, venue: crVenue, year: crYear, doi: activeDoi, abstract: crAbstract, endpoints };
+		const parsed = parseCrossrefItem(msg, activeDoi);
+		if (merged) merged = { ...merged, abstract: merged.abstract ?? parsed.abstract, venue: merged.venue ?? parsed.venue, year: merged.year ?? parsed.year, authors: merged.authors.length ? merged.authors : parsed.authors, endpoints };
+		else if (parsed.title) merged = { ...parsed, title: parsed.title, doi: activeDoi, endpoints };
 	}
 	if (up && upUrl && activeDoi) {
 		addEndpoint(upUrl);
 		const bestOa = asRecord(up.best_oa_location);
-		const oaPdf = stringField(bestOa, "url_for_pdf") ?? stringField(bestOa, "url_for_landing_page");
-		if (merged) merged = { ...merged, oaPdfUrl: merged.oaPdfUrl ?? oaPdf, endpoints };
-		else if (stringField(up, "title")) merged = { title: stringField(up, "title")!, authors: [], venue: stringField(up, "journal_name"), year: numberField(up, "year"), doi: activeDoi, oaPdfUrl: oaPdf, endpoints };
+		const { oaPdfUrl, oaUrl } = classifyOaLinks([stringField(bestOa, "url_for_pdf")], [stringField(bestOa, "url_for_landing_page")]);
+		if (merged) merged = { ...merged, oaPdfUrl: merged.oaPdfUrl ?? oaPdfUrl, oaUrl: merged.oaUrl ?? oaUrl, endpoints };
+		else if (stringField(up, "title")) merged = { title: stringField(up, "title")!, authors: [], venue: stringField(up, "journal_name"), year: numberField(up, "year"), doi: activeDoi, oaPdfUrl, oaUrl, endpoints };
 	}
 
 	if (activeDoi && (!merged || !merged.abstract)) {
@@ -667,23 +757,9 @@ export async function fetchAcademicApiMetadata(
 		const first = Array.isArray(list?.result) ? asRecord(list.result[0]) : undefined;
 		if (first) {
 			addEndpoint(epmcUrl);
-			const epmcAbs = stringField(first, "abstractText");
-			const ftEntries = Array.isArray(asRecord(first.fullTextUrlList)?.fullTextUrl) ? (asRecord(first.fullTextUrlList)!.fullTextUrl as unknown[]) : [];
-			const pdfUrl = stringField(ftEntries.map(asRecord).find((i) => stringField(i, "documentStyle")?.toLowerCase() === "pdf"), "url");
-			if (merged) {
-				merged = { ...merged, abstract: merged.abstract ?? (epmcAbs ? stripHtmlToText(epmcAbs) : undefined), oaPdfUrl: merged.oaPdfUrl ?? pdfUrl, endpoints };
-			} else if (stringField(first, "title")) {
-				merged = {
-					title: stringField(first, "title")!,
-					authors: stringField(first, "authorString")?.split(/,\s*/).filter(Boolean).slice(0, 12) ?? [],
-					venue: stringField(first, "journalTitle"),
-					year: numberField(first, "pubYear"),
-					doi: activeDoi,
-					abstract: epmcAbs ? stripHtmlToText(epmcAbs) : undefined,
-					oaPdfUrl: pdfUrl,
-					endpoints,
-				};
-			}
+			const parsed = parseEuropePmcItem(first, activeDoi);
+			if (merged) merged = { ...merged, abstract: merged.abstract ?? parsed.abstract, oaPdfUrl: merged.oaPdfUrl ?? parsed.oaPdfUrl, oaUrl: merged.oaUrl ?? parsed.oaUrl, endpoints };
+			else if (parsed.title) merged = { ...parsed, title: parsed.title, doi: activeDoi, endpoints };
 		}
 	}
 
@@ -697,32 +773,16 @@ export async function fetchAcademicApiMetadata(
 		if (s2 && (stringField(s2, "title") || stringField(s2, "abstract"))) {
 			addEndpoint(s2Url);
 			const s2Abs = stringField(s2, "abstract");
-			const s2Pdf = stringField(asRecord(s2.openAccessPdf), "url");
-			const s2Authors = (Array.isArray(s2.authors) ? s2.authors : [])
-				.map((a) => stringField(asRecord(a), "name"))
-				.filter((n): n is string => Boolean(n))
-				.slice(0, 12);
+			const { oaPdfUrl, oaUrl } = classifyOaLinks([], [stringField(asRecord(s2.openAccessPdf), "url")]);
+			const s2Authors = dedupeAuthors((Array.isArray(s2.authors) ? s2.authors : []).map((a) => stringField(asRecord(a), "name")));
 			if (merged) {
 				merged = {
-					...merged,
-					abstract: merged.abstract ?? s2Abs,
-					oaPdfUrl: merged.oaPdfUrl ?? s2Pdf,
-					venue: merged.venue ?? stringField(s2, "venue"),
-					year: merged.year ?? numberField(s2, "year"),
-					authors: merged.authors.length ? merged.authors : s2Authors,
-					endpoints,
+					...merged, abstract: merged.abstract ?? s2Abs, oaPdfUrl: merged.oaPdfUrl ?? oaPdfUrl, oaUrl: merged.oaUrl ?? oaUrl,
+					venue: merged.venue ?? stringField(s2, "venue"), year: merged.year ?? numberField(s2, "year"),
+					authors: merged.authors.length ? merged.authors : s2Authors, endpoints,
 				};
 			} else if (stringField(s2, "title")) {
-				merged = {
-					title: stringField(s2, "title")!,
-					authors: s2Authors,
-					venue: stringField(s2, "venue"),
-					year: numberField(s2, "year"),
-					doi: activeDoi,
-					abstract: s2Abs,
-					oaPdfUrl: s2Pdf,
-					endpoints,
-				};
+				merged = { title: stringField(s2, "title")!, authors: s2Authors, venue: stringField(s2, "venue"), year: numberField(s2, "year"), doi: activeDoi, abstract: s2Abs, oaPdfUrl, oaUrl, endpoints };
 			}
 		}
 	}
@@ -732,16 +792,18 @@ export async function fetchAcademicApiMetadata(
 
 function formatAcademicRecord(record: AcademicMetadataRecord, gateReason?: string): string {
 	const gateDetail = gateReason ? ` (${gateReason})` : "";
+	const authors = dedupeAuthors(record.authors);
 	const lines = [
 		ABSTRACT_HEADING, "",
 		`> Not: Yayıncı sayfası doğrudan açılamadı${gateDetail}; CAPTCHA/WAF atlanmadı. Üstveri ve özet resmî akademik API'lerden alındı.`, "",
 		`Başlık: ${record.title}`,
-		`Yazarlar: ${record.authors.length ? record.authors.join(", ") : "sağlanmadı"}`,
+		`Yazarlar: ${authors.length ? authors.join(", ") : "sağlanmadı"}`,
 		`Dergi/Yer: ${record.venue ?? "sağlanmadı"}`,
 		`Yıl: ${record.year ?? "sağlanmadı"}`,
 		`DOI: ${record.doi ?? "sağlanmadı"}`,
 	];
-	if (record.oaPdfUrl) lines.push(`Açık Erişim PDF: ${record.oaPdfUrl}`);
+	if (record.oaPdfUrl && !isDoiLandingUrl(record.oaPdfUrl)) lines.push(`Açık Erişim PDF: ${record.oaPdfUrl}`);
+	else if (record.oaUrl ?? record.oaPdfUrl) lines.push(`Açık Erişim Bağlantısı: ${record.oaUrl ?? record.oaPdfUrl}`);
 	lines.push("", record.abstract ? `Özet:\n${record.abstract}` : "Özet: sağlanmadı (resmî akademik API kaydında özet metni yok).");
 	return lines.join("\n");
 }
@@ -767,20 +829,12 @@ function classifyFallbackCandidate(entry: FetchEntry, mode?: string): { attempt:
 	return { attempt, wafReason, wafChecked: true };
 }
 
-function rebuildText(entries: FetchEntry[]): string {
-	const lines: string[] = ["## Fetched URLs", ""];
-	for (const entry of entries) {
-		const url = stringField(entry, "url") ?? "";
-		const error = stringField(entry, "error");
-		lines.push(error ? `- ${url}: Error - ${error}` : `- ${stringField(entry, "title") ?? url} (${(typeof entry.content === "string" ? entry.content : "").length} chars)`);
-	}
-	lines.push("", "---", "");
-	for (const entry of entries) {
-		if (!stringField(entry, "error")) {
-			lines.push(`## ${stringField(entry, "title") ?? stringField(entry, "url") ?? "İçerik"}`, "", typeof entry.content === "string" ? entry.content : "", "");
-		}
-	}
-	return lines.join("\n");
+function writeTempKatipPdf(bytes: Uint8Array): string {
+	const pdfDir = join(tmpdir(), "pi-web-pdf");
+	mkdirSync(pdfDir, { recursive: true, mode: 0o700 });
+	const tempPdfPath = join(pdfDir, `katip-pdf-${randomUUID()}.pdf`);
+	writeFileSync(tempPdfPath, bytes, { flag: "wx", mode: 0o600 });
+	return tempPdfPath;
 }
 
 function safeUnlink(filePath: string | null | undefined): void {
@@ -806,14 +860,22 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 				}
 			}
 		}
-		if (entries.length === 0) return undefined;
+		const maybeAnnotateSummary = (): ToolResultEventResult | undefined => {
+			const annotated = annotateSummaryPdfStubs(event.content, entries, asRecord(event.details), options.readEnv);
+			if (!annotated) return undefined;
+			return {
+				content: annotated,
+				...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent as ToolResultEventResult["structuredContent"] } : {}),
+			};
+		};
+		if (entries.length === 0) return maybeAnnotateSummary();
 
 		const candidates: Array<{ index: number; wafReason?: string; wafChecked?: boolean }> = [];
 		for (let index = 0; index < entries.length && candidates.length < MAX_FALLBACK_URLS; index += 1) {
 			const v = classifyFallbackCandidate(entries[index]!, mode);
 			if (v.attempt) candidates.push({ index, wafReason: v.wafReason, wafChecked: v.wafChecked });
 		}
-		if (candidates.length === 0) return undefined;
+		if (candidates.length === 0) return maybeAnnotateSummary();
 
 		const signal = (ctx as { signal?: AbortSignal } | undefined)?.signal;
 		const fetchApi = options.fetchApi ?? globalThis.fetch;
@@ -853,25 +915,14 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 
 			const rawContent = typeof entry.content === "string" ? entry.content : "";
 			if (!previousError && mode !== "answer" && needsArxivTableEnrichment(url, rawContent)) {
-				const htmlRes = await fetchNormalizedHtmlPage(url, {
-					fetchApi,
-					userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT,
-					timeoutMs: API_TIMEOUT_MS,
-					validateUrl: (u) => validateFallbackUrl(u, options.lookup),
-					signal,
-				});
+				const htmlRes = await fetchNormalizedHtmlPage(url, { fetchApi, userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT, timeoutMs: API_TIMEOUT_MS, validateUrl: (u) => validateFallbackUrl(u, options.lookup), signal });
 				if (htmlRes.ok && htmlRes.status >= 200 && htmlRes.status < 300 && htmlRes.body) {
 					const tables = extractLatexmlTablesMarkdown(htmlRes.body);
 					if (tables.count > 0) {
-						const prevProv = asRecord(entry.provenance);
-						const prevEndpoints = Array.isArray(prevProv?.endpoints) ? prevProv.endpoints.map(String) : [];
+						const prevEndpoints = Array.isArray(asRecord(entry.provenance)?.endpoints) ? (asRecord(entry.provenance)!.endpoints as unknown[]).map(String) : [];
 						entries[index] = {
-							...entry,
-							content: `${rawContent.trimEnd()}\n\n---\n\n${ARXIV_TABLE_ENRICHMENT_HEADING}\n\n${tables.markdown}`,
-							provenance: {
-								endpoints: prevEndpoints.includes(htmlRes.finalUrl) ? prevEndpoints : [...prevEndpoints, htmlRes.finalUrl],
-								note: `Okunabilir metinde eksik kalan ${tables.count} LaTeXML tablo gövdesi doğrudan arXiv HTML kaynağından eklendi.`,
-							},
+							...entry, content: `${rawContent.trimEnd()}\n\n---\n\n${ARXIV_TABLE_ENRICHMENT_HEADING}\n\n${tables.markdown}`,
+							provenance: { endpoints: prevEndpoints.includes(htmlRes.finalUrl) ? prevEndpoints : [...prevEndpoints, htmlRes.finalUrl], note: `Okunabilir metinde eksik kalan ${tables.count} LaTeXML tablo gövdesi doğrudan arXiv HTML kaynağından eklendi.` },
 						};
 						mutated = true;
 					}
@@ -884,31 +935,18 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 
 			const htmlAltUrl = deriveAcademicHtmlFallbackUrl(url);
 			if (htmlAltUrl) {
-				const htmlRes = await fetchNormalizedHtmlPage(htmlAltUrl, {
-					fetchApi,
-					userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT,
-					timeoutMs: API_TIMEOUT_MS,
-					validateUrl: (u) => validateFallbackUrl(u, options.lookup),
-					signal,
-				});
+				const htmlRes = await fetchNormalizedHtmlPage(htmlAltUrl, { fetchApi, userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT, timeoutMs: API_TIMEOUT_MS, validateUrl: (u) => validateFallbackUrl(u, options.lookup), signal });
 				if (htmlRes.ok) {
 					const detectedWaf = detectWafOrCaptcha({ status: htmlRes.status, cfMitigated: htmlRes.cfMitigated, contentType: htmlRes.contentType, body: htmlRes.body });
-					if (detectedWaf) {
-						wafReason = detectedWaf;
-					} else if (htmlRes.status >= 200 && htmlRes.status < 300 && htmlRes.body) {
+					if (detectedWaf) wafReason = detectedWaf;
+					else if (htmlRes.status >= 200 && htmlRes.status < 300 && htmlRes.body) {
 						const extracted = htmlToReadableMarkdown(htmlRes.body, stringField(entry, "title") ?? htmlRes.finalUrl);
 						if (extracted.markdown.length >= MIN_HEALTHY_HTML_CHARS && !isBoilerplateShell(extracted.markdown) && !detectWafOrCaptcha({ status: htmlRes.status, body: extracted.markdown })) {
 							const paywalledLanding = isPaywalledAbstractLandingPage(extracted.markdown, htmlRes.body);
 							entries[index] = {
 								...entry, url: htmlRes.finalUrl, title: extracted.title, content: extracted.markdown, error: null,
-								status: htmlRes.status, mimeType: htmlRes.contentType || "text/html",
-								contentScope: paywalledLanding ? "abstract" : "fulltext",
-								provenance: {
-									endpoints: [htmlRes.finalUrl],
-									note: paywalledLanding
-										? "PDF bağlantısı doğrudan okunamadı; yayıncının HTML sayfası ödeme duvarlı özet/giriş sayfasıdır (tam metin değil)."
-										: "PDF bağlantısı doğrudan okunamadı; tam metin yayıncının açık HTML makale sayfasından alındı.",
-								},
+								status: htmlRes.status, mimeType: htmlRes.contentType || "text/html", contentScope: paywalledLanding ? "abstract" : "fulltext",
+								provenance: { endpoints: [htmlRes.finalUrl], note: paywalledLanding ? "PDF bağlantısı doğrudan okunamadı; yayıncının HTML sayfası ödeme duvarlı özet/giriş sayfasıdır (tam metin değil)." : "PDF bağlantısı doğrudan okunamadı; tam metin yayıncının açık HTML makale sayfasından alındı." },
 							};
 							mutated = tier1Repaired = true;
 						}
@@ -922,30 +960,14 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 			if (tier1Repaired) return;
 
 			if (previousError && isRecoverableOctetStream(url, previousError, ACADEMIC_HOSTS)) {
-				const pdfRes = await fetchPdfByMagicBytes(url, {
-					fetchApi,
-					userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT,
-					timeoutMs: API_TIMEOUT_MS,
-					validateUrl: (u) => validateFallbackUrl(u, options.lookup),
-					signal,
-				});
+				const pdfRes = await fetchPdfByMagicBytes(url, { fetchApi, userAgent: KATIP_RECOMMENDED_FETCH_USER_AGENT, timeoutMs: API_TIMEOUT_MS, validateUrl: (u) => validateFallbackUrl(u, options.lookup), signal });
 				if (pdfRes.ok) {
-					const pdfDir = join(tmpdir(), "pi-web-pdf");
-					mkdirSync(pdfDir, { recursive: true, mode: 0o700 });
-					const tempPdfPath = join(pdfDir, `katip-pdf-${randomUUID()}.pdf`);
-					writeFileSync(tempPdfPath, pdfRes.bytes, { flag: "wx", mode: 0o600 });
+					const tempPdfPath = writeTempKatipPdf(pdfRes.bytes);
 					entries[index] = {
-						...entry,
-						url: pdfRes.finalUrl,
-						title: stringField(entry, "title") ?? pdfRes.finalUrl,
+						...entry, url: pdfRes.finalUrl, title: stringField(entry, "title") ?? pdfRes.finalUrl,
 						content: `PDF indirildi (%PDF- doğrulandı, ${pdfRes.bytes.byteLength} bayt): ${tempPdfPath}\nMetni ayrıştırmak için document_parse aracını kullanın.`,
-						error: null,
-						status: pdfRes.status,
-						mimeType: "application/pdf",
-						provenance: {
-							endpoints: [pdfRes.finalUrl],
-							note: `Yanıt \`${pdfRes.contentType || "application/octet-stream"}\` MIME türüyle geldi; %PDF- sihirli baytları doğrulanarak geçici PDF dosyasına kaydedildi.`,
-						},
+						error: null, status: pdfRes.status, mimeType: "application/pdf",
+						provenance: { endpoints: [pdfRes.finalUrl], note: `Yanıt \`${pdfRes.contentType || "application/octet-stream"}\` MIME türüyle geldi; %PDF- sihirli baytları doğrulanarak geçici PDF dosyasına kaydedildi.` },
 					};
 					mutated = tier1Repaired = true;
 				} else if (pdfRes.ssrfReason) {
@@ -1036,10 +1058,7 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 					let tempPdfPath: string | undefined;
 					let writeError: string | undefined;
 					try {
-						const pdfDir = join(tmpdir(), "pi-web-pdf");
-						mkdirSync(pdfDir, { recursive: true, mode: 0o700 });
-						tempPdfPath = join(pdfDir, `katip-pdf-${randomUUID()}.pdf`);
-						writeFileSync(tempPdfPath, outcome.bytes, { flag: "wx", mode: 0o600 });
+						tempPdfPath = writeTempKatipPdf(outcome.bytes);
 					} catch (error) {
 						safeUnlink(tempPdfPath);
 						tempPdfPath = undefined;
@@ -1164,27 +1183,13 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 			}
 		});
 
-		if (!mutated) return undefined;
+		if (!mutated) return maybeAnnotateSummary();
 
-		const successful = entries.filter((e) => !stringField(e, "error")).length;
-		const totalChars = entries.reduce((sum, e) => sum + (typeof e.content === "string" ? e.content.length : 0), 0);
-		const details: Record<string, unknown> = { ...(asRecord(event.details) ?? {}) };
-		for (const k of ["responseId", "truncated", "totalBytes", "totalLines", "shownBytes", "shownLines"]) delete details[k];
-		details.urls = entries.map((e) => stringField(e, "url") ?? "");
-		details.urlErrors = entries.map((e) => stringField(e, "error") ?? null);
-		details.urlCount = entries.length;
-		details.successful = successful;
-		details.totalChars = totalChars;
-		if (entries.length === 1) {
-			const only = entries[0]!;
-			details.title = stringField(only, "title") ?? "";
-			const onlyErr = stringField(only, "error");
-			if (onlyErr) details.error = onlyErr;
-			else delete details.error;
-		}
+		const built = rebuildBoundedFetchText(entries);
+		const { details, successful } = buildRepairedFetchDetails(event.details, entries, built, { includeUrlErrors: true });
 		const media = event.content.filter((part) => part.type !== "text");
 		return {
-			content: [{ type: "text" as const, text: rebuildText(entries) }, ...media],
+			content: [{ type: "text" as const, text: built.text }, ...media],
 			structuredContent: { ...(structured ?? {}), responseId: null, urls: entries } as ToolResultEventResult["structuredContent"],
 			details,
 			isError: successful === 0,
