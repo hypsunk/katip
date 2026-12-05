@@ -73,12 +73,15 @@ function getEnvValueCaseAware(env: NodeJS.ProcessEnv, key: string): string | und
 	return undefined;
 }
 
+const RACY_MTIME_WINDOW_NS = 50_000_000n;
+
 type ValidEnvCacheEntry = {
 	mtimeNs: bigint;
 	ctimeNs: bigint;
 	size: bigint;
 	ino: bigint;
-	source: string;
+	cachedAtNs: bigint;
+	cachedRawText?: string;
 	values: Record<string, string>;
 	upperMap?: Map<string, string>;
 };
@@ -86,11 +89,19 @@ type ValidEnvCacheEntry = {
 const VALID_FALLBACK_ENV_CACHE_MAX = 16;
 const validFallbackEnvCache = new Map<string, ValidEnvCacheEntry>();
 
-function readValidatedFallbackEnvCached(path: string): {
+function isRacyStat(atNs: bigint, mtimeNs: bigint, ctimeNs: bigint): boolean {
+	return atNs - mtimeNs < RACY_MTIME_WINDOW_NS || atNs - ctimeNs < RACY_MTIME_WINDOW_NS;
+}
+
+function readValidatedFallbackEnvCached(
+	path: string,
+	needSource = false,
+): {
 	source: string;
 	values: Record<string, string>;
 	upperMap?: Map<string, string>;
 } {
+	const nowNs = BigInt(Date.now()) * 1_000_000n;
 	let st: BigIntStats;
 	try {
 		st = statSync(path, { bigint: true });
@@ -100,6 +111,7 @@ function readValidatedFallbackEnvCached(path: string): {
 		throw new Error(`.env dosyası okunamadı: ${path}`);
 	}
 	const prev = validFallbackEnvCache.get(path);
+	let source: string | undefined;
 	if (
 		prev &&
 		prev.mtimeNs === st.mtimeNs &&
@@ -107,15 +119,38 @@ function readValidatedFallbackEnvCached(path: string): {
 		prev.size === st.size &&
 		prev.ino === st.ino
 	) {
-		return prev;
+		// Git-style racy-mtime guard: when cached within ~50ms of mtime/ctime (or skewed future clock),
+		// verify raw text matches before skipping parse; release cachedRawText once settled outside the window.
+		const racy = isRacyStat(prev.cachedAtNs, prev.mtimeNs, prev.ctimeNs);
+		if (!racy && !needSource) {
+			return { source: "", values: prev.values, upperMap: prev.upperMap };
+		}
+		try {
+			source = readFileSync(path, "utf8");
+		} catch (error) {
+			validFallbackEnvCache.delete(path);
+			if (isEnoent(error)) return { source: "", values: {} };
+			throw new Error(`.env dosyası okunamadı: ${path}`);
+		}
+		if (!racy) {
+			return { source, values: prev.values, upperMap: prev.upperMap };
+		}
+		if (prev.cachedRawText !== undefined && source === prev.cachedRawText) {
+			if (!isRacyStat(nowNs, st.mtimeNs, st.ctimeNs)) {
+				prev.cachedAtNs = nowNs;
+				prev.cachedRawText = undefined;
+			}
+			return { source, values: prev.values, upperMap: prev.upperMap };
+		}
 	}
-	let source: string;
-	try {
-		source = readFileSync(path, "utf8");
-	} catch (error) {
-		validFallbackEnvCache.delete(path);
-		if (isEnoent(error)) return { source: "", values: {} };
-		throw new Error(`.env dosyası okunamadı: ${path}`);
+	if (source === undefined) {
+		try {
+			source = readFileSync(path, "utf8");
+		} catch (error) {
+			validFallbackEnvCache.delete(path);
+			if (isEnoent(error)) return { source: "", values: {} };
+			throw new Error(`.env dosyası okunamadı: ${path}`);
+		}
 	}
 	const body = stripBom(source);
 	try {
@@ -139,16 +174,17 @@ function readValidatedFallbackEnvCached(path: string): {
 		if (oldest !== undefined) validFallbackEnvCache.delete(oldest);
 	}
 	const entry: ValidEnvCacheEntry = {
-		mtimeNs: st.mtimeNs as bigint,
-		ctimeNs: st.ctimeNs as bigint,
-		size: st.size as bigint,
-		ino: st.ino as bigint,
-		source,
+		mtimeNs: st.mtimeNs,
+		ctimeNs: st.ctimeNs,
+		size: st.size,
+		ino: st.ino,
+		cachedAtNs: nowNs,
+		cachedRawText: isRacyStat(nowNs, st.mtimeNs, st.ctimeNs) ? source : undefined,
 		values,
 		upperMap,
 	};
 	validFallbackEnvCache.set(path, entry);
-	return entry;
+	return { source, values, upperMap };
 }
 
 function collectDefinedEnvKeys(env: NodeJS.ProcessEnv): Set<string> {
@@ -281,7 +317,7 @@ export function loadGlobalFallbackEnv(
 	options?: { fallbackPath?: string },
 ): { path: string; source: string; values: Record<string, string>; appliedKeys: string[] } {
 	const path = resolveGlobalEnvPath(env, options?.fallbackPath);
-	const { source, values } = readValidatedFallbackEnvCached(path);
+	const { source, values } = readValidatedFallbackEnvCached(path, true);
 	const existingKeys = collectDefinedEnvKeys(env);
 	const appliedKeys: string[] = [];
 	for (const [key, value] of Object.entries(values)) {
