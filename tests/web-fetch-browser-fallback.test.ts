@@ -155,8 +155,8 @@ test("browser PDF success stores a verified temp PDF and reports provenance", { 
 	}
 });
 
-test("browser HTML success converts the challenged article into readable Markdown", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
-	const url = "https://protected.example.org/paper.pdf";
+test("browser HTML success converts a benign JS-rendered article into readable Markdown", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
+	const url = "https://protected.example.org/spa-article";
 	const articleText =
 		"This peer-reviewed study evaluates robust retrieval systems across heterogeneous sources and reports reproducible precision, recall, latency, and calibration measurements for every experimental condition.";
 	const html = `<!doctype html><html><head><title>Browser Recovered Article</title></head><body>
@@ -169,11 +169,11 @@ test("browser HTML success converts the challenged article into readable Markdow
 		status: 200,
 		finalUrl: url,
 		contentType: "text/html; charset=utf-8",
-		challengePassed: true,
+		challengePassed: false,
 	});
 	const run = createFallbackHarness({ runBrowser, fetchApi: NO_API });
 
-	const res = await run(makeEvent([{ url, title: "Blocked", content: "", error: "HTTP 403: Forbidden", status: 403 }]));
+	const res = await run(makeEvent([{ url, title: "SPA", content: "", error: "Page appears to be JavaScript-rendered (content loads dynamically)" }]));
 
 	assert.ok(res);
 	assert.equal(res.isError, false);
@@ -182,11 +182,12 @@ test("browser HTML success converts the challenged article into readable Markdow
 	assert.match(entry.content, /^# Browser Recovered Article/mu);
 	assert.ok(entry.content.length > 200);
 	assert.equal(res.details!.successful, 1);
+	assert.doesNotMatch(entry.provenance?.note ?? "", /duvarı.*geçildi/u);
 });
 
-test("browser challenge failure surfaces Turnstile, the browser attempt and the exact reason", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
+test("browser challenge failure surfaces WAF/CAPTCHA fail-fast, the browser attempt and the exact reason", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
 	const url = "https://protected.example.org/blocked.pdf";
-	const reason = "doğrulama 60 sn içinde tamamlanmadı";
+	const reason = "doğrulama atlanmadı (Turnstile algılandı)";
 	const before = pdfFiles();
 	const runBrowser: BrowserFetcher = async () => ({ ok: false, reason, challengeDetected: true });
 	const run = createFallbackHarness({ runBrowser, fetchApi: NO_API });
@@ -198,7 +199,8 @@ test("browser challenge failure surfaces Turnstile, the browser attempt and the 
 	assert.ok(res);
 	assert.equal(res.isError, true);
 	const entry = res.structuredContent!.urls[0]!;
-	assert.match(entry.error ?? "", /Turnstile/u);
+	assert.match(entry.error ?? "", /WAF\/CAPTCHA\/403/u);
+	assert.match(entry.error ?? "", /doğrulama atlanmadı/u);
 	assert.match(entry.error ?? "", /Tarayıcı yedeği/u);
 	assert.ok((entry.error ?? "").includes(reason), `error must include the browser failure reason: ${entry.error}`);
 	assert.equal(entry.content, "");
@@ -281,10 +283,12 @@ test("browser PDF success with a metadata final URL is rejected as SSRF without 
 	assert.deepEqual(pdfFiles(), before, "post-browser SSRF must not keep a temp PDF");
 });
 
-test("a DergiPark download/article-file 403 with no extension is repaired through the browser", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
+test("a DergiPark download/article-file HTTP 403 fails fast without invoking the browser; HTTP 406 uses opt-in browser", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
 	const url = "https://dergipark.org.tr/en/download/article-file/4523692";
 	const pdfText = "%PDF-1.5\nDergiPark article\n%%EOF\n";
+	let browserCalls = 0;
 	const runBrowser: BrowserFetcher = async (requestedUrl) => {
+		browserCalls += 1;
 		assert.equal(requestedUrl, url);
 		return {
 			ok: true,
@@ -293,18 +297,27 @@ test("a DergiPark download/article-file 403 with no extension is repaired throug
 			status: 200,
 			finalUrl: url,
 			contentType: "application/pdf",
-			challengePassed: true,
+			challengePassed: false,
 		};
 	};
 	const run = createFallbackHarness({ runBrowser, fetchApi: NO_API });
 
+	const blocked = await run(
+		makeEvent([{ url, title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]),
+	);
+	assert.equal(browserCalls, 0, "HTTP 403 must never launch Chrome");
+	assert.ok(blocked);
+	assert.equal(blocked.isError, true);
+	assert.match(blocked.structuredContent!.urls[0]!.error ?? "", /Sayfa WAF\/CAPTCHA\/403 koruması arkasında; doğrulama atlanmadı, gerekirse tarayıcınızda doğrudan açın/u);
+
 	let tempPath: string | undefined;
 	try {
 		const res = await run(
-			makeEvent([{ url, title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]),
+			makeEvent([{ url, title: "", content: "", error: "HTTP 406: Not Acceptable", status: 406 }]),
 		);
 
-		assert.ok(res, "a document-looking 403 URL must not be skipped before the browser attempt");
+		assert.equal(browserCalls, 1);
+		assert.ok(res, "a benign document-looking HTTP 406 URL may use opt-in browser fallback");
 		assert.equal(res.isError, false);
 		const entry = res.structuredContent!.urls[0]!;
 		assert.equal(entry.error, null);
@@ -322,13 +335,13 @@ test("a DergiPark download/article-file 403 with no extension is repaired throug
 	}
 });
 
-test("a DergiPark download/article-file 403 browser challenge failure returns an honest error", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
+test("a DergiPark download/article-file 406 browser challenge detection returns an honest fail-fast error", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
 	const url = "https://dergipark.org.tr/en/download/article-file/4523692";
-	const reason = "dergipark doğrulaması 60 sn içinde tamamlanmadı";
+	const reason = "ilk yüklemede WAF doğrulaması algılandı";
 	const runBrowser: BrowserFetcher = async () => ({ ok: false, reason, challengeDetected: true });
 	const run = createFallbackHarness({ runBrowser, fetchApi: NO_API });
 
-	const res = await run(makeEvent([{ url, title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]));
+	const res = await run(makeEvent([{ url, title: "", content: "", error: "HTTP 406: Not Acceptable", status: 406 }]));
 
 	assert.ok(res, "the browser failure must still mutate the entry instead of returning undefined");
 	assert.equal(res.isError, true);
@@ -339,7 +352,7 @@ test("a DergiPark download/article-file 403 browser challenge failure returns an
 	assert.deepEqual(res.details!.urlErrors, [entry.error]);
 });
 
-test("without runBrowser the legacy WAF path still returns an honest error promptly", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
+test("without runBrowser the WAF path returns an honest fail-fast error promptly", { timeout: OFFSCREEN_API_TIMEOUT }, async () => {
 	const url = "https://blocked.example.org/article";
 	const challengeHtml =
 		"<!doctype html><html><head><title>Just a moment...</title></head><body><div class=\"cf-turnstile\"></div><script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script></body></html>";
@@ -347,11 +360,12 @@ test("without runBrowser the legacy WAF path still returns an honest error promp
 
 	const res = await run(makeEvent([{ url, title: "", content: challengeHtml, error: "HTTP 403: Forbidden", status: 403 }]));
 
-	assert.ok(res, "the legacy WAF path must still report an error");
+	assert.ok(res, "the WAF path must report an error");
 	assert.equal(res.isError, true);
 	const entry = res.structuredContent!.urls[0]!;
-	assert.match(entry.error ?? "", /WAF\/CAPTCHA/u);
-	assert.match(entry.error ?? "", /CAPTCHA atlanmadı/u);
+	assert.match(entry.error ?? "", /WAF\/CAPTCHA\/403/u);
+	assert.match(entry.error ?? "", /doğrulama atlanmadı/u);
+	assert.match(entry.error ?? "", /tarayıcınızda doğrudan açın/u);
 	assert.equal(entry.content, "");
 });
 
@@ -397,7 +411,7 @@ test("browser HTML redirect to private finalUrl fails closed as SSRF without que
 		},
 	});
 
-	const res = await run(makeEvent([{ url, title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]));
+	const res = await run(makeEvent([{ url, title: "", content: "", error: "PDF extraction failed: Invalid PDF structure." }]));
 	assert.ok(res);
 	assert.equal(browserRan, true);
 	assert.equal(res.isError, true);
@@ -462,7 +476,7 @@ test("browser HTML rejects non-2xx responses and stays compatible when status is
 				challengePassed: false,
 			}),
 		});
-		const res = await run(makeEvent([{ url, title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]));
+		const res = await run(makeEvent([{ url, title: "", content: "", error: "Page appears to be JavaScript-rendered" }]));
 		assert.ok(res);
 		assert.equal(res.isError, true, `HTTP ${badStatus} HTML must be rejected`);
 		const entry = res.structuredContent!.urls[0]!;
@@ -482,7 +496,7 @@ test("browser HTML rejects non-2xx responses and stays compatible when status is
 				challengePassed: false,
 			}) as unknown as BrowserFetchOutcome,
 	});
-	const okRes = await runOmittedStatus(makeEvent([{ url, title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]));
+	const okRes = await runOmittedStatus(makeEvent([{ url, title: "", content: "", error: "Page appears to be JavaScript-rendered" }]));
 	assert.ok(okRes);
 	assert.equal(okRes.isError, false);
 	const okEntry = okRes.structuredContent!.urls[0]!;
@@ -509,7 +523,7 @@ test("browser HTML runs WAF detection on raw HTML markers stripped from Markdown
 				challengePassed: false,
 			}),
 		});
-		const res = await run(makeEvent([{ url, title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]));
+		const res = await run(makeEvent([{ url, title: "", content: "", error: "Page appears to be JavaScript-rendered" }]));
 		assert.ok(res);
 		assert.equal(res.isError, true);
 		const entry = res.structuredContent!.urls[0]!;
@@ -557,24 +571,30 @@ test("options.readEnv is passed to fetchBrowserEnabled while preserving NODE_TES
 			return undefined;
 		},
 	});
-	const res = await run(makeEvent([{ url: "https://protected.example.org/a.pdf", title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]));
+	const res = await run(makeEvent([{ url: "https://protected.example.org/a.pdf", title: "", content: "", error: "PDF extraction failed: Invalid PDF structure." }]));
 	assert.equal(res, undefined);
 	assert.ok(seen.includes("KATIP_FETCH_BROWSER"));
 
 	const runDefaultGuard = createFallbackHarness({ fetchApi: NO_API, readEnv: () => undefined });
-	const guarded = await runDefaultGuard(makeEvent([{ url: "https://protected.example.org/a.pdf", title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]));
+	const guarded = await runDefaultGuard(makeEvent([{ url: "https://protected.example.org/a.pdf", title: "", content: "", error: "PDF extraction failed: Invalid PDF structure." }]));
 	assert.equal(guarded, undefined);
 });
 
-test("shouldTryBrowserFallback gates disabled, non-recoverable, WAF, and document paths accurately", () => {
+test("shouldTryBrowserFallback blocks WAF/CAPTCHA/403 and allows only benign non-gated fallbacks", () => {
 	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/x.pdf", wafReason: "Turnstile", enabled: false }), false);
 	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/x.pdf", wafReason: "Turnstile", previousError: "HTTP 404: Not Found", enabled: true }), false);
 	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/x.pdf", previousError: "Blocked internal address 127.0.0.1", enabled: true }), false);
-	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", wafReason: "Turnstile", enabled: true }), true);
-	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", previousError: "PDF extraction failed", enabled: true }), true);
-	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", previousError: "Blocked by Cloudflare", enabled: true }), true);
-	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/download/42", previousError: "HTTP 403: Forbidden", enabled: true }), true);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", wafReason: "Turnstile", enabled: true }), false);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", previousError: "Blocked by Cloudflare", enabled: true }), false);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", previousError: "Client Challenge", enabled: true }), false);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", previousError: "reCAPTCHA challenge", enabled: true }), false);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", previousError: "hCaptcha verification", enabled: true }), false);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/download/42", previousError: "HTTP 403: Forbidden", enabled: true }), false);
 	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/blog/post", previousError: "HTTP 403: Forbidden", enabled: true }), false);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", previousError: "PDF extraction failed", enabled: true }), true);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/article", previousError: "Page appears to be JavaScript-rendered", enabled: true }), true);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/download/42", previousError: "HTTP 406: Not Acceptable", enabled: true }), true);
+	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/blog/post", previousError: "HTTP 406: Not Acceptable", enabled: true }), false);
 	assert.equal(shouldTryBrowserFallback({ url: "https://a.example/x.pdf", enabled: true }), false);
 });
 

@@ -6,8 +6,8 @@ import { BROWSER_FALLBACK_PATHS } from "../system/executables.js";
 import { createEnvFallbackReader } from "./env-file.js";
 import { expandHomePath } from "./paths.js";
 
-// Shared with SciDB: a real Chrome/Edge is what passes Cloudflare Turnstile and
-// DDoS-Guard checks, so both features read the same explicit path overrides.
+// Shared with SciDB: both optional opt-in browser features read the same
+// explicit Chrome/Edge path overrides (no CAPTCHA/WAF bypass).
 const CHROME_PATH_KEYS = ["KATIP_CHROME_PATH", "PUPPETEER_EXECUTABLE_PATH"] as const;
 
 const PATH_CHROME_COMMANDS: Partial<Record<NodeJS.Platform, string[]>> = {
@@ -150,8 +150,9 @@ export function getFetchBrowserConfig(
 	const profileDir = resolve(
 		expandHomePath(configuredProfile || join(katipHome, ".state", DEFAULT_FETCH_BROWSER_PROFILE)),
 	);
+	const rawEnabled = read("KATIP_FETCH_BROWSER")?.trim().toLowerCase();
 	return {
-		enabled: read("KATIP_FETCH_BROWSER")?.trim() !== "0",
+		enabled: rawEnabled === "1" || rawEnabled === "true",
 		headless: read("KATIP_FETCH_BROWSER_HEADLESS")?.trim() === "1",
 		chromePath: resolveChromeExecutablePath(env, exists, { ...options, readKey: read }),
 		profileDir,
@@ -165,7 +166,7 @@ export function formatFetchBrowserStatus(config: FetchBrowserConfig = getFetchBr
 	const chrome = config.chromePath
 		? "Chrome bulundu"
 		: "Chrome bulunamadı (KATIP_CHROME_PATH ile verilebilir)";
-	const mode = config.headless ? "başsız (Turnstile'ı geçemeyebilir)" : "ekran dışı pencere";
+	const mode = config.headless ? "başsız" : "ekran dışı pencere";
 	const detail = `${chrome} | ${mode} | zaman aşımı: ${Math.round(config.timeoutMs / 1_000)} sn | en çok: ${config.maxPdfMb} MB`;
-	return `fetch_content tarayıcı yedeği: ${config.enabled ? "etkin" : "devre dışı (KATIP_FETCH_BROWSER=0)"} | ${detail}`;
+	return `fetch_content tarayıcı yedeği: ${config.enabled ? "etkin (yalnız korumasız JS/PDF)" : "devre dışı (isteğe bağlı: KATIP_FETCH_BROWSER=1)"} | ${detail}`;
 }

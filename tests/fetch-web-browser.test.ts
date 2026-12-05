@@ -96,12 +96,18 @@ test("fetch browser: headless args use --headless=new and bind 127.0.0.1", () =>
 	assert.ok(args.includes("--disable-features=Translate,TranslateUI"));
 });
 
-test("fetch browser: env defaults, disable flag, trim, and test-context guard", () => {
-	assert.equal(fetchBrowserEnabled(() => undefined), true);
+test("fetch browser: env defaults off (opt-in), accepts 1/true, trims, and preserves test-context guard", () => {
+	assert.equal(fetchBrowserEnabled(() => undefined), false);
+	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? "" : undefined)), false);
 	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? "1" : undefined)), true);
+	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? " 1 " : undefined)), true);
+	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? "true" : undefined)), true);
+	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? " TRUE " : undefined)), true);
 	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? "0" : undefined)), false);
 	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? " 0 " : undefined)), false);
-	assert.equal(fetchBrowserEnabled((key) => (key === "NODE_TEST_CONTEXT" ? "1" : undefined)), false);
+	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? "false" : undefined)), false);
+	assert.equal(fetchBrowserEnabled((key) => (key === "KATIP_FETCH_BROWSER" ? "yes" : undefined)), false);
+	assert.equal(fetchBrowserEnabled((key) => (key === "NODE_TEST_CONTEXT" ? "1" : key === "KATIP_FETCH_BROWSER" ? "1" : undefined)), false);
 
 	assert.equal(fetchBrowserHeadless(() => undefined), false);
 	assert.equal(fetchBrowserHeadless((key) => (key === "KATIP_FETCH_BROWSER_HEADLESS" ? "1" : undefined)), true);
@@ -159,6 +165,13 @@ test("fetch browser: isChallengeHtml checks copy, widget on small pages, and ign
 		isChallengeHtml('<iframe src="https://challenges.cloudflare.com/turnstile/v0/api.js"></iframe>'),
 		true,
 	);
+	assert.equal(isChallengeHtml('<div class="g-recaptcha" data-sitekey="y"></div>'), true);
+	assert.equal(isChallengeHtml('<div class="h-captcha" data-sitekey="z"></div>'), true);
+	assert.equal(isChallengeHtml('<script src="/cdn-cgi/challenge-platform/h/b"></script>'), true);
+	assert.equal(isChallengeHtml('<script src="/page?bm-verify=AAQ"></script>'), true);
+	assert.equal(isChallengeHtml("<title>Client Challenge</title>"), true);
+	assert.equal(isChallengeHtml('<div id="anubis_challenge"></div>'), true);
+	assert.equal(isChallengeHtml('<div id="px-captcha"></div>'), true);
 	const longArticle = `<article>${"Akademik metin paragrafi. ".repeat(100)}</article><div class="cf-turnstile"></div>`;
 	assert.equal(isChallengeHtml(longArticle), false);
 	assert.equal(isChallengeHtml("<html><body><h1>Example</h1></body></html>"), false);
@@ -262,6 +275,7 @@ test("fetch browser env: Windows case-insensitive lookup, PATH quote stripping, 
 		() => false,
 		{ platform: "win32", fallbackPaths: [] },
 	);
+	assert.equal(cfg9222.enabled, true);
 	assert.equal(cfg9222.port, 0);
 	assert.equal(cfg9222.timeoutMs, 60_000);
 	assert.equal(cfg9222.maxPdfMb, 1_024);
@@ -271,11 +285,17 @@ test("fetch browser env: Windows case-insensitive lookup, PATH quote stripping, 
 		() => false,
 		{ platform: "win32", fallbackPaths: [] },
 	);
+	assert.equal(cfgOverflow.enabled, false);
 	assert.equal(cfgOverflow.port, 0);
+	assert.equal(
+		getFetchBrowserConfig({ KATIP_FETCH_BROWSER: "true" }, () => false, { platform: "win32", fallbackPaths: [] }).enabled,
+		true,
+	);
 
 	const status = formatFetchBrowserStatus(cfg9222);
 	assert.ok(status.includes("ekran dışı pencere"));
 	assert.ok(!status.includes("görünür pencere"));
+	assert.ok(formatFetchBrowserStatus(cfgOverflow).includes("KATIP_FETCH_BROWSER=1"));
 });
 
 test("fetch browser: pickFreeXvfbDisplay skips locked displays and throws when exhausted", () => {

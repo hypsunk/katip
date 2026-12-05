@@ -74,7 +74,9 @@ export function sleepAbortable(ms: number, signal: AbortSignal, deadline: number
 
 export function fetchBrowserEnabled(readEnv: ReadEnv = defaultReadEnv): boolean {
 	const env = readEnv ?? defaultReadEnv;
-	return !env("NODE_TEST_CONTEXT") && env("KATIP_FETCH_BROWSER")?.trim() !== "0";
+	if (env("NODE_TEST_CONTEXT")) return false;
+	const raw = env("KATIP_FETCH_BROWSER")?.trim().toLowerCase();
+	return raw === "1" || raw === "true";
 }
 
 export function fetchBrowserHeadless(readEnv: ReadEnv = defaultReadEnv): boolean {

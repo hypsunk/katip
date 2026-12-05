@@ -247,7 +247,7 @@ test("ISS-04: PubMed/PMC and web fallback hooks cap ~95KB repaired batches and s
 		toolName: "fetch_content",
 		input: { urls: ["https://example.org/huge"] },
 		content: [{ type: "text", text: "raw" }],
-		structuredContent: { responseId: "r-web", urls: [{ url: "https://example.org/huge", title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }] },
+		structuredContent: { responseId: "r-web", urls: [{ url: "https://example.org/huge", title: "", content: "", error: "Extracted content appears incomplete", status: 200 }] },
 		details: { urlCount: 1, successful: 0, responseId: "r-web" },
 		isError: true,
 	});

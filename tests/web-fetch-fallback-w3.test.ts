@@ -148,15 +148,23 @@ test("hook skips SSRF errors, 404/410, policy errors, non-readable modes, PDF st
 	assert.equal(scraplingCalls, 0);
 	assert.equal(apiCalls, 0);
 
-	// BUG-DEEP-10: mode="answer" errors do invoke fallback recovery.
+	// BUG-DEEP-10: mode="answer" errors do invoke fallback recovery; HTTP 403 skips Scrapling and goes straight to academic APIs.
 	await run(
 		makeEvent(
 			[{ url: "https://link.springer.com/article/10.1007/s10462-022-10246-w", title: "", content: "", error: "HTTP 403: Forbidden" }],
 			{ mode: "answer" },
 		),
 	);
-	assert.equal(scraplingCalls, 1);
+	assert.equal(scraplingCalls, 0);
 	assert.ok(apiCalls >= 1);
+
+	await run(
+		makeEvent(
+			[{ url: "https://link.springer.com/article/10.1007/s10462-022-10246-w", title: "", content: "", error: "Extracted content appears incomplete" }],
+			{ mode: "answer" },
+		),
+	);
+	assert.equal(scraplingCalls, 1);
 });
 
 test("post-redirect SSRF check rejects private redirect target and deletes temp PDF", async () => {
@@ -176,7 +184,7 @@ test("post-redirect SSRF check rejects private redirect target and deletes temp 
 		});
 		const res = await run(
 			makeEvent([
-				{ url: "https://attacker.example.org/redirect", title: "", content: "", error: "HTTP 403: Forbidden", status: 403 },
+				{ url: "https://attacker.example.org/redirect", title: "", content: "", error: "Extracted content appears incomplete", status: 200 },
 			]),
 		);
 		assert.ok(res);
@@ -188,7 +196,7 @@ test("post-redirect SSRF check rejects private redirect target and deletes temp 
 	}
 });
 
-test("Tier 1 Scrapling repairs SpringerLink Client Challenge into clean readable Markdown", async () => {
+test("Tier 1 Scrapling repairs incomplete non-gated SpringerLink HTML into clean readable Markdown", async () => {
 	const springerHtml = `
 		<!doctype html>
 		<html>
@@ -227,7 +235,7 @@ test("Tier 1 Scrapling repairs SpringerLink Client Challenge into clean readable
 	const target = "https://link.springer.com/article/10.1007/s10462-022-10246-w";
 	const res = await run(
 		makeEvent([
-			{ url: target, title: "Client Challenge", content: "Client Challenge", error: "Extracted content appears incomplete", status: 200 },
+			{ url: target, title: "Incomplete", content: "Loading content...", error: "Extracted content appears incomplete", status: 200 },
 		]),
 	);
 
@@ -271,13 +279,14 @@ test("Tier 1 detects WAF/CAPTCHA signatures immediately (zero retries) and falls
 	});
 
 	const res = await run(
-		makeEvent([{ url: "https://protected-blog.example.com/post", title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]),
+		makeEvent([{ url: "https://protected-blog.example.com/post", title: "", content: "", error: "Extracted content appears incomplete", status: 200 }]),
 	);
 	assert.equal(attempts, 1, "must stop HTTP immediately on WAF/CAPTCHA");
 	assert.ok(res);
 	assert.equal(res.isError, true);
-	assert.match(res.structuredContent!.urls[0]!.error ?? "", /WAF\/CAPTCHA koruması arkasında/u);
-	assert.match(res.structuredContent!.urls[0]!.error ?? "", /CAPTCHA atlanmadı/u);
+	assert.match(res.structuredContent!.urls[0]!.error ?? "", /WAF\/CAPTCHA\/403 koruması arkasında/u);
+	assert.match(res.structuredContent!.urls[0]!.error ?? "", /doğrulama atlanmadı/u);
+	assert.match(res.structuredContent!.urls[0]!.error ?? "", /tarayıcınızda doğrudan açın/u);
 });
 
 test("extractAcademicIdentifier parses DOI, SSRN, IEEE, ACM, Wiley, Springer and ScienceDirect PII URLs", () => {
@@ -446,9 +455,19 @@ test("graceful no-op when Python/Scrapling is absent (non-academic returns undef
 		fetchApi: (async () => new Response("{}", { status: 404 })) as typeof fetch,
 	});
 	const noOp = await runNonAcademic(
+		makeEvent([{ url: "https://random-site.example.org/incomplete", title: "", content: "", error: "Extracted content appears incomplete", status: 200 }]),
+	);
+	assert.equal(noOp, undefined, "graceful no-op when Scrapling unavailable and non-gated error has no academic match");
+
+	const gated403 = await runNonAcademic(
 		makeEvent([{ url: "https://random-site.example.org/403", title: "", content: "", error: "HTTP 403: Forbidden", status: 403 }]),
 	);
-	assert.equal(noOp, undefined, "graceful no-op when Scrapling unavailable and no academic match");
+	assert.ok(gated403, "gated non-academic HTTP 403 fails fast with honest Turkish notice");
+	assert.equal(gated403.isError, true);
+	assert.match(
+		gated403.structuredContent!.urls[0]!.error ?? "",
+		/Sayfa WAF\/CAPTCHA\/403 koruması arkasında; doğrulama atlanmadı, gerekirse tarayıcınızda doğrudan açın/u,
+	);
 
 	const runAcademic = createFallbackHarness({
 		probeScrapling: () => ({ available: false, pythonCommand: null }),
