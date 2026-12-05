@@ -805,16 +805,10 @@ export function registerWebFetchFallback(pi: ExtensionAPI, options: WebFetchFall
 			return scraplingRunner;
 		};
 		const browserReadEnv = options.readEnv ? (key: string) => options.readEnv!(key) ?? (key === "NODE_TEST_CONTEXT" ? process.env.NODE_TEST_CONTEXT : undefined) : undefined;
-		let browserInit = false;
-		let browserRunner: BrowserFetcher | undefined;
-		const getBrowser = async (): Promise<BrowserFetcher | undefined> => {
-			if (!browserInit) {
-				browserInit = true;
-				if (options.runBrowser) browserRunner = options.runBrowser;
-				else { const m = await loadBrowserModule(); if (m.fetchBrowserEnabled(browserReadEnv)) browserRunner = m.fetchViaRealBrowser; }
-			}
-			return browserRunner;
-		};
+		let browserRunnerPromise: Promise<BrowserFetcher | undefined> | undefined;
+		const getBrowser = (): Promise<BrowserFetcher | undefined> => (browserRunnerPromise ??= options.runBrowser
+			? Promise.resolve(options.runBrowser)
+			: loadBrowserModule().then((m) => (m.fetchBrowserEnabled(browserReadEnv) ? m.fetchViaRealBrowser : undefined)));
 		let browserChain: Promise<unknown> = Promise.resolve();
 		let mutated = false;
 		await mapWithConcurrency(candidates, 3, async ({ index, wafReason: preWaf, wafChecked }) => {

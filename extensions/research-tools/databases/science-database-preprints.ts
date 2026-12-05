@@ -476,13 +476,6 @@ function normalizePublishedRecord(item: unknown): Record<string, unknown> {
 	};
 }
 
-function filterBySearchText(records: Array<Record<string, unknown>>, searchText: string | undefined, doiMode: boolean): Array<Record<string, unknown>> {
-	if (doiMode || !searchText) return records;
-	const queryLower = searchText.toLowerCase();
-	return records.filter((record) => [record.title, record.abstract, record.authors, record.category, record.doi]
-		.some((value) => String(value ?? "").toLowerCase().includes(queryLower)));
-}
-
 async function fetchPreprintCollection(server: PreprintServer, doi: string | undefined, options: QueryOptions, signal?: AbortSignal): Promise<{ collection: unknown[]; endpoint: string; total: number }> {
 	let url = preprintUrl(server, doi, options);
 	if (!doi && options.recentCount !== undefined) {

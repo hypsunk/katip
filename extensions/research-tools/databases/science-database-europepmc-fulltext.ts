@@ -261,7 +261,7 @@ const EXCLUDED_JATS_TAG_SET = new Set<string>(EXCLUDED_JATS_TAGS);
 function getTagTokenRe(tagName: string): RegExp {
 	let re = TAG_TOKEN_RE_CACHE.get(tagName);
 	if (!re) {
-		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}\\b[^>]*?(\\/?)>`, "gi");
+		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}(?=[\\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\\/?)>`, "gi");
 		TAG_TOKEN_RE_CACHE.set(tagName, re);
 	}
 	re.lastIndex = 0;

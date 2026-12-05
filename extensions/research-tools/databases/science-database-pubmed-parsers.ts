@@ -44,7 +44,7 @@ const TAG_BLOCK_RE_CACHE = new Map<string, RegExp>();
 function getTagTokenRegex(tagName: string): RegExp {
 	let re = TAG_BLOCK_RE_CACHE.get(tagName);
 	if (!re) {
-		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}\\b[^>]*?(\\/?)>`, "gi");
+		re = new RegExp(`<!--[\\s\\S]*?-->|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|<(\\/?)(?:[a-z_][\\w.-]*:)?${tagName}(?=[\\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*?(\\/?)>`, "gi");
 		TAG_BLOCK_RE_CACHE.set(tagName, re);
 	}
 	re.lastIndex = 0;
@@ -562,7 +562,12 @@ export function copyrightOnlyFromPubmedXml(xml: string): Map<string, string | un
 		const pubmedData = extractTopLevelBlocks(block, "PubmedData", 1)[0];
 		let resolvedPmid = pmid;
 		if (pubmedData) {
-			const idMatch = /<ArticleId\b[^>]*\bIdType\s*=\s*(?:"pubmed"|'pubmed')[^>]*>([^<]+)<\/ArticleId>/i.exec(pubmedData);
+			const refIdx = pubmedData.search(/<(?:[a-z_][\w.-]*:)?ReferenceList(?=[\s/>])/i);
+			const ownPubmedData = refIdx >= 0 ? pubmedData.slice(0, refIdx) : pubmedData;
+			const idListFrag = extractTopLevelBlocks(ownPubmedData, "ArticleIdList", 1)[0];
+			const idMatch = idListFrag
+				? /<(?:[a-z_][\w.-]*:)?ArticleId\b[^>]*\bIdType\s*=\s*(?:"pubmed"|'pubmed')[^>]*>([^<]+)<\/(?:[a-z_][\w.-]*:)?ArticleId>/i.exec(idListFrag)
+				: null;
 			if (idMatch?.[1]?.trim()) resolvedPmid = idMatch[1].trim();
 		}
 		if (!resolvedPmid) continue;

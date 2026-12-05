@@ -205,6 +205,8 @@ export async function dbFetch(input: string | URL | Request, init?: RequestInit)
 	let dispatcher: unknown;
 	if (proxyKey) {
 		if (cachedProxyKey !== proxyKey || !cachedProxyAgent) {
+			const previous = cachedProxyAgent as { close?: () => Promise<void> } | undefined;
+			previous?.close?.().catch(() => {});
 			cachedProxyKey = proxyKey;
 			cachedProxyAgent = new runtime.EnvHttpProxyAgent({ ...AGENT_POOL_OPTIONS });
 		}

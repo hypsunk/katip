@@ -145,6 +145,7 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 	if (selected.length < dois.length) {
 		notes.push(`En fazla ${limit} DOI denetlendi; ${dois.length - selected.length} DOI yok sayıldı.`);
 	}
+	const rwNoteInsertAt = notes.length;
 	const rwPromise = loadRetractionWatch({ requireOptIn: true, allowDownload: true });
 
 	const endpoints: string[] = [];
@@ -282,7 +283,7 @@ export async function checkIntegrity(params: IntegrityParams): Promise<Record<st
 					);
 
 	const [rw, crossrefMap, nonCrossrefMap, europePmcMap] = await Promise.all([rwPromise, crossrefPromise, nonCrossrefPromise, epmcPromise]);
-	if (rw.note) notes.unshift(rw.note);
+	if (rw.note) notes.splice(rwNoteInsertAt, 0, rw.note);
 	if (epmcTimedOut) {
 		notes.push("Europe PMC bütünlük sorgusu zaman aşımına uğradı; Crossref/OpenAlex/Retraction Watch sonucu kullanıldı.");
 	}

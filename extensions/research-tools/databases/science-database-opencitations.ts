@@ -207,7 +207,6 @@ function isValidEdgeItem(item: unknown): boolean {
 	if (!item || typeof item !== "object" || Array.isArray(item)) return false;
 	const row = item as Record<string, unknown>;
 	if (typeof row.oci === "string" && row.oci.trim().length > 0) return true;
-	if (typeof row.oci === "number" && Number.isFinite(row.oci)) return true;
 	return Boolean(extractOcDoi(row.citing) || extractOcDoi(row.cited));
 }
 
@@ -259,7 +258,7 @@ function selectEdgeRows(
 		if (!isValidEdgeItem(item)) continue;
 		totalCount += 1;
 		const rawCreation = (item as Record<string, unknown>).creation;
-		const date = typeof rawCreation === "string" ? rawCreation.trim() : typeof rawCreation === "number" && Number.isFinite(rawCreation) ? String(rawCreation) : "";
+		const date = typeof rawCreation === "string" ? rawCreation.trim() : "";
 		if (top.length === limit) {
 			const worst = top[limit - 1]!;
 			if (date && worst.date && date < worst.date) continue;

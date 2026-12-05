@@ -161,7 +161,7 @@ const TR_COLLATOR = new Intl.Collator("tr");
 
 function surnameTokensOf(profile: AuthorProfile): string[] {
 	const out: string[] = [];
-	const pushToken = (rawToken: string): void => {
+	const pushToken = (rawToken: string, minLen = 1): void => {
 		const key = rawToken
 			.replace(/[.,;]+$/g, "")
 			.normalize("NFKD")
@@ -169,16 +169,16 @@ function surnameTokensOf(profile: AuthorProfile): string[] {
 			.replace(/ı/g, "i")
 			.replace(/İ/g, "i")
 			.toLowerCase();
-		if (key.length >= 2 && !out.includes(key)) out.push(key);
+		if (key.length >= minLen && !out.includes(key)) out.push(key);
 	};
 	const addName = (raw: string | undefined): void => {
 		const trimmed = (raw ?? "").trim();
 		if (!trimmed) return;
-		if (trimmed.includes(",")) { pushToken(trimmed.split(",")[0]!.trim()); return; }
+		if (trimmed.includes(",")) { pushToken(trimmed.split(",")[0]!.trim(), 1); return; }
 		const firstSpace = trimmed.indexOf(" ");
-		if (firstSpace < 0) { pushToken(trimmed); return; }
-		pushToken(trimmed.slice(0, firstSpace));
-		pushToken(trimmed.slice(trimmed.lastIndexOf(" ") + 1));
+		if (firstSpace < 0) { pushToken(trimmed, 1); return; }
+		pushToken(trimmed.slice(0, firstSpace), 1);
+		pushToken(trimmed.slice(trimmed.lastIndexOf(" ") + 1), 1);
 	};
 	addName(profile.canonicalName);
 	for (const alias of profile.aliases ?? []) addName(alias);
