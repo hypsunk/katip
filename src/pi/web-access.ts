@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
@@ -334,6 +334,25 @@ export type ScraplingRuntimeStatus = {
 	installHint: string;
 };
 
+const SCRAPLING_PROBE_CODE =
+	"import importlib.util, json; pkgs = ['scrapling', 'curl_cffi']; print(json.dumps([p for p in pkgs if importlib.util.find_spec(p) is None]))";
+
+function resolveScraplingCandidates(platform: NodeJS.Platform, explicit?: string[]): string[] {
+	return explicit ?? (platform === "win32" ? [findWindowsPython() ?? "python"] : ["python3", "python"]);
+}
+
+function parseScraplingMissingPackages(stdout: string): string[] | undefined {
+	try {
+		const parsed = JSON.parse(stdout.trim()) as unknown;
+		if (Array.isArray(parsed)) {
+			return parsed.filter((item): item is string => typeof item === "string");
+		}
+	} catch {
+		// Bir sonraki adaya geç
+	}
+	return undefined;
+}
+
 /**
  * İsteğe bağlı yerel Scrapling HTTP/TLS (`scrapling` + `curl_cffi`) yedek
  * ortamını denetler. Eksik olması asla hata değildir.
@@ -344,18 +363,13 @@ export function probeScraplingRuntime(options: {
 	runProbe?: (command: string) => { ok: boolean; stdout: string };
 } = {}): ScraplingRuntimeStatus {
 	const platform = options.platform ?? process.platform;
-	const candidates = options.candidates ?? (
-		platform === "win32"
-			? [findWindowsPython() ?? "python"]
-			: ["python3", "python"]
-	);
-	const probeCode =
-		"import importlib.util, json; pkgs = ['scrapling', 'curl_cffi']; print(json.dumps([p for p in pkgs if importlib.util.find_spec(p) is None]))";
+	const candidates = resolveScraplingCandidates(platform, options.candidates);
 	const runProbe = options.runProbe ?? ((command: string) => {
-		const res = spawnSync(command, ["-c", probeCode], {
+		const res = spawnSync(command, ["-c", SCRAPLING_PROBE_CODE], {
 			encoding: "utf8",
 			env: { ...process.env, PYTHONUTF8: "1" },
 			timeout: 5_000,
+			windowsHide: true,
 		});
 		return { ok: !res.error && res.status === 0, stdout: res.stdout ?? "" };
 	});
@@ -367,21 +381,59 @@ export function probeScraplingRuntime(options: {
 		const res = runProbe(candidate);
 		if (!res.ok) continue;
 		foundPython = candidate;
-		try {
-			const parsed = JSON.parse(res.stdout.trim()) as unknown;
-			if (Array.isArray(parsed)) {
-				missingPackages = parsed.filter((item): item is string => typeof item === "string");
-				if (missingPackages.length === 0) {
-					return {
-						available: true,
-						pythonCommand: candidate,
-						missingPackages: [],
-						installHint: SCRAPLING_INSTALL_HINT,
-					};
-				}
+		const parsed = parseScraplingMissingPackages(res.stdout);
+		if (parsed) {
+			missingPackages = parsed;
+			if (missingPackages.length === 0) {
+				return {
+					available: true,
+					pythonCommand: candidate,
+					missingPackages: [],
+					installHint: SCRAPLING_INSTALL_HINT,
+				};
 			}
-		} catch {
-			// Bir sonraki adaya geç
+		}
+	}
+
+	return {
+		available: false,
+		pythonCommand: foundPython,
+		missingPackages,
+		installHint: SCRAPLING_INSTALL_HINT,
+	};
+}
+
+/** Asynchronous variant of `probeScraplingRuntime` so `katip tani` can overlap probes. */
+export async function probeScraplingRuntimeAsync(options: {
+	platform?: NodeJS.Platform;
+	candidates?: string[];
+} = {}): Promise<ScraplingRuntimeStatus> {
+	const platform = options.platform ?? process.platform;
+	const candidates = resolveScraplingCandidates(platform, options.candidates);
+	const env = { ...process.env, PYTHONUTF8: "1" };
+
+	let foundPython: string | null = null;
+	let missingPackages = ["scrapling", "curl_cffi"];
+
+	for (const candidate of candidates) {
+		const res = await new Promise<{ ok: boolean; stdout: string }>((resolvePromise) => {
+			execFile(candidate, ["-c", SCRAPLING_PROBE_CODE], { encoding: "utf8", env, timeout: 5_000, windowsHide: true }, (error, stdout) => {
+				resolvePromise({ ok: !error, stdout: stdout ?? "" });
+			});
+		});
+		if (!res.ok) continue;
+		foundPython = candidate;
+		const parsed = parseScraplingMissingPackages(res.stdout);
+		if (parsed) {
+			missingPackages = parsed;
+			if (missingPackages.length === 0) {
+				return {
+					available: true,
+					pythonCommand: candidate,
+					missingPackages: [],
+					installHint: SCRAPLING_INSTALL_HINT,
+				};
+			}
 		}
 	}
 

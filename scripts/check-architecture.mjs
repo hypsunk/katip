@@ -56,23 +56,28 @@ const LEGACY_OVER_800_FILES = new Set([
 	"tests/tui-enhancements.test.ts",
 ]);
 
-function extensionOf(path) {
-	const match = path.match(/(\.[^.]+)$/);
-	return match ? match[1] : "";
+function extensionOf(name) {
+	const dot = name.lastIndexOf(".");
+	return dot >= 0 ? name.slice(dot) : "";
 }
 
-function walk(dir) {
-	const files = [];
-	for (const entry of readdirSync(dir)) {
-		if (ignoredPathParts.has(entry)) continue;
-		const abs = join(dir, entry);
-		const stat = statSync(abs);
-		if (stat.isDirectory()) {
-			files.push(...walk(abs));
+function walk(dir, files = []) {
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const name = entry.name;
+		if (ignoredPathParts.has(name)) continue;
+		const abs = join(dir, name);
+		if (entry.isDirectory()) {
+			walk(abs, files);
 			continue;
 		}
-		if (stat.isFile() && sourceExtensions.has(extensionOf(entry))) {
-			files.push(abs);
+		if (entry.isFile()) {
+			if (sourceExtensions.has(extensionOf(name))) files.push(abs);
+			continue;
+		}
+		if (entry.isSymbolicLink()) {
+			const stat = statSync(abs);
+			if (stat.isDirectory()) walk(abs, files);
+			else if (stat.isFile() && sourceExtensions.has(extensionOf(name))) files.push(abs);
 		}
 	}
 	return files;
@@ -83,21 +88,51 @@ function toRel(abs) {
 }
 
 function countLines(text) {
-	if (!text) return 0;
-	return text.endsWith("\n") ? text.split("\n").length - 1 : text.split("\n").length;
+	const len = text.length;
+	if (len === 0) return 0;
+	let newlines = 0;
+	let pos = text.indexOf("\n");
+	while (pos !== -1) {
+		newlines += 1;
+		pos = text.indexOf("\n", pos + 1);
+	}
+	return text.charCodeAt(len - 1) === 10 ? newlines : newlines + 1;
+}
+
+const SINGLE_WS_RE = /\s/;
+const LINE_COMMENT_PREV_RE = /[\s;{(,}]/;
+const REGEX_PREV_CHARS = "=(,[!&|?:;{}+-~*%^<>";
+const IMPORT_REGEX = /^[ \t]*(?:import|export)\s+(?:[^'";`]*?\s+from\s*)?["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/gm;
+
+function isWsAt(str, idx) {
+	const code = str.charCodeAt(idx);
+	if (code === 32 || (code >= 9 && code <= 13)) return true;
+	return code > 127 && SINGLE_WS_RE.test(str[idx]);
+}
+
+function lastEmittedNonWs(chunks, text, chunkStart, cur) {
+	for (let k = cur - 1; k >= chunkStart; k -= 1) {
+		if (!isWsAt(text, k)) return text[k];
+	}
+	for (let c = chunks.length - 1; c >= 0; c -= 1) {
+		const s = chunks[c];
+		for (let k = s.length - 1; k >= 0; k -= 1) {
+			if (!isWsAt(s, k)) return s[k];
+		}
+	}
+	return "";
 }
 
 function stripComments(text) {
-	let out = "";
+	const len = text.length;
+	const chunks = [];
+	let chunkStart = 0;
 	let i = 0;
 	let quote = "";
-	while (i < text.length) {
+	while (i < len) {
 		const ch = text[i];
-		const next = text[i + 1];
 		if (quote) {
-			out += ch;
-			if (ch === "\\" && i + 1 < text.length) {
-				out += next;
+			if (ch === "\\" && i + 1 < len) {
 				i += 2;
 				continue;
 			}
@@ -105,56 +140,63 @@ function stripComments(text) {
 			i += 1;
 			continue;
 		}
-		if (ch === "/" && next === "*") {
-			i += 2;
-			while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
-				if (text[i] === "\n") out += "\n";
-				i += 1;
-			}
-			i += 2;
-			continue;
-		}
-		if (ch === "/" && next === "/" && (i === 0 || /[\s;{(,}]/.test(text[i - 1]))) {
-			while (i < text.length && text[i] !== "\n") i += 1;
-			continue;
-		}
-		if (ch === "/" && next && next !== "/" && next !== "*") {
-			const prev = out.trimEnd().slice(-1);
-			if (prev === "" || "=(,[!&|?:;{}+-~*%^<>".includes(prev)) {
-				let j = i + 1;
-				let inClass = false;
-				let closed = false;
-				while (j < text.length && text[j] !== "\n") {
-					if (text[j] === "\\") { j += 2; continue; }
-					if (text[j] === "[") inClass = true;
-					else if (text[j] === "]") inClass = false;
-					else if (text[j] === "/" && !inClass) { closed = true; break; }
-					j += 1;
+		if (ch === "/") {
+			const next = text[i + 1];
+			if (next === "*") {
+				if (i > chunkStart) chunks.push(text.slice(chunkStart, i));
+				i += 2;
+				let newlines = 0;
+				while (i < len && !(text[i] === "*" && text[i + 1] === "/")) {
+					if (text[i] === "\n") newlines += 1;
+					i += 1;
 				}
-				if (closed) {
-					out += text.slice(i, j + 1);
-					i = j + 1;
-					continue;
+				if (newlines > 0) chunks.push("\n".repeat(newlines));
+				i += 2;
+				chunkStart = i;
+				continue;
+			}
+			if (next === "/" && (i === 0 || LINE_COMMENT_PREV_RE.test(text[i - 1]))) {
+				if (i > chunkStart) chunks.push(text.slice(chunkStart, i));
+				const nl = text.indexOf("\n", i + 2);
+				i = nl === -1 ? len : nl;
+				chunkStart = i;
+				continue;
+			}
+			if (next && next !== "/" && next !== "*") {
+				const prev = lastEmittedNonWs(chunks, text, chunkStart, i);
+				if (prev === "" || REGEX_PREV_CHARS.includes(prev)) {
+					let j = i + 1;
+					let inClass = false;
+					let closed = false;
+					while (j < len && text[j] !== "\n") {
+						const rch = text[j];
+						if (rch === "\\") { j += 2; continue; }
+						if (rch === "[") inClass = true;
+						else if (rch === "]") inClass = false;
+						else if (rch === "/" && !inClass) { closed = true; break; }
+						j += 1;
+					}
+					if (closed) {
+						i = j + 1;
+						continue;
+					}
 				}
 			}
-		}
-		if (ch === "'" || ch === '"' || ch === "`") {
+		} else if (ch === "'" || ch === '"' || ch === "`") {
 			quote = ch;
-			out += ch;
-			i += 1;
-			continue;
 		}
-		out += ch;
 		i += 1;
 	}
-	return out;
+	if (chunks.length === 0 && chunkStart === 0) return text;
+	if (chunkStart < len) chunks.push(text.slice(chunkStart));
+	return chunks.join("");
 }
 
 function extractImportSpecifiers(text) {
 	const specs = [];
-	const importRegex = /^[ \t]*(?:import|export)\s+(?:[^'";`]*?\s+from\s*)?["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/gm;
+	IMPORT_REGEX.lastIndex = 0;
 	let match;
-	while ((match = importRegex.exec(text)) !== null) {
+	while ((match = IMPORT_REGEX.exec(text)) !== null) {
 		specs.push(match[1] ?? match[2]);
 	}
 	return specs;

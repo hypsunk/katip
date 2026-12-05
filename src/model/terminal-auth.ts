@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 
 import { promptSecret, promptSelect, promptText } from "../setup/prompts.js";
 import { openUrl } from "../system/open-url.js";
-import { printInfo, printSection, printWarning } from "../ui/terminal.js";
+import { printInfo, printSection, printWarning } from "../ui/terminal-core.js";
 
 // Sign in with ChatGPT sends a stable installation ID. Pi's own /login keeps it
 // as `deviceId` in the agent settings.json; share that one.

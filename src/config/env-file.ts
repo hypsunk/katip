@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
@@ -64,12 +64,137 @@ function stripBom(source: string): string {
 
 function getEnvValueCaseAware(env: NodeJS.ProcessEnv, key: string): string | undefined {
 	if (Object.hasOwn(env, key) && env[key] !== undefined) return env[key];
-	if (process.platform !== "win32") return undefined;
+	// Node's `process.env` is already natively case-insensitive on Windows.
+	if (process.platform !== "win32" || env === process.env) return undefined;
 	const target = normalizeEnvKey(key);
 	for (const [entryKey, value] of Object.entries(env)) {
 		if (value !== undefined && normalizeEnvKey(entryKey) === target) return value;
 	}
 	return undefined;
+}
+
+const RACY_MTIME_WINDOW_NS = 50_000_000n;
+
+type ValidEnvCacheEntry = {
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	size: bigint;
+	ino: bigint;
+	cachedAtNs: bigint;
+	cachedRawText?: string;
+	values: Record<string, string>;
+	upperMap?: Map<string, string>;
+};
+
+const VALID_FALLBACK_ENV_CACHE_MAX = 16;
+const validFallbackEnvCache = new Map<string, ValidEnvCacheEntry>();
+
+function isRacyStat(atNs: bigint, mtimeNs: bigint, ctimeNs: bigint): boolean {
+	return atNs - mtimeNs < RACY_MTIME_WINDOW_NS || atNs - ctimeNs < RACY_MTIME_WINDOW_NS;
+}
+
+function readValidatedFallbackEnvCached(
+	path: string,
+	needSource = false,
+): {
+	source: string;
+	values: Record<string, string>;
+	upperMap?: Map<string, string>;
+} {
+	const nowNs = BigInt(Date.now()) * 1_000_000n;
+	let st: BigIntStats;
+	try {
+		st = statSync(path, { bigint: true });
+	} catch (error) {
+		validFallbackEnvCache.delete(path);
+		if (isEnoent(error)) return { source: "", values: {} };
+		throw new Error(`.env dosyası okunamadı: ${path}`);
+	}
+	const prev = validFallbackEnvCache.get(path);
+	let source: string | undefined;
+	if (
+		prev &&
+		prev.mtimeNs === st.mtimeNs &&
+		prev.ctimeNs === st.ctimeNs &&
+		prev.size === st.size &&
+		prev.ino === st.ino
+	) {
+		// Git-style racy-mtime guard: when cached within ~50ms of mtime/ctime (or skewed future clock),
+		// verify raw text matches before skipping parse; release cachedRawText once settled outside the window.
+		const racy = isRacyStat(prev.cachedAtNs, prev.mtimeNs, prev.ctimeNs);
+		if (!racy && !needSource) {
+			return { source: "", values: prev.values, upperMap: prev.upperMap };
+		}
+		try {
+			source = readFileSync(path, "utf8");
+		} catch (error) {
+			validFallbackEnvCache.delete(path);
+			if (isEnoent(error)) return { source: "", values: {} };
+			throw new Error(`.env dosyası okunamadı: ${path}`);
+		}
+		if (!racy) {
+			return { source, values: prev.values, upperMap: prev.upperMap };
+		}
+		if (prev.cachedRawText !== undefined && source === prev.cachedRawText) {
+			if (!isRacyStat(nowNs, st.mtimeNs, st.ctimeNs)) {
+				prev.cachedAtNs = nowNs;
+				prev.cachedRawText = undefined;
+			}
+			return { source, values: prev.values, upperMap: prev.upperMap };
+		}
+	}
+	if (source === undefined) {
+		try {
+			source = readFileSync(path, "utf8");
+		} catch (error) {
+			validFallbackEnvCache.delete(path);
+			if (isEnoent(error)) return { source: "", values: {} };
+			throw new Error(`.env dosyası okunamadı: ${path}`);
+		}
+	}
+	const body = stripBom(source);
+	try {
+		// Never cache malformed `.env` files so transient errors always throw and recover immediately.
+		assertValidEnvSource(body, path);
+	} catch (error) {
+		validFallbackEnvCache.delete(path);
+		throw error;
+	}
+	const values = parseEnvText(body);
+	let upperMap: Map<string, string> | undefined;
+	if (process.platform === "win32") {
+		upperMap = new Map<string, string>();
+		for (const [entryKey, value] of Object.entries(values)) {
+			const norm = normalizeEnvKey(entryKey);
+			if (!upperMap.has(norm)) upperMap.set(norm, value);
+		}
+	}
+	if (validFallbackEnvCache.size >= VALID_FALLBACK_ENV_CACHE_MAX) {
+		const oldest = validFallbackEnvCache.keys().next().value;
+		if (oldest !== undefined) validFallbackEnvCache.delete(oldest);
+	}
+	const entry: ValidEnvCacheEntry = {
+		mtimeNs: st.mtimeNs,
+		ctimeNs: st.ctimeNs,
+		size: st.size,
+		ino: st.ino,
+		cachedAtNs: nowNs,
+		cachedRawText: isRacyStat(nowNs, st.mtimeNs, st.ctimeNs) ? source : undefined,
+		values,
+		upperMap,
+	};
+	validFallbackEnvCache.set(path, entry);
+	return { source, values, upperMap };
+}
+
+function collectDefinedEnvKeys(env: NodeJS.ProcessEnv): Set<string> {
+	const keys = new Set<string>();
+	for (const key in env) {
+		if (Object.hasOwn(env, key) && env[key] !== undefined) {
+			keys.add(normalizeEnvKey(key));
+		}
+	}
+	return keys;
 }
 
 function resolveBaseHomeForEnv(env: NodeJS.ProcessEnv): string {
@@ -147,11 +272,7 @@ export function loadProjectEnv(
 	options?: LoadProjectEnvOptions,
 ): ProjectEnvContext {
 	const path = resolve(workingDir, ".env");
-	const inheritedKeys = new Set(
-		Object.entries(env)
-			.filter(([, value]) => value !== undefined)
-			.map(([key]) => normalizeEnvKey(key)),
-	);
+	const inheritedKeys = collectDefinedEnvKeys(env);
 	const source = readEnvSource(path);
 	const values = parseEnvText(stripBom(source));
 	const projectKeys = new Set<string>();
@@ -170,10 +291,7 @@ export function loadProjectEnv(
 			: { path, source, values, inheritedKeys };
 	}
 
-	const fallbackSource = readEnvSource(fallbackPath);
-	const fallbackBody = stripBom(fallbackSource);
-	assertValidEnvSource(fallbackBody, fallbackPath);
-	const parsedFallback = parseEnvText(fallbackBody);
+	const { values: parsedFallback } = readValidatedFallbackEnvCached(fallbackPath);
 	const fallbackValues: Record<string, string> = {};
 	const fallbackKeys = new Set<string>();
 	for (const [key, value] of Object.entries(parsedFallback)) {
@@ -199,15 +317,8 @@ export function loadGlobalFallbackEnv(
 	options?: { fallbackPath?: string },
 ): { path: string; source: string; values: Record<string, string>; appliedKeys: string[] } {
 	const path = resolveGlobalEnvPath(env, options?.fallbackPath);
-	const source = readEnvSource(path);
-	const body = stripBom(source);
-	assertValidEnvSource(body, path);
-	const values = parseEnvText(body);
-	const existingKeys = new Set(
-		Object.entries(env)
-			.filter(([, value]) => value !== undefined)
-			.map(([key]) => normalizeEnvKey(key)),
-	);
+	const { source, values } = readValidatedFallbackEnvCached(path, true);
+	const existingKeys = collectDefinedEnvKeys(env);
 	const appliedKeys: string[] = [];
 	for (const [key, value] of Object.entries(values)) {
 		const normalized = normalizeEnvKey(key);
@@ -216,7 +327,24 @@ export function loadGlobalFallbackEnv(
 		existingKeys.add(normalized);
 		appliedKeys.push(key);
 	}
-	return { path, source, values, appliedKeys };
+	return { path, source, values: { ...values }, appliedKeys };
+}
+
+export function createEnvFallbackReader(
+	env: NodeJS.ProcessEnv = process.env,
+	options?: { fallbackPath?: string },
+): (key: string) => string | undefined {
+	let loaded: { values: Record<string, string>; upperMap?: Map<string, string> } | undefined;
+	return (key: string): string | undefined => {
+		const existing = getEnvValueCaseAware(env, key);
+		if (existing !== undefined) return existing;
+		if (!loaded) {
+			loaded = readValidatedFallbackEnvCached(resolveGlobalEnvPath(env, options?.fallbackPath));
+		}
+		if (Object.hasOwn(loaded.values, key)) return loaded.values[key];
+		if (process.platform !== "win32") return undefined;
+		return loaded.upperMap?.get(normalizeEnvKey(key));
+	};
 }
 
 export function readEnvFallbackValue(
@@ -226,18 +354,10 @@ export function readEnvFallbackValue(
 ): string | undefined {
 	const existing = getEnvValueCaseAware(env, key);
 	if (existing !== undefined) return existing;
-	const path = resolveGlobalEnvPath(env, options?.fallbackPath);
-	const source = readEnvSource(path);
-	const body = stripBom(source);
-	assertValidEnvSource(body, path);
-	const values = parseEnvText(body);
+	const { values, upperMap } = readValidatedFallbackEnvCached(resolveGlobalEnvPath(env, options?.fallbackPath));
 	if (Object.hasOwn(values, key)) return values[key];
 	if (process.platform !== "win32") return undefined;
-	const target = normalizeEnvKey(key);
-	for (const [entryKey, value] of Object.entries(values)) {
-		if (normalizeEnvKey(entryKey) === target) return value;
-	}
-	return undefined;
+	return upperMap?.get(normalizeEnvKey(key));
 }
 
 type AssignmentSpan = { key: string; start: number; end: number };
@@ -431,6 +551,7 @@ function writeEnvAtomically(path: string, content: string): void {
 			// Windows has no POSIX mode bits; the file is still user-owned.
 		}
 		renameSync(temp, path);
+		validFallbackEnvCache.delete(path);
 	} catch {
 		try {
 			rmSync(temp, { force: true });

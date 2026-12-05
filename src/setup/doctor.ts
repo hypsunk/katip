@@ -1,5 +1,8 @@
-import { getUserName as getAlphaUserName, isLoggedIn as isAlphaLoggedIn } from "@companion-ai/alpha-hub/lib";
-import { getValidToken as getValidAlphaToken } from "@companion-ai/alpha-hub/lib/auth";
+import {
+	getUserName as getAlphaUserName,
+	getValidToken as getValidAlphaToken,
+	isLoggedIn as isAlphaLoggedIn,
+} from "@companion-ai/alpha-hub/lib/auth";
 
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { existsSync, statSync } from "node:fs";
@@ -16,14 +19,20 @@ import {
 	formatPiWebAccessDoctorLines,
 	formatScraplingDoctorLine,
 	getPiWebAccessStatus,
-	probeScraplingRuntime,
+	probeScraplingRuntimeAsync,
+	type PiWebAccessStatus,
 } from "../pi/web-access.js";
 import { PANDOC_FALLBACK_PATHS, resolveBrowser, resolveExecutable } from "../system/executables.js";
 import { findWindowsBash, validatePiInstallation, WINDOWS_BASH_MISSING_NOTICE } from "../pi/runtime.js";
 import { cliBox, cliIntro, cliLog, cliNote, cliOutro, cliTasks, withCliSpinner } from "./prompts.js";
 import { envStatus, type EnvKeyStatus } from "./research.js";
 import { getCurrentModelSpec } from "../model/commands.js";
-import { buildModelStatusSnapshotFromRecords, getAvailableModelRecords, getSupportedModelRecords } from "../model/catalog.js";
+import {
+	buildModelStatusSnapshotFromRecords,
+	getModelRecordsPair,
+	getModelRecordsPairFromRuntime,
+} from "../model/catalog.js";
+import { MAGPIE_PROVIDER_ID } from "../model/magpie.js";
 import { createModelRuntime, getModelsJsonPath } from "../model/registry.js";
 import { getConfiguredServiceTier } from "../model/service-tier.js";
 import { listBuiltinDocxProfiles, loadDocxProfile } from "../docx/profiles.js";
@@ -33,6 +42,13 @@ import { formatDocxExportLabel, resolveActiveDocxExport } from "../docx/settings
 // Custom providers (in models.json, not Pi's built-in catalog) that list models
 // but have no credential Pi can resolve, so none of their models are available.
 async function findProvidersMissingApiKey(modelRuntime: ModelRuntime, authPath: string): Promise<string[]> {
+	if (!existsSync(getModelsJsonPath(authPath))) {
+		return modelRuntime.getProvider(MAGPIE_PROVIDER_ID) &&
+			modelRuntime.getModels(MAGPIE_PROVIDER_ID).length > 0 &&
+			!modelRuntime.getProviderAuthStatus(MAGPIE_PROVIDER_ID).configured
+			? [MAGPIE_PROVIDER_ID]
+			: [];
+	}
 	const builtIn = await ModelRuntime.create({ authPath, modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
 	return modelRuntime
 		.getProviders()
@@ -85,10 +101,18 @@ export function collectResearchAssetHealth(
 	}
 
 	const cslDir = join(appRoot, "scripts", "lib", "research", "csl");
-	const presentStyles = REQUIRED_CSL_STYLES.filter((s) => existsSync(join(cslDir, `${s}.csl`)));
-	const missingStyles = REQUIRED_CSL_STYLES.filter((s) => !existsSync(join(cslDir, `${s}.csl`)));
-	const presentLocales = REQUIRED_CSL_LOCALES.filter((l) => existsSync(join(cslDir, `locales-${l}.xml`)));
-	const missingLocales = REQUIRED_CSL_LOCALES.filter((l) => !existsSync(join(cslDir, `locales-${l}.xml`)));
+	const presentStyles: string[] = [];
+	const missingStyles: string[] = [];
+	for (const style of REQUIRED_CSL_STYLES) {
+		if (existsSync(join(cslDir, `${style}.csl`))) presentStyles.push(style);
+		else missingStyles.push(style);
+	}
+	const presentLocales: string[] = [];
+	const missingLocales: string[] = [];
+	for (const locale of REQUIRED_CSL_LOCALES) {
+		if (existsSync(join(cslDir, `locales-${locale}.xml`))) presentLocales.push(locale);
+		else missingLocales.push(locale);
+	}
 
 	return {
 		retractionWatch: rw,
@@ -159,16 +183,29 @@ export type KatipStatusSnapshot = {
 	missingPiBits: string[];
 };
 
-export async function collectStatusSnapshot(options: DoctorOptions): Promise<KatipStatusSnapshot> {
-	const pandocPath = resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS);
-	const browserPath = getFetchBrowserConfig().chromePath ?? resolveBrowser();
-	const missingPiBits = validatePiInstallation(options.appRoot);
-	const webStatus = getPiWebAccessStatus();
-	const modelStatus = buildModelStatusSnapshotFromRecords(
-		await getSupportedModelRecords(options.authPath),
-		await getAvailableModelRecords(options.authPath),
-		getCurrentModelSpec(options.settingsPath),
-	);
+type PreloadedStatusInputs = {
+	pandocPath?: string;
+	browserPath?: string;
+	missingPiBits?: string[];
+	webStatus?: PiWebAccessStatus;
+	modelRecords?: Awaited<ReturnType<typeof getModelRecordsPair>>;
+	currentModel?: string;
+	hasCurrentModel?: boolean;
+	alphaLoggedIn?: boolean;
+};
+
+async function collectStatusSnapshotInternal(
+	options: DoctorOptions,
+	preloaded: PreloadedStatusInputs = {},
+): Promise<KatipStatusSnapshot> {
+	const pandocPath = "pandocPath" in preloaded ? preloaded.pandocPath : resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS);
+	const browserPath = "browserPath" in preloaded ? preloaded.browserPath : getFetchBrowserConfig().chromePath ?? resolveBrowser();
+	const missingPiBits = preloaded.missingPiBits ?? validatePiInstallation(options.appRoot);
+	const webStatus = preloaded.webStatus ?? getPiWebAccessStatus();
+	const { supported, authenticated } = preloaded.modelRecords ?? (await getModelRecordsPair(options.authPath));
+	const currentModel = preloaded.hasCurrentModel ? preloaded.currentModel : getCurrentModelSpec(options.settingsPath);
+	const modelStatus = buildModelStatusSnapshotFromRecords(supported, authenticated, currentModel);
+	const alphaLoggedIn = preloaded.alphaLoggedIn ?? isAlphaLoggedIn();
 
 	return {
 		model: modelStatus.current,
@@ -179,8 +216,8 @@ export async function collectStatusSnapshot(options: DoctorOptions): Promise<Kat
 		authenticatedModelCount: modelStatus.availableModels.length,
 		authenticatedProviderCount: modelStatus.providers.filter((provider) => provider.configured).length,
 		modelGuidance: modelStatus.guidance,
-		alphaLoggedIn: isAlphaLoggedIn(),
-		alphaUser: isAlphaLoggedIn() ? getAlphaUserName() ?? undefined : undefined,
+		alphaLoggedIn,
+		alphaUser: alphaLoggedIn ? getAlphaUserName() ?? undefined : undefined,
 		webRouteLabel: webStatus.routeLabel,
 		previewConfigured: Boolean(pandocPath),
 		sessionDir: options.sessionDir,
@@ -189,6 +226,10 @@ export async function collectStatusSnapshot(options: DoctorOptions): Promise<Kat
 		piReady: missingPiBits.length === 0,
 		missingPiBits,
 	};
+}
+
+export async function collectStatusSnapshot(options: DoctorOptions): Promise<KatipStatusSnapshot> {
+	return collectStatusSnapshotInternal(options);
 }
 
 export async function runStatus(options: DoctorOptions): Promise<void> {
@@ -274,13 +315,35 @@ export async function runStatus(options: DoctorOptions): Promise<void> {
 }
 
 export async function runDoctor(options: DoctorOptions): Promise<void> {
+	// Launch async subprocess/network probes early so they overlap with local sync checks.
+	const scraplingPromise = probeScraplingRuntimeAsync();
+	const alphaPromise = verifyAlphaAuthStatus({ getValidToken: getValidAlphaToken }).catch(
+		(error: unknown) => ({ authenticated: false as const, error: error instanceof Error ? error.message : String(error) }),
+	);
 	const settings = SettingsManager.create(options.workingDir, dirname(options.settingsPath), { projectTrusted: false });
 	const modelRuntime = await createModelRuntime(options.authPath);
-	const supportedModels = await getSupportedModelRecords(options.authPath);
-	const modelStatus = await collectStatusSnapshot(options);
+	const missingKeysPromise = modelRuntime.getError()
+		? Promise.resolve<string[]>([])
+		: findProvidersMissingApiKey(modelRuntime, options.authPath);
+	const modelRecords = await getModelRecordsPairFromRuntime(modelRuntime, options.authPath);
+	const supportedModels = modelRecords.supported;
 	const pandocPath = resolveExecutable("pandoc", PANDOC_FALLBACK_PATHS);
-	const browserPath = getFetchBrowserConfig().chromePath ?? resolveBrowser();
+	const fetchBrowserConfig = getFetchBrowserConfig();
+	const browserPath = fetchBrowserConfig.chromePath ?? resolveBrowser();
 	const missingPiBits = validatePiInstallation(options.appRoot);
+	const webStatus = getPiWebAccessStatus();
+	const alphaLoggedIn = isAlphaLoggedIn();
+	const modelStatus = await collectStatusSnapshotInternal(options, {
+		pandocPath,
+		browserPath,
+		missingPiBits,
+		webStatus,
+		modelRecords,
+		alphaLoggedIn,
+	});
+	const doctorDocxSettings = resolveActiveDocxExport(options.settingsPath);
+	const doctorDocxEngines = detectDocxEngines(options.appRoot);
+	const assets = collectResearchAssetHealth(options.appRoot);
 
 	cliIntro("KATIP Tanısı");
 	cliLog.info(`Çalışma dizini: ${options.workingDir}`);
@@ -290,12 +353,7 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 	const { alphaStatus, missingApiKeyProviders } = await withCliSpinner(
 		"alphaXiv ve model yapılandırması denetleniyor...",
 		async () => {
-			const alpha = await verifyAlphaAuthStatus({ getValidToken: getValidAlphaToken }).catch(
-				(error: unknown) => ({ authenticated: false, error: error instanceof Error ? error.message : String(error) }),
-			);
-			const missingKeys = modelRuntime.getError()
-				? []
-				: await findProvidersMissingApiKey(modelRuntime, options.authPath);
+			const [alpha, missingKeys] = await Promise.all([alphaPromise, missingKeysPromise]);
 			return { alphaStatus: alpha, missingApiKeyProviders: missingKeys };
 		},
 		"Çevrimiçi ve model kontrolleri tamamlandı.",
@@ -308,7 +366,7 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 	} else if ("error" in alphaStatus) {
 		cliLog.warn(`alphaXiv kimlik doğrulaması: doğrulanamadı (${alphaStatus.error})`);
 	} else {
-		cliLog.info(`alphaXiv kimlik doğrulaması: ${isAlphaLoggedIn() ? "süresi dolmuş; katip alpha login çalıştırın" : "yok"}`);
+		cliLog.info(`alphaXiv kimlik doğrulaması: ${alphaLoggedIn ? "süresi dolmuş; katip alpha login çalıştırın" : "yok"}`);
 	}
 	cliLog.info(`Desteklenen modeller: ${supportedModels.length}`);
 	if (modelStatus.availableModels.length > 0) {
@@ -344,8 +402,6 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 
 	cliLog.step("Çalışma Ortamı & Görünüm");
 	(pandocPath ? cliLog.success : cliLog.warn)(`Pandoc: ${pandocPath ?? "eksik"}`);
-	const doctorDocxSettings = resolveActiveDocxExport(options.settingsPath);
-	const doctorDocxEngines = detectDocxEngines(options.appRoot);
 	cliLog.info(`DOCX dışa aktarma: ${formatDocxExportLabel(doctorDocxSettings.format)} · Profil: ${doctorDocxSettings.profile} (teslimde otomatik: ${doctorDocxSettings.autoOnDeliver ? "evet" : "hayır"})`);
 	(doctorDocxEngines.kaeu.docxJsAvailable ? cliLog.success : cliLog.warn)(
 		`KAEÜ Tez (Node docx): ${doctorDocxEngines.kaeu.docxJsAvailable ? "hazır (yerleşik)" : "eksik"}`,
@@ -356,7 +412,6 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 	(doctorDocxEngines.dergipark.ok ? cliLog.success : cliLog.warn)(
 		`DergiPark (Python + matplotlib): ${doctorDocxEngines.dergipark.ok ? `hazır (Python ${doctorDocxEngines.dergipark.pythonVersion ?? "?"})` : `eksik (${doctorDocxEngines.dergipark.installHint ?? "pip install python-docx lxml matplotlib"})`}`,
 	);
-	const assets = collectResearchAssetHealth(options.appRoot);
 	(assets.profiles.errors.length === 0 && assets.profiles.total > 0 ? cliLog.success : cliLog.warn)(
 		`Yerleşik DOCX YAML profilleri: ${assets.profiles.validIds.length}/${assets.profiles.total} (${assets.profiles.validIds.join(", ") || "yok"})${assets.profiles.errors.length ? ` — hata: ${assets.profiles.errors.join("; ")}` : ""}`,
 	);
@@ -368,15 +423,16 @@ export async function runDoctor(options: DoctorOptions): Promise<void> {
 	);
 	if (process.platform === "win32") {
 		const shellPath = settings.getShellPath();
-		const bashInfo = shellPath ? `${shellPath} (shellPath)` : findWindowsBash()?.path ?? `eksik. ${WINDOWS_BASH_MISSING_NOTICE}`;
-		(shellPath || findWindowsBash()?.path ? cliLog.success : cliLog.warn)(`Bash: ${bashInfo}`);
+		const detectedBashPath = shellPath ? undefined : findWindowsBash()?.path;
+		const bashInfo = shellPath ? `${shellPath} (shellPath)` : detectedBashPath ?? `eksik. ${WINDOWS_BASH_MISSING_NOTICE}`;
+		(shellPath || detectedBashPath ? cliLog.success : cliLog.warn)(`Bash: ${bashInfo}`);
 	}
 	(browserPath ? cliLog.success : cliLog.warn)(`Tarayıcı önizleme ortamı: ${browserPath ?? "eksik"}`);
-	cliLog.info(formatFetchBrowserStatus());
-	for (const line of formatPiWebAccessDoctorLines()) {
+	cliLog.info(formatFetchBrowserStatus(fetchBrowserConfig));
+	for (const line of formatPiWebAccessDoctorLines(webStatus)) {
 		cliLog.info(line);
 	}
-	const scraplingStatus = probeScraplingRuntime();
+	const scraplingStatus = await scraplingPromise;
 	(scraplingStatus.available ? cliLog.success : cliLog.info)(formatScraplingDoctorLine(scraplingStatus));
 	const quietStartup = settings.getQuietStartup();
 	cliLog.info(`Sessiz başlangıç: ${quietStartup === "header" ? "yalnızca başlık" : quietStartup === true ? "etkin" : "devre dışı"}`);

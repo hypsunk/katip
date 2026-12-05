@@ -1,5 +1,6 @@
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 import { MAGPIE_PROVIDER_ID } from "./magpie.js";
 import { createModelRuntime, getModelsJsonPath } from "./registry.js";
@@ -165,6 +166,71 @@ const PROVIDER_SORT_ORDER = [
 	"magpie",
 ];
 
+const PROVIDER_SORT_INDEX = new Map<string, number>(
+	PROVIDER_SORT_ORDER.map((provider, index) => [provider, index]),
+);
+
+const CLAUDE_FABLE_RE = /^claude-fable-/i;
+const CLAUDE_FAMILY_RE = /^claude-(opus|sonnet)-(\d+(?:[.-]\d+)*)$/i;
+const OPENAI_GPT_RE = /^gpt-(\d+(?:\.\d+)*)(?:-(.+))?$/i;
+const OPENROUTER_OPENAI_GPT_RE = /^openai\/gpt-(\d+(?:\.\d+)*)(?:-(.+))?$/i;
+const GOOGLE_GEMINI_RE = /^gemini-(\d+(?:\.\d+)*)(?:-(.+))?$/i;
+const EIGHT_DIGIT_DATE_RE = /^\d{8}$/;
+const OPENAI_GPT_PROVIDERS = new Set(["openai", "openai-codex", "opencode", "github-copilot"]);
+const SPEC_COLLATOR = new Intl.Collator();
+
+type ModelSortEntry<T extends ModelRecord> = {
+	model: T;
+	spec: string;
+	isPro: boolean;
+	family: string | undefined;
+	version: number[] | undefined;
+	qualityRank: number;
+	prefRank: number;
+	providerOrder: number;
+};
+
+function buildModelSortEntry<T extends ModelRecord>(model: T, knownNonPro = false): ModelSortEntry<T> {
+	const spec = modelSpec(model);
+	const isPro = knownNonPro ? false : isProClassModelSpec(spec);
+	const fam = currentFamilyPreference(model);
+	const rank = researchPreferenceRank(model);
+	const providerOrder = PROVIDER_SORT_INDEX.get(model.provider);
+	return {
+		model,
+		spec,
+		isPro,
+		family: fam?.family,
+		version: fam?.version,
+		qualityRank: fam?.qualityRank ?? 0,
+		prefRank: rank ?? Number.MAX_SAFE_INTEGER,
+		providerOrder: providerOrder ?? Number.MAX_SAFE_INTEGER,
+	};
+}
+
+function compareSortEntries<T extends ModelRecord>(left: ModelSortEntry<T>, right: ModelSortEntry<T>): number {
+	if (left.isPro !== right.isPro) {
+		return left.isPro ? 1 : -1;
+	}
+	if (left.family !== undefined && left.family === right.family) {
+		if (left.qualityRank !== right.qualityRank) {
+			return left.qualityRank - right.qualityRank;
+		}
+		const versionComparison = compareVersionDesc(left.version!, right.version!);
+		if (versionComparison !== 0) {
+			return versionComparison;
+		}
+		return SPEC_COLLATOR.compare(left.spec, right.spec);
+	}
+	if (left.prefRank !== right.prefRank) {
+		return left.prefRank - right.prefRank;
+	}
+	if (left.providerOrder !== right.providerOrder) {
+		return left.providerOrder - right.providerOrder;
+	}
+	return SPEC_COLLATOR.compare(left.spec, right.spec);
+}
+
 function formatProviderLabel(provider: string): string {
 	return PROVIDER_LABELS[provider] ?? provider;
 }
@@ -176,41 +242,20 @@ function modelSpec(model: ModelRecord): string {
 // Premium tiers stay selectable with --model or /model but are never picked
 // automatically: Pro-class models and Claude Fable (priced above Opus).
 function isPremiumModel(model: ModelRecord): boolean {
-	return isProClassModel(model) || /^claude-fable-/i.test(model.id);
+	return isProClassModel(model) || CLAUDE_FABLE_RE.test(model.id);
 }
 
 export function choosePreferredModelRecord<T extends ModelRecord>(available: T[]): T | undefined {
-	return available.filter((model) => !isPremiumModel(model)).slice().sort(compareByResearchPreference)[0];
-}
-
-function compareByResearchPreference(left: ModelRecord, right: ModelRecord): number {
-	const leftPro = isProClassModel(left);
-	const rightPro = isProClassModel(right);
-	if (leftPro !== rightPro) {
-		return leftPro ? 1 : -1;
+	let best: ModelSortEntry<T> | undefined;
+	for (let i = 0; i < available.length; i += 1) {
+		const model = available[i]!;
+		if (isPremiumModel(model)) continue;
+		const entry = buildModelSortEntry(model, true);
+		if (!best || compareSortEntries(entry, best) < 0) {
+			best = entry;
+		}
 	}
-	const familyComparison = compareCurrentModelFamily(left, right);
-	if (familyComparison !== 0) {
-		return familyComparison;
-	}
-	const leftIndex = researchPreferenceRank(left);
-	const rightIndex = researchPreferenceRank(right);
-
-	if (leftIndex !== undefined || rightIndex !== undefined) {
-		if (leftIndex === undefined) return 1;
-		if (rightIndex === undefined) return -1;
-		return leftIndex - rightIndex;
-	}
-
-	const leftProviderIndex = PROVIDER_SORT_ORDER.indexOf(left.provider);
-	const rightProviderIndex = PROVIDER_SORT_ORDER.indexOf(right.provider);
-	if (leftProviderIndex !== -1 || rightProviderIndex !== -1) {
-		if (leftProviderIndex === -1) return 1;
-		if (rightProviderIndex === -1) return -1;
-		return leftProviderIndex - rightProviderIndex;
-	}
-
-	return modelSpec(left).localeCompare(modelSpec(right));
+	return best?.model;
 }
 
 function researchPreferenceRank(model: ModelRecord): number | undefined {
@@ -249,27 +294,8 @@ type CurrentFamilyPreference = {
 	reason: string;
 };
 
-function compareCurrentModelFamily(left: ModelRecord, right: ModelRecord): number {
-	const leftPreference = currentFamilyPreference(left);
-	const rightPreference = currentFamilyPreference(right);
-	if (!leftPreference || !rightPreference || leftPreference.family !== rightPreference.family) {
-		return 0;
-	}
-
-	if (leftPreference.qualityRank !== rightPreference.qualityRank) {
-		return leftPreference.qualityRank - rightPreference.qualityRank;
-	}
-
-	const versionComparison = compareVersionDesc(leftPreference.version, rightPreference.version);
-	if (versionComparison !== 0) {
-		return versionComparison;
-	}
-
-	return modelSpec(left).localeCompare(modelSpec(right));
-}
-
 function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | undefined {
-	const anthropic = /^claude-(opus|sonnet)-(\d+(?:[.-]\d+)*)$/i.exec(model.id);
+	const anthropic = CLAUDE_FAMILY_RE.exec(model.id);
 	if (anthropic) {
 		const family = anthropic[1]!.toLowerCase();
 		const parsedVersion = parseClaudeVersion(anthropic[2]!);
@@ -283,39 +309,45 @@ function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | 
 		};
 	}
 
-	const openAi = /^gpt-(\d+(?:\.\d+)*)(?:-(.+))?$/i.exec(model.id);
-	if (openAi && ["openai", "openai-codex", "opencode", "github-copilot"].includes(model.provider)) {
-		const suffix = openAi[2]?.toLowerCase();
-		return {
-			family: `${model.provider}/gpt`,
-			version: openAi[1]!.split(".").map(Number),
-			qualityRank: openAiGptQualityRank(suffix),
-			reason: model.provider === "openai"
-				? "araştırma sentezi için kimliği doğrulanmış en yeni OpenAI GPT modeli"
-				: "bu sağlayıcı üzerinden sunulan, kimliği doğrulanmış en yeni GPT modeli",
-		};
+	if (OPENAI_GPT_PROVIDERS.has(model.provider)) {
+		const openAi = OPENAI_GPT_RE.exec(model.id);
+		if (openAi) {
+			const suffix = openAi[2]?.toLowerCase();
+			return {
+				family: `${model.provider}/gpt`,
+				version: openAi[1]!.split(".").map(Number),
+				qualityRank: openAiGptQualityRank(suffix),
+				reason: model.provider === "openai"
+					? "araştırma sentezi için kimliği doğrulanmış en yeni OpenAI GPT modeli"
+					: "bu sağlayıcı üzerinden sunulan, kimliği doğrulanmış en yeni GPT modeli",
+			};
+		}
 	}
 
-	const openRouterOpenAi = /^openai\/gpt-(\d+(?:\.\d+)*)(?:-(.+))?$/i.exec(model.id);
-	if (openRouterOpenAi && model.provider === "openrouter") {
-		const suffix = openRouterOpenAi[2]?.toLowerCase();
-		return {
-			family: "openrouter/openai-gpt",
-			version: openRouterOpenAi[1]!.split(".").map(Number),
-			qualityRank: openAiGptQualityRank(suffix),
-			reason: "doğrudan OpenAI erişimi olmadığında en yeni OpenRouter OpenAI GPT alternatifi",
-		};
+	if (model.provider === "openrouter") {
+		const openRouterOpenAi = OPENROUTER_OPENAI_GPT_RE.exec(model.id);
+		if (openRouterOpenAi) {
+			const suffix = openRouterOpenAi[2]?.toLowerCase();
+			return {
+				family: "openrouter/openai-gpt",
+				version: openRouterOpenAi[1]!.split(".").map(Number),
+				qualityRank: openAiGptQualityRank(suffix),
+				reason: "doğrudan OpenAI erişimi olmadığında en yeni OpenRouter OpenAI GPT alternatifi",
+			};
+		}
 	}
 
-	const google = /^gemini-(\d+(?:\.\d+)*)(?:-(.+))?$/i.exec(model.id);
-	if (google && (model.provider === "google" || model.provider === "opencode")) {
-		const suffix = google[2]?.toLowerCase();
-		return {
-			family: `${model.provider}/gemini`,
-			version: google[1]!.split(".").map(Number),
-			qualityRank: geminiQualityRank(suffix),
-			reason: "geniş kapsamlı araştırmalar için kimliği doğrulanmış en yeni Pro dışı Gemini modeli",
-		};
+	if (model.provider === "google" || model.provider === "opencode") {
+		const google = GOOGLE_GEMINI_RE.exec(model.id);
+		if (google) {
+			const suffix = google[2]?.toLowerCase();
+			return {
+				family: `${model.provider}/gemini`,
+				version: google[1]!.split(".").map(Number),
+				qualityRank: geminiQualityRank(suffix),
+				reason: "geniş kapsamlı araştırmalar için kimliği doğrulanmış en yeni Pro dışı Gemini modeli",
+			};
+		}
 	}
 
 	return undefined;
@@ -323,7 +355,7 @@ function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | 
 
 function parseClaudeVersion(rawVersion: string): { version: number[]; qualityRank: number } {
 	const rawParts = rawVersion.split(/[.-]/);
-	if (rawParts.length >= 2 && /^\d{8}$/.test(rawParts[rawParts.length - 1]!)) {
+	if (rawParts.length >= 2 && EIGHT_DIGIT_DATE_RE.test(rawParts[rawParts.length - 1]!)) {
 		const baseParts = rawParts.slice(0, -1).map(Number);
 		return {
 			version: baseParts.length === 1 ? [baseParts[0]!, 0] : baseParts,
@@ -382,18 +414,17 @@ function sortProviders(left: ProviderStatus, right: ProviderStatus): number {
 	if (left.recommended !== right.recommended) {
 		return left.recommended ? -1 : 1;
 	}
-	const leftIndex = PROVIDER_SORT_ORDER.indexOf(left.id);
-	const rightIndex = PROVIDER_SORT_ORDER.indexOf(right.id);
+	const leftIndex = PROVIDER_SORT_INDEX.get(left.id) ?? -1;
+	const rightIndex = PROVIDER_SORT_INDEX.get(right.id) ?? -1;
 	if (leftIndex !== -1 || rightIndex !== -1) {
 		if (leftIndex === -1) return 1;
 		if (rightIndex === -1) return -1;
 		return leftIndex - rightIndex;
 	}
-	return left.label.localeCompare(right.label);
+	return SPEC_COLLATOR.compare(left.label, right.label);
 }
 
 function hasProviderEntry(filePath: string, keyPath: string[]): boolean {
-	if (!existsSync(filePath)) return false;
 	try {
 		let current: unknown = JSON.parse(readFileSync(filePath, "utf8"));
 		for (const key of keyPath) {
@@ -434,12 +465,14 @@ export async function getSupportedModelRecords(authPath: string): Promise<ModelR
 		.map((model) => ({ provider: model.provider, id: model.id, name: model.name }));
 }
 
-/** Reads supported and authenticated model records using a single ModelRuntime instance. */
-export async function getModelRecordsPair(authPath: string): Promise<{
+/** Reads supported and authenticated model records using an existing ModelRuntime instance. */
+export async function getModelRecordsPairFromRuntime(
+	modelRuntime: ModelRuntime,
+	authPath: string,
+): Promise<{
 	supported: ModelRecord[];
 	authenticated: ModelRecord[];
 }> {
-	const modelRuntime = await createModelRuntime(authPath);
 	const magpieConfigured = isMagpieConfigured(authPath);
 	const supported = modelRuntime
 		.getModels()
@@ -448,6 +481,15 @@ export async function getModelRecordsPair(authPath: string): Promise<{
 		.filter((model) => magpieConfigured || model.provider !== MAGPIE_PROVIDER_ID)
 		.map((model) => ({ provider: model.provider, id: model.id, name: model.name }));
 	return { supported, authenticated };
+}
+
+/** Reads supported and authenticated model records using a single ModelRuntime instance. */
+export async function getModelRecordsPair(authPath: string): Promise<{
+	supported: ModelRecord[];
+	authenticated: ModelRecord[];
+}> {
+	const modelRuntime = await createModelRuntime(authPath);
+	return getModelRecordsPairFromRuntime(modelRuntime, authPath);
 }
 
 export async function chooseRecommendedModel(authPath: string): Promise<{ spec: string; reason: string } | undefined> {
@@ -467,13 +509,28 @@ export function buildModelStatusSnapshotFromRecords(
 	available: ModelRecord[],
 	current: string | undefined,
 ): ModelStatusSnapshot {
-	const nonProAvailable = available.filter((model) => !isProClassModel(model));
-	const proClassAvailableCount = available.length - nonProAvailable.length;
-	const availableSpecs = nonProAvailable
-		.slice()
-		.sort(compareByResearchPreference)
-		.map((model) => modelSpec(model));
-	const preferred = choosePreferredModelRecord(nonProAvailable);
+	const nonProEntries: ModelSortEntry<ModelRecord>[] = [];
+	for (let i = 0; i < available.length; i += 1) {
+		const model = available[i]!;
+		const spec = modelSpec(model);
+		if (isProClassModelSpec(spec)) continue;
+		const fam = currentFamilyPreference(model);
+		nonProEntries.push({
+			model,
+			spec,
+			isPro: false,
+			family: fam?.family,
+			version: fam?.version,
+			qualityRank: fam?.qualityRank ?? 0,
+			prefRank: researchPreferenceRank(model) ?? Number.MAX_SAFE_INTEGER,
+			providerOrder: PROVIDER_SORT_INDEX.get(model.provider) ?? Number.MAX_SAFE_INTEGER,
+		});
+	}
+	const proClassAvailableCount = available.length - nonProEntries.length;
+	nonProEntries.sort(compareSortEntries);
+	const availableSpecs = nonProEntries.map((entry) => entry.spec);
+	const preferred = nonProEntries.find((entry) => !CLAUDE_FABLE_RE.test(entry.model.id))?.model;
+	const nonProAvailable = nonProEntries.map((entry) => entry.model);
 	const recommended = preferred
 		? (() => {
 			return {

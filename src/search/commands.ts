@@ -8,7 +8,7 @@ import {
 	type PiWebSearchProvider,
 } from "../pi/web-access.js";
 import { formatFetchBrowserStatus } from "../config/fetch-browser-env.js";
-import { printInfo } from "../ui/terminal.js";
+import { printInfo } from "../ui/terminal-core.js";
 
 export function searchSetUsage(): string {
 	return `Kullanım: katip ara ayarla <saglayici> [api-anahtari]\nSağlayıcılar: ${PI_WEB_SEARCH_PROVIDERS.join(", ")}`;

@@ -3,20 +3,10 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
 import type { ConsistencyResult } from "../../scripts/lib/research/consistency-check.mjs";
-import {
-	formatIntegrityReportTurkish,
-	type ReferenceIntegrityInput,
-	type VerifyReferencesIntegrityOptions,
+import type {
+	ReferenceIntegrityInput,
+	VerifyReferencesIntegrityOptions,
 } from "../../scripts/lib/research/doi-integrity.mjs";
-import { verifySourcesGate } from "../../scripts/lib/research/verify-gate.mjs";
-import { withCliSpinner } from "../ui/cli-spinner.js";
-import { readReferenceLibrary } from "../../scripts/lib/research/reference-library.mjs";
-import {
-	assembleThesis,
-	initThesisWorkspace,
-	thesisStatus,
-} from "../../scripts/lib/research/thesis-assembler.mjs";
-import { ResearchError, readJsonFile, resolveWorkspaceRoot } from "../../scripts/lib/research/workspace.mjs";
 
 type CitationStyle = "apa" | "isnad" | "ieee" | "vancouver" | "numeric";
 
@@ -208,7 +198,12 @@ function emitConsistencySummary(consistency: ConsistencyResult | undefined): voi
 	}
 }
 
-function loadThesisSourcesForVerification(workspace: string, inventoryRelPath: string, libraryPath?: string): ReferenceIntegrityInput[] {
+async function loadThesisSourcesForVerification(
+	workspace: string,
+	inventoryRelPath: string,
+	libraryPath?: string,
+): Promise<ReferenceIntegrityInput[]> {
+	const { readJsonFile, resolveWorkspaceRoot } = await import("../../scripts/lib/research/workspace.mjs");
 	const root = resolveWorkspaceRoot(workspace);
 	const invAbs = resolve(root, inventoryRelPath);
 	if (existsSync(invAbs)) {
@@ -216,6 +211,7 @@ function loadThesisSourcesForVerification(workspace: string, inventoryRelPath: s
 		const items = Array.isArray(inv.sources) && inv.sources.length > 0 ? inv.sources : Array.isArray(inv.records) ? inv.records : [];
 		if (items.length > 0) return items;
 	}
+	const { readReferenceLibrary } = await import("../../scripts/lib/research/reference-library.mjs");
 	return readReferenceLibrary(root, libraryPath).entries.map((entry) => ({
 		citekey: entry.citekey,
 		title: entry.title,
@@ -240,6 +236,7 @@ export async function handleThesisCommand(input: ThesisCommandInput): Promise<nu
 				writeError('Kullanım: katip tez baslat <slug> [--baslik "..."] [--yazar "..."] [--danisman "..."] [--kurum "..."] [--stil <stil>] [--dil <dil>] [--profil <id|yol>] [--oneri <slug>] [--literatur <slug>]');
 				return 1;
 			}
+			const { initThesisWorkspace } = await import("../../scripts/lib/research/thesis-assembler.mjs");
 			const result = initThesisWorkspace({ workspace, ...parsed, slug: parsed.slug });
 			writeLine(`Tez çalışma alanı oluşturuldu: ${result.dir}`);
 			writeLine(`Manifest: ${result.manifestPath}`);
@@ -254,6 +251,7 @@ export async function handleThesisCommand(input: ThesisCommandInput): Promise<nu
 				writeError("Kullanım: katip tez durum <slug>");
 				return 1;
 			}
+			const { thesisStatus } = await import("../../scripts/lib/research/thesis-assembler.mjs");
 			const status = thesisStatus({ workspace, slug });
 			writeLine(`Tez: ${status.title} (${status.slug})`);
 			writeLine(`Dizin: ${status.dir}`);
@@ -271,6 +269,7 @@ export async function handleThesisCommand(input: ThesisCommandInput): Promise<nu
 				writeError("Kullanım: katip tez birlestir <slug> [--kutuphane <yol>] [--cikti <yol>] [--stil <stil>] [--dil <dil>] [--dogrula] [--cevrimdisi] [--kati]");
 				return 1;
 			}
+			const { assembleThesis } = await import("../../scripts/lib/research/thesis-assembler.mjs");
 			const result = assembleThesis({
 				workspace,
 				slug: parsed.slug,
@@ -289,7 +288,11 @@ export async function handleThesisCommand(input: ThesisCommandInput): Promise<nu
 			emitConsistencySummary(result.consistency);
 
 			if (parsed.verify) {
-				const entries = loadThesisSourcesForVerification(workspace, result.inventoryPath, parsed.libraryPath);
+				const [entries, { verifySourcesGate }, { withCliSpinner }] = await Promise.all([
+					loadThesisSourcesForVerification(workspace, result.inventoryPath, parsed.libraryPath),
+					import("../../scripts/lib/research/verify-gate.mjs"),
+					import("../ui/cli-spinner.js"),
+				]);
 				const gate = await withCliSpinner("Tez kaynakçası doğrulanıyor", ({ update }) =>
 					verifySourcesGate(entries, {
 						...input.integrityOptions,
@@ -310,8 +313,8 @@ export async function handleThesisCommand(input: ThesisCommandInput): Promise<nu
 		writeError(`Bilinmeyen tez alt komutu: ${subcommand}\n${THESIS_USAGE}`);
 		return 1;
 	} catch (error) {
-		if (error instanceof ResearchError) {
-			writeError(`${error.code}: ${error.message}`);
+		if (error instanceof Error && error.name === "ResearchError" && "code" in error && typeof (error as { code?: unknown }).code === "string") {
+			writeError(`${(error as { code: string }).code}: ${error.message}`);
 			return 1;
 		}
 		writeError(`Tez komutu hatası: ${error instanceof Error ? error.message : String(error)}`);

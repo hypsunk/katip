@@ -1,5 +1,5 @@
 import type { AuthPrompt } from "@earendil-works/pi-ai";
-import { SettingsManager } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { dirname } from "node:path";
 
 import {
@@ -12,13 +12,13 @@ import {
 	validateApiKeyInput,
 	type PromptSelectOption,
 } from "../setup/prompts.js";
-import { printInfo, printSection, printSuccess, printWarning } from "../ui/terminal.js";
+import { printInfo, printSection, printSuccess, printWarning } from "../ui/terminal-core.js";
 import {
 	buildModelStatusSnapshotFromRecords,
-	chooseRecommendedModel,
-	getAuthenticatedModelRecords,
+	choosePreferredModelRecord,
 	getAvailableModelRecords,
-	getSupportedModelRecords,
+	getModelRecordsPair,
+	getModelRecordsPairFromRuntime,
 	isProClassModelSpec,
 	type ModelStatusSnapshot,
 } from "./catalog.js";
@@ -54,11 +54,8 @@ export { isLocalModelProvider } from "./custom-provider-setup.js";
 export { describeOAuthLoginFailure, getOrCreateDeviceId } from "./terminal-auth.js";
 
 async function collectModelStatus(settingsPath: string, authPath: string): Promise<ModelStatusSnapshot> {
-	return buildModelStatusSnapshotFromRecords(
-		await getSupportedModelRecords(authPath),
-		await getAuthenticatedModelRecords(authPath),
-		getCurrentModelSpec(settingsPath),
-	);
+	const { supported, authenticated } = await getModelRecordsPair(authPath);
+	return buildModelStatusSnapshotFromRecords(supported, authenticated, getCurrentModelSpec(settingsPath));
 }
 
 type OAuthProviderInfo = {
@@ -67,8 +64,8 @@ type OAuthProviderInfo = {
 	usesCallbackServer?: boolean;
 };
 
-async function getOAuthProviders(authPath: string): Promise<OAuthProviderInfo[]> {
-	const modelRuntime = await createModelRuntime(authPath);
+async function getOAuthProviders(authPath: string, existingRuntime?: ModelRuntime): Promise<OAuthProviderInfo[]> {
+	const modelRuntime = existingRuntime ?? (await createModelRuntime(authPath));
 	return modelRuntime
 		.getProviders()
 		.filter((provider) => Boolean(provider.auth.oauth))
@@ -78,16 +75,16 @@ async function getOAuthProviders(authPath: string): Promise<OAuthProviderInfo[]>
 		}));
 }
 
-async function resolveOAuthProvider(authPath: string, input: string): Promise<OAuthProviderInfo | undefined> {
+async function resolveOAuthProvider(authPath: string, input: string, existingRuntime?: ModelRuntime): Promise<OAuthProviderInfo | undefined> {
 	const normalizedInput = input.trim().toLowerCase();
 	if (!normalizedInput) {
 		return undefined;
 	}
-	return (await getOAuthProviders(authPath)).find((provider) => provider.id.toLowerCase() === normalizedInput);
+	return (await getOAuthProviders(authPath, existingRuntime)).find((provider) => provider.id.toLowerCase() === normalizedInput);
 }
 
-async function selectOAuthProvider(authPath: string, action: "login" | "logout"): Promise<OAuthProviderInfo | undefined> {
-	const providers = await getOAuthProviders(authPath);
+async function selectOAuthProvider(authPath: string, action: "login" | "logout", existingRuntime?: ModelRuntime): Promise<OAuthProviderInfo | undefined> {
+	const providers = await getOAuthProviders(authPath, existingRuntime);
 	if (providers.length === 0) {
 		printWarning("Kullanılabilir Pi OAuth model sağlayıcısı yok.");
 		return undefined;
@@ -122,12 +119,13 @@ export const LOCAL_API_KEY_SETUPS: ApiKeyProviderInfo[] = MODEL_API_KEY_PROVIDER
 // Every provider Pi can sign in to with an API key (its own list, labels and
 // prompts), plus KATIP's local/custom endpoint setups and its documented preset
 // endpoints (models.json providers Pi does not know).
-export async function listApiKeyProviders(authPath: string): Promise<ApiKeyProviderInfo[]> {
+export async function listApiKeyProviders(authPath: string, existingRuntime?: ModelRuntime): Promise<ApiKeyProviderInfo[]> {
 	const envVars = new Map<string, string | undefined>([
 		...MODEL_API_KEY_PROVIDERS.map((provider) => [provider.id, provider.envVar] as [string, string | undefined]),
 		...Object.entries(PI_PROVIDER_ENV_HINTS),
 	]);
-	const piProviders = (await createModelRuntime(authPath))
+	const modelRuntime = existingRuntime ?? (await createModelRuntime(authPath));
+	const piProviders = modelRuntime
 		.getProviders()
 		.filter((provider) => provider.auth.apiKey)
 		.map((provider) => ({ id: provider.id, label: provider.name, envVar: envVars.get(provider.id) }))
@@ -145,24 +143,26 @@ export async function listApiKeyProviders(authPath: string): Promise<ApiKeyProvi
 	];
 }
 
-async function resolveApiKeyProvider(authPath: string, input: string): Promise<ApiKeyProviderInfo | undefined> {
+async function resolveApiKeyProvider(authPath: string, input: string, existingRuntime?: ModelRuntime): Promise<ApiKeyProviderInfo | undefined> {
 	const normalizedInput = normalizeProviderId(input);
 	if (!normalizedInput) {
 		return undefined;
 	}
-	return (await listApiKeyProviders(authPath)).find((provider) => provider.id === normalizedInput);
+	return (await listApiKeyProviders(authPath, existingRuntime)).find((provider) => provider.id === normalizedInput);
 }
 
 export async function resolveModelProviderForCommand(
 	authPath: string,
 	input: string,
+	existingRuntime?: ModelRuntime,
 ): Promise<{ kind: "oauth" | "api-key"; id: string } | undefined> {
-	const oauthProvider = await resolveOAuthProvider(authPath, input);
+	const modelRuntime = existingRuntime ?? (await createModelRuntime(authPath));
+	const oauthProvider = await resolveOAuthProvider(authPath, input, modelRuntime);
 	if (oauthProvider) {
 		return { kind: "oauth", id: oauthProvider.id };
 	}
 
-	const apiKeyProvider = await resolveApiKeyProvider(authPath, input);
+	const apiKeyProvider = await resolveApiKeyProvider(authPath, input, modelRuntime);
 	if (apiKeyProvider) {
 		return { kind: "api-key", id: apiKeyProvider.id };
 	}
@@ -210,9 +210,9 @@ async function maybeSetRecommendedDefaultModel(settingsPath: string | undefined,
 	const currentValid = currentSpec ? available.some((m) => `${m.provider}/${m.id}` === currentSpec) : false;
 
 	if ((!currentSpec || !currentValid) && available.length > 0) {
-		const recommended = await chooseRecommendedModel(authPath);
-		if (recommended) {
-			await setDefaultModelSpec(settingsPath, authPath, recommended.spec);
+		const preferred = choosePreferredModelRecord(available);
+		if (preferred) {
+			await writeDefaultModelSpec(settingsPath, `${preferred.provider}/${preferred.id}`);
 		}
 	}
 }
@@ -455,37 +455,6 @@ export async function configureApiKeyProvider(authPath: string, providerId?: str
 	return true;
 }
 
-async function resolveAvailableModelSpec(authPath: string, input: string): Promise<string | undefined> {
-	const normalizedInput = input.trim().replace(/^([^/:]+):(.+)$/, "$1/$2").toLowerCase();
-	if (!normalizedInput) {
-		return undefined;
-	}
-
-	const available = await getAvailableModelRecords(authPath);
-	const fullSpecMatch = available.find((model) => `${model.provider}/${model.id}`.toLowerCase() === normalizedInput);
-	if (fullSpecMatch) {
-		return `${fullSpecMatch.provider}/${fullSpecMatch.id}`;
-	}
-
-	const exactIdMatches = available.filter((model) => model.id.toLowerCase() === normalizedInput);
-	if (exactIdMatches.length === 1) {
-		return `${exactIdMatches[0]!.provider}/${exactIdMatches[0]!.id}`;
-	}
-
-	// When multiple providers expose the same bare model ID, prefer providers the
-	// user explicitly configured in auth storage.
-	if (exactIdMatches.length > 1) {
-		const credentials = await (await createModelRuntime(authPath)).listCredentials();
-		const configuredProviders = new Set(credentials.map((credential) => credential.providerId));
-		const configuredMatches = exactIdMatches.filter((model) => configuredProviders.has(model.provider));
-		if (configuredMatches.length === 1) {
-			return `${configuredMatches[0]!.provider}/${configuredMatches[0]!.id}`;
-		}
-	}
-
-	return undefined;
-}
-
 // The default model Pi will launch with, read through Pi's SettingsManager.
 export function getCurrentModelSpec(settingsPath: string): string | undefined {
 	const settings = SettingsManager.create(process.cwd(), dirname(settingsPath));
@@ -551,8 +520,9 @@ export async function authenticateModelProvider(authPath: string, settingsPath?:
 }
 
 export async function loginModelProvider(authPath: string, providerId?: string, settingsPath?: string): Promise<boolean> {
+	const modelRuntime = await createModelRuntime(authPath);
 	if (providerId) {
-		const resolvedProvider = await resolveModelProviderForCommand(authPath, providerId);
+		const resolvedProvider = await resolveModelProviderForCommand(authPath, providerId, modelRuntime);
 		if (!resolvedProvider) {
 			throw new Error(`Bilinmeyen model sağlayıcısı: ${providerId}`);
 		}
@@ -565,7 +535,9 @@ export async function loginModelProvider(authPath: string, providerId?: string, 
 		}
 	}
 
-	const provider = providerId ? await resolveOAuthProvider(authPath, providerId) : await selectOAuthProvider(authPath, "login");
+	const provider = providerId
+		? await resolveOAuthProvider(authPath, providerId, modelRuntime)
+		: await selectOAuthProvider(authPath, "login", modelRuntime);
 	if (!provider) {
 		if (providerId) {
 			throw new Error(`Bilinmeyen model sağlayıcısı: ${providerId}`);
@@ -574,7 +546,6 @@ export async function loginModelProvider(authPath: string, providerId?: string, 
 		return false;
 	}
 
-	const modelRuntime = await createModelRuntime(authPath);
 	const abortController = new AbortController();
 
 	const deviceId = await getOrCreateDeviceId(authPath);
@@ -593,7 +564,7 @@ export async function loginModelProvider(authPath: string, providerId?: string, 
 export async function logoutModelProvider(authPath: string, providerId?: string): Promise<void> {
 	const modelRuntime = await createModelRuntime(authPath);
 	if (providerId) {
-		const resolvedProvider = await resolveModelProviderForCommand(authPath, providerId);
+		const resolvedProvider = await resolveModelProviderForCommand(authPath, providerId, modelRuntime);
 		if (resolvedProvider) {
 			await modelRuntime.logout(resolvedProvider.id);
 			printSuccess(`Model sağlayıcısı oturumu kapatıldı: ${resolvedProvider.id}`);
@@ -611,7 +582,7 @@ export async function logoutModelProvider(authPath: string, providerId?: string)
 		throw new Error(`Bilinmeyen model sağlayıcısı: ${providerId}`);
 	}
 
-	const provider = await selectOAuthProvider(authPath, "logout");
+	const provider = await selectOAuthProvider(authPath, "logout", modelRuntime);
 	if (!provider) {
 		printInfo("Oturum kapatma iptal edildi.");
 		return;
@@ -622,9 +593,18 @@ export async function logoutModelProvider(authPath: string, providerId?: string)
 }
 
 // Explains why `katip model sec <spec>` found no usable model.
-async function describeUnavailableModelSpec(authPath: string, spec: string): Promise<string> {
+async function describeUnavailableModelSpec(
+	authPath: string,
+	spec: string,
+	preloaded?: { supported: { provider: string; id: string }[]; available: { provider: string; id: string }[] },
+): Promise<string> {
 	const input = spec.trim().replace(/^([^/:]+):(.+)$/, "$1/$2").toLowerCase();
-	const known = (await getSupportedModelRecords(authPath)).find(
+	const pair = preloaded ?? (() => undefined)();
+	const resolvedPair = pair ?? await (async () => {
+		const { supported, authenticated } = await getModelRecordsPair(authPath);
+		return { supported, available: authenticated.filter((model) => !isProClassModelSpec(`${model.provider}/${model.id}`)) };
+	})();
+	const known = resolvedPair.supported.find(
 		(model) => `${model.provider}/${model.id}`.toLowerCase() === input || model.id.toLowerCase() === input,
 	);
 	if (known) {
@@ -638,7 +618,7 @@ async function describeUnavailableModelSpec(authPath: string, spec: string): Pro
 		return `${knownSpec} için kimlik bilgisi yok. Önce \`katip model giris ${known.provider}\` çalıştırın.`;
 	}
 	const modelId = input.slice(input.lastIndexOf("/") + 1);
-	const matches = (await getAvailableModelRecords(authPath))
+	const matches = resolvedPair.available
 		.map((model) => `${model.provider}/${model.id}`)
 		.filter((candidate) => candidate.toLowerCase().includes(modelId))
 		.slice(0, 5);
@@ -646,18 +626,44 @@ async function describeUnavailableModelSpec(authPath: string, spec: string): Pro
 	return `Bilinmeyen model: ${spec}.${suggestion} Kullanılabilir modelleri görmek için \`katip model liste\` çalıştırın.`;
 }
 
-export async function setDefaultModelSpec(settingsPath: string, authPath: string, spec: string): Promise<void> {
-	const resolvedSpec = await resolveAvailableModelSpec(authPath, spec);
-	if (!resolvedSpec) {
-		throw new Error(await describeUnavailableModelSpec(authPath, spec));
-	}
-
+async function writeDefaultModelSpec(settingsPath: string, resolvedSpec: string): Promise<void> {
 	const [provider, ...rest] = resolvedSpec.split("/");
 	// Pi's SettingsManager merges only the changed keys under its lock.
 	const settings = SettingsManager.create(process.cwd(), dirname(settingsPath));
 	settings.setDefaultModelAndProvider(provider!, rest.join("/"));
 	await settings.flush();
 	printSuccess(`Varsayılan araştırma modeli ${resolvedSpec} olarak ayarlandı`);
+}
+
+export async function setDefaultModelSpec(settingsPath: string, authPath: string, spec: string): Promise<void> {
+	const modelRuntime = await createModelRuntime(authPath);
+	const { supported, authenticated } = await getModelRecordsPairFromRuntime(modelRuntime, authPath);
+	const available = authenticated.filter((model) => !isProClassModelSpec(`${model.provider}/${model.id}`));
+	const normalizedInput = spec.trim().replace(/^([^/:]+):(.+)$/, "$1/$2").toLowerCase();
+	let resolvedSpec: string | undefined;
+	if (normalizedInput) {
+		const fullSpecMatch = available.find((model) => `${model.provider}/${model.id}`.toLowerCase() === normalizedInput);
+		if (fullSpecMatch) {
+			resolvedSpec = `${fullSpecMatch.provider}/${fullSpecMatch.id}`;
+		} else {
+			const exactIdMatches = available.filter((model) => model.id.toLowerCase() === normalizedInput);
+			if (exactIdMatches.length === 1) {
+				resolvedSpec = `${exactIdMatches[0]!.provider}/${exactIdMatches[0]!.id}`;
+			} else if (exactIdMatches.length > 1) {
+				const credentials = await modelRuntime.listCredentials();
+				const configuredProviders = new Set(credentials.map((credential) => credential.providerId));
+				const configuredMatches = exactIdMatches.filter((model) => configuredProviders.has(model.provider));
+				if (configuredMatches.length === 1) {
+					resolvedSpec = `${configuredMatches[0]!.provider}/${configuredMatches[0]!.id}`;
+				}
+			}
+		}
+	}
+	if (!resolvedSpec) {
+		throw new Error(await describeUnavailableModelSpec(authPath, spec, { supported, available }));
+	}
+
+	await writeDefaultModelSpec(settingsPath, resolvedSpec);
 }
 
 export async function selectDefaultModel(settingsPath: string, authPath: string): Promise<void> {

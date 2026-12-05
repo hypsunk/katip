@@ -6,7 +6,7 @@ import {
 	setConfiguredDocxExport,
 } from "../docx/settings.js";
 import type { DocxExportFormat, DocxExportSettings } from "../docx/types.js";
-import { printInfo, printSuccess, printWarning } from "../ui/terminal.js";
+import { printInfo, printSuccess, printWarning } from "../ui/terminal-core.js";
 import { promptConfirm, promptSelect } from "./prompts.js";
 
 function buildBuiltinProfileOptions(appRoot: string): Array<{ value: string; label: string; hint: string }> {

@@ -4,7 +4,7 @@ import {
 	legacyFlags,
 	readPromptSpecs,
 } from "../../metadata/commands.mjs";
-import { ASH, MAUVE, RESET, colorEnabled, printAsciiHeader, printInfo, printSection } from "../ui/terminal.js";
+import { ASH, MAUVE, RESET, colorEnabled, printAsciiHeader, printInfo, printSection } from "../ui/terminal-core.js";
 
 export interface PrintHelpOptions {
 	showAll?: boolean;

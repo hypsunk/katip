@@ -10,7 +10,7 @@ import {
 	selectDefaultModel,
 } from "../model/commands.js";
 import { createModelRuntime } from "../model/registry.js";
-import { printInfo, printWarning } from "../ui/terminal.js";
+import { printInfo, printWarning } from "../ui/terminal-core.js";
 import { noModelMessage, promptConfirm, promptMultiSelect, promptSelect, SetupCancelledError } from "./prompts.js";
 
 type ProviderMethod = "oauth" | "api-key";
@@ -45,7 +45,8 @@ function providerHint(entry: ProviderEntry): string {
 }
 
 async function buildProviderCatalog(authPath: string): Promise<ProviderEntry[]> {
-	const [modelRuntime, apiKeyProviders] = await Promise.all([createModelRuntime(authPath), listApiKeyProviders(authPath)]);
+	const modelRuntime = await createModelRuntime(authPath);
+	const apiKeyProviders = await listApiKeyProviders(authPath, modelRuntime);
 	// Only credential metadata: no key or token is read.
 	const credentials = await modelRuntime.listCredentials().catch((): readonly CredentialInfo[] => []);
 	const stored = new Map<string, ProviderMethod>(

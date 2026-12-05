@@ -14,11 +14,23 @@ import {
 import { hasUntrustedProjectResources, isSplashGateConfiguredInSettings } from "./settings-fast.js";
 import { SPLASH_DONE_IPC_TYPE, SPLASH_READY_IPC_TYPE } from "./splash-gate.js";
 import { ensureKatipWebSearchConfig } from "./web-access.js";
-import { readKatipUiSettings } from "./ui-settings.js";
+import { DEFAULT_KATIP_UI_SETTINGS, readKatipUiSettings, type KatipUiSettings } from "./ui-settings.js";
 import { maximizeTerminalWindow } from "./window.js";
 import { resolveAllExecutables } from "../system/executables.js";
 
-import { leaveSplashAltScreen, playStartupSplash } from "../ui/splash.js";
+import type { leaveSplashAltScreen, playStartupSplash } from "../ui/splash.js";
+
+function parseKatipUiFromObject(raw: Record<string, unknown> | undefined): KatipUiSettings {
+	const ui = raw?.katipUi && typeof raw.katipUi === "object" && !Array.isArray(raw.katipUi)
+		? (raw.katipUi as Record<string, unknown>)
+		: undefined;
+	const compact = ui?.compactHeader;
+	return {
+		splash: typeof ui?.splash === "boolean" ? ui.splash : DEFAULT_KATIP_UI_SETTINGS.splash,
+		animations: typeof ui?.animations === "boolean" ? ui.animations : DEFAULT_KATIP_UI_SETTINGS.animations,
+		compactHeader: compact === "always" || compact === "never" ? compact : "auto",
+	};
+}
 
 export function exitCodeFromSignal(signal: NodeJS.Signals): number {
 	const signalNumber = constants.signals[signal];
@@ -227,13 +239,14 @@ export function canOverlapSplashWithPi(
 	options: Pick<PiRuntimeOptions, "appRoot" | "workingDir" | "katipAgentDir" | "piArgs">,
 	settingsPath: string,
 	withSplash: boolean,
+	preloadedSettings?: Record<string, unknown>,
 ): boolean {
 	if (!withSplash) return false;
 	for (const arg of options.piArgs ?? []) {
 		if (OVERLAP_DISQUALIFYING_PI_FLAGS.has(arg)) return false;
 	}
 	if (!resolveSplashGateExtensionPath(options.appRoot)) return false;
-	if (!isSplashGateConfiguredInSettings(settingsPath)) return false;
+	if (!isSplashGateConfiguredInSettings(settingsPath, preloadedSettings)) return false;
 	if (hasUntrustedProjectResources(options.workingDir, options.katipAgentDir)) return false;
 	return true;
 }
@@ -249,17 +262,17 @@ export type LaunchPiChatDeps = {
 	leaveSplashAltScreen?: typeof leaveSplashAltScreen;
 	stdoutIsTTY?: boolean;
 	stdinIsTTY?: boolean;
+	cachedSettings?: Record<string, unknown>;
+	windowsBash?: { path: string; addDir?: string } | null;
 };
 
 export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChatDeps = {}): Promise<void> {
 	const doMaximize = deps.maximizeTerminalWindow ?? maximizeTerminalWindow;
-	const doResolveExecutables = deps.resolveAllExecutables ?? resolveAllExecutables;
+	const doResolveExecutables = deps.resolveAllExecutables ?? (() => resolveAllExecutables({ skipFromEnv: true }));
 	const checkSplash = deps.shouldPlayStartupSplash ?? shouldPlayStartupSplash;
 	const checkOverlap = deps.canOverlapSplashWithPi ?? canOverlapSplashWithPi;
 	const doStartPi = deps.startPiProcess ?? startPiProcess;
 	const doRunPi = deps.runPi ?? runPi;
-	const doPlaySplash = deps.playStartupSplash ?? playStartupSplash;
-	const doLeaveAltScreen = deps.leaveSplashAltScreen ?? leaveSplashAltScreen;
 	const stdoutIsTTY = deps.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
 	const stdinIsTTY = deps.stdinIsTTY ?? Boolean(process.stdin.isTTY);
 
@@ -273,13 +286,19 @@ export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChat
 	const stdin = explicitPrompt && options.mode !== "rpc" && !stdinIsTTY ? "ignore" : "inherit";
 	const notice = options.preLaunchNotice ?? "";
 	const settingsPath = resolve(options.katipAgentDir, "settings.json");
-	const katipUi = readKatipUiSettings(settingsPath);
+	const katipUi = deps.cachedSettings ? parseKatipUiFromObject(deps.cachedSettings) : readKatipUiSettings(settingsPath);
 	if (notice && !tui) process.stderr.write(`${notice}\n`);
-	const env = buildPiEnv(options, executables);
+	const env = buildPiEnv(options, executables, deps.windowsBash);
 	env.KATIP_LAUNCH_NOTICE = notice && tui ? notice : undefined;
 	if (!katipUi.animations) env.KATIP_NO_ANIM = "1";
 	const withSplash = checkSplash({ ...options, katipUi }, tui);
 	const piArgs = buildPiArgs(options);
+
+	// Lazy-load splash module only when splash will actually play, overlapping with maximize.
+	const splashModPromise =
+		withSplash && (!deps.playStartupSplash || !deps.leaveSplashAltScreen)
+			? import("../ui/splash.js")
+			: undefined;
 
 	// Wait for standalone terminal maximization BEFORE entering the splash
 	// alt-screen (\x1b[?1049h) or spawning Pi:
@@ -290,25 +309,28 @@ export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChat
 	// In IDE terminals, maximizeTerminalWindow() is a <0.1ms no-op.
 	if (maximizePromise) await maximizePromise;
 
-	if (checkOverlap(options, settingsPath, withSplash)) {
-		const splashAbort = new AbortController();
-		const piEnv: NodeJS.ProcessEnv = { ...env, KATIP_WAIT_SPLASH_IPC: "1" };
-		const piHandle = doStartPi(options, piArgs, piEnv, stdin, {
-			onEarlyExit: () => splashAbort.abort(),
-		});
-		try {
-			await doPlaySplash({ signal: splashAbort.signal });
-			if (!piHandle.isExited()) {
-				piHandle.releaseSplashGate();
-			}
-			process.exitCode = await piHandle.exitPromise;
-		} finally {
-			doLeaveAltScreen();
-		}
-		return;
-	}
-
 	if (withSplash) {
+		const splashMod = splashModPromise ? await splashModPromise : undefined;
+		const doPlaySplash = deps.playStartupSplash ?? splashMod!.playStartupSplash;
+		const doLeaveAltScreen = deps.leaveSplashAltScreen ?? splashMod!.leaveSplashAltScreen;
+		if (checkOverlap(options, settingsPath, withSplash, deps.cachedSettings)) {
+			const splashAbort = new AbortController();
+			const piEnv: NodeJS.ProcessEnv = { ...env, KATIP_WAIT_SPLASH_IPC: "1" };
+			const piHandle = doStartPi(options, piArgs, piEnv, stdin, {
+				onEarlyExit: () => splashAbort.abort(),
+			});
+			try {
+				await doPlaySplash({ signal: splashAbort.signal });
+				if (!piHandle.isExited()) {
+					piHandle.releaseSplashGate();
+				}
+				process.exitCode = await piHandle.exitPromise;
+			} finally {
+				doLeaveAltScreen();
+			}
+			return;
+		}
+
 		await doPlaySplash();
 		try {
 			process.exitCode = await doRunPi(options, piArgs, env, stdin);

@@ -20,7 +20,7 @@ import {
 	settings as clackSettings,
 } from "@clack/prompts";
 
-import { colorEnabled } from "../ui/terminal.js";
+import { colorEnabled } from "../ui/terminal-core.js";
 import { createKatipOutput } from "../ui/theme-output.js";
 
 // One stream for every question: clack's colour names are mapped onto the KATIP

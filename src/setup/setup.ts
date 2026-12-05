@@ -1,4 +1,4 @@
-import { isLoggedIn as isAlphaLoggedIn, login as loginAlpha } from "@companion-ai/alpha-hub/lib";
+import { isLoggedIn as isAlphaLoggedIn, login as loginAlpha } from "@companion-ai/alpha-hub/lib/auth";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
@@ -10,7 +10,7 @@ import { ensureKatipSettings, readKatipUiSettings, updateKatipUiSettings } from 
 import type { ThinkingLevel } from "../pi/settings.js";
 import { installPiPackage, listOptionalPackagePresets } from "../pi/packages.js";
 import { getCurrentModelSpec, runModelSetup } from "../model/commands.js";
-import { buildModelStatusSnapshotFromRecords, getAvailableModelRecords, getSupportedModelRecords } from "../model/catalog.js";
+import { buildModelStatusSnapshotFromRecords, getModelRecordsPair } from "../model/catalog.js";
 import { PANDOC_FALLBACK_PATHS, resolveExecutable } from "../system/executables.js";
 import { setupPreviewDependencies } from "./preview.js";
 import { configureDocxExport } from "./docx.js";
@@ -110,11 +110,8 @@ function printNonInteractiveSetupGuidance(options: SetupOptions): void {
 }
 
 async function currentModelStatus(options: SetupOptions) {
-	return buildModelStatusSnapshotFromRecords(
-		await getSupportedModelRecords(options.authPath),
-		await getAvailableModelRecords(options.authPath),
-		getCurrentModelSpec(options.settingsPath),
-	);
+	const { supported, authenticated } = await getModelRecordsPair(options.authPath);
+	return buildModelStatusSnapshotFromRecords(supported, authenticated, getCurrentModelSpec(options.settingsPath));
 }
 
 async function maybeInstallOptionalPackages(options: SetupOptions): Promise<SectionStatus> {

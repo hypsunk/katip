@@ -8,7 +8,7 @@ import {
 	promptText,
 	validateApiKeyInput,
 } from "../setup/prompts.js";
-import { printInfo, printSection, printSuccess, printWarning } from "../ui/terminal.js";
+import { printInfo, printSection, printSuccess, printWarning } from "../ui/terminal-core.js";
 import { apiKeyReference, upsertProviderBaseUrl, upsertProviderConfig } from "./models-json.js";
 import { createModelRuntime, getModelsJsonPath } from "./registry.js";
 
