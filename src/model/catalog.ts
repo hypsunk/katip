@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
+import { parseJsonText } from "../config/json-file.js";
 import { MAGPIE_PROVIDER_ID } from "./magpie.js";
 import { createModelRuntime, getModelsJsonPath } from "./registry.js";
 
@@ -426,7 +427,7 @@ function sortProviders(left: ProviderStatus, right: ProviderStatus): number {
 
 function hasProviderEntry(filePath: string, keyPath: string[]): boolean {
 	try {
-		let current: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+		let current: unknown = parseJsonText(readFileSync(filePath, "utf8"));
 		for (const key of keyPath) {
 			if (!current || typeof current !== "object" || Array.isArray(current)) return false;
 			if (!Object.prototype.hasOwnProperty.call(current, key)) return false;

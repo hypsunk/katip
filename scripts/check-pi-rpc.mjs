@@ -2,18 +2,26 @@
 // Kullanım: node scripts/check-pi-rpc.mjs [yol/bin/katip.js]
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
 const katipBin = realpathSync(resolve(process.argv[2] ?? join(import.meta.dirname, "..", "bin", "katip.js")));
 const appRoot = resolve(katipBin, "..", "..");
 const home = mkdtempSync(join(tmpdir(), "katip-rpc-"));
+const isolatedTmp = join(home, "tmp");
+const isolatedSubagentsTmp = join(home, "pi-subagents-tmp");
+mkdirSync(isolatedTmp, { recursive: true });
+mkdirSync(isolatedSubagentsTmp, { recursive: true });
 const env = {
 	...process.env,
 	KATIP_HOME: home,
 	HOME: home,
 	USERPROFILE: home,
+	TEMP: isolatedTmp,
+	TMP: isolatedTmp,
+	TMPDIR: isolatedTmp,
+	PI_SUBAGENTS_TEMP_ROOT: isolatedSubagentsTmp,
 	PI_OFFLINE: "1",
 };
 

@@ -92,16 +92,30 @@ function runTscBuild() {
 	});
 }
 
+/**
+ * Runs `tsc` and extension bundling concurrently and always waits for both
+ * promises to settle before propagating a failure, so a fast failure never
+ * prints an error while the sibling process is still writing to `dist/`.
+ */
+export async function runParallelBuild(
+	tscTask = runTscBuild,
+	extensionsTask = buildExtensions,
+) {
+	const [tscResult, extResult] = await Promise.allSettled([tscTask(), extensionsTask()]);
+	if (tscResult.status === "rejected") {
+		throw tscResult.reason;
+	}
+	if (extResult.status === "rejected") {
+		throw extResult.reason;
+	}
+	return extResult.value;
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
 	const withTsc = process.argv.includes("--with-tsc");
 	try {
-		if (withTsc) {
-			const [, summary] = await Promise.all([runTscBuild(), buildExtensions()]);
-			console.log(`[katip] extensions derlendi: ${summary.fileCount} dosya (${(summary.totalBytes / 1024).toFixed(1)} KB) -> dist/extensions/`);
-		} else {
-			const summary = await buildExtensions();
-			console.log(`[katip] extensions derlendi: ${summary.fileCount} dosya (${(summary.totalBytes / 1024).toFixed(1)} KB) -> dist/extensions/`);
-		}
+		const summary = withTsc ? await runParallelBuild() : await buildExtensions();
+		console.log(`[katip] extensions derlendi: ${summary.fileCount} dosya (${(summary.totalBytes / 1024).toFixed(1)} KB) -> dist/extensions/`);
 	} catch (error) {
 		console.error(`[katip] derleme başarısız: ${error instanceof Error ? error.message : String(error)}`);
 		process.exitCode = typeof error?.exitCode === "number" ? error.exitCode : 1;

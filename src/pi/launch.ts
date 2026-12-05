@@ -1,7 +1,10 @@
 import { spawn } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
+import { getKatipStateDir } from "../config/paths.js";
 import {
 	buildPiArgs,
 	buildPiEnv,
@@ -13,12 +16,89 @@ import {
 } from "./runtime.js";
 import { hasUntrustedProjectResources, isSplashGateConfiguredInSettings } from "./settings-fast.js";
 import { SPLASH_DONE_IPC_TYPE, SPLASH_READY_IPC_TYPE } from "./splash-gate.js";
+import { releaseCorruptAllNullSubagentMarkers } from "./subagents-cleanup.js";
 import { ensureKatipWebSearchConfig } from "./web-access.js";
 import { DEFAULT_KATIP_UI_SETTINGS, readKatipUiSettings, type KatipUiSettings } from "./ui-settings.js";
 import { maximizeTerminalWindow } from "./window.js";
 import { resolveAllExecutables } from "../system/executables.js";
 
 import type { leaveSplashAltScreen, playStartupSplash } from "../ui/splash.js";
+
+export const DEFAULT_STDERR_CAPTURE_MAX_BYTES = 64 * 1024;
+export const STDERR_TRUNCATION_NOTICE = "[katip] (stderr kırpıldı; son 64 KB gösteriliyor)\n";
+const DEFAULT_STDERR_DRAIN_TIMEOUT_MS = 50;
+
+export type StderrRingBuffer = {
+	push: (chunk: Buffer | string) => void;
+	hasData: () => boolean;
+	isTruncated: () => boolean;
+	toString: () => string;
+};
+
+/**
+ * Bounded tail ring buffer for child `stderr` captured during interactive TUI
+ * mode. Drops oldest bytes beyond `maxBytes` and skips any orphaned leading
+ * UTF-8 continuation bytes (`0x80..0xbf`) so output never begins mid-codepoint.
+ */
+export function createStderrRingBuffer(maxBytes: number = DEFAULT_STDERR_CAPTURE_MAX_BYTES): StderrRingBuffer {
+	const limit = Math.max(1, Math.floor(maxBytes));
+	let chunks: Buffer[] = [];
+	let totalBytes = 0;
+	let truncated = false;
+
+	return {
+		push(chunk: Buffer | string): void {
+			const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+			if (buf.length === 0) return;
+			if (buf.length >= limit) {
+				if (totalBytes > 0 || buf.length > limit) truncated = true;
+				chunks = [buf.subarray(buf.length - limit)];
+				totalBytes = limit;
+				return;
+			}
+			chunks.push(buf);
+			totalBytes += buf.length;
+			while (totalBytes > limit && chunks.length > 0) {
+				truncated = true;
+				const excess = totalBytes - limit;
+				const head = chunks[0]!;
+				if (head.length <= excess) {
+					chunks.shift();
+					totalBytes -= head.length;
+				} else {
+					chunks[0] = head.subarray(excess);
+					totalBytes -= excess;
+				}
+			}
+		},
+		hasData: () => totalBytes > 0,
+		isTruncated: () => truncated,
+		toString(): string {
+			if (totalBytes === 0) return "";
+			let combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
+			if (truncated) {
+				let start = 0;
+				while (start < combined.length && start < 3 && (combined[start]! & 0xc0) === 0x80) {
+					start += 1;
+				}
+				if (start > 0) combined = combined.subarray(start);
+				return `${STDERR_TRUNCATION_NOTICE}${combined.toString("utf8")}`;
+			}
+			return combined.toString("utf8");
+		},
+	};
+}
+
+function persistCapturedStderrBestEffort(katipAgentDir: string, text: string): void {
+	if (!text) return;
+	try {
+		const stateDir = getKatipStateDir(resolve(katipAgentDir, ".."));
+		mkdirSync(stateDir, { recursive: true });
+		writeFileSync(join(stateDir, "pi-stderr.log"), text, "utf8");
+	} catch {
+		// Fail-soft: log persistence must never mask exit status or crash launch.
+	}
+}
 
 function parseKatipUiFromObject(raw: Record<string, unknown> | undefined): KatipUiSettings {
 	const ui = raw?.katipUi && typeof raw.katipUi === "object" && !Array.isArray(raw.katipUi)
@@ -41,10 +121,19 @@ type PiProcessHandle = {
 	exitPromise: Promise<number>;
 	isExited: () => boolean;
 	releaseSplashGate: () => void;
+	getCapturedStderr?: () => string;
 };
 
-type StartPiHooks = {
+export type StartPiHooks = {
 	onEarlyExit?: () => void;
+	captureStderr?: boolean;
+	stderrWriter?: (chunk: string | Buffer) => void;
+	stderrMaxBytes?: number;
+	stderrDrainTimeoutMs?: number;
+};
+
+export type RunPiHooks = StartPiHooks & {
+	onCapturedStderr?: (text: string) => void;
 };
 
 export function startPiProcess(
@@ -58,11 +147,20 @@ export function startPiProcess(
 	if (!piCliPath) {
 		throw new Error("Pi komut satırı bulunamadı. KATIP deposunda npm install && npm run build && npm link komutlarını çalıştırın.");
 	}
+	const captureStderr = hooks.captureStderr === true;
+	const stderrWriter = hooks.stderrWriter ?? ((chunk: string | Buffer) => {
+		process.stderr.write(chunk);
+	});
+	const stderrRing = captureStderr ? createStderrRingBuffer(hooks.stderrMaxBytes) : undefined;
+	const stderrDrainTimeoutMs = hooks.stderrDrainTimeoutMs ?? DEFAULT_STDERR_DRAIN_TIMEOUT_MS;
+
 	// The fourth channel carries the `/kurulum` terminal handoff and splash-gate
-	// synchronization, never the chat protocol on stdin/stdout.
+	// synchronization, never the chat protocol on stdin/stdout. In TUI mode,
+	// pipe stderr so stray extension `console.error` writes cannot paint over
+	// the active alt-screen editor box and desync pi-tui's cursor tracking.
 	const child = spawn(process.execPath, [piCliPath, ...args], {
 		cwd: options.workingDir,
-		stdio: [stdin, "inherit", "inherit", "ipc"],
+		stdio: [stdin, "inherit", captureStderr ? "pipe" : "inherit", "ipc"],
 		env,
 	});
 
@@ -96,6 +194,65 @@ export function startPiProcess(
 		handoffId = undefined;
 		process.off("SIGINT", ignoreSigint);
 	};
+
+	let stderrEnded = !stderrRing || !child.stderr;
+	let onStderrSettled: (() => void) | undefined;
+	if (stderrRing && child.stderr) {
+		const markStderrEnded = (): void => {
+			if (stderrEnded) return;
+			stderrEnded = true;
+			const callback = onStderrSettled;
+			onStderrSettled = undefined;
+			callback?.();
+		};
+		child.stderr.on("data", (chunk: Buffer | string) => {
+			if (handoffId) {
+				stderrWriter(chunk);
+				return;
+			}
+			stderrRing.push(chunk);
+		});
+		child.stderr.on("end", markStderrEnded);
+		child.stderr.on("close", markStderrEnded);
+		child.stderr.on("error", markStderrEnded);
+	}
+
+	const waitForStderrDrain = (done: () => void): void => {
+		if (stderrEnded || !child.stderr) {
+			done();
+			return;
+		}
+		let finished = false;
+		const settle = (): void => {
+			if (finished) return;
+			finished = true;
+			clearTimeout(timer);
+			onStderrSettled = undefined;
+			done();
+		};
+		onStderrSettled = settle;
+		const timer = setTimeout(() => {
+			try {
+				child.stderr?.destroy();
+			} catch {
+				// Ignore if stream already closed.
+			}
+			settle();
+		}, stderrDrainTimeoutMs);
+		timer.unref?.();
+	};
+
+	let capturedSnapshot: string | undefined;
+	const finalizeCapturedStderr = (): string => {
+		if (capturedSnapshot === undefined) {
+			capturedSnapshot = stderrRing ? stderrRing.toString() : "";
+			if (capturedSnapshot) {
+				persistCapturedStderrBestEffort(options.katipAgentDir, capturedSnapshot);
+			}
+		}
+		return capturedSnapshot;
+	};
+
 	const onChildMessage = (message: unknown): void => {
 		if (
 			typeof message === "object" &&
@@ -135,6 +292,7 @@ export function startPiProcess(
 		child.on("error", (error) => {
 			exited = true;
 			finish();
+			finalizeCapturedStderr();
 			if (!splashCompleted) hooks.onEarlyExit?.();
 			reject(error);
 		});
@@ -142,12 +300,15 @@ export function startPiProcess(
 			exited = true;
 			finish();
 			if (!splashCompleted) hooks.onEarlyExit?.();
-			if (signal) {
-				console.error(`Pi alt süreci ${signal} sinyaliyle kapandığı için KATIP sonlandırıldı.`);
-				resolvePromise(exitCodeFromSignal(signal));
-				return;
-			}
-			resolvePromise(code ?? 0);
+			waitForStderrDrain(() => {
+				finalizeCapturedStderr();
+				if (signal) {
+					console.error(`Pi alt süreci ${signal} sinyaliyle kapandığı için KATIP sonlandırıldı.`);
+					resolvePromise(exitCodeFromSignal(signal));
+					return;
+				}
+				resolvePromise(code ?? 0);
+			});
 		});
 	});
 
@@ -155,6 +316,7 @@ export function startPiProcess(
 		exitPromise,
 		isExited: () => exited,
 		releaseSplashGate,
+		getCapturedStderr: () => (capturedSnapshot !== undefined ? capturedSnapshot : (stderrRing?.toString() ?? "")),
 	};
 }
 
@@ -163,8 +325,14 @@ export async function runPi(
 	args: string[],
 	env: NodeJS.ProcessEnv,
 	stdin: "inherit" | "ignore" = "inherit",
+	hooks: RunPiHooks = {},
 ): Promise<number> {
-	return await startPiProcess(options, args, env, stdin).exitPromise;
+	const handle = startPiProcess(options, args, env, stdin, hooks);
+	try {
+		return await handle.exitPromise;
+	} finally {
+		hooks.onCapturedStderr?.(handle.getCapturedStderr?.() ?? "");
+	}
 }
 
 const SETUP_HANDOFF_TYPE = "katip.setup.handoff";
@@ -264,7 +432,19 @@ export type LaunchPiChatDeps = {
 	stdinIsTTY?: boolean;
 	cachedSettings?: Record<string, unknown>;
 	windowsBash?: { path: string; addDir?: string } | null;
+	releaseCorruptSubagentMarkers?: typeof releaseCorruptAllNullSubagentMarkers;
+	writeStderr?: (text: string) => void;
 };
+
+function readLaunchEnv(env: NodeJS.ProcessEnv, key: string): string | undefined {
+	if (Object.hasOwn(env, key) && env[key] !== undefined) return env[key];
+	if (process.platform !== "win32") return undefined;
+	const lower = key.toLowerCase();
+	for (const entryKey of Object.keys(env)) {
+		if (entryKey.toLowerCase() === lower && env[entryKey] !== undefined) return env[entryKey];
+	}
+	return undefined;
+}
 
 export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChatDeps = {}): Promise<void> {
 	const doMaximize = deps.maximizeTerminalWindow ?? maximizeTerminalWindow;
@@ -273,6 +453,10 @@ export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChat
 	const checkOverlap = deps.canOverlapSplashWithPi ?? canOverlapSplashWithPi;
 	const doStartPi = deps.startPiProcess ?? startPiProcess;
 	const doRunPi = deps.runPi ?? runPi;
+	const doReleaseCorruptMarkers = deps.releaseCorruptSubagentMarkers ?? releaseCorruptAllNullSubagentMarkers;
+	const writeStderr = deps.writeStderr ?? ((text: string) => {
+		process.stderr.write(text);
+	});
 	const stdoutIsTTY = deps.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
 	const stdinIsTTY = deps.stdinIsTTY ?? Boolean(process.stdin.isTTY);
 
@@ -291,6 +475,25 @@ export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChat
 	const env = buildPiEnv(options, executables, deps.windowsBash);
 	env.KATIP_LAUNCH_NOTICE = notice && tui ? notice : undefined;
 	if (!katipUi.animations) env.KATIP_NO_ANIM = "1";
+	try {
+		doReleaseCorruptMarkers({ env });
+	} catch {
+		// Fail-soft: never interrupt launch on temp cleanup errors.
+	}
+	const captureStderr = tui && readLaunchEnv(env, "KATIP_STDERR_PASSTHROUGH") !== "1";
+	const handoffStderrDecoder = new StringDecoder("utf8");
+	const forwardStderrChunk = (chunk: string | Buffer): void => {
+		const text = typeof chunk === "string" ? chunk : handoffStderrDecoder.write(chunk);
+		if (text) writeStderr(text);
+	};
+	const replayStderrIfFailed = (captured: string, exitCode: number | undefined, threw: boolean): void => {
+		const trailing = handoffStderrDecoder.end();
+		if (trailing) writeStderr(trailing);
+		if (!captureStderr || !captured) return;
+		if (threw || (exitCode !== undefined && exitCode !== 0)) {
+			writeStderr(captured.endsWith("\n") ? captured : `${captured}\n`);
+		}
+	};
 	const withSplash = checkSplash({ ...options, katipUi }, tui);
 	const piArgs = buildPiArgs(options);
 
@@ -318,24 +521,73 @@ export async function launchPiChat(options: PiRuntimeOptions, deps: LaunchPiChat
 			const piEnv: NodeJS.ProcessEnv = { ...env, KATIP_WAIT_SPLASH_IPC: "1" };
 			const piHandle = doStartPi(options, piArgs, piEnv, stdin, {
 				onEarlyExit: () => splashAbort.abort(),
+				captureStderr,
+				stderrWriter: forwardStderrChunk,
 			});
+			// Prevent unhandledRejection if child emits "error" while splash is still settling.
+			piHandle.exitPromise.catch(() => {});
+			let exitCode: number | undefined;
+			let threw = false;
 			try {
 				await doPlaySplash({ signal: splashAbort.signal });
 				if (!piHandle.isExited()) {
 					piHandle.releaseSplashGate();
 				}
-				process.exitCode = await piHandle.exitPromise;
+				exitCode = await piHandle.exitPromise;
+				process.exitCode = exitCode;
+			} catch (error) {
+				threw = true;
+				throw error;
 			} finally {
 				doLeaveAltScreen();
+				replayStderrIfFailed(piHandle.getCapturedStderr?.() ?? "", exitCode, threw);
 			}
 			return;
 		}
 
 		await doPlaySplash();
+		let capturedStderr = "";
+		let exitCode: number | undefined;
+		let threw = false;
 		try {
-			process.exitCode = await doRunPi(options, piArgs, env, stdin);
+			exitCode = await doRunPi(
+				options,
+				piArgs,
+				env,
+				stdin,
+				captureStderr
+					? { captureStderr: true, stderrWriter: forwardStderrChunk, onCapturedStderr: (text) => { capturedStderr = text; } }
+					: undefined,
+			);
+			process.exitCode = exitCode;
+		} catch (error) {
+			threw = true;
+			throw error;
 		} finally {
 			doLeaveAltScreen();
+			replayStderrIfFailed(capturedStderr, exitCode, threw);
+		}
+		return;
+	}
+
+	if (captureStderr) {
+		let capturedStderr = "";
+		let exitCode: number | undefined;
+		let threw = false;
+		try {
+			exitCode = await doRunPi(options, piArgs, env, stdin, {
+				captureStderr: true,
+				stderrWriter: forwardStderrChunk,
+				onCapturedStderr: (text) => {
+					capturedStderr = text;
+				},
+			});
+			process.exitCode = exitCode;
+		} catch (error) {
+			threw = true;
+			throw error;
+		} finally {
+			replayStderrIfFailed(capturedStderr, exitCode, threw);
 		}
 		return;
 	}

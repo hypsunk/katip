@@ -347,6 +347,7 @@ test("launchPiChat awaits maximizeTerminalWindow BEFORE starting splash and Pi i
 				return maximizePromise;
 			},
 			resolveAllExecutables: async () => emptyExecutables as never,
+			releaseCorruptSubagentMarkers: () => [],
 			shouldPlayStartupSplash: () => true,
 			canOverlapSplashWithPi: () => true,
 			startPiProcess: () => {
@@ -408,6 +409,7 @@ test("launchPiChat awaits maximizeTerminalWindow BEFORE starting splash and Pi i
 				return maximizePromise;
 			},
 			resolveAllExecutables: async () => emptyExecutables as never,
+			releaseCorruptSubagentMarkers: () => [],
 			shouldPlayStartupSplash: () => true,
 			canOverlapSplashWithPi: () => false,
 			playStartupSplash: async () => {

@@ -82,22 +82,41 @@ function isExecutableFilePosixSync(candidate: string): boolean {
 	}
 }
 
-type WindowsDirIndex = Map<string, Set<string> | null>;
+type WindowsDirIndexEntry = Set<string> | "fallback" | null;
+type WindowsDirIndex = Map<string, WindowsDirIndexEntry>;
 
-function getWindowsDirEntries(dir: string, dirIndex: WindowsDirIndex): Set<string> | null {
+function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
+	if (Object.hasOwn(env, key) && env[key] !== undefined) return env[key];
+	if (isWindows && env === process.env) return undefined;
+	const lower = key.toLowerCase();
+	for (const entryKey of Object.keys(env)) {
+		if (entryKey.toLowerCase() === lower && env[entryKey] !== undefined) return env[entryKey];
+	}
+	return undefined;
+}
+
+function getWindowsDirEntries(
+	dir: string,
+	dirIndex: WindowsDirIndex,
+	readDir: (path: string) => string[] = readdirSync,
+): WindowsDirIndexEntry {
 	const cached = dirIndex.get(dir);
 	if (cached !== undefined) return cached;
 	try {
-		const entries = readdirSync(dir);
+		const entries = readDir(dir);
 		const set = new Set<string>();
 		for (let i = 0; i < entries.length; i += 1) {
 			set.add(entries[i]!.toLowerCase());
 		}
 		dirIndex.set(dir, set);
 		return set;
-	} catch {
-		dirIndex.set(dir, null);
-		return null;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		// Only cache definite absence on ENOENT/ENOTDIR; traverse-only dirs (EACCES/EPERM)
+		// can still serve executables when probed directly via statSync.
+		const entry: WindowsDirIndexEntry = code === "ENOENT" || code === "ENOTDIR" ? null : "fallback";
+		dirIndex.set(dir, entry);
+		return entry;
 	}
 }
 
@@ -105,6 +124,7 @@ export type WindowsPathLookupOptions = {
 	env?: NodeJS.ProcessEnv;
 	fileExists?: (path: string) => boolean;
 	dirIndex?: WindowsDirIndex;
+	readDir?: (dir: string) => string[];
 };
 
 /**
@@ -122,7 +142,7 @@ export function resolveWindowsExecutableOnPath(
 	const env = options.env ?? process.env;
 	const customExists = options.fileExists;
 	const fileExists = customExists ?? isFileSync;
-	const rawPathext = env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD";
+	const rawPathext = readEnvCaseInsensitive(env, "PATHEXT") ?? ".COM;.EXE;.BAT;.CMD";
 	const pathext = rawPathext
 		.split(";")
 		.map((ext) => ext.trim().toLowerCase())
@@ -141,13 +161,13 @@ export function resolveWindowsExecutableOnPath(
 		return undefined;
 	}
 
-	const rawPath = env.PATH ?? env.Path ?? "";
+	const rawPath = readEnvCaseInsensitive(env, "PATH") ?? "";
 	const pathDirs = rawPath
 		.split(";")
 		.map((dir) => dir.trim().replace(/^"(.*)"$/, "$1").trim())
 		.filter(Boolean);
 
-	if (customExists) {
+	if (customExists && !options.readDir) {
 		for (const dir of pathDirs) {
 			for (const entryName of candidateNames) {
 				const candidate = win32.join(dir, entryName);
@@ -158,14 +178,22 @@ export function resolveWindowsExecutableOnPath(
 	}
 
 	const lowerCandidateNames = candidateNames.map((entryName) => entryName.toLowerCase());
-	const dirIndex = options.dirIndex ?? new Map<string, Set<string> | null>();
+	const dirIndex = options.dirIndex ?? new Map<string, WindowsDirIndexEntry>();
+	const probeFile = customExists ?? isFileSync;
 	for (const dir of pathDirs) {
-		const entries = getWindowsDirEntries(dir, dirIndex);
-		if (!entries) continue;
+		const entries = getWindowsDirEntries(dir, dirIndex, options.readDir);
+		if (entries === null) continue;
+		if (entries === "fallback") {
+			for (let i = 0; i < candidateNames.length; i += 1) {
+				const candidate = win32.join(dir, candidateNames[i]!);
+				if (probeFile(candidate)) return candidate;
+			}
+			continue;
+		}
 		for (let i = 0; i < lowerCandidateNames.length; i += 1) {
 			if (!entries.has(lowerCandidateNames[i]!)) continue;
 			const candidate = win32.join(dir, candidateNames[i]!);
-			if (isFileSync(candidate)) return candidate;
+			if (probeFile(candidate)) return candidate;
 		}
 	}
 	return undefined;
@@ -253,15 +281,18 @@ export async function resolveAllExecutables(options: ResolveAllExecutablesOption
 	const env = options.env ?? process.env;
 	const skipFromEnv = options.skipFromEnv === true;
 	const dirIndex: WindowsDirIndex = new Map();
-	const pandoc = skipFromEnv && env.PANDOC_PATH !== undefined
-		? env.PANDOC_PATH
+	const envPandoc = isWindows ? readEnvCaseInsensitive(env, "PANDOC_PATH") : env.PANDOC_PATH;
+	const envMermaid = isWindows ? readEnvCaseInsensitive(env, "MERMAID_CLI_PATH") : env.MERMAID_CLI_PATH;
+	const envBrowser = isWindows ? readEnvCaseInsensitive(env, "PUPPETEER_EXECUTABLE_PATH") : env.PUPPETEER_EXECUTABLE_PATH;
+	const pandoc = skipFromEnv && envPandoc !== undefined
+		? envPandoc
 		: resolveExecutableWithIndex("pandoc", PANDOC_FALLBACK_PATHS, dirIndex, env);
-	const mermaid = skipFromEnv && env.MERMAID_CLI_PATH !== undefined
-		? env.MERMAID_CLI_PATH
+	const mermaid = skipFromEnv && envMermaid !== undefined
+		? envMermaid
 		: resolveExecutableWithIndex("mmdc", MERMAID_FALLBACK_PATHS, dirIndex, env);
 	let browser: string | undefined;
-	if (skipFromEnv && env.PUPPETEER_EXECUTABLE_PATH !== undefined) {
-		browser = env.PUPPETEER_EXECUTABLE_PATH;
+	if (skipFromEnv && envBrowser !== undefined) {
+		browser = envBrowser;
 	} else {
 		browser = findInFallbackPaths(BROWSER_FALLBACK_PATHS);
 		if (!browser) {
