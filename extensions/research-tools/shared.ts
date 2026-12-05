@@ -119,6 +119,12 @@ export function createStatFileCache<T>(maxEntries = 32): StatFileCache<T> {
 	};
 	return {
 		get(absPath: string, loader: () => T, onMissing?: () => T): T {
+			if (maxEntries <= 0) {
+				if (onMissing) {
+					try { statSync(absPath); } catch { return onMissing(); }
+				}
+				return loader();
+			}
 			let mtimeNs: bigint;
 			let ctimeNs: bigint;
 			let size: bigint;
@@ -176,16 +182,27 @@ export async function runWithBoundedConcurrency<T, R>(
 	worker: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
 	if (items.length === 0) return [];
-	const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+	const rawLimit = Number.isFinite(concurrency)
+		? Math.floor(concurrency)
+		: concurrency === Number.POSITIVE_INFINITY
+			? items.length
+			: 1;
+	const limit = Math.max(1, Math.min(rawLimit, items.length));
 	const results = new Array<R>(items.length);
 	let cursor = 0;
+	let failed = false;
 	await Promise.all(
 		Array.from({ length: limit }, async () => {
-			while (true) {
+			while (!failed) {
 				const idx = cursor;
 				if (idx >= items.length) return;
 				cursor += 1;
-				results[idx] = await worker(items[idx]!, idx);
+				try {
+					results[idx] = await worker(items[idx]!, idx);
+				} catch (error) {
+					failed = true;
+					throw error;
+				}
 			}
 		}),
 	);

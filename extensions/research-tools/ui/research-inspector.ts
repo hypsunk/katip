@@ -16,7 +16,6 @@ import {
 
 import {
 	checkRun,
-	readRun,
 	summarizeChannelReceipts,
 	type ChannelReceipt,
 } from "../../../scripts/lib/research/index.mjs";
@@ -256,30 +255,30 @@ export function collectResearchRunItems(cwd: string): ResearchRunInspectorItem[]
 		}
 
 		const slug = asString(parsed.slug, fallbackSlug);
-		let channelSummary: ResearchChannelSummary | null = null;
-		try {
-			const rawState = parsed as Record<string, unknown>;
-			let runSlug = slug;
-			let runId = rawState.runId;
-			let createdAt = rawState.createdAt;
-			if (typeof runId !== "string" && typeof createdAt !== "string") {
-				const state = readRun(cwd, slug);
-				runSlug = state.slug;
-				runId = state.runId;
-				createdAt = state.createdAt;
-			}
-			const receipts = ledgerIndex ? selectRunReceipts(ledgerIndex, runSlug, runId, createdAt) : [];
-			channelSummary = summarizeChannelReceipts(receipts);
-		} catch {
-			channelSummary = null;
-		}
-
 		let consistency: ResearchConsistencyReport | null = null;
+		let validatedState: { slug: string; runId?: unknown; createdAt?: unknown } | null = null;
 		try {
-			const report = checkRun({ workspace: cwd, slug });
+			const report = checkRun({ workspace: cwd, slug }) as {
+				ok?: unknown;
+				problems?: unknown;
+				state?: { slug: string; runId?: unknown; createdAt?: unknown } | null;
+			};
 			consistency = { ok: Boolean(report.ok), problems: Array.isArray(report.problems) ? report.problems.map(String) : [] };
+			validatedState = report.state ?? null;
 		} catch (error) {
 			consistency = { ok: false, problems: [error instanceof Error ? error.message : String(error)] };
+		}
+
+		let channelSummary: ResearchChannelSummary | null = null;
+		if (validatedState) {
+			try {
+				const receipts = ledgerIndex
+					? selectRunReceipts(ledgerIndex, validatedState.slug, validatedState.runId, validatedState.createdAt)
+					: [];
+				channelSummary = summarizeChannelReceipts(receipts);
+			} catch {
+				channelSummary = null;
+			}
 		}
 
 		items.push({

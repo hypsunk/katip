@@ -254,6 +254,7 @@ let cachedResources: SystemResources | null = null;
 let pendingResources: Promise<SystemResources> | null = null;
 const HEADER_SETTINGS_CACHE = createStatFileCache<{ katipUi?: { animations?: boolean; compactHeader?: string }; docxFormat: ReturnType<typeof getConfiguredDocxExport>["format"] }>(4);
 const BOUND_SUMMARY_PI = new WeakSet<object>();
+const BOUND_ANIM_PI = new WeakSet<object>();
 const BOUND_ANIM_CTRL = new WeakMap<object, { onStart: () => void; onSettled: () => void; onShutdown: () => void }>();
 
 function detectSystemResourcesAsync(): Promise<SystemResources> {
@@ -269,6 +270,9 @@ function detectSystemResourcesAsync(): Promise<SystemResources> {
 			docker,
 		};
 		return cachedResources;
+	}).catch((error) => {
+		pendingResources = null;
+		throw error;
 	}));
 }
 
@@ -499,7 +503,7 @@ type WorkspaceSummary = {
 };
 
 const WORKSPACE_SUMMARY_TTL_MS = 2_000;
-let cachedWorkspaceSummary: { cwd: string; at: number; docxEnv: string | undefined; value: WorkspaceSummary } | null = null;
+let cachedWorkspaceSummary: { cwd: string; at: number; resumableRuns: number; outputFiles: number; libraryCount: number } | null = null;
 
 function invalidateWorkspaceSummaryCache(): void {
 	cachedWorkspaceSummary = null;
@@ -507,9 +511,10 @@ function invalidateWorkspaceSummaryCache(): void {
 
 function summarizeWorkspaceLive(cwd: string): WorkspaceSummary {
 	const now = Date.now();
-	const docxEnv = process.env.KATIP_DOCX_FORMAT;
-	if (cachedWorkspaceSummary && cachedWorkspaceSummary.cwd === cwd && cachedWorkspaceSummary.docxEnv === docxEnv && now - cachedWorkspaceSummary.at < WORKSPACE_SUMMARY_TTL_MS) {
-		return cachedWorkspaceSummary.value;
+	const docxLabel = readCachedHeaderSettings().docxLabel;
+	if (cachedWorkspaceSummary && cachedWorkspaceSummary.cwd === cwd && now - cachedWorkspaceSummary.at < WORKSPACE_SUMMARY_TTL_MS) {
+		const { resumableRuns, outputFiles, libraryCount } = cachedWorkspaceSummary;
+		return { resumableRuns, outputFiles, libraryCount, docxLabel, isEmpty: resumableRuns === 0 && outputFiles === 0 && libraryCount === 0 };
 	}
 	let resumableRuns = 0;
 	let outputFiles = 0;
@@ -525,10 +530,8 @@ function summarizeWorkspaceLive(cwd: string): WorkspaceSummary {
 		}
 		libraryCount = readCachedReferenceLibraryCount(cwd);
 	} catch {}
-	const docxLabel = readCachedHeaderSettings().docxLabel;
-	const value: WorkspaceSummary = { resumableRuns, outputFiles, libraryCount, docxLabel, isEmpty: resumableRuns === 0 && outputFiles === 0 && libraryCount === 0 };
-	cachedWorkspaceSummary = { cwd, at: now, docxEnv, value };
-	return value;
+	cachedWorkspaceSummary = { cwd, at: now, resumableRuns, outputFiles, libraryCount };
+	return { resumableRuns, outputFiles, libraryCount, docxLabel, isEmpty: resumableRuns === 0 && outputFiles === 0 && libraryCount === 0 };
 }
 
 export function installKatipHeader(
@@ -603,6 +606,7 @@ export function installKatipHeader(
 			const animKey = (state: HeaderAnimState): string =>
 				`${state.phase}:${state.frame}:${state.revealedInfoLines}:${state.revealedCards}`;
 
+			if (typeof pi.on === "function") { BOUND_ANIM_CTRL.get(pi)?.onShutdown(); BOUND_ANIM_CTRL.delete(pi); }
 			if (animate) {
 				lastRenderKey = animKey(getAnimState());
 				timer = setInterval(() => {
@@ -621,14 +625,13 @@ export function installKatipHeader(
 				timer.unref?.();
 
 				if (typeof pi.on === "function") {
-					const prevCtrl = BOUND_ANIM_CTRL.get(pi);
-					prevCtrl?.onShutdown();
 					BOUND_ANIM_CTRL.set(pi, {
 						onStart: () => { if (!paused) { pausedElapsed = Math.max(0, Date.now() - startAt); paused = true; } },
 						onSettled: () => { if (paused) { paused = false; startAt = Date.now() - Math.max(pausedElapsed, HEADER_ENTRANCE_MS); clearAnimTimer(); } },
 						onShutdown: () => clearAnimTimer(),
 					});
-					if (!prevCtrl) {
+					if (!BOUND_ANIM_PI.has(pi)) {
+						BOUND_ANIM_PI.add(pi);
 						pi.on("agent_start", () => BOUND_ANIM_CTRL.get(pi)?.onStart());
 						pi.on("agent_settled", () => BOUND_ANIM_CTRL.get(pi)?.onSettled());
 						pi.on("session_shutdown", () => BOUND_ANIM_CTRL.get(pi)?.onShutdown());
@@ -661,6 +664,7 @@ export function installKatipHeader(
 								: "full";
 				const animState = getAnimState();
 				const isEntrance = animState.phase === "entrance";
+				const isIdle = animState.phase === "idle";
 				const lines: string[] = [];
 
 				const push = (line: string) => {
@@ -671,8 +675,8 @@ export function installKatipHeader(
 				const modelLabel = getCurrentModelLabel(ctx);
 				const sessionId = ctx.sessionManager.getSessionName()?.trim() || ctx.sessionManager.getSessionId();
 				const ws = summarizeWorkspaceLive(ctx.cwd);
-				const idleKey = !isEntrance ? `${safeW}\0${heightMode}\0${modelLabel}\0${sessionId}\0${ctx.cwd}\0${ws.resumableRuns}:${ws.outputFiles}:${ws.libraryCount}:${ws.docxLabel}` : "";
-				if (!isEntrance && cachedIdleLines && cachedIdleKey === idleKey) return cachedIdleLines;
+				const idleKey = isIdle ? `${safeW}\0${heightMode}\0${modelLabel}\0${sessionId}\0${ctx.cwd}\0${ws.resumableRuns}:${ws.outputFiles}:${ws.libraryCount}:${ws.docxLabel}` : "";
+				if (isIdle && cachedIdleLines && cachedIdleKey === idleKey) return cachedIdleLines;
 				const dirLabel = formatHeaderPath(ctx.cwd);
 				const sysParts = [`${resources.cores} çekirdek`, resources.ramTotal];
 				if (resources.docker) sysParts.push("docker");
@@ -692,7 +696,7 @@ export function installKatipHeader(
 					push(renderBentoCardLine(theme, gridW, "userMessageBg", "mdLink", theme.fg(ws.isEmpty ? "accent" : "dim", wsSummary)));
 					push(theme.fg("dim", centerText(truncateVisible(FOOTER_HINT, gridW), gridW)));
 					push("");
-					if (!isEntrance) { cachedIdleKey = idleKey; cachedIdleLines = lines; }
+					if (isIdle) { cachedIdleKey = idleKey; cachedIdleLines = lines; }
 					return lines;
 				}
 
@@ -776,13 +780,13 @@ export function installKatipHeader(
 				if (isWide) push("");
 				push(theme.fg("dim", centerText(truncateVisible(FOOTER_HINT, gridW), gridW)));
 				push("");
-				if (!isEntrance) { cachedIdleKey = idleKey; cachedIdleLines = lines; }
+				if (isIdle) { cachedIdleKey = idleKey; cachedIdleLines = lines; }
 				return lines;
 			};
 
 			return {
 				render,
-				invalidate() { cachedIdleLines = null; },
+				invalidate() { cachedIdleLines = null; invalidateWorkspaceSummaryCache(); },
 				dispose() {
 					clearAnimTimer();
 				},

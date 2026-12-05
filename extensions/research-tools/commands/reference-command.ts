@@ -263,17 +263,19 @@ function collectFilesRecursive(
 }
 
 const REF_WALK_CACHE = new Map<string, { at: number; items: string[] }>();
-function cachedWalk(key: string, load: () => string[]): string[] {
+function cachedWalk(key: string, load: () => string[], fresh = false): string[] {
 	const now = Date.now();
-	const hit = REF_WALK_CACHE.get(key);
-	if (hit && now - hit.at < 1_500) return hit.items;
+	if (!fresh) {
+		const hit = REF_WALK_CACHE.get(key);
+		if (hit && now - hit.at < 1_500) return [...hit.items];
+	}
 	const items = load();
 	if (REF_WALK_CACHE.size >= 24) { const k = REF_WALK_CACHE.keys().next().value; if (k) REF_WALK_CACHE.delete(k); }
 	REF_WALK_CACHE.set(key, { at: now, items });
-	return items;
+	return [...items];
 }
 
-function listWorkspaceImportFiles(cwd: string): string[] {
+function listWorkspaceImportFiles(cwd: string, fresh = false): string[] {
 	return cachedWalk(`imp:${cwd}`, () => {
 		const exts = new Set([".bib", ".json"]);
 		const results: string[] = [];
@@ -291,10 +293,10 @@ function listWorkspaceImportFiles(cwd: string): string[] {
 			}
 		} catch { return results; }
 		return results.slice(0, MAX_CANDIDATE_FILES);
-	});
+	}, fresh);
 }
 
-function listWorkspaceMarkdownFiles(cwd: string): string[] {
+function listWorkspaceMarkdownFiles(cwd: string, fresh = false): string[] {
 	return cachedWalk(`md:${cwd}`, () => {
 		const exts = new Set([".md"]);
 		const results: string[] = [];
@@ -311,10 +313,10 @@ function listWorkspaceMarkdownFiles(cwd: string): string[] {
 			}
 		} catch { return results; }
 		return results.slice(0, MAX_CANDIDATE_FILES);
-	});
+	}, fresh);
 }
 
-function listWorkspaceLibraryFiles(cwd: string): string[] {
+function listWorkspaceLibraryFiles(cwd: string, fresh = false): string[] {
 	return cachedWalk(`lib:${cwd}`, () => {
 		const seen = new Set<string>([DEFAULT_REFERENCE_LIBRARY_RELATIVE]);
 		const results = [DEFAULT_REFERENCE_LIBRARY_RELATIVE];
@@ -329,7 +331,7 @@ function listWorkspaceLibraryFiles(cwd: string): string[] {
 			} catch {}
 		}
 		return results;
-	});
+	}, fresh);
 }
 
 function filterCompletionItems(items: readonly CompletionItem[], query: string): CompletionItem[] | null {
@@ -521,9 +523,10 @@ export function getReferenceArgumentCompletions(prefix: string, cwd = process.cw
 export function registerReferenceCommand(pi: ExtensionAPI): void {
 	let activeCwd: string | undefined;
 	if (typeof pi.on === "function") {
-		pi.on("session_start", (_event, ctx) => {
-			if (ctx?.cwd) activeCwd = ctx.cwd;
-		});
+		const clearWalkCache = () => { REF_WALK_CACHE.clear(); };
+		pi.on("session_start", (_event, ctx) => { if (ctx?.cwd) activeCwd = ctx.cwd; clearWalkCache(); });
+		pi.on("tool_result", clearWalkCache);
+		pi.on("agent_end", clearWalkCache);
 	}
 
 	pi.registerCommand("kaynak", {
@@ -655,7 +658,7 @@ export function registerReferenceCommand(pi: ExtensionAPI): void {
 						inputPath = await promptWorkspaceFile(
 							ctx,
 							"/kaynak ice-aktar — BibTeX veya CSL-JSON Dosyası Seçin",
-							listWorkspaceImportFiles(workspace),
+							listWorkspaceImportFiles(workspace, true),
 							"/kaynak ice-aktar — Dosya Yolu",
 							"refs.bib veya papers/kaynaklar.json",
 							"Kaynak Dosyaları (.bib / .json)",
@@ -696,7 +699,7 @@ export function registerReferenceCommand(pi: ExtensionAPI): void {
 						docPath = await promptWorkspaceFile(
 							ctx,
 							"/kaynak coz — Markdown Belgesi Seçin",
-							listWorkspaceMarkdownFiles(workspace),
+							listWorkspaceMarkdownFiles(workspace, true),
 							"/kaynak coz — Markdown Belge Yolu",
 							"outputs/taslak.md",
 							"Markdown Belgeleri",

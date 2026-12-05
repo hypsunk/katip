@@ -201,7 +201,7 @@ async function resolveLiteraturTopic(
 	mode: string,
 ): Promise<string | undefined> {
 	if (mode === "guncelle") {
-		const slugs = listWorkspaceOutputSlugs(ctx.cwd);
+		const slugs = listWorkspaceOutputSlugs(ctx.cwd, { fresh: true });
 		return promptForCandidateOrManual(
 			ctx,
 			"/literatur (kip:guncelle) — Çıktı Seçin",
@@ -441,7 +441,7 @@ function loadThesisSourcesForVerification(
 }
 
 async function promptThesisSlug(ctx: ExtensionContext, subcommand: string): Promise<string | undefined> {
-	const slugs = listWorkspaceThesisSlugs(ctx.cwd);
+	const slugs = listWorkspaceThesisSlugs(ctx.cwd, { fresh: true });
 	if (slugs.length === 0) {
 		ctx.ui?.notify?.("Bu çalışma alanında kayıtlı tez çalışma alanı yok. Önce /tez baslat <slug> ile oluşturun.", "info");
 		return undefined;
@@ -801,11 +801,11 @@ export async function handlePromptCommandInput(
 			command === "tez"
 				? Array.from(
 						new Set([
-							...listWorkspaceThesisSlugs(ctx.cwd),
-							...listWorkspaceOutputSlugs(ctx.cwd),
+							...listWorkspaceThesisSlugs(ctx.cwd, { fresh: true }),
+							...listWorkspaceOutputSlugs(ctx.cwd, { fresh: true }),
 						]),
 					)
-				: listWorkspaceDocuments(ctx.cwd);
+				: listWorkspaceDocuments(ctx.cwd, { fresh: true });
 		const arg = await promptForCandidateOrManual(
 			ctx,
 			`/${command} için kaynak veya belge seçin:`,

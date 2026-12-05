@@ -542,20 +542,33 @@ export function validatePromptCommandInput(text: string):
 const GUIDE_LIST_TTL_MS = 1_500;
 const GUIDE_LIST_CACHE = new Map<string, { at: number; items: string[] }>();
 
-function cachedGuideList(key: string, loader: () => string[]): string[] {
+export function invalidateWorkspaceGuideLists(cwd?: string): void {
+	if (cwd === undefined) {
+		GUIDE_LIST_CACHE.clear();
+		return;
+	}
+	const suffix = `:${cwd}`;
+	for (const key of GUIDE_LIST_CACHE.keys()) {
+		if (key.endsWith(suffix)) GUIDE_LIST_CACHE.delete(key);
+	}
+}
+
+function cachedGuideList(key: string, loader: () => string[], fresh = false): string[] {
 	const now = Date.now();
-	const hit = GUIDE_LIST_CACHE.get(key);
-	if (hit && now - hit.at < GUIDE_LIST_TTL_MS) return hit.items;
+	if (!fresh) {
+		const hit = GUIDE_LIST_CACHE.get(key);
+		if (hit && now - hit.at < GUIDE_LIST_TTL_MS) return [...hit.items];
+	}
 	const items = loader();
 	if (GUIDE_LIST_CACHE.size >= 48) {
 		const oldest = GUIDE_LIST_CACHE.keys().next().value;
 		if (oldest !== undefined) GUIDE_LIST_CACHE.delete(oldest);
 	}
 	GUIDE_LIST_CACHE.set(key, { at: now, items });
-	return items;
+	return [...items];
 }
 
-export function listWorkspaceRunSlugs(cwd: string): string[] {
+export function listWorkspaceRunSlugs(cwd: string, options?: { fresh?: boolean }): string[] {
 	return cachedGuideList(`run:${cwd}`, () => {
 		try {
 			const plansDir = join(cwd, "outputs", ".plans");
@@ -568,10 +581,10 @@ export function listWorkspaceRunSlugs(cwd: string): string[] {
 		} catch {
 			return [];
 		}
-	});
+	}, Boolean(options?.fresh));
 }
 
-export function listWorkspaceOutputSlugs(cwd: string): string[] {
+export function listWorkspaceOutputSlugs(cwd: string, options?: { fresh?: boolean }): string[] {
 	return cachedGuideList(`out:${cwd}`, () => {
 		try {
 			const outputsDir = join(cwd, "outputs");
@@ -589,10 +602,10 @@ export function listWorkspaceOutputSlugs(cwd: string): string[] {
 		} catch {
 			return [];
 		}
-	});
+	}, Boolean(options?.fresh));
 }
 
-export function listWorkspaceThesisSlugs(cwd: string): string[] {
+export function listWorkspaceThesisSlugs(cwd: string, options?: { fresh?: boolean }): string[] {
 	return cachedGuideList(`tez:${cwd}`, () => {
 		try {
 			const tezDir = join(cwd, "outputs", ".tez");
@@ -607,7 +620,7 @@ export function listWorkspaceThesisSlugs(cwd: string): string[] {
 		} catch {
 			return [];
 		}
-	});
+	}, Boolean(options?.fresh));
 }
 
 const DOCUMENT_EXTENSIONS = new Set([".md", ".pdf", ".txt"]);
@@ -644,7 +657,7 @@ function collectDocumentsInDir(
 	}
 }
 
-export function listWorkspaceDocuments(cwd: string): string[] {
+export function listWorkspaceDocuments(cwd: string, options?: { fresh?: boolean }): string[] {
 	return cachedGuideList(`doc:${cwd}`, () => {
 		try {
 			const results: string[] = [];
@@ -658,5 +671,5 @@ export function listWorkspaceDocuments(cwd: string): string[] {
 		} catch {
 			return [];
 		}
-	});
+	}, Boolean(options?.fresh));
 }

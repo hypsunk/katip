@@ -721,7 +721,7 @@ export function resolveKatipToolRenderer(toolName: string): ToolRenderers | unde
 	if (toolName === SUBAGENT_TOOL_NAME) created = createSubagentToolRenderer();
 	else if (BUILTIN_TOOL_NAMES.has(toolName)) created = createBuiltinToolRenderer(toolName);
 	else if (WEB_DOC_TOOL_NAMES.has(toolName)) created = createWebDocToolRenderer(toolName);
-	else if (toolName in TOOL_LABELS) created = createRendererFor(toolName);
+	else if (Object.hasOwn(TOOL_LABELS, toolName)) created = createRendererFor(toolName);
 	if (created) RENDERER_CACHE.set(toolName, created);
 	return created;
 }
