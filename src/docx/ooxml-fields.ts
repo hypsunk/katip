@@ -67,17 +67,29 @@ export function sanitizeBookmarkId(raw: string): string {
 	return (cleaned || "katip_ref").slice(0, 40);
 }
 
+function hasAnyStyleKey(style: OoxmlFieldRunStyle): boolean {
+	return (
+		style.font !== undefined ||
+		style.size !== undefined ||
+		style.color !== undefined ||
+		style.bold !== undefined ||
+		style.italics !== undefined ||
+		style.underline !== undefined
+	);
+}
+
 function buildComplexFieldRuns(
 	instruction: string,
 	fallbackText: string,
 	style: OoxmlFieldRunStyle = {},
 ): TextRun[] {
+	const styled = hasAnyStyleKey(style);
 	return [
-		new TextRun({ ...style, children: [new FieldCharComponent("begin")] }),
-		new TextRun({ ...style, children: [new InstrTextComponent(` ${instruction.trim()} `)] }),
-		new TextRun({ ...style, children: [new FieldCharComponent("separate")] }),
-		new TextRun({ text: fallbackText, ...style }),
-		new TextRun({ ...style, children: [new FieldCharComponent("end")] }),
+		new TextRun(styled ? { ...style, children: [new FieldCharComponent("begin")] } : { children: [new FieldCharComponent("begin")] }),
+		new TextRun({ children: [new InstrTextComponent(` ${instruction.trim()} `)] }),
+		new TextRun({ children: [new FieldCharComponent("separate")] }),
+		new TextRun(styled ? { text: fallbackText, ...style } : { text: fallbackText }),
+		new TextRun({ children: [new FieldCharComponent("end")] }),
 	];
 }
 
@@ -146,7 +158,51 @@ export function createBookmarkedCaptionParagraph(options: BookmarkedCaptionOptio
 }
 
 const CROSS_REF_RE = /(?<![\p{L}\p{N}_])(Tablo|Şekil)\s+(\d+)(?!\d)/giu;
+const HAS_CROSS_REF_CANDIDATE_RE = /(?:tablo|şekil)\s+\d/iu;
 const SKIP_SPAN_RE = /`[^`]+`|\]\([^)]*\)/gu;
+
+interface CachedTargetMaps {
+	tablesRef: CrossReferenceTargets["tables"];
+	figuresRef: CrossReferenceTargets["figures"];
+	tablesLen: number;
+	figuresLen: number;
+	tableMap: Map<number, string>;
+	figureMap: Map<number, string>;
+}
+
+const targetMapsCache = new WeakMap<CrossReferenceTargets, CachedTargetMaps>();
+
+function getTargetMaps(targets: CrossReferenceTargets): { tableMap: Map<number, string>; figureMap: Map<number, string> } {
+	const tables = targets.tables;
+	const figures = targets.figures;
+	const tablesLen = tables?.length ?? 0;
+	const figuresLen = figures?.length ?? 0;
+	const cached = targetMapsCache.get(targets);
+	if (
+		cached &&
+		cached.tablesRef === tables &&
+		cached.figuresRef === figures &&
+		cached.tablesLen === tablesLen &&
+		cached.figuresLen === figuresLen
+	) {
+		return cached;
+	}
+	const tableMap = new Map<number, string>();
+	if (tables) {
+		for (const t of tables) {
+			if (Number.isFinite(t.number) && t.bookmarkId) tableMap.set(t.number, t.bookmarkId);
+		}
+	}
+	const figureMap = new Map<number, string>();
+	if (figures) {
+		for (const f of figures) {
+			if (Number.isFinite(f.number) && f.bookmarkId) figureMap.set(f.number, f.bookmarkId);
+		}
+	}
+	const entry: CachedTargetMaps = { tablesRef: tables, figuresRef: figures, tablesLen, figuresLen, tableMap, figureMap };
+	targetMapsCache.set(targets, entry);
+	return entry;
+}
 
 function pushTextToken(tokens: CrossReferenceToken[], chunk: string): void {
 	if (!chunk) return;
@@ -165,7 +221,8 @@ function scanPlainSegmentForRefs(
 	let lastIndex = 0;
 	let match: RegExpExecArray | null;
 	while ((match = CROSS_REF_RE.exec(segment)) !== null) {
-		const isTable = match[1].toLocaleLowerCase("tr-TR") === "tablo";
+		const c0 = match[1].charCodeAt(0);
+		const isTable = c0 === 84 || c0 === 116; // 'T' | 't'
 		const num = Number.parseInt(match[2], 10);
 		const bookmarkId = isTable ? tableMap.get(num) : figureMap.get(num);
 		if (!bookmarkId) continue;
@@ -182,13 +239,15 @@ function scanPlainSegmentForRefs(
  */
 export function tokenizeCrossReferences(text: string, targets: CrossReferenceTargets): CrossReferenceToken[] {
 	if (!text) return [];
-	const tableMap = new Map<number, string>();
-	for (const t of targets.tables ?? []) if (Number.isFinite(t.number) && t.bookmarkId) tableMap.set(t.number, t.bookmarkId);
-	const figureMap = new Map<number, string>();
-	for (const f of targets.figures ?? []) if (Number.isFinite(f.number) && f.bookmarkId) figureMap.set(f.number, f.bookmarkId);
+	const { tableMap, figureMap } = getTargetMaps(targets);
 	if (tableMap.size === 0 && figureMap.size === 0) return [{ type: "text", text }];
+	if (!HAS_CROSS_REF_CANDIDATE_RE.test(text)) return [{ type: "text", text }];
 
 	const tokens: CrossReferenceToken[] = [];
+	if (!text.includes("`") && !text.includes("](")) {
+		scanPlainSegmentForRefs(text, tableMap, figureMap, tokens);
+		return tokens;
+	}
 	SKIP_SPAN_RE.lastIndex = 0;
 	let cursor = 0;
 	let skipMatch: RegExpExecArray | null;
@@ -207,9 +266,19 @@ export function buildCrossReferenceRuns(
 	targets: CrossReferenceTargets,
 	style: OoxmlFieldRunStyle = {},
 ): TextRun[] {
-	return tokenizeCrossReferences(text, targets).flatMap((token) =>
-		token.type === "ref"
-			? createRefFieldRuns(token.bookmarkId, token.text, style)
-			: [new TextRun({ text: token.text, ...style })],
-	);
+	if (!text) return [];
+	if (!HAS_CROSS_REF_CANDIDATE_RE.test(text)) {
+		return [new TextRun(hasAnyStyleKey(style) ? { text, ...style } : { text })];
+	}
+	const tokens = tokenizeCrossReferences(text, targets);
+	const runs: TextRun[] = [];
+	const styled = hasAnyStyleKey(style);
+	for (const token of tokens) {
+		if (token.type === "ref") {
+			runs.push(...createRefFieldRuns(token.bookmarkId, token.text, style));
+		} else {
+			runs.push(new TextRun(styled ? { text: token.text, ...style } : { text: token.text }));
+		}
+	}
+	return runs;
 }

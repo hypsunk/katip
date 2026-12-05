@@ -14,8 +14,7 @@ import {
 	resolveActiveDocxExport,
 	setConfiguredDocxExport,
 } from "../../../dist/docx/settings.js";
-import { DOCX_EXPORT_FORMATS, type DocxExportFormat } from "../../../dist/docx/types.js";
-import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library-store.mjs";
+import { DOCX_EXPORT_FORMATS, type DocxExportFormat, type DocxIr } from "../../../dist/docx/types.js";
 import { readJsonFile, resolveWorkspaceRoot } from "../../../scripts/lib/research/workspace.mjs";
 import { resolveKatipAppRoot } from "../../research-tools/shared.js";
 import { CommandCancelledError, withCommandSpinner } from "../../research-tools/ui/command-progress.js";
@@ -150,43 +149,43 @@ async function collectSourcesForVerification(
 	slug: string | undefined,
 	reportPath: string | undefined,
 	inventoryRelPath: string | undefined,
-): Promise<unknown[]> {
+): Promise<{ entries: unknown[]; parsedIr?: DocxIr }> {
 	const root = resolveWorkspaceRoot(workspace);
 	if (inventoryRelPath) {
 		const invAbs = resolve(root, inventoryRelPath);
 		if (existsSync(invAbs)) {
 			const inv = readJsonFile(invAbs) as { sources?: unknown[]; records?: unknown[] };
 			const items = Array.isArray(inv.sources) && inv.sources.length > 0 ? inv.sources : Array.isArray(inv.records) ? inv.records : [];
-			if (items.length > 0) return items;
+			if (items.length > 0) return { entries: items };
 		}
 	}
 	try {
 		const { parseKatipWorkspace } = await import("../../../dist/docx/parser.js");
 		const ir = parseKatipWorkspace({ workspace: root, slug, reportPath });
-		if (ir.sources.length > 0) return ir.sources;
+		if (ir.sources.length > 0) return { entries: ir.sources, parsedIr: ir };
 	} catch {
 		// IR parse edilemezse yerel referans kütüphanesine düş.
 	}
-	return readReferenceLibrary(root).entries;
+	const { readReferenceLibrary } = await import("../../../scripts/lib/research/reference-library-store.mjs");
+	return { entries: readReferenceLibrary(root).entries };
 }
 
 async function formatSettingsStatus(settingsPath: string): Promise<string> {
 	const active = resolveActiveDocxExport(settingsPath);
-	const { detectDocxEngines } = await import("../../../dist/docx/registry.js");
-	const engines = detectDocxEngines(APP_ROOT);
-	const kaeuReady = engines.kaeu ? engines.kaeu.docxJsAvailable : engines.yokTez.docxJsAvailable;
+	const { checkDergiparkRuntime } = await import("../../../dist/docx/plugins/dergipark/runtime.js");
+	const dergipark = checkDergiparkRuntime(APP_ROOT);
 	return [
 		`Biçim: ${formatDocxExportLabel(active.format)}`,
 		`Profil: ${active.profile}`,
 		...(active.citationStyle ? [`Atıf stili: ${active.citationStyle}`] : []),
 		...(active.locale ? [`Dil: ${active.locale}`] : []),
 		`Teslimde otomatik üretim: ${active.autoOnDeliver ? "açık" : "kapalı"}`,
-		`KAEÜ Tez (Node docx): ${kaeuReady ? "hazır (yerleşik)" : "eksik"}`,
-		`YÖK Tez (Node docx): ${engines.yokTez.docxJsAvailable ? "hazır (yerleşik)" : "eksik"}`,
+		"KAEÜ Tez (Node docx): hazır (yerleşik)",
+		"YÖK Tez (Node docx): hazır (yerleşik)",
 		`DergiPark (Python + matplotlib): ${
-			engines.dergipark.ok
-				? `hazır (Python ${engines.dergipark.pythonVersion ?? "?"})`
-				: `eksik (${engines.dergipark.installHint ?? "pip install python-docx lxml matplotlib"})`
+			dergipark.ok
+				? `hazır (Python ${dergipark.pythonVersion ?? "?"})`
+				: `eksik (${dergipark.installHint ?? "pip install python-docx lxml matplotlib"})`
 		}`,
 	].join("\n");
 }
@@ -266,6 +265,20 @@ function scanMarkdownSlugs(dir: string): string[] {
 	} catch {
 		return [];
 	}
+}
+
+const SLUG_COMPLETION_TTL_MS = 2_000;
+const slugCompletionCache = new Map<string, { expiresAt: number; entries: SlugEntry[] }>();
+
+function getCachedWorkspaceSlugsForCompletion(workspace: string, thesisOnly: boolean): SlugEntry[] {
+	const key = `${workspace}\0${thesisOnly ? "1" : "0"}`;
+	const now = Date.now();
+	const cached = slugCompletionCache.get(key);
+	if (cached && cached.expiresAt > now) return cached.entries;
+	const entries = listWorkspaceDocxSlugs(workspace, thesisOnly);
+	if (slugCompletionCache.size >= 16) slugCompletionCache.clear();
+	slugCompletionCache.set(key, { expiresAt: now + SLUG_COMPLETION_TTL_MS, entries });
+	return entries;
 }
 
 export function listWorkspaceDocxSlugs(workspace: string, thesisOnly = false): SlugEntry[] {
@@ -391,7 +404,7 @@ function getDocxArgumentCompletions(prefix: string, cwd = process.cwd()) {
 					description: "DOCX biçim, profil, stil ve otomatik üretim ayarlarını yönetir",
 				});
 			}
-			for (const entry of listWorkspaceDocxSlugs(cwd, completedTokens.includes("--tez"))) {
+			for (const entry of getCachedWorkspaceSlugsForCompletion(cwd, completedTokens.includes("--tez"))) {
 				if (!query || entry.slug.toLowerCase().startsWith(query)) {
 					items.push({
 						value: `${basePrefix}${entry.slug}`,
@@ -460,11 +473,11 @@ async function handleDocxSettingsCommand(pi: ExtensionAPI, args: string, ctx: Co
 	const trimmed = rawTrimmed.toLowerCase();
 
 	if (!rawTrimmed) {
-		const current = getConfiguredDocxExport(settingsPath);
 		if (!ctx.hasUI) {
 			ctx.ui.notify(await formatSettingsStatus(settingsPath), "info");
 			return;
 		}
+		const current = getConfiguredDocxExport(settingsPath);
 		const selectedFormat = await selectOption<DocxExportFormat>(
 			ctx,
 			"DOCX dışa aktarma biçimi seçin",
@@ -671,6 +684,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 		description: "Yayınlanmış literatür veya tez çıktısını KAEÜ Tez, YÖK Tez ve/veya DergiPark DOCX biçiminde dışa aktarır; `/docx ayar` ile DOCX ayarlarını yönetir.",
 		getArgumentCompletions: (prefix) => getDocxArgumentCompletions(prefix, activeCwd ?? process.cwd()),
 		handler: async (args, ctx) => {
+			slugCompletionCache.clear();
 			if (ctx?.cwd) activeCwd = ctx.cwd;
 			const trimmedArgs = args.trim();
 			const ayarMatch = /^ayar(?:\s+([\s\S]*))?$/iu.exec(trimmedArgs);
@@ -759,6 +773,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 
 				let hasExplicitProfile = Boolean(profile);
 				let liveIntegrityReport: Awaited<ReturnType<typeof import("../../../scripts/lib/research/verify-gate.mjs")["verifySourcesGate"]>>["report"] | undefined;
+				let verifiedIr: DocxIr | undefined;
 
 				if (parsed.thesisMode && parsed.slug) {
 					const [{ assembleThesis }, { restoreThesisInventoryIntegrity, snapshotThesisInventoryIntegrity }] = await Promise.all([
@@ -785,10 +800,11 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 				}
 
 				if (parsed.verify) {
-					const [entries, { verifySourcesGate }] = await Promise.all([
+					const [{ entries, parsedIr }, { verifySourcesGate }] = await Promise.all([
 						collectSourcesForVerification(ctx.cwd, parsed.slug, reportPath, assembledInventoryPath),
 						import("../../../scripts/lib/research/verify-gate.mjs"),
 					]);
+					verifiedIr = parsedIr;
 					const gate = await withCommandSpinner(
 						ctx,
 						{ title: "DOCX kaynakçası doğrulanıyor", detail: `${entries.length} kayıt` },
@@ -821,6 +837,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 					workspace: ctx.cwd,
 					slug: parsed.slug,
 					reportPath,
+					...(verifiedIr ? { ir: verifiedIr } : {}),
 					outDir: parsed.outDir,
 					formats: plugins,
 					appRoot: APP_ROOT,
@@ -887,6 +904,7 @@ export function registerDocxCommands(pi: ExtensionAPI): void {
 		description: "DOCX biçimini, tez profilini, atıf stilini, dilini, motor durumunu ve yerleşik profilleri yönetir (/docx ayar takma adı).",
 		getArgumentCompletions: getDocxSettingsArgumentCompletions,
 		handler: async (args, ctx) => {
+			slugCompletionCache.clear();
 			if (ctx?.cwd) activeCwd = ctx.cwd;
 			await handleDocxSettingsCommand(pi, args, ctx);
 		},

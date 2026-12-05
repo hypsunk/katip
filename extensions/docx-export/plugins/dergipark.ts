@@ -57,7 +57,7 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 			"DergiPark / TR Dizin biçimli makale DOCX ve PRISMA 2020 PNG üretmek için `katip_docx_dergipark` aracını kullanın.",
 		parameters: DERGIPARK_PARAMS,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const { checkDergiparkRuntime } = await import("../../../dist/docx/plugins/dergipark/index.js");
+			const { checkDergiparkRuntime } = await import("../../../dist/docx/plugins/dergipark/runtime.js");
 			const runtime = checkDergiparkRuntime(APP_ROOT);
 			if (!runtime.ok) {
 				const message = runtime.installHint ?? "DergiPark dışa aktarma için Python çalışma zamanı hazır değil.";
@@ -81,6 +81,7 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 			const active = resolveActiveDocxExport(resolve(getAgentDir(), "settings.json"));
 			let integrityReport: Awaited<ReturnType<typeof import("../../../scripts/lib/research/verify-gate.mjs")["verifySourcesGate"]>>["report"] | undefined;
 			let formatIntegrityReportTurkish: ((report: NonNullable<typeof integrityReport>) => string) | undefined;
+			let parsedIr: import("../../../dist/docx/types.js").DocxIr | undefined;
 			if (params.verify) {
 				const [{ parseKatipWorkspace }, { verifySourcesGate }, doiIntegrity] = await Promise.all([
 					import("../../../dist/docx/parser.js"),
@@ -88,8 +89,8 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 					import("../../../scripts/lib/research/doi-integrity.mjs"),
 				]);
 				formatIntegrityReportTurkish = doiIntegrity.formatIntegrityReportTurkish;
-				const ir = parseKatipWorkspace({ workspace: ctx.cwd, slug: params.slug, reportPath: params.reportPath });
-				const gate = await verifySourcesGate(ir.sources, {
+				parsedIr = parseKatipWorkspace({ workspace: ctx.cwd, slug: params.slug, reportPath: params.reportPath });
+				const gate = await verifySourcesGate(parsedIr.sources, {
 					strict: Boolean(params.strict),
 					offlineOnly: Boolean(params.offlineOnly),
 					signal: _signal,
@@ -112,6 +113,7 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 					workspace: ctx.cwd,
 					slug: params.slug,
 					reportPath: params.reportPath,
+					...(parsedIr ? { ir: parsedIr } : {}),
 					formats: ["dergipark"],
 					...(tempDir ? { outDir: tempDir } : {}),
 					appRoot: APP_ROOT,

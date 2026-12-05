@@ -9,16 +9,16 @@ import {
 } from "docx";
 
 import { formatBibliography, normalizeCitationStyle, normalizeCslLocale } from "../../../../scripts/lib/research/csl-formatter.mjs";
-import { postProcessDocx, validateDocx } from "../../ooxml.js";
+import { postProcessDocxBuffer, validateDocxBuffer } from "../../ooxml.js";
 import { createSeqFieldRuns, sanitizeBookmarkId, type CrossReferenceTargets } from "../../ooxml-fields.js";
 import { runYokTezPreflight } from "../../preflight.js";
 import type { DocxProfile } from "../../profiles.js";
 import type { DocxBlock, DocxIr, DocxPluginExportResult, DocxSection, DocxSource } from "../../types.js";
 import {
-	buildThreeLineTable, createBodyParagraph, createYokTheme, detectImageMeta,
+	buildThreeLineTable, compactRunStyle, createBodyParagraph, createYokTheme, detectImageMeta,
 	ensureTrailingPeriod, extractSymbolsAndAbbreviations, findPrismaImageIfPresent, formatIntegrityCountsLine, parseInlineRuns,
-	parseProvenanceSummary, parseVerificationSummary, resolveFigurePath, stripLeadingHeadingNumber, toTurkishTitleCase,
-	type ProvenanceSummary, type VerificationSummary, type YokTheme,
+	parseProvenanceSummary, parseVerificationSummary, preloadFigureAssets, resolveFigurePath, stripLeadingHeadingNumber, toTurkishTitleCase,
+	type PreloadedFigureAsset, type ProvenanceSummary, type VerificationSummary, type YokTheme,
 } from "./helpers.js";
 import type { ExportYokTezDocxOptions } from "./index.js";
 
@@ -67,8 +67,13 @@ const foldI = (s: string) => s.trim().toLocaleLowerCase("tr-TR").replace(/ı/gu,
 const upperUnlessPlaceholder = (s: string) => (s.startsWith("[") && s.endsWith("]") ? s : s.toLocaleUpperCase("tr-TR"));
 
 function run(text: string, theme: YokTheme, opts: { size?: number; bold?: boolean; italics?: boolean; underline?: boolean } = {}): TextRun {
+	const style = compactRunStyle(
+		{ font: theme.fontBody, size: opts.size ?? 24, bold: opts.bold, italics: opts.italics, color: BLACK },
+		theme,
+	);
 	return new TextRun({
-		text, font: theme.fontBody, size: opts.size ?? 24, bold: opts.bold, italics: opts.italics, color: BLACK,
+		text,
+		...style,
 		...(opts.underline ? { underline: { type: UnderlineType.SINGLE } } : {}),
 	});
 }
@@ -329,11 +334,18 @@ function organizeIntoKaeuChapters(ir: DocxIr, outPath: string, workspace?: strin
 		for (const sub of chap.subsections) scan(sub.blocks, sub.title);
 	}
 
-	const prismaImg = findPrismaImageIfPresent(ir, outPath, workspace);
-	for (const fig of ir.figures ?? []) {
-		if (figureEntries.some((e) => e.globalNumber === fig.number)) continue;
+	const seenFigureGlobals = new Set<number>(figureEntries.map((e) => e.globalNumber));
+	const figCountByChap = new Map<number, number>();
+	for (const e of figureEntries) figCountByChap.set(e.chapterNum, (figCountByChap.get(e.chapterNum) ?? 0) + 1);
+	const irFigures = ir.figures ?? [];
+	const needsPrismaImg = irFigures.some((fig) => !seenFigureGlobals.has(fig.number) && !fig.imagePath);
+	const prismaImg = needsPrismaImg ? findPrismaImageIfPresent(ir, outPath, workspace) : "";
+	for (const fig of irFigures) {
+		if (seenFigureGlobals.has(fig.number)) continue;
+		seenFigureGlobals.add(fig.number);
 		const chap = chapters[(fig.sectionTitle ? classifySectionToChapter(fig.sectionTitle) : 3) - 1] ?? chapters[2];
-		const seq = figureEntries.filter((e) => e.chapterNum === chap.num).length + 1;
+		const seq = (figCountByChap.get(chap.num) ?? 0) + 1;
+		figCountByChap.set(chap.num, seq);
 		const entry: KaeuCaptionEntry = {
 			kind: "Şekil", chapterNum: chap.num, seq, label: `Şekil ${chap.num}.${seq}`,
 			globalNumber: fig.number, caption: fig.caption, wide: false,
@@ -457,18 +469,32 @@ function buildRomanFrontSection(ir: DocxIr, meta: KaeuMeta, tableEntries: KaeuCa
 	};
 }
 
-function buildKaeuFigure(entry: KaeuCaptionEntry, theme: YokTheme, ir: DocxIr, outPath: string, workspace?: string): Paragraph[] {
-	const resolved = entry.imagePath ? resolveFigurePath(entry.imagePath, ir, outPath, workspace) : null;
+function buildKaeuFigure(
+	entry: KaeuCaptionEntry,
+	theme: YokTheme,
+	ir: DocxIr,
+	outPath: string,
+	workspace?: string,
+	preloaded?: ReadonlyMap<string, PreloadedFigureAsset | null>,
+): Paragraph[] {
+	const rawKey = entry.imagePath?.trim() ?? "";
+	let asset: PreloadedFigureAsset | null | undefined = rawKey && preloaded?.has(rawKey) ? preloaded.get(rawKey) : undefined;
+	if (asset === undefined) {
+		const resolved = rawKey ? resolveFigurePath(rawKey, ir, outPath, workspace) : null;
+		if (resolved) {
+			try {
+				const data = readFileSync(resolved);
+				const img = detectImageMeta(data, resolved);
+				asset = img ? { resolvedPath: resolved, data, meta: img } : null;
+			} catch { asset = null; }
+		} else {
+			asset = null;
+		}
+	}
 	let visual: Paragraph | null = null;
-	if (resolved) {
-		try {
-			const data = readFileSync(resolved);
-			const img = detectImageMeta(data, resolved);
-			if (img) {
-				const scale = Math.min(1, 470 / img.width, 520 / img.height);
-				visual = para([new ImageRun({ type: img.type, data, transformation: { width: Math.max(80, Math.round(img.width * scale)), height: Math.max(60, Math.round(img.height * scale)) } })], { align: AlignmentType.CENTER, before: 160, after: 80, keepNext: true });
-			}
-		} catch { visual = null; }
+	if (asset) {
+		const scale = Math.min(1, 470 / asset.meta.width, 520 / asset.meta.height);
+		visual = para([new ImageRun({ type: asset.meta.type, data: asset.data, transformation: { width: Math.max(80, Math.round(asset.meta.width * scale)), height: Math.max(60, Math.round(asset.meta.height * scale)) } })], { align: AlignmentType.CENTER, before: 160, after: 80, keepNext: true });
 	}
 	if (!visual) {
 		const b = { style: BorderStyle.SINGLE, size: 4, color: BLACK, space: 6 };
@@ -563,6 +589,7 @@ function buildKaeuBodyAndBackSections(
 	tableEntryByBlock: WeakMap<object, KaeuCaptionEntry>, figureEntryByBlock: WeakMap<object, KaeuCaptionEntry>,
 	targets: CrossReferenceTargets, verificationInfo: VerificationSummary, provenanceInfo: ProvenanceSummary,
 	theme: YokTheme, citationStyle: string, locale: string, outPath: string, workspace?: string,
+	preloadedFigures?: ReadonlyMap<string, PreloadedFigureAsset | null>,
 ): ISectionOptions[] {
 	const sections: ISectionOptions[] = [];
 	const footer = buildKaeuFooter(theme);
@@ -600,7 +627,7 @@ function buildKaeuBodyAndBackSections(
 				}
 			} else if (block.type === "figure") {
 				const entry = figureEntryByBlock.get(block);
-				if (entry) portraitChildren.push(...buildKaeuFigure(entry, theme, ir, outPath, workspace));
+				if (entry) portraitChildren.push(...buildKaeuFigure(entry, theme, ir, outPath, workspace, preloadedFigures));
 			} else if (block.type === "table") {
 				const entry = tableEntryByBlock.get(block);
 				const nextBlock = blocks[i + 1];
@@ -625,7 +652,7 @@ function buildKaeuBodyAndBackSections(
 			portraitChildren.push(createKaeuSubHeading(2, `${subPrefix}.`, stripLeadingHeadingNumber(sub.title), theme));
 			renderBlocks(sub.blocks, subPrefix, true);
 		});
-		for (const fig of chap.figures) portraitChildren.push(...buildKaeuFigure(fig, theme, ir, outPath, workspace));
+		for (const fig of chap.figures) portraitChildren.push(...buildKaeuFigure(fig, theme, ir, outPath, workspace, preloadedFigures));
 	}
 
 	portraitChildren.push(
@@ -643,11 +670,15 @@ function buildKaeuBodyAndBackSections(
  */
 export async function exportKaeuDocx(options: ExportKaeuDocxOptions): Promise<DocxPluginExportResult> {
 	const { ir, outPath, profile: activeProfile, citationStyle: activeCitationStyle, locale: activeLocale } = options;
-	const theme = createYokTheme(activeProfile);
+	const theme = createYokTheme(activeProfile, BLACK);
 	const meta = extractKaeuMeta(ir);
 	const resolvedOut = resolve(outPath);
 	const { chapters, tableEntries, figureEntries, tableEntryByBlock, figureEntryByBlock, targets } =
 		organizeIntoKaeuChapters(ir, resolvedOut, options.workspace);
+	const figPathsToPreload = figureEntries.map((f) => f.imagePath).filter((p): p is string => Boolean(p));
+	const preloadedFigures = figPathsToPreload.length > 0
+		? await preloadFigureAssets(figPathsToPreload, ir, resolvedOut, options.workspace)
+		: undefined;
 
 	const doc = new Document({
 		creator: meta.authorNoTitle || "KATIP — Yapay Zekâ Araştırmacısı",
@@ -659,7 +690,7 @@ export async function exportKaeuDocx(options: ExportKaeuDocxOptions): Promise<Do
 		styles: {
 			default: {
 				document: {
-					run: { font: theme.fontBody, size: theme.twips.bodySizeHalfPt, color: BLACK },
+					run: { font: theme.fontBody, size: theme.twips.bodySizeHalfPt, color: BLACK, language: { value: activeLocale } },
 					paragraph: { alignment: AlignmentType.JUSTIFIED, spacing: { before: activeProfile.paragraph.spacingBeforeTwip, after: activeProfile.paragraph.spacingAfterTwip, line: theme.twips.lineTwip, lineRule: LineRuleType.AUTO } },
 				},
 			},
@@ -672,14 +703,15 @@ export async function exportKaeuDocx(options: ExportKaeuDocxOptions): Promise<Do
 		sections: [
 			buildUnnumberedFrontSection(ir, meta, theme),
 			buildRomanFrontSection(ir, meta, tableEntries, figureEntries, theme),
-			...buildKaeuBodyAndBackSections(ir, meta, chapters, tableEntryByBlock, figureEntryByBlock, targets, parseVerificationSummary(ir.verificationRaw, ir.integrityReport), parseProvenanceSummary(ir.provenanceRaw, ir.sources, ir.integrityReport), theme, activeCitationStyle, activeLocale, resolvedOut, options.workspace),
+			...buildKaeuBodyAndBackSections(ir, meta, chapters, tableEntryByBlock, figureEntryByBlock, targets, parseVerificationSummary(ir.verificationRaw, ir.integrityReport), parseProvenanceSummary(ir.provenanceRaw, ir.sources, ir.integrityReport), theme, activeCitationStyle, activeLocale, resolvedOut, options.workspace, preloadedFigures),
 		],
 	});
 
 	mkdirSync(dirname(resolvedOut), { recursive: true });
-	writeFileSync(resolvedOut, await Packer.toBuffer(doc));
-	await postProcessDocx(resolvedOut, { updateFields: true, lang: activeLocale });
-	const validation = await validateDocx(resolvedOut);
+	const packed = await Packer.toBuffer(doc);
+	const { buffer: finalBuffer } = await postProcessDocxBuffer(packed, { updateFields: true, lang: activeLocale });
+	writeFileSync(resolvedOut, finalBuffer);
+	const validation = await validateDocxBuffer(finalBuffer);
 	const preflightReport = options.preflight ? runYokTezPreflight(ir, activeProfile) : undefined;
 	const baseWarnings = validation.errors.length > 0 ? validation.errors : [];
 	const mergedWarnings = preflightReport

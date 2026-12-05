@@ -147,15 +147,75 @@ function parseQuickScanBibLine(rawItem: string, idx: number, hint?: TableRowHint
 	};
 }
 
-function findInventoryMatch(src: DocxSource, records: QuickScanInventoryRecord[]): QuickScanInventoryRecord | undefined {
-	const doi = src.doi?.toLowerCase(), arxiv = src.arxivId?.toLowerCase(), url = src.url ? normUrl(src.url) : null, key = normTitle(src.title);
-	return (
-		(doi && records.find((r) => typeof r.doi === "string" && r.doi.toLowerCase() === doi)) ||
-		(src.pmid && records.find((r) => r.pmid === src.pmid)) ||
-		(arxiv && records.find((r) => typeof r.arxivId === "string" && r.arxivId.toLowerCase() === arxiv)) ||
-		(url && records.find((r) => (typeof r.doiUrl === "string" && normUrl(r.doiUrl) === url) || (typeof r.url === "string" && normUrl(r.url) === url))) ||
-		(key ? records.find((r) => typeof r.title === "string" && normTitle(r.title) === key && (src.year === null || r.year === src.year)) : undefined)
-	);
+interface QuickScanInventoryIndex {
+	byDoi: Map<string, QuickScanInventoryRecord>;
+	byPmid: Map<unknown, QuickScanInventoryRecord>;
+	byArxiv: Map<string, QuickScanInventoryRecord>;
+	byUrl: Map<string, QuickScanInventoryRecord>;
+	byTitle: Map<string, QuickScanInventoryRecord[]>;
+}
+
+function buildInventoryIndex(records: QuickScanInventoryRecord[]): QuickScanInventoryIndex {
+	const byDoi = new Map<string, QuickScanInventoryRecord>();
+	const byPmid = new Map<unknown, QuickScanInventoryRecord>();
+	const byArxiv = new Map<string, QuickScanInventoryRecord>();
+	const byUrl = new Map<string, QuickScanInventoryRecord>();
+	const byTitle = new Map<string, QuickScanInventoryRecord[]>();
+	for (const r of records) {
+		if (typeof r.doi === "string") {
+			const k = r.doi.toLowerCase();
+			if (k && !byDoi.has(k)) byDoi.set(k, r);
+		}
+		if (r.pmid && !byPmid.has(r.pmid)) byPmid.set(r.pmid, r);
+		if (typeof r.arxivId === "string") {
+			const k = r.arxivId.toLowerCase();
+			if (k && !byArxiv.has(k)) byArxiv.set(k, r);
+		}
+		if (typeof r.doiUrl === "string") {
+			const k = normUrl(r.doiUrl);
+			if (k && !byUrl.has(k)) byUrl.set(k, r);
+		}
+		if (typeof r.url === "string") {
+			const k = normUrl(r.url);
+			if (k && !byUrl.has(k)) byUrl.set(k, r);
+		}
+		if (typeof r.title === "string") {
+			const k = normTitle(r.title);
+			if (k) {
+				const bucket = byTitle.get(k);
+				if (bucket) bucket.push(r);
+				else byTitle.set(k, [r]);
+			}
+		}
+	}
+	return { byDoi, byPmid, byArxiv, byUrl, byTitle };
+}
+
+function findInventoryMatchIndexed(src: DocxSource, index: QuickScanInventoryIndex): QuickScanInventoryRecord | undefined {
+	if (src.doi) {
+		const hit = index.byDoi.get(src.doi.toLowerCase());
+		if (hit) return hit;
+	}
+	if (src.pmid) {
+		const hit = index.byPmid.get(src.pmid);
+		if (hit) return hit;
+	}
+	if (src.arxivId) {
+		const hit = index.byArxiv.get(src.arxivId.toLowerCase());
+		if (hit) return hit;
+	}
+	if (src.url) {
+		const hit = index.byUrl.get(normUrl(src.url));
+		if (hit) return hit;
+	}
+	const key = normTitle(src.title);
+	if (!key) return undefined;
+	const bucket = index.byTitle.get(key);
+	if (!bucket) return undefined;
+	for (const r of bucket) {
+		if (src.year === null || r.year === src.year) return r;
+	}
+	return undefined;
 }
 
 /** Hızlı tarama `## Kaynakça` girdilerini ayrıştırır ve envanterdeki tüm elenmemiş kayıtları yığmaz. */
@@ -165,9 +225,10 @@ export function parseQuickScanSources(sections: DocxSection[], inventoryRecords?
 	if (!listBlock || listBlock.type !== "list") return [];
 	const hints = extractResultTableHints(sections);
 	const recs = Array.isArray(inventoryRecords) ? (inventoryRecords as QuickScanInventoryRecord[]) : [];
+	const index = recs.length > 0 ? buildInventoryIndex(recs) : null;
 	return listBlock.items.map((item, idx) => {
 		const parsed = parseQuickScanBibLine(item, idx, hints.get(idx + 1));
-		const rec = recs.length > 0 ? findInventoryMatch(parsed, recs) : undefined;
+		const rec = index ? findInventoryMatchIndexed(parsed, index) : undefined;
 		if (!rec) return parsed;
 		const authors = Array.isArray(rec.authors) ? rec.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0) : [];
 		return {

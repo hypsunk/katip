@@ -1,0 +1,303 @@
+import { crc32, deflateRawSync, inflateRawSync } from "node:zlib";
+
+const EOCD_SIG = 0x06054b50;
+const CD_SIG = 0x02014b50;
+const LFH_SIG = 0x04034b50;
+const FLAG_ENCRYPTED = 0x0001;
+const FLAG_DATA_DESCRIPTOR = 0x0008;
+const FLAG_UTF8 = 0x0800;
+const METHOD_STORE = 0;
+const METHOD_DEFLATE = 8;
+
+interface CdEntry {
+	name: string;
+	flags: number;
+	method: number;
+	compSize: number;
+	uncompSize: number;
+	localOff: number;
+	cdStart: number;
+	cdLen: number;
+	dataStart: number;
+}
+
+function findEocdOffset(buf: Buffer): number {
+	const minOff = Math.max(0, buf.length - 65557);
+	for (let i = buf.length - 22; i >= minOff; i -= 1) {
+		if (buf.readUInt32LE(i) === EOCD_SIG) {
+			const commentLen = buf.readUInt16LE(i + 20);
+			if (i + 22 + commentLen === buf.length) return i;
+		}
+	}
+	return -1;
+}
+
+/**
+ * Parses PKZIP central directory entries when standard (non-ZIP64, non-encrypted, STORE/DEFLATE).
+ * Returns `null` to signal caller should fall back to JSZip for exotic/ZIP64 archives.
+ * Throws if `buf` is clearly not a ZIP archive.
+ */
+function parseStandardZip(buf: Buffer): CdEntry[] | null {
+	if (buf.length < 22) throw new Error("Geçersiz ZIP: dosya çok kısa.");
+	const eocdOff = findEocdOffset(buf);
+	if (eocdOff === -1) throw new Error("Can't find end of central directory.");
+
+	const diskNo = buf.readUInt16LE(eocdOff + 4);
+	const cdDisk = buf.readUInt16LE(eocdOff + 6);
+	const cdCount = buf.readUInt16LE(eocdOff + 10);
+	const cdSize = buf.readUInt32LE(eocdOff + 12);
+	const cdOffset = buf.readUInt32LE(eocdOff + 16);
+
+	if (
+		diskNo !== 0 ||
+		cdDisk !== 0 ||
+		cdCount === 0xffff ||
+		cdSize === 0xffffffff ||
+		cdOffset === 0xffffffff
+	) {
+		return null;
+	}
+	if (cdOffset + cdSize > eocdOff) return null;
+
+	const entries: CdEntry[] = [];
+	let pos = cdOffset;
+	for (let i = 0; i < cdCount; i += 1) {
+		if (pos + 46 > eocdOff || buf.readUInt32LE(pos) !== CD_SIG) return null;
+		const flags = buf.readUInt16LE(pos + 8);
+		const method = buf.readUInt16LE(pos + 10);
+		const compSize = buf.readUInt32LE(pos + 20);
+		const uncompSize = buf.readUInt32LE(pos + 24);
+		const nameLen = buf.readUInt16LE(pos + 28);
+		const extraLen = buf.readUInt16LE(pos + 30);
+		const commentLen = buf.readUInt16LE(pos + 32);
+		const localOff = buf.readUInt32LE(pos + 42);
+		const cdLen = 46 + nameLen + extraLen + commentLen;
+		if (pos + cdLen > eocdOff) return null;
+		if (
+			(flags & FLAG_ENCRYPTED) !== 0 ||
+			(method !== METHOD_STORE && method !== METHOD_DEFLATE) ||
+			compSize === 0xffffffff ||
+			uncompSize === 0xffffffff ||
+			localOff === 0xffffffff
+		) {
+			return null;
+		}
+		if (localOff + 30 > cdOffset || buf.readUInt32LE(localOff) !== LFH_SIG) return null;
+		const lNameLen = buf.readUInt16LE(localOff + 26);
+		const lExtraLen = buf.readUInt16LE(localOff + 28);
+		const dataStart = localOff + 30 + lNameLen + lExtraLen;
+		if (dataStart + compSize > cdOffset) return null;
+
+		const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
+		entries.push({ name, flags, method, compSize, uncompSize, localOff, cdStart: pos, cdLen, dataStart });
+		pos += cdLen;
+	}
+	return entries;
+}
+
+function inflateEntryUtf8(buf: Buffer, entry: CdEntry): string {
+	const raw = buf.subarray(entry.dataStart, entry.dataStart + entry.compSize);
+	const plain = entry.method === METHOD_STORE ? raw : inflateRawSync(raw);
+	if (plain.length !== entry.uncompSize) {
+		throw new Error(`Corrupted ZIP entry size for ${entry.name}`);
+	}
+	return plain.toString("utf8");
+}
+
+function buildNewZipEntry(name: string, contentUtf8: string, localOffset: number): { lfh: Buffer; comp: Buffer; cd: Buffer } {
+	const nameBuf = Buffer.from(name, "utf8");
+	const plain = Buffer.from(contentUtf8, "utf8");
+	const comp = deflateRawSync(plain, { level: 6 });
+	const crc = crc32(plain) >>> 0;
+
+	const lfh = Buffer.alloc(30 + nameBuf.length);
+	lfh.writeUInt32LE(LFH_SIG, 0);
+	lfh.writeUInt16LE(20, 4); // version needed 2.0
+	lfh.writeUInt16LE(FLAG_UTF8, 6);
+	lfh.writeUInt16LE(METHOD_DEFLATE, 8);
+	lfh.writeUInt32LE(crc, 14);
+	lfh.writeUInt32LE(comp.length, 18);
+	lfh.writeUInt32LE(plain.length, 22);
+	lfh.writeUInt16LE(nameBuf.length, 26);
+	nameBuf.copy(lfh, 30);
+
+	const cd = Buffer.alloc(46 + nameBuf.length);
+	cd.writeUInt32LE(CD_SIG, 0);
+	cd.writeUInt16LE(20, 4); // version made by
+	cd.writeUInt16LE(20, 6); // version needed
+	cd.writeUInt16LE(FLAG_UTF8, 8);
+	cd.writeUInt16LE(METHOD_DEFLATE, 10);
+	cd.writeUInt32LE(crc, 16);
+	cd.writeUInt32LE(comp.length, 20);
+	cd.writeUInt32LE(plain.length, 24);
+	cd.writeUInt16LE(nameBuf.length, 28);
+	cd.writeUInt32LE(localOffset, 42);
+	nameBuf.copy(cd, 46);
+
+	return { lfh, comp, cd };
+}
+
+/**
+ * Reads only the requested UTF-8 XML entries from a DOCX ZIP buffer using native C++ `node:zlib`
+ * (`inflateRawSync`), inflating each part at most once. Falls back to JSZip for ZIP64/exotic flags.
+ */
+export async function readZipEntriesFast(
+	zipBuf: Buffer,
+	requestedNames: readonly string[],
+): Promise<{ entries: Map<string, string>; fileNames: Set<string> }> {
+	const parsed = parseStandardZip(zipBuf);
+	if (parsed !== null) {
+		const wanted = new Set(requestedNames);
+		const entries = new Map<string, string>();
+		const fileNames = new Set<string>();
+		for (const item of parsed) {
+			if (item.name.endsWith("/")) continue;
+			fileNames.add(item.name);
+			if (wanted.has(item.name)) {
+				entries.set(item.name, inflateEntryUtf8(zipBuf, item));
+			}
+		}
+		return { entries, fileNames };
+	}
+
+	const { default: JSZip } = await import("jszip");
+	const zip = await JSZip.loadAsync(zipBuf);
+	const fileNames = new Set<string>();
+	for (const [name, obj] of Object.entries(zip.files)) {
+		if (!obj.dir) fileNames.add(name);
+	}
+	const entries = new Map<string, string>();
+	await Promise.all(
+		requestedNames.map(async (name) => {
+			const file = zip.file(name);
+			if (file && !file.dir) {
+				entries.set(name, await file.async("string"));
+			}
+		}),
+	);
+	return { entries, fileNames };
+}
+
+/**
+ * Patches or inserts UTF-8 entries inside a DOCX ZIP buffer using native `node:zlib`,
+ * copying untouched entries' already-compressed bytes verbatim (no inflate/deflate).
+ * Returns `{ buffer: zipBuf, changed: false }` when no entry is modified or added.
+ * Falls back to JSZip when ZIP64, data descriptors, or exotic flags are present.
+ */
+export async function patchZipEntriesFast(
+	zipBuf: Buffer,
+	transforms: ReadonlyMap<string, (raw: string | null) => string | null>,
+): Promise<{ buffer: Buffer; changed: boolean }> {
+	const parsed = parseStandardZip(zipBuf);
+	const hasDataDescriptor =
+		parsed !== null &&
+		parsed.some((e) => (e.flags & FLAG_DATA_DESCRIPTOR) !== 0 || (zipBuf.readUInt16LE(e.localOff + 6) & FLAG_DATA_DESCRIPTOR) !== 0);
+
+	if (parsed !== null && !hasDataDescriptor) {
+		const replacements = new Map<string, string>();
+		const seen = new Set<string>();
+		for (const item of parsed) {
+			seen.add(item.name);
+			const fn = transforms.get(item.name);
+			if (!fn) continue;
+			const raw = inflateEntryUtf8(zipBuf, item);
+			const next = fn(raw);
+			if (next !== null && next !== raw) {
+				replacements.set(item.name, next);
+			}
+		}
+		const additions: Array<[string, string]> = [];
+		for (const [name, fn] of transforms) {
+			if (seen.has(name)) continue;
+			const created = fn(null);
+			if (created !== null) additions.push([name, created]);
+		}
+		if (replacements.size === 0 && additions.length === 0) {
+			return { buffer: zipBuf, changed: false };
+		}
+
+		const outParts: Buffer[] = [];
+		const cdParts: Buffer[] = [];
+		let curOffset = 0;
+
+		for (const item of parsed) {
+			const cdEntry = Buffer.from(zipBuf.subarray(item.cdStart, item.cdStart + item.cdLen));
+			const updated = replacements.get(item.name);
+			if (updated !== undefined) {
+				const plain = Buffer.from(updated, "utf8");
+				const comp = deflateRawSync(plain, { level: 6 });
+				const crc = crc32(plain) >>> 0;
+				const lfh = Buffer.from(zipBuf.subarray(item.localOff, item.dataStart));
+				lfh.writeUInt16LE((lfh.readUInt16LE(6) & ~FLAG_DATA_DESCRIPTOR) | FLAG_UTF8, 6);
+				lfh.writeUInt16LE(METHOD_DEFLATE, 8);
+				lfh.writeUInt32LE(crc, 14);
+				lfh.writeUInt32LE(comp.length, 18);
+				lfh.writeUInt32LE(plain.length, 22);
+				cdEntry.writeUInt16LE((cdEntry.readUInt16LE(8) & ~FLAG_DATA_DESCRIPTOR) | FLAG_UTF8, 8);
+				cdEntry.writeUInt16LE(METHOD_DEFLATE, 10);
+				cdEntry.writeUInt32LE(crc, 16);
+				cdEntry.writeUInt32LE(comp.length, 20);
+				cdEntry.writeUInt32LE(plain.length, 24);
+				cdEntry.writeUInt32LE(curOffset, 42);
+				outParts.push(lfh, comp);
+				curOffset += lfh.length + comp.length;
+			} else {
+				const rawSlice = zipBuf.subarray(item.localOff, item.dataStart + item.compSize);
+				cdEntry.writeUInt32LE(curOffset, 42);
+				outParts.push(rawSlice);
+				curOffset += rawSlice.length;
+			}
+			cdParts.push(cdEntry);
+		}
+
+		for (const [name, content] of additions) {
+			const built = buildNewZipEntry(name, content, curOffset);
+			outParts.push(built.lfh, built.comp);
+			curOffset += built.lfh.length + built.comp.length;
+			cdParts.push(built.cd);
+		}
+
+		const totalEntries = parsed.length + additions.length;
+		if (totalEntries >= 0xffff || curOffset >= 0xffffffff) {
+			// Fall through to JSZip for ZIP64 edge case
+		} else {
+			let cdSize = 0;
+			for (const c of cdParts) cdSize += c.length;
+			const eocd = Buffer.alloc(22);
+			eocd.writeUInt32LE(EOCD_SIG, 0);
+			eocd.writeUInt16LE(totalEntries, 8);
+			eocd.writeUInt16LE(totalEntries, 10);
+			eocd.writeUInt32LE(cdSize, 12);
+			eocd.writeUInt32LE(curOffset, 16);
+			return { buffer: Buffer.concat([...outParts, ...cdParts, eocd]), changed: true };
+		}
+	}
+
+	// JSZip fallback (ZIP64, data descriptor, or non-standard entries)
+	const { default: JSZip } = await import("jszip");
+	const zip = await JSZip.loadAsync(zipBuf);
+	let changed = false;
+	const entries = [...transforms.entries()];
+	const rawValues = await Promise.all(
+		entries.map(async ([name]) => {
+			const file = zip.file(name);
+			return file && !file.dir ? file.async("string") : null;
+		}),
+	);
+	for (let i = 0; i < entries.length; i += 1) {
+		const [name, fn] = entries[i];
+		const raw = rawValues[i];
+		const next = fn(raw);
+		if (next !== null && next !== raw) {
+			zip.file(name, next);
+			changed = true;
+		}
+	}
+	if (!changed) return { buffer: zipBuf, changed: false };
+	const outBuffer = await zip.generateAsync({
+		type: "nodebuffer",
+		compression: "DEFLATE",
+		compressionOptions: { level: 6 },
+	});
+	return { buffer: outBuffer, changed: true };
+}

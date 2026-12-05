@@ -74,8 +74,7 @@ export function normalizeDocxLocale(value: string | undefined): string | undefin
 	return KNOWN_DOCX_LOCALES.get(trimmed.toLowerCase()) ?? (/^[a-z]{2}(?:-[A-Z]{2})?$/iu.test(trimmed) ? trimmed : undefined);
 }
 
-export function getConfiguredDocxExport(settingsPath: string): DocxExportSettings {
-	const settings = readSettings(settingsPath);
+function parseDocxExportFromRecord(settings: Record<string, unknown>): DocxExportSettings {
 	const raw = settings.docxExport;
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		return { ...DEFAULT_DOCX_EXPORT_SETTINGS };
@@ -111,12 +110,16 @@ export function getConfiguredDocxExport(settingsPath: string): DocxExportSetting
 	};
 }
 
+export function getConfiguredDocxExport(settingsPath: string): DocxExportSettings {
+	return parseDocxExportFromRecord(readSettings(settingsPath));
+}
+
 export function setConfiguredDocxExport(
 	settingsPath: string,
 	patchOrSettings: Partial<DocxExportSettings>,
 ): DocxExportSettings {
 	const settings = readSettings(settingsPath);
-	const current = getConfiguredDocxExport(settingsPath);
+	const current = parseDocxExportFromRecord(settings);
 
 	const nextFormat =
 		patchOrSettings.format !== undefined

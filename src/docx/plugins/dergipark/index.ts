@@ -1,10 +1,10 @@
-import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { normalizeCslLocale } from "../../../../scripts/lib/research/csl-formatter.mjs";
-import { postProcessDocx, validateDocx } from "../../ooxml.js";
+import { postProcessDocx, postProcessDocxBuffer, validateDocxBuffer } from "../../ooxml.js";
 import {
 	createBlindReviewIr,
 	runDergiparkPreflight,
@@ -12,24 +12,20 @@ import {
 	type DergiparkPreflightReport,
 } from "../../preflight.js";
 import type { DocxProfile } from "../../profiles.js";
-import type {
-	DocxEngineStatus,
-	DocxIr,
-	DocxPluginExportResult,
-} from "../../types.js";
+import type { DocxIr, DocxPluginExportResult } from "../../types.js";
+import {
+	checkDergiparkRuntime,
+	DERGIPARK_INSTALL_HINT,
+	resolveDergiparkScriptPath,
+	type DergiparkRuntimeStatus,
+} from "./runtime.js";
 
-export const DERGIPARK_INSTALL_HINT = "pip install python-docx lxml matplotlib";
-
-export interface DergiparkRuntimeStatus extends DocxEngineStatus {
-	ok: boolean;
-	pythonAvailable: boolean;
-	pythonCommand: string | null;
-	pythonVersion: string | null;
-	scriptPath: string;
-	scriptExists: boolean;
-	missingPackages: string[];
-	installHint: string | null;
-}
+export {
+	checkDergiparkRuntime,
+	DERGIPARK_INSTALL_HINT,
+	resolveDergiparkScriptPath,
+	type DergiparkRuntimeStatus,
+};
 
 export interface ExportDergiparkDocxOptions {
 	ir: DocxIr;
@@ -47,161 +43,32 @@ export interface DergiparkExportResult extends DocxPluginExportResult {
 	auxiliaryFiles: string[];
 }
 
-const REQUIRED_PYTHON_PACKAGES = [
-	{ importName: "docx", pipName: "python-docx" },
-	{ importName: "lxml", pipName: "lxml" },
-	{ importName: "matplotlib", pipName: "matplotlib" },
-] as const;
-
-export function resolveDergiparkScriptPath(appRoot: string): string {
-	return resolve(
-		appRoot,
-		"extensions",
-		"docx-export",
-		"plugins",
-		"dergipark",
-		"render_dergipark.py",
-	);
-}
-
-function probePythonCommand(command: string): {
-	available: boolean;
-	version: string | null;
-	missingPackages: string[];
-} {
-	const env = { ...process.env, PYTHONUTF8: "1" };
-	const versionProbe = spawnSync(command, ["--version"], {
-		encoding: "utf8",
-		env,
-		timeout: 5_000,
-	});
-	if (versionProbe.error || versionProbe.status !== 0) {
-		return { available: false, version: null, missingPackages: [] };
-	}
-
-	const rawVersion = `${versionProbe.stdout ?? ""}\n${versionProbe.stderr ?? ""}`.trim();
-	const versionMatch = /Python\s+([^\s]+)/iu.exec(rawVersion);
-	const version = versionMatch?.[1] ?? (rawVersion || null);
-
-	const probeScript = [
-		"import importlib.util, json",
-		"pkgs = ['docx', 'lxml', 'matplotlib']",
-		"missing = [p for p in pkgs if importlib.util.find_spec(p) is None]",
-		"print(json.dumps(missing))",
-	].join("; ");
-
-	const pkgProbe = spawnSync(command, ["-c", probeScript], {
-		encoding: "utf8",
-		env,
-		timeout: 10_000,
-	});
-
-	if (pkgProbe.error || pkgProbe.status !== 0) {
-		return {
-			available: true,
-			version,
-			missingPackages: REQUIRED_PYTHON_PACKAGES.map((p) => p.pipName),
-		};
-	}
-
-	let missingImports: string[] = [];
-	try {
-		const parsed: unknown = JSON.parse((pkgProbe.stdout ?? "").trim());
-		if (Array.isArray(parsed)) {
-			missingImports = parsed.filter((item): item is string => typeof item === "string");
-		}
-	} catch {
-		missingImports = REQUIRED_PYTHON_PACKAGES.map((p) => p.importName);
-	}
-
-	const missingPackages = REQUIRED_PYTHON_PACKAGES.filter((p) =>
-		missingImports.includes(p.importName),
-	).map((p) => p.pipName);
-
-	return {
-		available: true,
-		version,
-		missingPackages,
-	};
-}
-
-/**
- * DergiPark eklentisi için Python çalışma zamanını ve gerekli paketleri
- * (`python-docx`, `lxml`, `matplotlib`) denetler.
- */
-export function checkDergiparkRuntime(appRoot: string): DergiparkRuntimeStatus {
-	const scriptPath = resolveDergiparkScriptPath(appRoot);
-	const scriptExists = existsSync(scriptPath);
-
-	const candidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
-	let chosenCommand: string | null = null;
-	let chosenVersion: string | null = null;
-	let missingPackages: string[] = REQUIRED_PYTHON_PACKAGES.map((p) => p.pipName);
-	let pythonAvailable = false;
-
-	for (const candidate of candidates) {
-		const probe = probePythonCommand(candidate);
-		if (!probe.available) continue;
-		pythonAvailable = true;
-		chosenCommand = candidate;
-		chosenVersion = probe.version;
-		missingPackages = probe.missingPackages;
-		if (probe.missingPackages.length === 0) {
-			break;
-		}
-	}
-
-	const ok = pythonAvailable && missingPackages.length === 0 && scriptExists;
-	let installHint: string | null = null;
-	if (!pythonAvailable) {
-		installHint = `Python 3 bulunamadı. Python 3 kurduktan sonra şu komutu çalıştırın: ${DERGIPARK_INSTALL_HINT}`;
-	} else if (missingPackages.length > 0) {
-		installHint = `Eksik Python paketleri (${missingPackages.join(", ")}). Kurmak için: ${DERGIPARK_INSTALL_HINT}`;
-	} else if (!scriptExists) {
-		installHint = `DergiPark işleyici betiği bulunamadı: ${scriptPath}`;
-	}
-
-	return {
-		ok,
-		docxJsAvailable: ok,
-		activeEngine: "python-docx",
-		pythonAvailable,
-		pythonCommand: chosenCommand,
-		pythonVersion: chosenVersion,
-		scriptPath,
-		scriptExists,
-		missingPackages,
-		installHint,
-	};
-}
-
 function runPythonRenderer(
 	pythonCommand: string,
 	scriptPath: string,
 	irJsonPath: string,
 	outPath: string,
 	prismaImgPath: string,
+	blind?: { irPath: string; outPath: string },
 ): Promise<{ stdout: string; stderr: string }> {
 	return new Promise((resolvePromise, rejectPromise) => {
-		const child = spawn(
-			pythonCommand,
-			[
-				scriptPath,
-				"--ir",
-				irJsonPath,
-				"--out",
-				outPath,
-				"--prisma-img",
-				prismaImgPath,
-			],
-			{
-				env: {
-					...process.env,
-					PYTHONUTF8: "1",
-				},
-				stdio: ["ignore", "pipe", "pipe"],
+		const args = [
+			scriptPath,
+			"--ir",
+			irJsonPath,
+			"--out",
+			outPath,
+			"--prisma-img",
+			prismaImgPath,
+			...(blind ? ["--blind-ir", blind.irPath, "--blind-out", blind.outPath] : []),
+		];
+		const child = spawn(pythonCommand, args, {
+			env: {
+				...process.env,
+				PYTHONUTF8: "1",
 			},
-		);
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 
 		let stdout = "";
 		let stderr = "";
@@ -301,21 +168,35 @@ export async function exportDergiparkDocx({
 		mkdirSync(dirname(resolvedPrismaPath), { recursive: true });
 	}
 
+	const profilePayload = profile
+		? {
+				id: profile.id,
+				name: profile.name,
+				fontBody: profile.font.body,
+				bodySizePt: profile.font.bodySizePt,
+				marginsMm: profile.marginsMm,
+				pageSize: profile.pageSize,
+			}
+		: undefined;
+
+	// Only ship fields consumed by render_dergipark.py (omits markdownRaw/provenanceRaw/verificationRaw/cslJson/integrityReport).
 	const serializeIr = (targetIr: DocxIr) => ({
-		...targetIr,
+		slug: targetIr.slug,
+		title: targetIr.title,
+		metadata: targetIr.metadata,
+		abstractTr: targetIr.abstractTr,
+		keywordsTr: targetIr.keywordsTr,
+		abstractEn: targetIr.abstractEn,
+		keywordsEn: targetIr.keywordsEn,
+		sections: targetIr.sections,
+		figures: targetIr.figures,
+		tables: targetIr.tables,
+		prisma: targetIr.prisma,
+		sources: targetIr.sources,
+		...(targetIr.formattedBibliography ? { formattedBibliography: targetIr.formattedBibliography } : {}),
+		...(targetIr.paths?.final ? { paths: { final: targetIr.paths.final } } : {}),
 		locale: activeLocale,
-		...(profile
-			? {
-					profile: {
-						id: profile.id,
-						name: profile.name,
-						fontBody: profile.font.body,
-						bodySizePt: profile.font.bodySizePt,
-						marginsMm: profile.marginsMm,
-						pageSize: profile.pageSize,
-					},
-				}
-			: {}),
+		...(profilePayload ? { profile: profilePayload } : {}),
 	});
 
 	const tempDir = mkdtempSync(join(tmpdir(), "katip-dergipark-"));
@@ -323,30 +204,23 @@ export async function exportDergiparkDocx({
 	let blindReviewPath: string | undefined;
 
 	try {
-		writeFileSync(tempIrPath, JSON.stringify(serializeIr(ir), null, 2), "utf8");
+		writeFileSync(tempIrPath, JSON.stringify(serializeIr(ir)), "utf8");
+		let blindArgs: { irPath: string; outPath: string } | undefined;
+		if (blindReview) {
+			const { ir: blindIr } = createBlindReviewIr(ir);
+			const blindIrPath = join(tempDir, "ir-blind.json");
+			blindReviewPath = deriveBlindReviewOutPath(resolvedOutPath);
+			writeFileSync(blindIrPath, JSON.stringify(serializeIr(blindIr)), "utf8");
+			blindArgs = { irPath: blindIrPath, outPath: blindReviewPath };
+		}
 		await runPythonRenderer(
 			runtime.pythonCommand,
 			runtime.scriptPath,
 			tempIrPath,
 			resolvedOutPath,
 			resolvedPrismaPath,
+			blindArgs,
 		);
-
-		if (blindReview) {
-			const { ir: blindIr } = createBlindReviewIr(ir);
-			const blindIrPath = join(tempDir, "ir-blind.json");
-			blindReviewPath = deriveBlindReviewOutPath(resolvedOutPath);
-			writeFileSync(blindIrPath, JSON.stringify(serializeIr(blindIr), null, 2), "utf8");
-			await runPythonRenderer(
-				runtime.pythonCommand,
-				runtime.scriptPath,
-				blindIrPath,
-				blindReviewPath,
-				resolvedPrismaPath,
-			);
-			await stripDocxCoreMetadata(blindReviewPath);
-			await postProcessDocx(blindReviewPath, { updateFields: true, lang: activeLocale });
-		}
 	} finally {
 		try {
 			rmSync(tempDir, { recursive: true, force: true });
@@ -355,8 +229,22 @@ export async function exportDergiparkDocx({
 		}
 	}
 
-	await postProcessDocx(resolvedOutPath, { updateFields: true, lang: activeLocale });
-	const validation = await validateDocx(resolvedOutPath);
+	// Safety verification/no-op guard: render_dergipark.py sets updateFields/lang and strips blind core/app tags in memory.
+	const rawPrimary = readFileSync(resolvedOutPath);
+	const { buffer: finalPrimary, changed: primaryChanged } = await postProcessDocxBuffer(rawPrimary, {
+		updateFields: true,
+		lang: activeLocale,
+	});
+	if (primaryChanged) writeFileSync(resolvedOutPath, finalPrimary);
+	const [validation] = await Promise.all([
+		validateDocxBuffer(finalPrimary),
+		blindReviewPath
+			? (async () => {
+					await stripDocxCoreMetadata(blindReviewPath!);
+					await postProcessDocx(blindReviewPath!, { updateFields: true, lang: activeLocale });
+				})()
+			: Promise.resolve(),
+	]);
 
 	const auxiliaryFiles: string[] = [];
 	if (prismaPresent && existsSync(resolvedPrismaPath)) auxiliaryFiles.push(resolvedPrismaPath);

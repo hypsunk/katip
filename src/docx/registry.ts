@@ -1,20 +1,11 @@
+import { existsSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import {
-	formatBibliography,
-	normalizeCitationStyle,
-	normalizeCslLocale,
-} from "../../scripts/lib/research/csl-formatter.mjs";
-import { parseKatipWorkspace } from "./parser.js";
-import { assertSafeDocxSlug } from "./report-paths.js";
-import {
 	checkDergiparkRuntime,
-	exportDergiparkDocx,
 	type DergiparkRuntimeStatus,
-} from "./plugins/dergipark/index.js";
-import { exportYokTezDocx } from "./plugins/yok-tez/index.js";
-import { exportKaeuDocx } from "./plugins/yok-tez/kaeu.js";
-import { loadDocxProfile } from "./profiles.js";
+} from "./plugins/dergipark/runtime.js";
+import { assertSafeDocxSlug } from "./report-paths.js";
 import type {
 	DocxEngineStatus,
 	DocxExportFormat,
@@ -31,6 +22,34 @@ export interface DetectDocxEnginesResult {
 	kaeu: DocxEngineStatus;
 	yokTez: DocxEngineStatus;
 	dergipark: DergiparkRuntimeStatus;
+}
+
+const PRISMA_COUNT_KEYS = [
+	"identified",
+	"duplicates",
+	"screened",
+	"excluded_title_abstract",
+	"reports_sought",
+	"not_retrieved",
+	"assessed_fulltext",
+	"excluded_fulltext",
+	"included_reports",
+	"included_studies",
+	"awaiting",
+	"pending_retrieval",
+] as const;
+
+function hasAnyPrismaCount(prisma: DocxIr["prisma"]): boolean {
+	if (!prisma) return false;
+	for (const key of PRISMA_COUNT_KEYS) {
+		const raw = prisma[key];
+		if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return true;
+		if (typeof raw === "string") {
+			const match = /-?\d+/u.exec(raw);
+			if (match && Number.parseInt(match[0], 10) > 0) return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -63,19 +82,40 @@ function resolveRunFormat(formats: DocxPluginId[]): DocxExportFormat {
 	return "off";
 }
 
-function buildFormattedBibliography(
-	sources: DocxIr["sources"],
-	style: string,
-	locale: string,
-): DocxIr["formattedBibliography"] {
-	if (sources.length === 0) return undefined;
-	const formatted = formatBibliography(sources, { style, locale });
-	const sourceById = new Map(sources.map((s) => [s.citekey || s.id, s]));
-	return formatted.entries.map((entry) => ({
-		index: entry.index,
-		citekey: sourceById.get(entry.id)?.citekey ?? entry.id,
-		text: entry.text,
-	}));
+function applyIntegrityReportToIr(ir: DocxIr, integrityReport: NonNullable<ExportLiteraturDocxOptions["integrityReport"]>): void {
+	ir.integrityReport = integrityReport;
+	const items = Array.isArray(integrityReport.results) ? integrityReport.results : [];
+	if (items.length === 0) return;
+
+	const byDoi = new Map<string, string>();
+	const byKey = new Map<string, string>();
+	const byUrl = new Map<string, string>();
+	const byTitle = new Map<string, string>();
+	const doiPrefixRe = /^https?:\/\/(?:dx\.)?doi\.org\//iu;
+	const mapStatus = (item: { status?: string; integrity?: string }): string | undefined => {
+		const raw = (item.integrity ?? item.status ?? "").trim().toLowerCase();
+		if (!raw) return undefined;
+		if (raw === "verified" || raw === "ok" || raw === "clean") return "clean";
+		if (raw === "unverified") return "unknown";
+		return raw;
+	};
+	for (const entry of items) {
+		const st = mapStatus(entry);
+		if (!st) continue;
+		if (entry.doi) byDoi.set(entry.doi.trim().toLowerCase().replace(doiPrefixRe, ""), st);
+		if (entry.citekey) byKey.set(entry.citekey.trim().toLowerCase(), st);
+		if (entry.url) byUrl.set(entry.url.trim().toLowerCase(), st);
+		if (entry.title) byTitle.set(entry.title.trim().toLowerCase(), st);
+	}
+	for (const src of ir.sources) {
+		const normDoi = src.doi?.trim().toLowerCase().replace(doiPrefixRe, "");
+		const hit =
+			(normDoi ? byDoi.get(normDoi) : undefined) ??
+			(src.citekey ? byKey.get(src.citekey.trim().toLowerCase()) : undefined) ??
+			(src.url ? byUrl.get(src.url.trim().toLowerCase()) : undefined) ??
+			(src.title ? byTitle.get(src.title.trim().toLowerCase()) : undefined);
+		if (hit) src.integrity = hit;
+	}
 }
 
 /**
@@ -98,45 +138,32 @@ export async function exportLiteraturDocx(
 		};
 	}
 
-	const ir = parseKatipWorkspace({
-		workspace: workspaceRoot,
-		slug: options.slug,
-		reportPath: options.reportPath,
-	});
+	const needsKaeu = options.formats.includes("kaeu");
+	const needsYok = options.formats.includes("yok-tez");
+	const needsDergi = options.formats.includes("dergipark");
+
+	const [cslMod, profilesMod, parserMod, kaeuMod, yokMod, dergiMod] = await Promise.all([
+		import("../../scripts/lib/research/csl-formatter.mjs"),
+		import("./profiles.js"),
+		options.ir ? Promise.resolve(null) : import("./parser.js"),
+		needsKaeu ? import("./plugins/yok-tez/kaeu.js") : Promise.resolve(null),
+		needsYok ? import("./plugins/yok-tez/index.js") : Promise.resolve(null),
+		needsDergi ? import("./plugins/dergipark/index.js") : Promise.resolve(null),
+	]);
+
+	const { formatBibliography, normalizeCitationStyle, normalizeCslLocale } = cslMod;
+	const { loadDocxProfile } = profilesMod;
+
+	const ir = options.ir
+		? options.ir
+		: parserMod!.parseKatipWorkspace({
+				workspace: workspaceRoot,
+				slug: options.slug,
+				reportPath: options.reportPath,
+			});
 	if (options.thesisMode) ir.thesisMode = true;
 	if (options.integrityReport) {
-		ir.integrityReport = options.integrityReport;
-		const items = Array.isArray(options.integrityReport.results) ? options.integrityReport.results : [];
-		if (items.length > 0) {
-			const byDoi = new Map<string, string>();
-			const byKey = new Map<string, string>();
-			const byUrl = new Map<string, string>();
-			const byTitle = new Map<string, string>();
-			const mapStatus = (item: { status?: string; integrity?: string }): string | undefined => {
-				const raw = (item.integrity ?? item.status ?? "").trim().toLowerCase();
-				if (!raw) return undefined;
-				if (raw === "verified" || raw === "ok" || raw === "clean") return "clean";
-				if (raw === "unverified") return "unknown";
-				return raw;
-			};
-			for (const entry of items) {
-				const st = mapStatus(entry);
-				if (!st) continue;
-				if (entry.doi) byDoi.set(entry.doi.trim().toLowerCase().replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, ""), st);
-				if (entry.citekey) byKey.set(entry.citekey.trim().toLowerCase(), st);
-				if (entry.url) byUrl.set(entry.url.trim().toLowerCase(), st);
-				if (entry.title) byTitle.set(entry.title.trim().toLowerCase(), st);
-			}
-			for (const src of ir.sources) {
-				const normDoi = src.doi?.trim().toLowerCase().replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "");
-				const hit =
-					(normDoi ? byDoi.get(normDoi) : undefined) ??
-					(src.citekey ? byKey.get(src.citekey.trim().toLowerCase()) : undefined) ??
-					(src.url ? byUrl.get(src.url.trim().toLowerCase()) : undefined) ??
-					(src.title ? byTitle.get(src.title.trim().toLowerCase()) : undefined);
-				if (hit) src.integrity = hit;
-			}
-		}
+		applyIntegrityReportToIr(ir, options.integrityReport);
 	}
 
 	const loadedProfile = loadDocxProfile({
@@ -148,13 +175,26 @@ export async function exportLiteraturDocx(
 		options.citationStyle ?? loadedProfile.citationStyle ?? "apa",
 	);
 	const locale = normalizeCslLocale(options.locale ?? "tr-TR");
-
 	ir.citationStyle = citationStyle;
 	ir.locale = locale;
-	const defaultBib = buildFormattedBibliography(ir.sources, citationStyle, locale);
-	if (defaultBib) {
-		ir.formattedBibliography = defaultBib;
-	}
+
+	// Lazy memoized bibliography formatter keyed by style|locale (avoids wasted APA run on kaeu-only exports
+	// and avoids duplicate formatting when multiple plugins share the same citation style).
+	const sourceById = ir.sources.length > 0 ? new Map(ir.sources.map((s) => [s.citekey || s.id, s])) : null;
+	const bibCache = new Map<string, DocxIr["formattedBibliography"]>();
+	const getFormattedBib = (style: string, loc: string): DocxIr["formattedBibliography"] => {
+		if (ir.sources.length === 0) return undefined;
+		const key = `${style}|${loc}`;
+		if (bibCache.has(key)) return bibCache.get(key);
+		const formatted = formatBibliography(ir.sources, { style, locale: loc });
+		const entries = formatted.entries.map((entry) => ({
+			index: entry.index,
+			citekey: sourceById?.get(entry.id)?.citekey ?? entry.id,
+			text: entry.text,
+		}));
+		bibCache.set(key, entries);
+		return entries;
+	};
 
 	const targetOutDir = options.outDir
 		? resolve(workspaceRoot, options.outDir)
@@ -169,21 +209,27 @@ export async function exportLiteraturDocx(
 		return candidate;
 	};
 
-	const results: DocxPluginExportResult[] = [];
-	const errors: Array<{ pluginId: DocxPluginId; error: string }> = [];
+	const prismaImgPath = resolveSafeOutputPath(`${safeSlug}-prisma.png`);
 
-	for (const pluginId of options.formats) {
+	type SlotOutcome =
+		| { ok: true; result: DocxPluginExportResult }
+		| { ok: false; error: { pluginId: DocxPluginId; error: string } };
+
+	const runPlugin = async (pluginId: DocxPluginId): Promise<SlotOutcome> => {
 		try {
 			if (pluginId === "kaeu") {
-				const kaeuProfile = loadDocxProfile({
-					profile: "kaeu",
-					appRoot: options.appRoot,
-					workspace: workspaceRoot,
-				});
+				const kaeuProfile =
+					loadedProfile.id === "kaeu"
+						? loadedProfile
+						: loadDocxProfile({
+								profile: "kaeu",
+								appRoot: options.appRoot,
+								workspace: workspaceRoot,
+							});
 				const kaeuStyle = normalizeCitationStyle(
 					options.citationStyle ?? kaeuProfile.citationStyle ?? "vancouver",
 				);
-				const kaeuBib = buildFormattedBibliography(ir.sources, kaeuStyle, locale);
+				const kaeuBib = getFormattedBib(kaeuStyle, locale);
 				const kaeuIr: DocxIr = {
 					...ir,
 					citationStyle: kaeuStyle,
@@ -191,7 +237,7 @@ export async function exportLiteraturDocx(
 					...(kaeuBib ? { formattedBibliography: kaeuBib } : {}),
 				};
 				const outPath = resolveSafeOutputPath(`${safeSlug}-kaeu.docx`);
-				const res = await exportKaeuDocx({
+				const res = await kaeuMod!.exportKaeuDocx({
 					ir: kaeuIr,
 					outPath,
 					profile: kaeuProfile,
@@ -206,8 +252,9 @@ export async function exportLiteraturDocx(
 						"KAEÜ Tez biçimi kör hakemlik (--kor-hakem) çıktısını desteklemez; kör hakemlik kopyası yalnızca DergiPark biçiminde üretilir.";
 					res.warnings = [...new Set([...(res.warnings ?? []), blindWarn])];
 				}
-				results.push(res);
-			} else if (pluginId === "yok-tez") {
+				return { ok: true, result: res };
+			}
+			if (pluginId === "yok-tez") {
 				const useGenericYok = loadedProfile.templateMode === "kaeu" && !options.explicitProfile;
 				const yokProfile = useGenericYok
 					? loadDocxProfile({
@@ -219,16 +266,15 @@ export async function exportLiteraturDocx(
 				const yokStyle = normalizeCitationStyle(
 					options.citationStyle ?? yokProfile.citationStyle ?? "apa",
 				);
-				const yokBib =
-					yokStyle !== citationStyle
-						? buildFormattedBibliography(ir.sources, yokStyle, locale)
-						: ir.formattedBibliography;
-				const yokIr: DocxIr =
-					yokStyle !== citationStyle
-						? { ...ir, citationStyle: yokStyle, locale, ...(yokBib ? { formattedBibliography: yokBib } : {}) }
-						: ir;
+				const yokBib = getFormattedBib(yokStyle, locale);
+				const yokIr: DocxIr = {
+					...ir,
+					citationStyle: yokStyle,
+					locale,
+					...(yokBib ? { formattedBibliography: yokBib } : {}),
+				};
 				const outPath = resolveSafeOutputPath(`${safeSlug}-yok-tez.docx`);
-				const res = await exportYokTezDocx({
+				const res = await yokMod!.exportYokTezDocx({
 					ir: yokIr,
 					outPath,
 					profile: yokProfile,
@@ -244,29 +290,62 @@ export async function exportLiteraturDocx(
 						"YÖK Tez biçimi kör hakemlik (--kor-hakem) çıktısını desteklemez; kör hakemlik kopyası yalnızca DergiPark biçiminde üretilir.";
 					res.warnings = [...new Set([...(res.warnings ?? []), blindWarn])];
 				}
-				results.push(res);
-			} else if (pluginId === "dergipark") {
-				const outPath = resolveSafeOutputPath(`${safeSlug}-dergipark.docx`);
-				const prismaImgPath = resolveSafeOutputPath(`${safeSlug}-prisma.png`);
-				const res = await exportDergiparkDocx({
-					ir,
-					outPath,
-					prismaImgPath,
-					appRoot: options.appRoot,
-					blindReview: options.blindReview,
-					preflight: options.preflight,
-					citationStyle,
-					locale,
-					...(options.profile ? { profile: loadedProfile } : {}),
-				});
-				results.push(res);
+				return { ok: true, result: res };
 			}
-		} catch (error) {
-			errors.push({
-				pluginId,
-				error: error instanceof Error ? error.message : String(error),
+			const dergiBib = getFormattedBib(citationStyle, locale);
+			const dergiIr: DocxIr = dergiBib ? { ...ir, formattedBibliography: dergiBib } : ir;
+			const outPath = resolveSafeOutputPath(`${safeSlug}-dergipark.docx`);
+			const res = await dergiMod!.exportDergiparkDocx({
+				ir: dergiIr,
+				outPath,
+				prismaImgPath,
+				appRoot: options.appRoot,
+				blindReview: options.blindReview,
+				preflight: options.preflight,
+				citationStyle,
+				locale,
+				...(options.profile ? { profile: loadedProfile } : {}),
 			});
+			return { ok: true, result: res };
+		} catch (error) {
+			return {
+				ok: false,
+				error: {
+					pluginId,
+					error: error instanceof Error ? error.message : String(error),
+				},
+			};
 		}
+	};
+
+	const dergiIdx = options.formats.indexOf("dergipark");
+	const mustWaitForPrismaPng =
+		dergiIdx !== -1 &&
+		dergiIdx < options.formats.length - 1 &&
+		hasAnyPrismaCount(ir.prisma) &&
+		!existsSync(prismaImgPath) &&
+		!existsSync(join(workspaceRoot, "outputs", `${ir.slug}-prisma.png`));
+
+	let outcomes: SlotOutcome[];
+	if (options.formats.length === 1) {
+		outcomes = [await runPlugin(options.formats[0])];
+	} else if (mustWaitForPrismaPng) {
+		// Preserve exact PRISMA PNG dependency: run entries up to & including dergipark concurrently first,
+		// then run entries listed after dergipark concurrently once `<slug>-prisma.png` has been produced.
+		const before = options.formats.slice(0, dergiIdx + 1);
+		const after = options.formats.slice(dergiIdx + 1);
+		const firstWave = await Promise.all(before.map(runPlugin));
+		const secondWave = await Promise.all(after.map(runPlugin));
+		outcomes = [...firstWave, ...secondWave];
+	} else {
+		outcomes = await Promise.all(options.formats.map(runPlugin));
+	}
+
+	const results: DocxPluginExportResult[] = [];
+	const errors: Array<{ pluginId: DocxPluginId; error: string }> = [];
+	for (const outcome of outcomes) {
+		if (outcome.ok) results.push(outcome.result);
+		else errors.push(outcome.error);
 	}
 
 	return {
