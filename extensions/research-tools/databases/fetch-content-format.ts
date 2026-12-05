@@ -455,7 +455,7 @@ export function buildRepairedFetchDetails(
 	const successful = entries.filter((entry) => !stringField(entry, "error")).length;
 	const totalChars = entries.reduce((sum, entry) => sum + (typeof entry.content === "string" ? entry.content.length : 0), 0);
 	const details: Record<string, unknown> = { ...(asRecord(prevDetails) ?? {}) };
-	for (const k of ["responseId", "error", "truncated", "totalBytes", "totalLines", "shownBytes", "shownLines", "fullTextPath"]) delete details[k];
+	for (const k of ["responseId", "title", "error", "truncated", "totalBytes", "totalLines", "shownBytes", "shownLines", "fullTextPath"]) delete details[k];
 	details.urls = entries.map((entry) => stringField(entry, "url") ?? "");
 	if (options.includeUrlErrors) details.urlErrors = entries.map((entry) => stringField(entry, "error") ?? null);
 	details.urlCount = entries.length;

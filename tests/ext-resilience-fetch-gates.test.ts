@@ -423,11 +423,57 @@ test("pre-router honors web-search.json domainPolicy (deny, parent suffix, allow
 	allowOnly.call({ type: "tool_call", toolCallId: "tc-allow", toolName: "fetch_content", input: unlisted });
 	assert.equal(unlisted.url, "https://pmc.ncbi.nlm.nih.gov/articles/PMC12652459/");
 
-	// Malformed policy fails closed
-	const malformed = createLifecycleHarness({ loadConfig: () => ({ fetchContent: { domainPolicy: "bad" as never } }) });
-	const malInput: Record<string, unknown> = { url: "https://pubmed.ncbi.nlm.nih.gov/34291720/" };
-	malformed.call({ type: "tool_call", toolCallId: "tc-mal", toolName: "fetch_content", input: malInput });
-	assert.equal(malInput.url, "https://pubmed.ncbi.nlm.nih.gov/34291720/");
+	// Malformed policy, wildcard/invalid hostnames, corrupt JSON, and array web-search.json all fail closed
+	for (const badConfig of [
+		{ fetchContent: { domainPolicy: "bad" as never } },
+		{ fetchContent: { domainPolicy: { deny: ["*.ncbi.nlm.nih.gov"] } } },
+		{ fetchContent: { domainPolicy: { deny: ["bad..host"] } } },
+		{ fetchContent: { domainPolicy: { allow: ["bad_host.org"] } } },
+		[] as unknown as Record<string, unknown>,
+	]) {
+		const failClosed = createLifecycleHarness({ loadConfig: () => badConfig });
+		const probe: Record<string, unknown> = { url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC12652459/" };
+		failClosed.call({ type: "tool_call", toolCallId: `tc-fc-${Math.random()}`, toolName: "fetch_content", input: probe });
+		assert.equal(probe.url, "https://pmc.ncbi.nlm.nih.gov/articles/PMC12652459/", `must fail closed for ${JSON.stringify(badConfig)}`);
+	}
+
+	for (const rawConfig of ["{not-valid-json", "[]", '"just-a-string"']) {
+		const badDir = makeTempDir("katip-badcfg-");
+		writeFileSync(join(badDir, "web-search.json"), rawConfig, "utf8");
+		const badHarness = createLifecycleHarness({ readEnv: (k) => (k === "PI_CODING_AGENT_DIR" ? badDir : undefined) });
+		const probe: Record<string, unknown> = { url: "https://pubmed.ncbi.nlm.nih.gov/34291720/" };
+		badHarness.call({ type: "tool_call", toolCallId: `tc-raw-${Math.random()}`, toolName: "fetch_content", input: probe });
+		assert.equal(probe.url, "https://pubmed.ncbi.nlm.nih.gov/34291720/", `must fail closed for raw config ${rawConfig}`);
+	}
+
+	// Frozen event.input fails soft without leaking a pending intercept
+	const frozenHarness = createLifecycleHarness({ loadConfig: () => ({}) });
+	const frozenInput = Object.freeze({ url: "https://pubmed.ncbi.nlm.nih.gov/34291720/" }) as Record<string, unknown>;
+	frozenHarness.call({ type: "tool_call", toolCallId: "tc-frozen", toolName: "fetch_content", input: frozenInput });
+	const afterFrozen = await frozenHarness.result({
+		type: "tool_result",
+		toolCallId: "tc-frozen",
+		toolName: "fetch_content",
+		input: { urls: [] },
+		content: [{ type: "text", text: "Error: No URL provided." }],
+		isError: true,
+	});
+	assert.equal(afterFrozen.structuredContent, undefined);
+
+	// Multi-URL buildRepairedFetchDetails clears stale single-URL details.title
+	const mixedStale = buildRepairedFetchDetails(
+		{ title: "Stale Remaining Single Title", error: "stale" },
+		[
+			{ url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC12652459/", title: "PMC", content: "ok", error: null },
+			{ url: "https://example.org/only-remaining", title: "Only", content: "ok", error: null },
+		],
+		rebuildBoundedFetchText([
+			{ url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC12652459/", title: "PMC", content: "ok", error: null },
+			{ url: "https://example.org/only-remaining", title: "Only", content: "ok", error: null },
+		]),
+	);
+	assert.equal(mixedStale.details.title, undefined);
+	assert.equal(mixedStale.details.error, undefined);
 
 	// Eviction on tool_execution_end & session_shutdown prevents stale replay
 	const evictHarness = createLifecycleHarness({ loadConfig: () => ({}) });

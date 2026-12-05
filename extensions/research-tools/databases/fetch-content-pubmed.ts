@@ -4,10 +4,12 @@
 // NCBI BioC OA ve NCBI E-utilities API'lerinden getirir; domain policy kurallarına
 // uyar. Ön-yönlendirilmeyen (ör. `mode: "answer"` hatalı) çağrılar için `tool_result`
 // onarım katmanı korunur.
+import { lstatSync, readFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
-import { loadPiWebAccessConfig, type PiWebAccessConfig } from "../../../dist/pi/web-access.js";
+import { getPiWebSearchConfigPath, type PiWebAccessConfig } from "../../../dist/pi/web-access.js";
 import { mapWithConcurrency } from "./database-utils.js";
 import {
 	annotateSummaryPdfStubs,
@@ -91,9 +93,14 @@ function stringField(record: Record<string, unknown> | undefined, key: string): 
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+const MAX_WEB_SEARCH_CONFIG_BYTES = 1_048_576;
+const POLICY_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
 function normalizePolicyHost(raw: string): string | undefined {
 	const host = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-	if (!host || /\s|[\\/?:#@]/.test(host) || host.length > 253) return undefined;
+	if (!host || /\s|[\\/?:#@]/.test(host)) return undefined;
+	if (isIP(host)) return host;
+	if (host.length > 253 || !POLICY_HOSTNAME_RE.test(host)) return undefined;
 	return host;
 }
 
@@ -110,13 +117,30 @@ function parseDomainList(value: unknown): string[] | undefined {
 	return out;
 }
 
+function readStrictWebSearchConfig(options: PubMedFetchFallbackOptions): Record<string, unknown> | undefined | "fail-closed" {
+	if (options.loadConfig) {
+		const loaded = asRecord(options.loadConfig());
+		return loaded ?? "fail-closed";
+	}
+	const agentDir = (options.readEnv ? options.readEnv("PI_CODING_AGENT_DIR") : process.env.PI_CODING_AGENT_DIR)?.trim();
+	const configPath = agentDir ? join(agentDir, "web-search.json") : getPiWebSearchConfigPath();
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(configPath);
+	} catch (error) {
+		return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? undefined : "fail-closed";
+	}
+	if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_WEB_SEARCH_CONFIG_BYTES) return "fail-closed";
+	const parsed: unknown = JSON.parse(readFileSync(configPath, "utf8"));
+	return asRecord(parsed) ?? "fail-closed";
+}
+
 function readFetchDomainPolicy(options: PubMedFetchFallbackOptions): ParsedDomainPolicy {
 	try {
-		const agentDir = (options.readEnv ? options.readEnv("PI_CODING_AGENT_DIR") : process.env.PI_CODING_AGENT_DIR)?.trim();
-		const config = options.loadConfig
-			? options.loadConfig()
-			: loadPiWebAccessConfig(agentDir ? join(agentDir, "web-search.json") : undefined);
-		const rawFetch = config.fetchContent as unknown;
+		const config = readStrictWebSearchConfig(options);
+		if (config === "fail-closed") return "fail-closed";
+		if (!config) return { allow: [], deny: [] };
+		const rawFetch = config.fetchContent;
 		if (rawFetch === undefined || rawFetch === null) return { allow: [], deny: [] };
 		const fetchRec = asRecord(rawFetch);
 		if (!fetchRec) return "fail-closed";
@@ -610,9 +634,13 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI, options: PubMedFet
 		});
 		if (intercepted.length === 0) return undefined;
 
+		try {
+			input.urls = remainingUrls;
+			delete input.url;
+		} catch {
+			return undefined;
+		}
 		recordPending(toolCallId, { originalUrls, remainingUrls, intercepted });
-		input.urls = remainingUrls;
-		delete input.url;
 		return undefined;
 	});
 
