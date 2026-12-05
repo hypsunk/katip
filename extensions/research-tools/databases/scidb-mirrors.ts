@@ -17,7 +17,9 @@ export const SCIDB_MIRRORS_ENV = "ANNAS_ARCHIVE_MIRRORS";
 export const SCIDB_PROBE_ENV = "KATIP_SCIDB_PROBE";
 export const SCIDB_MIRROR_PROBE_TIMEOUT_MS = 5_000;
 export const SCIDB_MIRROR_CACHE_TTL_MS = 30 * 60 * 1000;
+export const SCIDB_MIRROR_INFRA_BLOCK_TTL_MS = 10 * 60 * 1000;
 export const SCIDB_NEGATIVE_PROBE_TTL_MS = 45_000;
+const INFRA_FAILURE_CLASSIFICATIONS = new Set<MirrorProbeClassification>(["network_reset", "timeout", "dns_blocked", "isp_blocked"]);
 export const SCIDB_MIRROR_PROBE_ATTEMPTS = 2;
 export const SCIDB_MIRROR_PROBE_RETRY_DELAY_MS = 150;
 
@@ -77,21 +79,14 @@ export interface MirrorProbeResult {
 	reason: string;
 }
 
-interface MirrorCacheRecord {
-	mirror: string;
-	checkedAt: number;
-	poolKey: string;
-	verifiedVia?: "http" | "browser";
-}
-
-interface NegativeProbeRecord {
-	poolKey: string;
-	checkedAt: number;
-	allResetBlocked: boolean;
-}
+interface MirrorCacheRecord { mirror: string; checkedAt: number; poolKey: string; verifiedVia?: "http" | "browser"; }
+interface DiskMirrorCacheRecord extends Partial<MirrorCacheRecord> { infraBlockedUntil?: number; infraBlockedReason?: string; }
+interface NegativeProbeRecord { poolKey: string; checkedAt: number; allResetBlocked: boolean; allInfraFailed: boolean; reason: string; mirrors: string[]; }
+interface InfraBlockRecord { poolKey: string; until: number; reason: string; }
 
 let memoryCache: MirrorCacheRecord | null = null;
 let negativeProbeCache: NegativeProbeRecord | null = null;
+let infraBlockCache: InfraBlockRecord | null = null;
 const inflightProbes = new Map<string, Promise<string | null>>();
 
 function mirrorCachePath(): string {
@@ -234,12 +229,61 @@ function readDiskMirrorCache(
 	return null;
 }
 
-function writeDiskMirrorCache(record: MirrorCacheRecord): void {
+function writeDiskMirrorCache(record: DiskMirrorCacheRecord): void {
 	if (process.env.NODE_TEST_CONTEXT && !process.env.KATIP_HOME) return;
 	try {
 		const path = mirrorCachePath();
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileAtomicSync(path, `${JSON.stringify(record, null, 2)}\n`);
+	} catch {}
+}
+
+export function savePersistedSciDbInfraBlock(reason: string, until: number, pool?: readonly string[]): void {
+	if (!Number.isFinite(until) || until <= 0) return;
+	const poolKey = (pool ?? getSciDbMirrorPool()).join("|");
+	const cleanReason = reason.trim() || "SciDB altyapı/ağ engeli";
+	infraBlockCache = { poolKey, until, reason: cleanReason };
+	memoryCache = null;
+	writeDiskMirrorCache({ poolKey, checkedAt: Date.now(), infraBlockedUntil: until, infraBlockedReason: cleanReason });
+}
+
+export function getPersistedSciDbInfraBlock(now = Date.now(), pool?: readonly string[]): { until: number; reason: string } | null {
+	const poolKey = (pool ?? getSciDbMirrorPool()).join("|");
+	if (infraBlockCache && infraBlockCache.poolKey === poolKey) {
+		if (now < infraBlockCache.until) return { until: infraBlockCache.until, reason: infraBlockCache.reason };
+		infraBlockCache = null;
+	}
+	try {
+		const path = mirrorCachePath();
+		if (!existsSync(path)) return null;
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as DiskMirrorCacheRecord;
+		if (typeof parsed.infraBlockedUntil === "number" && Number.isFinite(parsed.infraBlockedUntil) && (!parsed.poolKey || parsed.poolKey === poolKey)) {
+			if (now < parsed.infraBlockedUntil) {
+				const reason = typeof parsed.infraBlockedReason === "string" && parsed.infraBlockedReason.trim() ? parsed.infraBlockedReason.trim() : "SciDB altyapı/ağ engeli";
+				infraBlockCache = { poolKey, until: parsed.infraBlockedUntil, reason };
+				return { until: parsed.infraBlockedUntil, reason };
+			}
+			clearPersistedSciDbInfraBlock();
+		}
+	} catch {}
+	return null;
+}
+
+export function clearPersistedSciDbInfraBlock(): void {
+	infraBlockCache = null;
+	if (process.env.NODE_TEST_CONTEXT && !process.env.KATIP_HOME) return;
+	try {
+		const path = mirrorCachePath();
+		if (!existsSync(path)) return;
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as DiskMirrorCacheRecord;
+		if (parsed.infraBlockedUntil === undefined && parsed.infraBlockedReason === undefined) return;
+		if (typeof parsed.mirror === "string" && parsed.mirror) {
+			delete parsed.infraBlockedUntil;
+			delete parsed.infraBlockedReason;
+			writeFileAtomicSync(path, `${JSON.stringify(parsed, null, 2)}\n`);
+		} else {
+			unlinkSync(path);
+		}
 	} catch {}
 }
 
@@ -259,6 +303,7 @@ export function saveCachedSciDbMirror(
 	};
 	memoryCache = record;
 	negativeProbeCache = null;
+	infraBlockCache = null;
 	if (options.persist !== false) {
 		writeDiskMirrorCache(record);
 	}
@@ -306,9 +351,17 @@ export function isSciDbNegativeProbeCached(pool?: readonly string[], now = Date.
 	return true;
 }
 
+export function getSciDbNegativeProbeDetails(pool?: readonly string[], now = Date.now()): { allInfraFailed: boolean; reason: string; mirrors: string[] } | null {
+	if (!isSciDbNegativeProbeCached(pool, now) || !negativeProbeCache) return null;
+	return { allInfraFailed: negativeProbeCache.allInfraFailed, reason: negativeProbeCache.reason, mirrors: [...negativeProbeCache.mirrors] };
+}
+
 export function invalidateSciDbMirrorCache(mirror?: string): void {
 	if (!mirror || memoryCache?.mirror === mirror) memoryCache = null;
-	if (!mirror) negativeProbeCache = null;
+	if (!mirror) {
+		negativeProbeCache = null;
+		infraBlockCache = null;
+	}
 	try {
 		const path = mirrorCachePath();
 		if (!existsSync(path)) return;
@@ -324,6 +377,7 @@ export function invalidateSciDbMirrorCache(mirror?: string): void {
 export function resetSciDbMirrorProbeForTests(): void {
 	memoryCache = null;
 	negativeProbeCache = null;
+	infraBlockCache = null;
 	inflightProbes.clear();
 	if (process.env.KATIP_HOME) {
 		invalidateSciDbMirrorCache();
@@ -610,15 +664,30 @@ export async function probeSciDbMirrors(options: {
 			};
 			memoryCache = record;
 			negativeProbeCache = null;
+			infraBlockCache = null;
 			writeDiskMirrorCache(record);
 		} else {
+			const nowTs = Date.now();
+			const allInfraFailed =
+				finalResults.length === mirrors.length &&
+				finalResults.length > 0 &&
+				finalResults.every((r) => INFRA_FAILURE_CLASSIFICATIONS.has(r.classification));
+			const reason = finalResults
+				.map((r) => `${new URL(r.mirror).host} (${r.classification}: ${r.reason})`)
+				.join("; ");
 			negativeProbeCache = {
 				poolKey,
-				checkedAt: Date.now(),
+				checkedAt: nowTs,
 				allResetBlocked:
 					finalResults.length > 0 &&
 					finalResults.every((r) => r.classification === "network_reset" || r.classification === "timeout"),
+				allInfraFailed,
+				reason,
+				mirrors: [...mirrors],
 			};
+			if (allInfraFailed) {
+				savePersistedSciDbInfraBlock(reason, nowTs + SCIDB_MIRROR_INFRA_BLOCK_TTL_MS, mirrors);
+			}
 		}
 	}
 
@@ -643,7 +712,7 @@ export async function resolvePreferredSciDbMirror(options: {
 		if (cached && pool.includes(cached.mirror)) {
 			return cached.mirror;
 		}
-		if (isSciDbNegativeProbeCached(pool, now)) {
+		if (isSciDbNegativeProbeCached(pool, now) || getPersistedSciDbInfraBlock(now, pool)) {
 			return null;
 		}
 	}

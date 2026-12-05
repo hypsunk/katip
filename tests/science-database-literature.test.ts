@@ -476,21 +476,25 @@ test("a 429 followed by a 404 is a real no-mapping, and no topic endpoint is sea
 	assert.equal(requests.every((url) => url.includes("/graph/v1/paper/DOI:")), true);
 });
 
-test("three 429s on DOI resolution stay an error, not a no-mapping", async () => {
-	const requests: string[] = [];
+test("three 429s on DOI resolution try OpenAlex/Crossref fallbacks and stay an error when unresolved", async () => {
+	const requests: URL[] = [];
 	globalThis.fetch = async (input) => {
 		const url = new URL(String(input));
-		requests.push(url.toString());
-		assert.equal(s2ResolverUrl(url), true);
-		return jsonStatus({ message: "rate limited" }, 429, { "retry-after": "0" });
+		requests.push(url);
+		if (s2ResolverUrl(url)) return jsonStatus({ message: "rate limited" }, 429, { "retry-after": "0" });
+		if (url.hostname === "api.openalex.org") return jsonResponse({ doi: "https://doi.org/10.1000/uc-429", locations: [] });
+		if (url.hostname === "api.crossref.org") return jsonResponse({ message: { DOI: "10.1000/uc-429", relation: {} } });
+		throw new Error(`unexpected URL ${url.toString()}`);
 	};
 	const tool = registerTools().get("katip_science_database_search")!;
 	await assert.rejects(
 		() => tool.execute("arxiv-doi-429-thrice", { source: "arxiv", query: "10.1000/uc-429" }),
 		/429/,
 	);
-	assert.equal(requests.length, 3);
-	assert.equal(requests.every((url) => url.includes("/graph/v1/paper/DOI:")), true);
+	assert.equal(requests.filter(s2ResolverUrl).length, 3);
+	assert.equal(requests.filter((u) => u.hostname === "api.openalex.org").length, 1);
+	assert.equal(requests.filter((u) => u.hostname === "api.crossref.org").length, 1);
+	assert.equal(requests.length, 5);
 });
 
 test("a 503 on DOI resolution is an error, not a no-mapping", async () => {

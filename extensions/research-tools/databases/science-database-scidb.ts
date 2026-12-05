@@ -15,8 +15,11 @@ import {
 	type ScidbBrowserPage,
 } from "./scidb-browser.js";
 import {
+	clearPersistedSciDbInfraBlock,
 	getCachedSciDbMirrorInfo,
+	getPersistedSciDbInfraBlock,
 	getSciDbMirrorPool,
+	getSciDbNegativeProbeDetails,
 	invalidateSciDbMirrorCache,
 	isIspBlockPage,
 	isSciDbChallengeResponse,
@@ -25,6 +28,7 @@ import {
 	resetSciDbMirrorProbeForTests,
 	resolvePreferredSciDbMirror,
 	saveCachedSciDbMirror,
+	savePersistedSciDbInfraBlock,
 	sleepAbortable,
 	SCIDB_BASE_ENV,
 	SCIDB_MIRRORS_ENV,
@@ -44,7 +48,8 @@ export const SCIDB_MIN_GAP_MS = 1500;
 export const SCIDB_INFRA_BLOCK_TTL_MS = 10 * 60 * 1000;
 export const SCIDB_HTTP_BYPASS_TTL_MS = 5 * 60 * 1000;
 
-const REQUEST_TIMEOUT_MS = 25_000;
+export const SCIDB_REQUEST_TIMEOUT_MS = 8_000;
+const REQUEST_TIMEOUT_MS = SCIDB_REQUEST_TIMEOUT_MS;
 const HTTP_TRANSIENT_MAX_ATTEMPTS = 2;
 const HTTP_RETRY_DELAY_MS = 150;
 const SCIDB_OFFICIAL_MIRROR_HOSTS = new Set(SCIDB_OFFICIAL_MIRRORS.map((m) => new URL(m).hostname.toLowerCase()));
@@ -75,23 +80,38 @@ let scidbInfraBlockedUntil = 0;
 let scidbInfraBlockedReason: string | undefined;
 
 export function isScidbInfraBlocked(now = Date.now()): boolean {
-	if (scidbInfraBlockedUntil <= 0) return false;
-	if (now >= scidbInfraBlockedUntil) {
-		scidbInfraBlockedUntil = 0;
-		scidbInfraBlockedReason = undefined;
-		return false;
+	if (scidbInfraBlockedUntil > 0) {
+		if (now >= scidbInfraBlockedUntil) {
+			scidbInfraBlockedUntil = 0;
+			scidbInfraBlockedReason = undefined;
+			clearPersistedSciDbInfraBlock();
+			return false;
+		}
+		return true;
 	}
-	return true;
+	if (!readDatabaseEnv(SCIDB_BASE_ENV)) {
+		const persisted = getPersistedSciDbInfraBlock(now);
+		if (persisted) {
+			scidbInfraBlockedUntil = persisted.until;
+			scidbInfraBlockedReason = persisted.reason;
+			return true;
+		}
+	}
+	return false;
 }
 
 export function markScidbInfraBlocked(reason: string, now = Date.now()): void {
 	scidbInfraBlockedUntil = now + SCIDB_INFRA_BLOCK_TTL_MS;
 	scidbInfraBlockedReason = reason.trim() || "SciDB altyapı/ağ engeli";
+	if (!readDatabaseEnv(SCIDB_BASE_ENV)) {
+		savePersistedSciDbInfraBlock(scidbInfraBlockedReason, scidbInfraBlockedUntil);
+	}
 }
 
 export function resetScidbInfraBlockForTests(): void {
 	scidbInfraBlockedUntil = 0;
 	scidbInfraBlockedReason = undefined;
+	clearPersistedSciDbInfraBlock();
 }
 
 let testBrowserEnabled: (() => boolean) | undefined;
@@ -276,11 +296,9 @@ function errorCode(value: unknown): string | undefined {
 
 const TRANSIENT_HTTP_ERROR_CODES = new Set([
 	"ECONNRESET",
-	"ETIMEDOUT",
 	"ECONNABORTED",
 	"EPIPE",
 	"UND_ERR_SOCKET",
-	"UND_ERR_CONNECT_TIMEOUT",
 	"EAI_AGAIN",
 	"FETCH_FAILED",
 ]);
@@ -360,7 +378,7 @@ function cookieDiagnosis(): string {
 
 function cookieHint(): string {
 	return [
-		"Tarayıcı yolu kullanılamadı: SciDB sayfalarını açmak için Chrome veya Edge gerekiyor. Tarayıcı yolu KATIP_CHROME_PATH ile verilebilir; tarayıcı açılamayan sunucularda KATIP_SCIDB_BROWSER=0 ayarlanıp ANNAS_ARCHIVE_COOKIE elle verilebilir.",
+		"SciDB doğrulama (DDoS-Guard/Turnstile) sayfaları otomatik atlanmaz ve `KATIP_SCIDB_BROWSER` varsayılan olarak kapalıdır (isteğe bağlı `KATIP_SCIDB_BROWSER=1`). Kendi oturumunuzdan geçerli bir `ANNAS_ARCHIVE_COOKIE` verebilir veya açık erişim kaynaklarını (Unpaywall/PMC/arXiv) kullanabilirsiniz.",
 		"El ile çerez gerekiyorsa adım adım anlatım: REHBER-TR.md → \"SciDB çerezi nasıl alınır?\".",
 	].join("\n") + `\n${cookieDiagnosis()}`;
 }
@@ -563,7 +581,7 @@ async function requestChain(url: string, jar: CookieJar, signal?: AbortSignal): 
 		);
 	} catch (error) {
 		if (timedOut && !signal?.aborted) {
-			throw new SciDbMirrorNetworkError("ETIMEDOUT", "istek zaman aşımı", "SciDB isteği zaman aşımına uğradı.", true);
+			throw new SciDbMirrorNetworkError("ETIMEDOUT", "istek zaman aşımı", "SciDB isteği zaman aşımına uğradı.", false);
 		}
 		throw error;
 	} finally {
@@ -674,6 +692,15 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 		if (probedWinner && !preferredMirror) {
 			preferredMirror = probedWinner;
 			preferredMirrorVerifiedVia = "http";
+		} else if (!probedWinner && !mirrorSetting()) {
+			const neg = getSciDbNegativeProbeDetails(pool);
+			if (neg?.allInfraFailed) {
+				markScidbInfraBlocked(neg.reason);
+				throw new SciDbBlockedError(
+					`SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı (ön yoklama başarısız): ${neg.reason}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).`,
+					{ allMirrorsExhausted: true, infraBlocked: true, browserAttempted: false, attemptedMirrors: [...neg.mirrors] },
+				);
+			}
 		}
 
 		const seed = scidbCookie();
@@ -683,7 +710,6 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 		const browserTriedMirrors = new Set<string>();
 		const browserNetworkBlockedMirrors = new Set<string>();
 		const browserErrors: string[] = [];
-		let lastChallengeStatus: number | undefined;
 		let lastHttp5xx: { status: number; url: string } | undefined;
 		const candidates = mirrorCandidates();
 
@@ -771,23 +797,14 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 				return { html: result.body, url: result.url, viaBrowser: false, origin, endpoints: pageEndpoints(attempts, result.url) };
 			}
 
-			lastChallengeStatus = result.status;
-			if (!browserAllowed) {
-				throw new SciDbBlockedError(`SciDB, DDoS-Guard tarayıcı doğrulaması istedi (HTTP ${result.status}). ${cookieHint()}`, {
-					allMirrorsExhausted: false, infraBlocked: false, browserAttempted: false, attemptedMirrors: [mirror],
-				});
-			}
-
-			browserTriedMirrors.add(mirror);
-			const browserRes = await tryBrowserOnMirror(mirror, url, attempts, options.signal);
-			if (browserRes.ok) return browserRes.page;
-			browserErrors.push(`${mirrorHost}: ${browserRes.reason}`);
-			if (browserRes.networkBlocked) browserNetworkBlockedMirrors.add(mirror);
-			failures.push({ host: mirrorHost, code: browserRes.code, label: browserRes.reason.slice(0, 80) });
+			throw new SciDbBlockedError(
+				`SciDB, DDoS-Guard/Turnstile tarayıcı doğrulaması istedi (HTTP ${result.status}); doğrulama atlanmadı. ${cookieHint()}`,
+				{ allMirrorsExhausted: false, infraBlocked: false, browserAttempted: false, attemptedMirrors: [mirror] },
+			);
 		}
 
 		// Preserve standard HTTP 5xx error if every mirror failed solely with 5xx.
-		if (lastHttp5xx && lastChallengeStatus === undefined && failures.length > 0 && failures.every((f) => /^HTTP_5\d\d$/.test(f.code))) {
+		if (lastHttp5xx && failures.length > 0 && failures.every((f) => /^HTTP_5\d\d$/.test(f.code))) {
 			throw new Error(`SciDB isteği başarısız: HTTP ${lastHttp5xx.status} (${lastHttp5xx.url}).`);
 		}
 
@@ -822,12 +839,6 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 
 		if (failures.length > 0 && allBrowserNetworkBlocked) {
 			markScidbInfraBlocked(browserSummary ? `${browserSummary} (${detail})` : detail);
-		}
-		if (lastChallengeStatus !== undefined && failures.every((failure) => failure.code.startsWith("BROWSER_"))) {
-			throw new SciDbBlockedError(
-				`SciDB, DDoS-Guard tarayıcı doğrulaması istedi (HTTP ${lastChallengeStatus}). ${browserSummary ? `Otomatik tarayıcı da başarısız: ${browserSummary}. ` : ""}${cookieHint()}`,
-				blockedMeta,
-			);
 		}
 		throw new SciDbBlockedError(
 			`${browserSummary ? `Otomatik tarayıcı yedeği de başarısız: ${browserSummary}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).`,

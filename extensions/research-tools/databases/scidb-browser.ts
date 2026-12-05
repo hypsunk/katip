@@ -1,13 +1,6 @@
-// SciDB and Sci-Hub both sit behind bot checks that a plain HTTP client cannot
-// pass: DDoS-Guard fingerprints the TLS/HTTP2 stack, and the cookie it hands out
-// expires within minutes. A real browser passes those checks by itself, so the
-// page is fetched from inside the user's own Chrome/Edge through the DevTools
-// protocol instead of asking anyone to copy cookies by hand.
-//
-// One browser instance is reused during active SciDB reads (keeping its profile
-// in `~/.katip/.state/scidb-browser`), runs silently in `--headless=new` by
-// default without stealing focus or showing crash-restore popups, and closes
-// gracefully via CDP `Browser.close` once SciDB work goes idle or fails.
+// Opt-in (`KATIP_SCIDB_BROWSER=1|true`) CDP browser helper for SciDB pages.
+// Disabled by default; never clicks, solves, or waits out anti-bot/CAPTCHA
+// challenges — fails fast immediately if a challenge page is detected.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -23,14 +16,16 @@ export type ScidbBrowserPage = { body: string; status: number; url: string };
 export class ScidbBrowserError extends Error {
 	readonly networkBlocked: boolean;
 	readonly disconnected: boolean;
-	constructor(message: string, options?: { networkBlocked?: boolean; disconnected?: boolean }) {
+	readonly challengeDetected: boolean;
+	constructor(message: string, options?: { networkBlocked?: boolean; disconnected?: boolean; challengeDetected?: boolean }) {
 		super(message);
 		this.networkBlocked = options?.networkBlocked === true;
 		this.disconnected = options?.disconnected === true;
+		this.challengeDetected = options?.challengeDetected === true;
 	}
 }
 
-const READY_BUDGET_MS = 60_000, CALL_TIMEOUT_MS = 120_000, LAUNCH_BUDGET_MS = 20_000;
+const READY_BUDGET_MS = 8_000, CALL_TIMEOUT_MS = 20_000, LAUNCH_BUDGET_MS = 20_000;
 const GRACEFUL_CLOSE_BUDGET_MS = 2_000, POLL_MS = 400;
 const CHALLENGE_BODY_SCAN_CHARS = 8_192, CHALLENGE_FULL_BODY_MAX_CHARS = 32_768;
 export const SCIDB_NETWORK_ERROR_BUDGET_MS = 8_000;
@@ -87,10 +82,10 @@ async function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Pr
 	}
 }
 
-// `KATIP_SCIDB_BROWSER=0` keeps the browser off for hosts that cannot open a window.
+// Opt-in only: enabled exclusively when `KATIP_SCIDB_BROWSER` is "1" or "true".
 export function scidbBrowserEnabled(): boolean {
-	if (readDatabaseEnv("KATIP_SCIDB_BROWSER") === "0") return false;
-	return !process.env.NODE_TEST_CONTEXT;
+	const raw = readDatabaseEnv("KATIP_SCIDB_BROWSER")?.trim().toLowerCase();
+	return raw === "1" || raw === "true";
 }
 
 export const scidbBrowserHeadless = (): boolean => readDatabaseEnv("KATIP_SCIDB_BROWSER_HEADLESS") !== "0";
@@ -360,7 +355,8 @@ async function portAlive(port: number, signal?: AbortSignal): Promise<boolean> {
 	}
 }
 
-async function launch(): Promise<Session> {
+async function launch(signal?: AbortSignal): Promise<Session> {
+	if (signal?.aborted) throw abortError();
 	const chrome = resolveChromePath();
 	if (!chrome) {
 		throw new ScidbBrowserError(
@@ -373,37 +369,49 @@ async function launch(): Promise<Session> {
 	mkdirSync(profile, { recursive: true });
 	const portFile = join(profile, "DevToolsActivePort");
 
-	// A browser left over from an earlier run already holds the profile; reuse it
-	// only if it still answers, and otherwise clear stale crash/port artifacts.
+	// Reuse a live leftover browser if present; otherwise clear stale artifacts.
 	const existing = readPort(portFile);
-	if (existing && (await portAlive(existing))) {
+	if (existing && (await portAlive(existing, signal))) {
+		if (signal?.aborted) throw abortError();
 		const reused: Session = { port: existing, profile };
 		activeSession = reused;
 		installExitHooks();
 		return reused;
 	}
+	if (signal?.aborted) throw abortError();
 	if (existsSync(portFile)) { try { rmSync(portFile, { force: true }); } catch {} }
 	sanitizeChromeProfilePreferences(profile);
 
 	const headless = scidbBrowserHeadless();
 	const port = await freePort();
+	if (signal?.aborted) throw abortError();
 	const child = spawn(chrome, buildChromeLaunchArgs({ port, profile, headless }), { stdio: "ignore", windowsHide: true });
 	child.on("error", () => {});
 	child.unref();
 	installExitHooks();
 
-	const deadline = Date.now() + LAUNCH_BUDGET_MS;
-	while (Date.now() < deadline) {
-		await sleep(POLL_MS);
-		if (await portAlive(port)) {
-			const launched: Session = { child, port, profile };
-			activeSession = launched;
-			return launched;
+	let killed = false;
+	const killOnce = (): void => { if (!killed) { killed = true; killProcessTreeSync(child); } };
+	signal?.addEventListener("abort", killOnce, { once: true });
+	try {
+		const deadline = Date.now() + LAUNCH_BUDGET_MS;
+		while (Date.now() < deadline) {
+			await sleep(POLL_MS, signal);
+			if (await portAlive(port, signal)) {
+				if (signal?.aborted) throw abortError();
+				const launched: Session = { child, port, profile };
+				activeSession = launched;
+				return launched;
+			}
 		}
+		throw new ScidbBrowserError(`Tarayıcı ${LAUNCH_BUDGET_MS / 1000} saniye içinde açılmadı.`);
+	} catch (error) {
+		killOnce();
+		sanitizeChromeProfilePreferences(profile);
+		throw error;
+	} finally {
+		signal?.removeEventListener("abort", killOnce);
 	}
-	killProcessTreeSync(child);
-	sanitizeChromeProfilePreferences(profile);
-	throw new ScidbBrowserError(`Tarayıcı ${LAUNCH_BUDGET_MS / 1000} saniye içinde açılmadı.`);
 }
 
 async function evaluate<T>(socket: CdpSocket, expression: string): Promise<T> {
@@ -411,7 +419,7 @@ async function evaluate<T>(socket: CdpSocket, expression: string): Promise<T> {
 	return result.result?.value as T;
 }
 
-type PageSnapshot = { title: string; href: string; readyState: string; size: number };
+type PageSnapshot = { title: string; href: string; readyState: string; size: number; sample?: string };
 
 const DISCONNECT_ERROR_RE =
 	/bağlantı(?:sı|sında)\s+(?:kapandı|kapatıldı|açılamadı|hata|zaman aşımı)|socket\s+(?:closed|hang up)|websocket\s+is\s+(?:not\s+open|closed)/i;
@@ -425,7 +433,7 @@ function isDisconnectError(error: unknown, socket: CdpSocket): boolean {
 async function currentPage(socket: CdpSocket): Promise<PageSnapshot> {
 	try {
 		const expression =
-			"({ title: String(document.title), href: String(location.href), readyState: String(document.readyState), size: Number(document.documentElement.outerHTML.length) })";
+			"(() => { const html = document.documentElement.outerHTML; return { title: String(document.title), href: String(location.href), readyState: String(document.readyState), size: Number(html.length), sample: html.length <= 40000 ? html.slice(0, 8192) : '' }; })()";
 		const raw = await evaluate<PageSnapshot | string | undefined>(socket, expression);
 		if (raw && typeof raw === "object") {
 			return {
@@ -433,6 +441,7 @@ async function currentPage(socket: CdpSocket): Promise<PageSnapshot> {
 				href: typeof raw.href === "string" ? raw.href : "",
 				readyState: typeof raw.readyState === "string" ? raw.readyState : "",
 				size: typeof raw.size === "number" && Number.isFinite(raw.size) ? raw.size : 0,
+				...(typeof raw.sample === "string" && raw.sample ? { sample: raw.sample } : {}),
 			};
 		}
 		if (typeof raw === "string") {
@@ -496,12 +505,8 @@ export type WaitForChallengeOptions = {
 	signal?: AbortSignal;
 };
 
-// The bot check resolves itself after a few seconds; nothing is spoofed, the
-// browser just has to be allowed to finish it. Transient resets (`net::ERR_*`,
-// `chrome-error://`, or `about:blank`) re-issue `Page.navigate` up to
-// `SCIDB_MAX_ERROR_PAGE_RELOADS` times with fast backoff within
-// `SCIDB_NETWORK_ERROR_BUDGET_MS`; `READY_BUDGET_MS` is reserved for hosts that
-// actually answered with a challenge page.
+// Navigates to `url` with transient transport retries and fails fast immediately
+// if an anti-bot/CAPTCHA challenge page is served (no silent challenge polling).
 export async function waitForChallenge(
 	socket: CdpSocket,
 	expectHost: string,
@@ -585,9 +590,15 @@ export async function waitForChallenge(
 		if (remaining > 0) await sleepAbortable(Math.min(pollMs, remaining));
 		const page = await currentPage(socket);
 		if (ticks++ % 10 === 0) debug(`bekliyor: ${JSON.stringify(`${page.title}|${page.href}`.slice(0, 90))}`);
-		const { title, href, size: length } = page;
+		const { title, href, size: length, sample } = page;
 		const onErrorPage = href.startsWith("chrome-error://");
 		const onBlankPage = href === "about:blank" || href.startsWith("about:blank");
+		if (!onErrorPage && !onBlankPage && (CHALLENGE_TITLE.test(title) || (sample ? isScidbBrowserChallenge(200, sample) : false))) {
+			throw new ScidbBrowserError(
+				`SciDB anti-bot/CAPTCHA doğrulaması tespit edildi (${title || "doğrulama sayfası"}); doğrulama atlanmadı ve beklenmedi.`,
+				{ challengeDetected: true },
+			);
+		}
 		if (onErrorPage || onBlankPage) {
 			if (networkErrorStartedAt === undefined) {
 				networkErrorStartedAt = hostResponded ? now() : startedAt;
@@ -642,7 +653,7 @@ export async function waitForChallenge(
 async function ensureSession(signal?: AbortSignal, retryCount = 0): Promise<Session> {
 	if (signal?.aborted) throw abortError();
 	if (!session) {
-		session = launch().catch((error: unknown) => {
+		session = launch(signal).catch((error: unknown) => {
 			session = undefined;
 			throw error;
 		});
@@ -704,16 +715,19 @@ async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBro
 			const isChallenge = validShape && isScidbBrowserChallenge(page!.status, page!.body);
 			const isEmptyBody = validShape && page!.status !== 404 && page!.body.trim().length === 0;
 			const isTransient = !validShape || page!.status === 0 || page!.status >= 500 || isEmptyBody;
-			if (!isChallenge && !isTransient) return page!;
+			if (isChallenge) {
+				readyHost = undefined;
+				throw new ScidbBrowserError(
+					`SciDB anti-bot/CAPTCHA doğrulaması tespit edildi (HTTP ${page!.status}); doğrulama atlanmadı.`,
+					{ challengeDetected: true },
+				);
+			}
+			if (!isTransient) return page!;
 
 			readyHost = undefined;
 			if (attempt < SCIDB_INPAGE_FETCH_RETRIES) {
-				if (!isChallenge) await sleep(350 * (attempt + 1), callSignal);
-				const snap = isChallenge ? await currentPage(socket) : undefined;
-				await waitForChallenge(socket, targetHost, url, {
-					signal: callSignal,
-					useReloadFirst: Boolean(snap?.href.includes(targetHost)),
-				});
+				await sleep(350 * (attempt + 1), callSignal);
+				await waitForChallenge(socket, targetHost, url, { signal: callSignal });
 				readyHost = targetHost;
 				continue;
 			}
@@ -721,7 +735,6 @@ async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBro
 			if (page!.status === 0) {
 				throw new ScidbBrowserError(`Tarayıcı isteği başarısız: ${page!.body.slice(0, 120)}`, { networkBlocked: true });
 			}
-			if (isChallenge) throw new ScidbBrowserError(`Tarayıcı doğrulama sayfasını geçemedi (HTTP ${page!.status}).`);
 			if (page!.status >= 500) throw new ScidbBrowserError(`Tarayıcı isteği başarısız: HTTP ${page!.status}.`);
 			throw new ScidbBrowserError("Tarayıcı boş sayfa yanıtı döndürdü.");
 		}

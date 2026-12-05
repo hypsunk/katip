@@ -4,9 +4,13 @@
 // uzayında değildir. DOI'yi konu metni gibi arXiv'e göndermek sessiz çöp üretir,
 // bu yüzden DOI dalı konu yedeğinden ÖNCE ayrılır ve çözüm açıkça raporlanır.
 import { normalizeDoi } from "../../../scripts/lib/research/identity.mjs";
+import { readDatabaseEnv } from "./database-env.js";
 import {
+	dbFetch,
 	fetchSemanticScholar,
+	isSemanticScholarCoolingDown,
 	postSemanticScholar,
+	requestSignal,
 	ScienceDatabaseRequestError,
 	SEMANTIC_SCHOLAR_BASE,
 	type SemanticScholarRetryOptions,
@@ -16,7 +20,14 @@ import {
 const ARXIV_ID_PATTERN = /^(\d{4}\.\d{4,5}|[a-z][a-z-]*(\.[A-Za-z-]+)?\/\d{7})(v\d+)?$/i;
 const DOI_INPUT_PATTERN = /^(?:doi:|https?:\/\/(?:dx\.)?doi\.org\/|10\.)/i;
 const ARXIV_DOI_PATTERN = /^10\.48550\/arxiv\.(.+)$/i;
+const ARXIV_URL_PATTERN = /^https?:\/\/(?:export\.)?arxiv\.org\/(?:abs|pdf|html)\/([^?#]+)/i;
+const ARXIV_OAI_PATTERN = /oai:arxiv\.org:([^?#\s]+)/i;
 const SEMANTICSCHOLAR_DOCS = "https://api.semanticscholar.org/api-docs/graph";
+const OPENALEX_WORKS_BASE = "https://api.openalex.org/works";
+const CROSSREF_WORKS_BASE = "https://api.crossref.org/works";
+export const OPENALEX_ARXIV_SOURCE_ID = "https://openalex.org/S4306400194";
+export const OPENALEX_ARXIV_BATCH_SIZE = 50;
+const FALLBACK_TIMEOUT_MS = 15_000;
 
 export type ArxivDoiResolutionParams = { query: string; signal?: AbortSignal };
 
@@ -33,6 +44,249 @@ function arrayValue(value: unknown): unknown[] {
 
 function stringValue(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function cleanArxivCandidate(raw: string): string | undefined {
+	let decoded = raw.trim();
+	try {
+		decoded = decodeURIComponent(decoded);
+	} catch {
+		/* bozuk yüzde kodlaması ham bırakılır */
+	}
+	const stripped = decoded
+		.replace(/^arxiv:\s*/i, "")
+		.replace(/\/+$/, "")
+		.replace(/\.(?:pdf|html?)$/i, "")
+		.replace(/\/+$/, "")
+		.trim();
+	return ARXIV_ID_PATTERN.test(stripped) ? stripped.replace(/V(\d+)$/, "v$1") : undefined;
+}
+
+/** URL veya `10.48550/arXiv.<id>` DOI dizesinden geçerli arXiv kimliğini çıkarır. */
+export function extractArxivIdFromUrl(rawUrl: unknown): string | undefined {
+	const value = stringValue(rawUrl);
+	if (!value) return undefined;
+	const urlMatch = ARXIV_URL_PATTERN.exec(value)?.[1];
+	if (urlMatch) {
+		const id = cleanArxivCandidate(urlMatch);
+		if (id) return id;
+	}
+	const doi = normalizeDoi(value);
+	const doiArxiv = doi ? ARXIV_DOI_PATTERN.exec(doi)?.[1] : undefined;
+	if (doiArxiv) return cleanArxivCandidate(doiArxiv);
+	return undefined;
+}
+
+function extractArxivIdFromOpenAlexLocation(location: unknown, arxivSourceOnly: boolean): string | undefined {
+	const loc = recordValue(location);
+	const sourceId = stringValue(recordValue(loc.source).id);
+	const isArxivSource = sourceId?.toLowerCase() === OPENALEX_ARXIV_SOURCE_ID.toLowerCase();
+	if (arxivSourceOnly && !isArxivSource) return undefined;
+	const fromUrls = extractArxivIdFromUrl(loc.landing_page_url) ?? extractArxivIdFromUrl(loc.pdf_url);
+	if (fromUrls) return fromUrls;
+	if (isArxivSource) {
+		const locId = stringValue(loc.id);
+		const oai = locId ? ARXIV_OAI_PATTERN.exec(locId)?.[1] : undefined;
+		if (oai) return cleanArxivCandidate(oai);
+		if (locId) return extractArxivIdFromUrl(locId);
+	}
+	return undefined;
+}
+
+/** OpenAlex `work` nesnesinden (`locations`, `best_oa_location`, `primary_location`, `ids`, `doi`) arXiv kimliği çıkarır. */
+export function extractArxivIdFromOpenAlexWork(work: unknown): string | undefined {
+	const obj = recordValue(work);
+	const ids = recordValue(obj.ids);
+	const directArxiv = stringValue(ids.arxiv);
+	if (directArxiv) {
+		const id = extractArxivIdFromUrl(directArxiv) ?? cleanArxivCandidate(directArxiv);
+		if (id) return id;
+	}
+	const locations = [
+		...arrayValue(obj.locations),
+		...(obj.best_oa_location ? [obj.best_oa_location] : []),
+		...(obj.primary_location ? [obj.primary_location] : []),
+	];
+	for (const loc of locations) {
+		const id = extractArxivIdFromOpenAlexLocation(loc, true);
+		if (id) return id;
+	}
+	for (const loc of locations) {
+		const id = extractArxivIdFromOpenAlexLocation(loc, false);
+		if (id) return id;
+	}
+	return (
+		extractArxivIdFromUrl(obj.doi) ??
+		extractArxivIdFromUrl(ids.doi) ??
+		extractArxivIdFromUrl(recordValue(obj.open_access).oa_url)
+	);
+}
+
+/** Kaydın mevcut `openAccessPdf` / `oaLandingUrl` / `url` alanlarından arXiv kimliğini ön-çıkarır. */
+export function extractArxivIdFromRecord(record: {
+	url?: string | null;
+	openAccessPdf?: string | null;
+	oaLandingUrl?: string | null;
+}): string | undefined {
+	return (
+		extractArxivIdFromUrl(record.openAccessPdf) ??
+		extractArxivIdFromUrl(record.oaLandingUrl) ??
+		extractArxivIdFromUrl(record.url)
+	);
+}
+
+function politeAuthConfig(): { apiKey: string; mailto: string; userAgent: string; scrub: (text: string) => string } {
+	const apiKey = readDatabaseEnv("OPENALEX_API_KEY") ?? "";
+	const mailto =
+		readDatabaseEnv("OPENALEX_MAILTO") ??
+		readDatabaseEnv("CROSSREF_MAILTO") ??
+		readDatabaseEnv("UNPAYWALL_EMAIL") ??
+		readDatabaseEnv("NCBI_EMAIL") ??
+		"";
+	const userAgent = mailto
+		? `katip-science-database-search/1.0 (https://github.com/hypsunk/katip; mailto:${mailto})`
+		: "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)";
+	const secrets = [apiKey, mailto].filter(Boolean);
+	const scrub = (text: string): string =>
+		secrets.reduce((acc, s) => acc.replaceAll(s, "[redacted]").replaceAll(encodeURIComponent(s), "[redacted]"), text);
+	return { apiKey, mailto, userAgent, scrub };
+}
+
+function extractArxivIdFromCrossrefMessage(message: unknown): string | undefined {
+	const msg = recordValue(message);
+	const relation = recordValue(msg.relation);
+	for (const entry of arrayValue(relation["has-preprint"])) {
+		const rel = recordValue(entry);
+		const idType = stringValue(rel["id-type"])?.toLowerCase();
+		const idVal = stringValue(rel.id);
+		if (!idVal) continue;
+		if (idType === "arxiv") {
+			const id = cleanArxivCandidate(idVal);
+			if (id) return id;
+		}
+		const fromUrlOrDoi = extractArxivIdFromUrl(idVal);
+		if (fromUrlOrDoi) return fromUrlOrDoi;
+	}
+	return undefined;
+}
+
+async function resolveSingleDoiFallback(
+	doi: string,
+	signal?: AbortSignal,
+): Promise<{ arxivId: string; method: "openalex" | "crossref"; endpoint: string } | undefined> {
+	if (signal?.aborted) return undefined;
+	const { apiKey, mailto, userAgent, scrub } = politeAuthConfig();
+	const oaUrl = new URL(`${OPENALEX_WORKS_BASE}/https://doi.org/${encodeURIComponent(doi)}`);
+	oaUrl.searchParams.set("select", "doi,ids,locations");
+	if (apiKey) oaUrl.searchParams.set("api_key", apiKey);
+	if (mailto) oaUrl.searchParams.set("mailto", mailto);
+	try {
+		const res = await dbFetch(oaUrl, {
+			headers: { accept: "application/json", "user-agent": userAgent },
+			signal: requestSignal(signal, FALLBACK_TIMEOUT_MS),
+		});
+		if (res.ok) {
+			const work = recordValue(await res.json());
+			const workDoi = normalizeDoi(work.doi ?? recordValue(work.ids).doi);
+			if (!workDoi || workDoi === doi) {
+				const arxivId = extractArxivIdFromOpenAlexWork(work);
+				if (arxivId) return { arxivId, method: "openalex", endpoint: scrub(oaUrl.toString()) };
+			}
+		} else {
+			await res.body?.cancel().catch(() => {});
+		}
+	} catch (error) {
+		if (signal?.aborted) throw error;
+	}
+
+	if (signal?.aborted) return undefined;
+	const crUrl = new URL(`${CROSSREF_WORKS_BASE}/${encodeURIComponent(doi)}`);
+	if (mailto) crUrl.searchParams.set("mailto", mailto);
+	try {
+		const res = await dbFetch(crUrl, {
+			headers: { accept: "application/json", "user-agent": userAgent },
+			signal: requestSignal(signal, FALLBACK_TIMEOUT_MS),
+		});
+		if (res.ok) {
+			const body = recordValue(await res.json());
+			const msg = recordValue(body.message);
+			const msgDoi = normalizeDoi(msg.DOI);
+			if (!msgDoi || msgDoi === doi) {
+				const arxivId = extractArxivIdFromCrossrefMessage(msg);
+				if (arxivId) return { arxivId, method: "crossref", endpoint: scrub(crUrl.toString()) };
+			}
+		} else {
+			await res.body?.cancel().catch(() => {});
+		}
+	} catch (error) {
+		if (signal?.aborted) throw error;
+	}
+	return undefined;
+}
+
+async function resolveDoisViaOpenAlexBatch(
+	dois: string[],
+	s2ErrorMessage: string,
+	results: Map<string, ArxivBatchLookupEntry>,
+	signal?: AbortSignal,
+): Promise<void> {
+	const { apiKey, mailto, userAgent, scrub } = politeAuthConfig();
+	for (let offset = 0; offset < dois.length; offset += OPENALEX_ARXIV_BATCH_SIZE) {
+		const chunk = dois.slice(offset, offset + OPENALEX_ARXIV_BATCH_SIZE);
+		if (signal?.aborted) {
+			const msg = signal.reason instanceof Error ? signal.reason.message : "İşlem iptal edildi.";
+			for (const doi of dois.slice(offset)) {
+				results.set(doi, { status: "error", method: "semanticscholar-batch", error: msg });
+			}
+			return;
+		}
+		const oaUrl = new URL(OPENALEX_WORKS_BASE);
+		oaUrl.searchParams.set("filter", `doi:${chunk.map((d) => `https://doi.org/${d}`).join("|")}`);
+		oaUrl.searchParams.set("per-page", String(Math.min(OPENALEX_ARXIV_BATCH_SIZE, Math.max(chunk.length, 10))));
+		oaUrl.searchParams.set("select", "doi,ids,locations");
+		if (apiKey) oaUrl.searchParams.set("api_key", apiKey);
+		if (mailto) oaUrl.searchParams.set("mailto", mailto);
+		const chunkSet = new Set(chunk);
+		let oaErrNote: string | undefined;
+		try {
+			const res = await dbFetch(oaUrl, {
+				headers: { accept: "application/json", "user-agent": userAgent },
+				signal: requestSignal(signal, FALLBACK_TIMEOUT_MS),
+			});
+			if (!res.ok) {
+				await res.body?.cancel().catch(() => {});
+				oaErrNote = `OpenAlex HTTP ${res.status}`;
+			} else {
+				const payload = recordValue(await res.json());
+				for (const rawWork of arrayValue(payload.results)) {
+					const work = recordValue(rawWork);
+					const workDoi = normalizeDoi(work.doi ?? recordValue(work.ids).doi);
+					if (!workDoi || !chunkSet.has(workDoi)) continue;
+					const arxivId = extractArxivIdFromOpenAlexWork(work);
+					if (arxivId) {
+						results.set(workDoi, { status: "found", arxivId, method: "openalex-batch" });
+					}
+				}
+			}
+		} catch (error) {
+			if (signal?.aborted) {
+				const msg = signal.reason instanceof Error ? signal.reason.message : "İşlem iptal edildi.";
+				for (const doi of dois.slice(offset)) {
+					results.set(doi, { status: "error", method: "semanticscholar-batch", error: msg });
+				}
+				return;
+			}
+			oaErrNote = scrub(error instanceof Error ? error.message : String(error)).slice(0, 120);
+		}
+		const unresolvedError = oaErrNote
+			? `${s2ErrorMessage} (OpenAlex yedek hatası: ${oaErrNote})`
+			: `${s2ErrorMessage} (OpenAlex yedek sorgusunda arXiv eşlemesi bulunamadı)`;
+		for (const doi of chunk) {
+			if (!results.has(doi)) {
+				results.set(doi, { status: "error", method: "semanticscholar-batch", error: unresolvedError });
+			}
+		}
+	}
 }
 
 // DOI niyeti taşıyan girdi bozuk olsa bile konu aramasına düşmemeli: yanlış
@@ -105,12 +359,45 @@ export async function resolveArxivDoi(
 	// DOI path bileşenidir: `?` ve `#` DOI'nin parçası olabilir, sorgu ayırıcısı değil.
 	const url = new URL(`${SEMANTIC_SCHOLAR_BASE}/paper/DOI:${encodeURIComponent(doi)}`);
 	url.searchParams.set("fields", "externalIds");
+	if (params.signal?.aborted) {
+		throw params.signal.reason instanceof Error
+			? params.signal.reason
+			: Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+	}
 	let payload: Record<string, unknown>;
+	if (isSemanticScholarCoolingDown()) {
+		const fallback = await resolveSingleDoiFallback(doi, params.signal);
+		if (fallback) {
+			const fetched = await fetchArxiv(fallback.arxivId);
+			return withArxivResolution(
+				fetched,
+				query,
+				{ doi, arxivId: fallback.arxivId, method: fallback.method, fallbackFrom: "semanticscholar" },
+				fallback.endpoint,
+			);
+		}
+		throw new ScienceDatabaseRequestError(
+			"Semantic Scholar hız sınırı soğuma süresinde (HTTP 429); OpenAlex ve Crossref yedeklerinde arXiv eşlemesi bulunamadı.",
+			429,
+		);
+	}
 	try {
 		payload = recordValue(await fetchSemanticScholar(url, params.signal));
 	} catch (error) {
 		if (error instanceof ScienceDatabaseRequestError && error.status === 404) {
 			return arxivDoiNotFound(query, doi, url.toString(), "DOI→arXiv eşlemesi bulunamadı; arXiv sürümü yokluğu kanıtlanmadı.");
+		}
+		if (error instanceof ScienceDatabaseRequestError && error.status === 429 && !params.signal?.aborted) {
+			const fallback = await resolveSingleDoiFallback(doi, params.signal);
+			if (fallback) {
+				const fetched = await fetchArxiv(fallback.arxivId);
+				return withArxivResolution(
+					fetched,
+					query,
+					{ doi, arxivId: fallback.arxivId, method: fallback.method, fallbackFrom: "semanticscholar" },
+					fallback.endpoint,
+				);
+			}
 		}
 		// 403/429/5xx/timeout hata olarak kalır: eşleme yokluğu gibi görünmez.
 		throw error;
@@ -139,7 +426,7 @@ export async function resolveArxivDoi(
 export interface ArxivBatchLookupEntry {
 	status: "found" | "not_found" | "error";
 	arxivId?: string;
-	method: "arxiv-doi" | "semanticscholar-batch";
+	method: "arxiv-doi" | "semanticscholar-batch" | "openalex-batch";
 	error?: string;
 }
 
@@ -147,7 +434,7 @@ export interface ArxivBatchLookupOptions extends SemanticScholarRetryOptions {
 	signal?: AbortSignal;
 }
 
-export const S2_BATCH_SIZE = 400;
+export const S2_BATCH_SIZE = 100;
 
 /**
  * Birden fazla DOI için `POST /paper/batch` ile tek seferde arXiv kimliği çözer.
@@ -180,14 +467,16 @@ export async function resolveArxivDoisBatch(
 		...(options.baseRetryDelayMs !== undefined ? { baseRetryDelayMs: options.baseRetryDelayMs } : {}),
 		...(options.maxRetryWaitMs !== undefined ? { maxRetryWaitMs: options.maxRetryWaitMs } : {}),
 	};
+	let fallbackDois: string[] = [];
+	let fallbackErrorMessage = "";
 	for (let offset = 0; offset < remoteDois.length; offset += S2_BATCH_SIZE) {
 		const chunk = remoteDois.slice(offset, offset + S2_BATCH_SIZE);
 		if (options.signal?.aborted) {
 			const message = options.signal.reason instanceof Error ? options.signal.reason.message : "İşlem iptal edildi.";
-			for (const doi of chunk) {
+			for (const doi of remoteDois.slice(offset)) {
 				results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
 			}
-			continue;
+			break;
 		}
 		try {
 			const payload = await postSemanticScholar(
@@ -223,10 +512,22 @@ export async function resolveArxivDoisBatch(
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+			if (
+				error instanceof ScienceDatabaseRequestError &&
+				(error.status === 429 || error.status === 403) &&
+				!options.signal?.aborted
+			) {
+				fallbackDois = remoteDois.slice(offset);
+				fallbackErrorMessage = message;
+				break;
+			}
 			for (const doi of chunk) {
 				results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
 			}
 		}
+	}
+	if (fallbackDois.length > 0) {
+		await resolveDoisViaOpenAlexBatch(fallbackDois, fallbackErrorMessage, results, options.signal);
 	}
 	return results;
 }

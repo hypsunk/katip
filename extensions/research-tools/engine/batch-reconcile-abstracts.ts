@@ -4,11 +4,12 @@
 // `filter=doi:...` sorgusuyla zenginleştirir.
 import { isLoggedIn as isAlphaLoggedIn } from "@companion-ai/alpha-hub/lib/auth";
 import {
-	normalizeDoi, normalizePmcid, normalizePmid,
+	normalizeArxivId, normalizeDoi, normalizePmcid, normalizePmid,
 	type readChannelReceipts, type CanonicalRecord, type ChannelStat, type QueryLogEntry,
 } from "../../../scripts/lib/research/index.mjs";
 import { readDatabaseEnv } from "../databases/database-env.js";
 import { reconstructInvertedAbstract } from "../databases/database-utils.js";
+import { extractArxivIdFromOpenAlexWork } from "../databases/science-database-arxiv-doi.js";
 import { dbFetch, parseRetryAfterMs } from "../databases/science-database-http.js";
 import type { ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 
@@ -20,7 +21,7 @@ const OPENALEX_MAX_ATTEMPTS = 2;
 const OPENALEX_RETRY_DELAY_MS = 500;
 const OPENALEX_MAX_RETRY_WAIT_MS = 5_000;
 export const OPENALEX_BATCH_SELECT_FIELDS =
-	"doi,ids,title,abstract_inverted_index,primary_location,best_oa_location,open_access,referenced_works_count,biblio,type,type_crossref,is_retracted,authorships,cited_by_count";
+	"doi,ids,title,abstract_inverted_index,primary_location,best_oa_location,locations,open_access,referenced_works_count,biblio,type,type_crossref,is_retracted,authorships,cited_by_count";
 const BIOMEDICAL_SOURCES = new Set(["pubmed", "europepmc", "biorxiv", "medrxiv", "bioc", "clinicaltrials"]);
 const isAlphaAvailable = (): boolean => { try { return isAlphaLoggedIn(); } catch { return false; } };
 
@@ -300,6 +301,7 @@ export async function enrichRecordsByDoiBatch(input: {
 				const venue = cleanStr(sourceObj.display_name) ?? cleanStr(work.venue);
 				const pmid = normalizePmid(ids.pmid ?? work.pmid);
 				const pmcid = normalizePmcid(ids.pmcid ?? work.pmcid);
+				const arxivId = normalizeArxivId(extractArxivIdFromOpenAlexWork(work));
 				const bestOa = asObj(work.best_oa_location);
 				const openAccessObj = asObj(work.open_access);
 				const openAccessCamel = asObj(work.openAccess);
@@ -339,6 +341,7 @@ export async function enrichRecordsByDoiBatch(input: {
 					if (venue && !isGenericVenue(venue) && (!target.venue || isGenericVenue(target.venue))) { target.venue = venue; touched = true; }
 					if (pmid && !target.pmid) { target.pmid = pmid; touched = true; }
 					if (pmcid && !target.pmcid) { target.pmcid = pmcid; touched = true; }
+					if (arxivId && !target.arxivId) { target.arxivId = arxivId; target.arxivDoiStatus = "found"; target.arxivDoiErrorSource = null; touched = true; }
 					if (authors.length > 0 && target.authors.length === 0) { target.authors = authors; touched = true; }
 					if (oaPdf && !target.openAccessPdf) { target.openAccessPdf = oaPdf; touched = true; }
 					if (citedBy !== null && (target.citationCount === null || citedBy > target.citationCount)) target.citationCount = citedBy;
