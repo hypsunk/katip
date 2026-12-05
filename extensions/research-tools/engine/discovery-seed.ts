@@ -1,7 +1,7 @@
 // `/arastir`, `/derinarastir` ve `/literatur` için ortak tohum envanter/tarama okuyucusu.
 // Çakışma sonekli (`-<8hex>`) veya `-guncel` slug'larda temel slug tohumunu da bulur ve
 // CSL-JSON `custom.katip` zengin erişim alanlarını korur.
-import { join } from "node:path";
+import { join, normalize } from "node:path";
 
 import {
 	extractCanonicalRow,
@@ -12,6 +12,10 @@ import {
 	type CanonicalRecord,
 	type ResearchInventory,
 } from "../../../scripts/lib/research/index.mjs";
+import { createStatFileCache } from "../shared.js";
+
+const INVENTORY_COUNT_CACHE = createStatFileCache<number | null>(32);
+const SCRAPE_COUNT_CACHE = createStatFileCache<number | null>(32);
 
 export interface SeedInventoryInfo {
 	path: string;
@@ -52,15 +56,19 @@ export function detectSeedInventory(
 	for (const candidate of candidates) {
 		try {
 			const resolved = resolveWorkspacePath({ workspaceRoot: cwd, target: candidate.rel, mustExist: true, label: "tohum envanteri" });
-			const parsed = readJsonFile(resolved.absolute) as unknown;
-			const records =
-				candidate.kind === "inventory"
-					? (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray((parsed as { records?: unknown[] }).records)
-						? (parsed as { records: unknown[] }).records
-						: null)
-					: (Array.isArray(parsed) ? parsed : null);
-			if (records && records.length > 0) {
-				return { path: resolved.relative, kind: candidate.kind, recordCount: records.length };
+			const cache = candidate.kind === "inventory" ? INVENTORY_COUNT_CACHE : SCRAPE_COUNT_CACHE;
+			const count = cache.get(resolved.absolute, () => {
+				const parsed = readJsonFile(resolved.absolute) as unknown;
+				const records =
+					candidate.kind === "inventory"
+						? (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray((parsed as { records?: unknown[] }).records)
+							? (parsed as { records: unknown[] }).records
+							: null)
+						: (Array.isArray(parsed) ? parsed : null);
+				return records ? records.length : null;
+			});
+			if (count !== null && count > 0) {
+				return { path: resolved.relative, kind: candidate.kind, recordCount: count };
 			}
 		} catch {
 			// Eksik, kaçışlı, symlink veya bozuk tohum dosyası yoksayılır.
@@ -148,9 +156,16 @@ export function readDiscoverySeed(
 	const slugs = candidateSlugs(slug, options);
 	const managed = options.managed !== false;
 	const explicit = sanitizeSeedSlug(options.explicitSeedSlug);
+	const triedInv = new Set<string>();
+	const tryInv = (target: string): CanonicalRecord[] => {
+		const normKey = normalize(target).replace(/\\/gu, "/");
+		if (triedInv.has(normKey)) return [];
+		triedInv.add(normKey);
+		return readInventorySeedFile(workspaceRoot, target);
+	};
 	const trySlug = (s: string): CanonicalRecord[] => {
 		if (managed) {
-			const inv = readInventorySeedFile(workspaceRoot, join("outputs", ".drafts", `${s}-inventory.json`));
+			const inv = tryInv(join("outputs", ".drafts", `${s}-inventory.json`));
 			if (inv.length > 0) return inv;
 		}
 		return readScrapeSeedFile(workspaceRoot, join("outputs", `${s}-scrape.json`));
@@ -161,7 +176,7 @@ export function readDiscoverySeed(
 		if (fromExplicit.length > 0) return fromExplicit;
 	}
 	if (managed && inventoryPath) {
-		const fromDirect = readInventorySeedFile(workspaceRoot, inventoryPath);
+		const fromDirect = tryInv(inventoryPath);
 		if (fromDirect.length > 0) return fromDirect;
 	}
 	for (const s of slugs) {

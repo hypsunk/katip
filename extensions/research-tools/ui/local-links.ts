@@ -54,10 +54,12 @@ export function resolveLocalFilePath(href: string, cwd: string): string | undefi
 	if (SCHEME.test(target)) return undefined;
 	if (UNC_PATH.test(target)) return `${pathToFileURL(localPath(target)).href}${suffix}`;
 
-	const home = homedir();
-	if (target === "~") return `${pathToFileURL(home).href}${suffix}`;
-	if (target.startsWith("~/") || target.startsWith("~\\")) {
-		return `${pathToFileURL(join(home, localPath(target.slice(2)))).href}${suffix}`;
+	if (target.startsWith("~")) {
+		const home = homedir();
+		if (target === "~") return `${pathToFileURL(home).href}${suffix}`;
+		if (target.startsWith("~/") || target.startsWith("~\\")) {
+			return `${pathToFileURL(join(home, localPath(target.slice(2)))).href}${suffix}`;
+		}
 	}
 	if (isAbsolute(target)) return `${pathToFileURL(localPath(target)).href}${suffix}`;
 	if (!LOCAL_PREFIX.test(target) && !FILE_EXTENSION.test(target)) return undefined;
@@ -89,6 +91,8 @@ function closingRun(line: string, from: number, size: number): number {
 
 /** Rewrites links in one line, leaving inline code spans untouched. */
 function rewriteInline(line: string, cwd: string): string {
+	if (!line.includes("](")) return line;
+	if (!line.includes("`")) return rewriteLinks(line, cwd);
 	let result = "";
 	let index = 0;
 	while (index < line.length) {

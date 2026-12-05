@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readSync } from "node:fs";
 
 import { canUseTuiOverlay } from "./tui-guard.js";
 
@@ -214,14 +214,28 @@ export async function openFilePreviewOverlay(
 ): Promise<boolean> {
 	if (!canUseTuiOverlay(ctx)) return false;
 	let content: string;
+	let fd: number | undefined;
 	try {
-		const raw = readFileSync(filePath, "utf8");
-		content = raw.length > MAX_PREVIEW_BYTES
+		fd = openSync(filePath, "r");
+		const buf = Buffer.allocUnsafe(MAX_PREVIEW_BYTES + 1);
+		let totalRead = 0;
+		while (totalRead < buf.length) {
+			const n = readSync(fd, buf, totalRead, buf.length - totalRead, totalRead);
+			if (n <= 0) break;
+			totalRead += n;
+		}
+		const truncatedByBytes = totalRead > MAX_PREVIEW_BYTES;
+		const raw = buf.toString("utf8", 0, truncatedByBytes ? MAX_PREVIEW_BYTES : totalRead);
+		content = truncatedByBytes || raw.length > MAX_PREVIEW_BYTES
 			? `${raw.slice(0, MAX_PREVIEW_BYTES)}\n\n... [Önizleme ${Math.round(MAX_PREVIEW_BYTES / 1024)} KB sınırında kesildi]`
 			: raw;
 	} catch (error) {
 		ctx.ui.notify(`Dosya okunamadı: ${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
+	} finally {
+		if (fd !== undefined) {
+			try { closeSync(fd); } catch {}
+		}
 	}
 	await ctx.ui.custom<void>(
 		(tui, theme, keybindings, done) =>

@@ -262,72 +262,74 @@ function collectFilesRecursive(
 	}
 }
 
+const REF_WALK_CACHE = new Map<string, { at: number; items: string[] }>();
+function cachedWalk(key: string, load: () => string[]): string[] {
+	const now = Date.now();
+	const hit = REF_WALK_CACHE.get(key);
+	if (hit && now - hit.at < 1_500) return hit.items;
+	const items = load();
+	if (REF_WALK_CACHE.size >= 24) { const k = REF_WALK_CACHE.keys().next().value; if (k) REF_WALK_CACHE.delete(k); }
+	REF_WALK_CACHE.set(key, { at: now, items });
+	return items;
+}
+
 function listWorkspaceImportFiles(cwd: string): string[] {
-	const exts = new Set([".bib", ".json"]);
-	const results: string[] = [];
-	try {
-		const rootEntries = readdirSync(cwd, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-		for (const entry of rootEntries) {
-			if (results.length >= MAX_CANDIDATE_FILES) break;
-			if (!entry.isFile() || entry.name.startsWith(".")) continue;
-			if (!exts.has(fileExt(entry.name))) continue;
-			if (SKIPPED_ROOT_JSON.has(entry.name)) continue;
-			results.push(entry.name);
-		}
-		for (const dir of ["papers", "outputs", "notes"]) {
-			const full = join(cwd, dir);
-			if (!existsSync(full)) continue;
-			collectFilesRecursive(full, dir, exts, results, 0);
-			if (results.length >= MAX_CANDIDATE_FILES) break;
-		}
-	} catch {
-		return results;
-	}
-	return results.slice(0, MAX_CANDIDATE_FILES);
+	return cachedWalk(`imp:${cwd}`, () => {
+		const exts = new Set([".bib", ".json"]);
+		const results: string[] = [];
+		try {
+			const rootEntries = readdirSync(cwd, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+			for (const entry of rootEntries) {
+				if (results.length >= MAX_CANDIDATE_FILES) break;
+				if (!entry.isFile() || entry.name.startsWith(".") || !exts.has(fileExt(entry.name)) || SKIPPED_ROOT_JSON.has(entry.name)) continue;
+				results.push(entry.name);
+			}
+			for (const dir of ["papers", "outputs", "notes"]) {
+				const full = join(cwd, dir);
+				if (existsSync(full)) collectFilesRecursive(full, dir, exts, results, 0);
+				if (results.length >= MAX_CANDIDATE_FILES) break;
+			}
+		} catch { return results; }
+		return results.slice(0, MAX_CANDIDATE_FILES);
+	});
 }
 
 function listWorkspaceMarkdownFiles(cwd: string): string[] {
-	const exts = new Set([".md"]);
-	const results: string[] = [];
-	try {
-		for (const dir of ["outputs", "papers", "notes"]) {
-			const full = join(cwd, dir);
-			if (!existsSync(full)) continue;
-			collectFilesRecursive(full, dir, exts, results, 0);
-			if (results.length >= MAX_CANDIDATE_FILES) break;
-		}
-		const rootEntries = readdirSync(cwd, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-		for (const entry of rootEntries) {
-			if (results.length >= MAX_CANDIDATE_FILES) break;
-			if (!entry.isFile() || entry.name.startsWith(".")) continue;
-			if (fileExt(entry.name) === ".md") results.push(entry.name);
-		}
-	} catch {
-		return results;
-	}
-	return results.slice(0, MAX_CANDIDATE_FILES);
+	return cachedWalk(`md:${cwd}`, () => {
+		const exts = new Set([".md"]);
+		const results: string[] = [];
+		try {
+			for (const dir of ["outputs", "papers", "notes"]) {
+				const full = join(cwd, dir);
+				if (existsSync(full)) collectFilesRecursive(full, dir, exts, results, 0);
+				if (results.length >= MAX_CANDIDATE_FILES) break;
+			}
+			const rootEntries = readdirSync(cwd, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+			for (const entry of rootEntries) {
+				if (results.length >= MAX_CANDIDATE_FILES) break;
+				if (entry.isFile() && !entry.name.startsWith(".") && fileExt(entry.name) === ".md") results.push(entry.name);
+			}
+		} catch { return results; }
+		return results.slice(0, MAX_CANDIDATE_FILES);
+	});
 }
 
 function listWorkspaceLibraryFiles(cwd: string): string[] {
-	const seen = new Set<string>([DEFAULT_REFERENCE_LIBRARY_RELATIVE]);
-	const results = [DEFAULT_REFERENCE_LIBRARY_RELATIVE];
-	const libDir = join(cwd, "outputs", ".library");
-	if (existsSync(libDir)) {
-		try {
-			const entries = readdirSync(libDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-			for (const entry of entries) {
-				if (!entry.isFile() || fileExt(entry.name) !== ".json") continue;
-				const rel = `outputs/.library/${entry.name}`;
-				if (!seen.has(rel)) {
-					seen.add(rel);
-					results.push(rel);
+	return cachedWalk(`lib:${cwd}`, () => {
+		const seen = new Set<string>([DEFAULT_REFERENCE_LIBRARY_RELATIVE]);
+		const results = [DEFAULT_REFERENCE_LIBRARY_RELATIVE];
+		const libDir = join(cwd, "outputs", ".library");
+		if (existsSync(libDir)) {
+			try {
+				for (const entry of readdirSync(libDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+					if (!entry.isFile() || fileExt(entry.name) !== ".json") continue;
+					const rel = `outputs/.library/${entry.name}`;
+					if (!seen.has(rel)) { seen.add(rel); results.push(rel); }
 				}
-			}
-		} catch {
-			// ignore
+			} catch {}
 		}
-	}
-	return results;
+		return results;
+	});
 }
 
 function filterCompletionItems(items: readonly CompletionItem[], query: string): CompletionItem[] | null {

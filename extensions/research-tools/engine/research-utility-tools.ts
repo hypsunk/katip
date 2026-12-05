@@ -169,6 +169,8 @@ export function handleChunkDocument(input: {
 		const units = readDocumentUnits(source.absolute);
 
 		const chunks: Array<{ index: number; path: string; labels: string[]; chars: number; sha256: string }> = [];
+		const chunksDirRel = `outputs/.drafts/${slug}-chunks`;
+		const chunksDir = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: chunksDirRel, label: "parça dizini" });
 		let currentText = "";
 		let currentLabels: string[] = [];
 		let lastTail = "";
@@ -179,12 +181,13 @@ export function handleChunkDocument(input: {
 			const bounded = cleaned.length > maxChars ? cleaned.slice(0, maxChars).trimEnd() : cleaned;
 			if (!bounded) return "";
 			const idx = chunks.length + 1;
-			const rel = join("outputs", ".drafts", `${slug}-chunks`, `chunk-${String(idx).padStart(3, "0")}.txt`).replace(/\\/gu, "/");
-			const target = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: rel, label: "parça dosyası" });
-			writeFileAtomicSync(target.absolute, `${bounded}\n`);
+			const fileName = `chunk-${String(idx).padStart(3, "0")}.txt`;
+			const absTarget = join(chunksDir.absolute, fileName);
+			const relTarget = `${chunksDir.relative}/${fileName}`;
+			writeFileAtomicSync(absTarget, `${bounded}\n`);
 			chunks.push({
 				index: idx,
-				path: target.relative,
+				path: relTarget,
 				labels: [...new Set(labels)],
 				chars: bounded.length,
 				sha256: sha256(bounded),

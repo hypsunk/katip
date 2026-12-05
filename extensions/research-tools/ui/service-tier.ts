@@ -2,8 +2,12 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { createStatFileCache } from "../shared.js";
 import { openSearchableOverlay } from "./overlay-picker.js";
 import { canUseTuiOverlay } from "./tui-guard.js";
+
+const SERVICE_TIER_CACHE = createStatFileCache<KatipServiceTier | undefined>(8);
+const TIER_SUPPORTED_PROVIDERS = new Set(["openai", "openai-codex", "anthropic"]);
 
 const KATIP_SERVICE_TIERS = [
 	"auto",
@@ -38,12 +42,14 @@ function normalizeServiceTier(value: string | undefined): KatipServiceTier | und
 
 // serviceTier is KATIP's key; Pi's SettingsManager has no getter or setter for it, so it is read and written directly.
 function getConfiguredServiceTier(settingsPath: string): KatipServiceTier | undefined {
-	try {
-		const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as { serviceTier?: string };
-		return normalizeServiceTier(parsed.serviceTier);
-	} catch {
-		return undefined;
-	}
+	return SERVICE_TIER_CACHE.get(settingsPath, () => {
+		try {
+			const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as { serviceTier?: string };
+			return normalizeServiceTier(parsed.serviceTier);
+		} catch {
+			return undefined;
+		}
+	});
 }
 
 function setConfiguredServiceTier(settingsPath: string, tier: KatipServiceTier | undefined): void {
@@ -59,6 +65,7 @@ function setConfiguredServiceTier(settingsPath: string, tier: KatipServiceTier |
 	}
 
 	writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+	SERVICE_TIER_CACHE.invalidate(settingsPath);
 }
 
 function resolveActiveServiceTier(settingsPath: string): KatipServiceTier | undefined {
@@ -121,7 +128,7 @@ export function registerServiceTierControls(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_provider_request", (event, ctx) => {
-		if (!ctx.model || !event.payload || typeof event.payload !== "object") {
+		if (!ctx.model || !TIER_SUPPORTED_PROVIDERS.has(ctx.model.provider) || !event.payload || typeof event.payload !== "object") {
 			return;
 		}
 

@@ -26,9 +26,19 @@ const RESEARCH_SUBCOMMANDS = [
 
 const SLUG_SUBCOMMANDS = new Set(["durum", "kontrol", "kanal_durum"]);
 
+const RUN_COMPLETION_TTL_MS = 1_500;
+let runCompletionCache: { cwd: string; at: number; items: Array<{ value: string; label: string; description: string }> } | undefined;
+
 function listResearchRunCompletions(cwd: string): Array<{ value: string; label: string; description: string }> {
+	const now = Date.now();
+	if (runCompletionCache && runCompletionCache.cwd === cwd && now - runCompletionCache.at < RUN_COMPLETION_TTL_MS) {
+		return runCompletionCache.items;
+	}
 	const plansDir = join(cwd, "outputs", ".plans");
-	if (!existsSync(plansDir)) return [];
+	if (!existsSync(plansDir)) {
+		runCompletionCache = { cwd, at: now, items: [] };
+		return [];
+	}
 	const files = readdirSync(plansDir).filter((name) => name.endsWith(".state.json")).sort();
 	const items: Array<{ value: string; label: string; description: string }> = [];
 	for (const file of files) {
@@ -48,6 +58,7 @@ function listResearchRunCompletions(cwd: string): Array<{ value: string; label: 
 			items.push({ value: slug, label: slug, description: "araştırma koşusu" });
 		}
 	}
+	runCompletionCache = { cwd, at: now, items };
 	return items;
 }
 
@@ -179,7 +190,7 @@ export function registerResearchCommand(pi: ExtensionAPI): void {
 					});
 					return;
 				}
-				const rawPicked = await openResearchInspectorOverlayItem(ctx);
+				const rawPicked = await openResearchInspectorOverlayItem(ctx, items);
 				if (!rawPicked) return;
 				const picked = typeof rawPicked === "string" ? { kind: "run" as const, slug: rawPicked } : rawPicked;
 				if (picked.quickAction) {

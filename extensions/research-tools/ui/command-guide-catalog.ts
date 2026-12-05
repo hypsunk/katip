@@ -539,53 +539,75 @@ export function validatePromptCommandInput(text: string):
 	};
 }
 
-export function listWorkspaceRunSlugs(cwd: string): string[] {
-	try {
-		const plansDir = join(cwd, "outputs", ".plans");
-		if (!existsSync(plansDir)) return [];
-		return readdirSync(plansDir, { withFileTypes: true })
-			.filter((entry) => entry.isFile() && entry.name.endsWith(".state.json"))
-			.map((entry) => entry.name.slice(0, -".state.json".length))
-			.filter(Boolean)
-			.sort((a, b) => a.localeCompare(b));
-	} catch {
-		return [];
+const GUIDE_LIST_TTL_MS = 1_500;
+const GUIDE_LIST_CACHE = new Map<string, { at: number; items: string[] }>();
+
+function cachedGuideList(key: string, loader: () => string[]): string[] {
+	const now = Date.now();
+	const hit = GUIDE_LIST_CACHE.get(key);
+	if (hit && now - hit.at < GUIDE_LIST_TTL_MS) return hit.items;
+	const items = loader();
+	if (GUIDE_LIST_CACHE.size >= 48) {
+		const oldest = GUIDE_LIST_CACHE.keys().next().value;
+		if (oldest !== undefined) GUIDE_LIST_CACHE.delete(oldest);
 	}
+	GUIDE_LIST_CACHE.set(key, { at: now, items });
+	return items;
+}
+
+export function listWorkspaceRunSlugs(cwd: string): string[] {
+	return cachedGuideList(`run:${cwd}`, () => {
+		try {
+			const plansDir = join(cwd, "outputs", ".plans");
+			if (!existsSync(plansDir)) return [];
+			return readdirSync(plansDir, { withFileTypes: true })
+				.filter((entry) => entry.isFile() && entry.name.endsWith(".state.json"))
+				.map((entry) => entry.name.slice(0, -".state.json".length))
+				.filter(Boolean)
+				.sort((a, b) => a.localeCompare(b));
+		} catch {
+			return [];
+		}
+	});
 }
 
 export function listWorkspaceOutputSlugs(cwd: string): string[] {
-	try {
-		const outputsDir = join(cwd, "outputs");
-		if (!existsSync(outputsDir)) return [];
-		return readdirSync(outputsDir, { withFileTypes: true })
-			.filter(
-				(entry) =>
-					entry.isFile() &&
-					entry.name.endsWith(".md") &&
-					!entry.name.endsWith(".provenance.md"),
-			)
-			.map((entry) => entry.name.slice(0, -".md".length))
-			.filter(Boolean)
-			.sort((a, b) => a.localeCompare(b));
-	} catch {
-		return [];
-	}
+	return cachedGuideList(`out:${cwd}`, () => {
+		try {
+			const outputsDir = join(cwd, "outputs");
+			if (!existsSync(outputsDir)) return [];
+			return readdirSync(outputsDir, { withFileTypes: true })
+				.filter(
+					(entry) =>
+						entry.isFile() &&
+						entry.name.endsWith(".md") &&
+						!entry.name.endsWith(".provenance.md"),
+				)
+				.map((entry) => entry.name.slice(0, -".md".length))
+				.filter(Boolean)
+				.sort((a, b) => a.localeCompare(b));
+		} catch {
+			return [];
+		}
+	});
 }
 
 export function listWorkspaceThesisSlugs(cwd: string): string[] {
-	try {
-		const tezDir = join(cwd, "outputs", ".tez");
-		if (!existsSync(tezDir)) return [];
-		return readdirSync(tezDir, { withFileTypes: true })
-			.filter(
-				(entry) =>
-					entry.isDirectory() && existsSync(join(tezDir, entry.name, "tez.json")),
-			)
-			.map((entry) => entry.name)
-			.sort((a, b) => a.localeCompare(b));
-	} catch {
-		return [];
-	}
+	return cachedGuideList(`tez:${cwd}`, () => {
+		try {
+			const tezDir = join(cwd, "outputs", ".tez");
+			if (!existsSync(tezDir)) return [];
+			return readdirSync(tezDir, { withFileTypes: true })
+				.filter(
+					(entry) =>
+						entry.isDirectory() && existsSync(join(tezDir, entry.name, "tez.json")),
+				)
+				.map((entry) => entry.name)
+				.sort((a, b) => a.localeCompare(b));
+		} catch {
+			return [];
+		}
+	});
 }
 
 const DOCUMENT_EXTENSIONS = new Set([".md", ".pdf", ".txt"]);
@@ -623,16 +645,18 @@ function collectDocumentsInDir(
 }
 
 export function listWorkspaceDocuments(cwd: string): string[] {
-	try {
-		const results: string[] = [];
-		for (const root of ["outputs", "papers", "notes"]) {
-			const dir = join(cwd, root);
-			if (!existsSync(dir)) continue;
-			collectDocumentsInDir(dir, root, results, 0);
-			if (results.length >= MAX_WORKSPACE_DOCUMENTS) break;
+	return cachedGuideList(`doc:${cwd}`, () => {
+		try {
+			const results: string[] = [];
+			for (const root of ["outputs", "papers", "notes"]) {
+				const dir = join(cwd, root);
+				if (!existsSync(dir)) continue;
+				collectDocumentsInDir(dir, root, results, 0);
+				if (results.length >= MAX_WORKSPACE_DOCUMENTS) break;
+			}
+			return results.slice(0, MAX_WORKSPACE_DOCUMENTS);
+		} catch {
+			return [];
 		}
-		return results.slice(0, MAX_WORKSPACE_DOCUMENTS);
-	} catch {
-		return [];
-	}
+	});
 }

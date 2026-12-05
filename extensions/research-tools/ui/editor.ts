@@ -114,17 +114,21 @@ export function fitBorder(
 	let leftText = left;
 	let rightText = right;
 
+	let leftW = leftText ? visibleWidth(leftText) : 0;
+	let rightW = rightText ? visibleWidth(rightText) : 0;
 	const minGap = leftText && rightText ? 2 : 0;
-	if (visibleWidth(leftText) + visibleWidth(rightText) + minGap > innerBudget) {
-		const rightBudget = Math.max(0, innerBudget - visibleWidth(leftText) - minGap);
+	if (leftW + rightW + minGap > innerBudget) {
+		const rightBudget = Math.max(0, innerBudget - leftW - minGap);
 		rightText = rightBudget > 0 ? truncateToWidth(rightText, rightBudget, "") : "";
+		rightW = rightText ? visibleWidth(rightText) : 0;
 	}
-	if (visibleWidth(leftText) + visibleWidth(rightText) + (leftText && rightText ? 2 : 0) > innerBudget) {
-		const leftBudget = Math.max(0, innerBudget - visibleWidth(rightText) - (rightText ? 2 : 0));
+	if (leftW + rightW + (leftText && rightText ? 2 : 0) > innerBudget) {
+		const leftBudget = Math.max(0, innerBudget - rightW - (rightText ? 2 : 0));
 		leftText = leftBudget > 0 ? truncateToWidth(leftText, leftBudget, "") : "";
+		leftW = leftText ? visibleWidth(leftText) : 0;
 	}
 
-	const used = visibleWidth(leftText) + visibleWidth(rightText);
+	const used = leftW + rightW;
 	const fillCount = Math.max(0, innerBudget - used);
 	const result = `${border(corners[0])}${leftText}${border("─".repeat(fillCount))}${rightText}${border(corners[1])}`;
 	return visibleWidth(result) > safeW ? truncateToWidth(result, safeW, "") : result;
@@ -156,11 +160,16 @@ function formatUpstreamPartialHeadline(details: unknown): string | undefined {
 }
 
 function pickPrimaryActiveTool(): ActiveToolEntry | undefined {
-	const entries = [...editorState.activeTools.values()];
-	if (entries.length === 0) return undefined;
-	const withProgress = entries.filter((item) => Boolean(item.progressText));
-	const pool = withProgress.length > 0 ? withProgress : entries;
-	return pool.sort((a, b) => b.updatedAt - a.updatedAt)[0];
+	let bestWithProgress: ActiveToolEntry | undefined;
+	let bestAny: ActiveToolEntry | undefined;
+	for (const item of editorState.activeTools.values()) {
+		if (item.progressText) {
+			if (!bestWithProgress || item.updatedAt > bestWithProgress.updatedAt) bestWithProgress = item;
+		} else if (!bestWithProgress) {
+			if (!bestAny || item.updatedAt > bestAny.updatedAt) bestAny = item;
+		}
+	}
+	return bestWithProgress ?? bestAny;
 }
 
 function refreshActivePhase(ctx: ExtensionContext): void {

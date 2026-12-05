@@ -12,7 +12,6 @@ import { registerDocxFallback } from "./research-tools/providers/docx-fallback.j
 import { installKatipEditor, installKatipWorkingIndicator } from "./research-tools/ui/editor.js";
 import { registerPubMedFetchFallback } from "./research-tools/databases/fetch-content-pubmed.js";
 import { registerWebFetchFallback } from "./research-tools/databases/fetch-content-fallback.js";
-import { closeFetchBrowser } from "./research-tools/databases/fetch-web-browser.js";
 import { hideCommandsFromAutocomplete, hiddenCommandNames } from "./research-tools/ui/command-filter.js";
 import { createKatipCommandAutocomplete } from "./research-tools/ui/command-autocomplete.js";
 import { registerKatipCommandWizard } from "./research-tools/ui/command-wizard.js";
@@ -33,7 +32,6 @@ import { registerServiceTierControls } from "./research-tools/ui/service-tier.js
 import { registerSetupCommand } from "./research-tools/commands/setup-command.js";
 import { installKatipStatusLine } from "./research-tools/ui/statusline.js";
 import { registerScienceDatabaseTools } from "./research-tools/databases/science-databases.js";
-import { closeScidbBrowserIfOpen } from "./research-tools/databases/scidb-browser-lifecycle.js";
 import { registerSearchCommand } from "./research-tools/commands/search-command.js";
 import { registerResearchCommand } from "./research-tools/commands/research-command.js";
 import { registerReferenceCommand } from "./research-tools/commands/reference-command.js";
@@ -73,8 +71,8 @@ export default function researchTools(pi: ExtensionAPI): void {
 		await installKatipHeader(pi, ctx, cache);
 	});
 	pi.on("session_shutdown", () => {
-		void closeScidbBrowserIfOpen();
-		void closeFetchBrowser();
+		void import("./research-tools/databases/scidb-browser-lifecycle.js").then((m) => m.closeScidbBrowserIfOpen()).catch(() => undefined);
+		void import("./research-tools/databases/fetch-web-browser.js").then((m) => m.closeFetchBrowser()).catch(() => undefined);
 	});
 
 	registerAlphaTools(pi);

@@ -1,15 +1,15 @@
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join, relative, resolve as resolvePath } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { getExtensionCommandSpec } from "../../../metadata/commands.mjs";
+import { runWithBoundedConcurrency } from "../shared.js";
 import { openSearchableOverlay, type OverlayPickerItem } from "../ui/overlay-picker.js";
 import {
 	buildRichArtifactActions,
 	executeOutputAction,
 	formatRelativeMtime,
-	hasMatchingDocx,
 	parseOutputArtifactKind,
 } from "./output-actions.js";
 import { buildProjectAgentsTemplate, buildSessionLogsReadme } from "./project-scaffold.js";
@@ -61,6 +61,9 @@ function classifyArtifactCategory(dir: string, normalizedRel: string): string {
 	return `${dir}/`;
 }
 
+const HEADING_READ_BYTES = 1024;
+const COLLECT_CONCURRENCY = 16;
+
 async function extractArtifactTitle(full: string, ext: string, normalizedRel: string): Promise<string> {
 	if (normalizedRel.startsWith("outputs/.tez/") && normalizedRel.endsWith("/tez.json")) {
 		try {
@@ -70,50 +73,61 @@ async function extractArtifactTitle(full: string, ext: string, normalizedRel: st
 		return "";
 	}
 	if (!HEADING_TITLE_EXTS.has(ext)) return "";
+	let fh: Awaited<ReturnType<typeof open>> | undefined;
 	try {
-		const head = await readFile(full, "utf8").then((c) => c.slice(0, 200));
+		fh = await open(full, "r");
+		const buf = Buffer.allocUnsafe(HEADING_READ_BYTES);
+		const { bytesRead } = await fh.read(buf, 0, HEADING_READ_BYTES, 0);
+		const head = buf.toString("utf8", 0, bytesRead).slice(0, 200);
 		const match = head.match(/^#\s+(.+)/m);
 		if (match) return match[1]!.trim();
-	} catch {}
+	} catch {} finally {
+		await fh?.close().catch(() => undefined);
+	}
 	return "";
 }
 
 export async function collectArtifacts(cwd: string): Promise<CollectedArtifact[]> {
-	const items: CollectedArtifact[] = [];
+	const discovered: Array<{ dir: string; full: string; ext: string; normalizedRel: string }> = [];
 
-	for (const dir of ARTIFACT_DIRS) {
-		const dirPath = resolvePath(cwd, dir);
-		if (!(await pathExists(dirPath))) continue;
-
-		const walk = async (current: string): Promise<void> => {
-			let entries;
-			try {
-				entries = await readdir(current, { withFileTypes: true });
-			} catch {
-				return;
-			}
-			for (const entry of entries) {
-				const full = join(current, entry.name);
-				if (entry.isDirectory()) {
-					await walk(full);
-				} else {
-					const ext = fileExtension(entry.name);
-					if (!ARTIFACT_EXTS.has(ext)) continue;
-					const rel = relative(cwd, full);
-					const normalizedRel = rel.replaceAll("\\", "/");
-					const title = await extractArtifactTitle(full, ext, normalizedRel);
-					const info = await stat(full).catch(() => null);
-					const mtime = info?.mtimeMs ?? 0;
-					const size = info ? formatSize(info.size) : "";
-					const titlePart = title ? ` — ${title}` : "";
-					const category = classifyArtifactCategory(dir, normalizedRel);
-					items.push({ label: `${normalizedRel}${titlePart}  (${size})`, path: normalizedRel, category, title, size, mtime });
+	await Promise.all(
+		ARTIFACT_DIRS.map(async (dir) => {
+			const dirPath = resolvePath(cwd, dir);
+			const walk = async (current: string): Promise<void> => {
+				let entries;
+				try {
+					entries = await readdir(current, { withFileTypes: true });
+				} catch {
+					return;
 				}
-			}
-		};
+				const subdirs: Promise<void>[] = [];
+				for (const entry of entries) {
+					const full = join(current, entry.name);
+					if (entry.isDirectory()) {
+						subdirs.push(walk(full));
+					} else {
+						const ext = fileExtension(entry.name);
+						if (!ARTIFACT_EXTS.has(ext)) continue;
+						discovered.push({ dir, full, ext, normalizedRel: relative(cwd, full).replaceAll("\\", "/") });
+					}
+				}
+				if (subdirs.length > 0) await Promise.all(subdirs);
+			};
+			await walk(dirPath);
+		}),
+	);
 
-		await walk(dirPath);
-	}
+	const items = await runWithBoundedConcurrency(discovered, COLLECT_CONCURRENCY, async ({ dir, full, ext, normalizedRel }) => {
+		const [title, info] = await Promise.all([
+			extractArtifactTitle(full, ext, normalizedRel),
+			stat(full).catch(() => null),
+		]);
+		const mtime = info?.mtimeMs ?? 0;
+		const size = info ? formatSize(info.size) : "";
+		const titlePart = title ? ` — ${title}` : "";
+		const category = classifyArtifactCategory(dir, normalizedRel);
+		return { label: `${normalizedRel}${titlePart}  (${size})`, path: normalizedRel, category, title, size, mtime };
+	});
 
 	items.sort((a, b) => b.mtime - a.mtime);
 	return items;
@@ -176,12 +190,25 @@ export function registerOutputsCommand(pi: ExtensionAPI): void {
 			}
 
 			if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
+				const isWin = process.platform === "win32";
+				const docxNames = new Set<string>();
+				for (const it of items) {
+					if (it.path.startsWith("outputs/") && it.path.indexOf("/", 8) === -1 && it.path.toLowerCase().endsWith(".docx")) {
+						const base = it.path.slice(8);
+						docxNames.add(isWin ? base.toLowerCase() : base);
+					}
+				}
+				const hasDocxInOutputs = (slug: string): boolean => {
+					if (!slug) return false;
+					const s = isWin ? slug.toLowerCase() : slug;
+					return docxNames.has(`${s}-kaeu.docx`) || docxNames.has(`${s}-yok-tez.docx`) || docxNames.has(`${s}-dergipark.docx`) || docxNames.has(`${s}.docx`);
+				};
 				const selectedPath = await openSearchableOverlay(ctx, {
 					title: `Araştırma Çıktıları (${items.length})`,
 					items: items.map((item) => {
 						const parsed = parseOutputArtifactKind(item.path);
 						const relTime = formatRelativeMtime(item.mtime);
-						const docxTag = parsed.kind !== "docx" && hasMatchingDocx(ctx.cwd, parsed.slug) ? " [DOCX]" : "";
+						const docxTag = parsed.kind !== "docx" && hasDocxInOutputs(parsed.slug) ? " [DOCX]" : "";
 						const descParts = [item.title, relTime].filter(Boolean);
 						return {
 							value: item.path,

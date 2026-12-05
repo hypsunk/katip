@@ -1,11 +1,34 @@
+import { join } from "node:path";
+
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-import { readReferenceLibrary } from "../../../scripts/lib/research/reference-library-store.mjs";
+import { DEFAULT_REFERENCE_LIBRARY_RELATIVE, readReferenceLibrary } from "../../../scripts/lib/research/reference-library-store.mjs";
 import { readRun } from "../../../scripts/lib/research/store.mjs";
+type RunState = ReturnType<typeof readRun>;
 import { getSessionResearchBinding } from "../engine/research-session-state.js";
+import { createStatFileCache } from "../shared.js";
 import { reapplyBgAfterResets } from "./assistant-card.js";
 import { labelStageTr } from "./labels-tr.js";
+
+const REF_LIB_COUNT_CACHE = createStatFileCache<number>(16);
+const RUN_STATE_CACHE = createStatFileCache<RunState | null>(32);
+
+export function readCachedReferenceLibraryCount(cwd: string): number {
+	const libAbs = join(cwd, DEFAULT_REFERENCE_LIBRARY_RELATIVE);
+	return REF_LIB_COUNT_CACHE.get(libAbs, () => readReferenceLibrary(cwd).entries.length);
+}
+
+function readCachedRun(cwd: string, slug: string): RunState | undefined {
+	const stateAbs = join(cwd, "outputs", ".plans", `${slug}.state.json`);
+	return RUN_STATE_CACHE.get(stateAbs, () => {
+		try {
+			return readRun(cwd, slug);
+		} catch {
+			return null;
+		}
+	}) ?? undefined;
+}
 
 export const PIPELINE_WIDGET_KEY = "katip-pipeline-stepper";
 
@@ -61,76 +84,99 @@ export function renderPipelineWidgetLines(state: PipelineWidgetState, theme: The
 	return [visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line];
 }
 
-function resolvePipelineState(cwd: string, activeTool?: string): PipelineWidgetState | undefined {
-	const binding = getSessionResearchBinding(cwd);
-	if (!binding) return undefined;
+function buildPipelineStateFromRun(run: RunState | undefined, activeTool?: string): PipelineWidgetState | undefined {
+	if (!run || run.published || run.status === "completed" || run.stage === "done") return undefined;
+	const completed = new Set(run.completed.map((s) => s.split("-")[0] ?? s));
+	let idx = STAGE_TO_INDEX[run.next ?? run.stage ?? "plan"] ?? 0;
+	if (activeTool === "katip_kesif_yurut") idx = Math.max(idx, 1);
+	if (activeTool === "katip_kimlik_uzlastir") idx = Math.max(idx, 2);
+	return {
+		slug: run.slug,
+		workflow: run.workflow,
+		activeStepIndex: idx,
+		completedStages: completed,
+		detail: activeTool ? activeTool.replace(/^katip_/u, "") : undefined,
+	};
+}
+
+function syncBadgesReturningRun(
+	ctx: ExtensionContext,
+	lastStatus?: { lib?: string; run?: string; initialized: boolean },
+): RunState | undefined {
+	const ui = ctx.ui as { setStatus?: (key: string, value: string | undefined) => void };
+	if (!ui?.setStatus || !ctx.cwd) return undefined;
+	let libText: string | undefined;
 	try {
-		const run = readRun(cwd, binding.slug);
-		if (run.published || run.status === "completed" || run.stage === "done") return undefined;
-		const completed = new Set(run.completed.map((s) => s.split("-")[0] ?? s));
-		let idx = STAGE_TO_INDEX[run.next ?? run.stage ?? "plan"] ?? 0;
-		if (activeTool === "katip_kesif_yurut") idx = Math.max(idx, 1);
-		if (activeTool === "katip_kimlik_uzlastir") idx = Math.max(idx, 2);
-		return {
-			slug: run.slug,
-			workflow: run.workflow,
-			activeStepIndex: idx,
-			completedStages: completed,
-			detail: activeTool ? activeTool.replace(/^katip_/u, "") : undefined,
-		};
+		const count = readCachedReferenceLibraryCount(ctx.cwd);
+		libText = count > 0 ? `Kütüphane: ${count}` : undefined;
 	} catch {
-		return undefined;
+		libText = undefined;
 	}
+	if (!lastStatus || !lastStatus.initialized || lastStatus.lib !== libText) {
+		ui.setStatus("katip-lib", libText);
+		if (lastStatus) lastStatus.lib = libText;
+	}
+	const binding = getSessionResearchBinding(ctx.cwd);
+	const run = binding ? readCachedRun(ctx.cwd, binding.slug) : undefined;
+	const active = Boolean(run && !run.published && run.status !== "completed" && run.stage !== "done");
+	const runText = active && run ? `Koşu: ${run.slug} (${labelStageTr(run.next ?? run.stage)})` : undefined;
+	if (!lastStatus || !lastStatus.initialized || lastStatus.run !== runText) {
+		ui.setStatus("katip-run", runText);
+		if (lastStatus) lastStatus.run = runText;
+	}
+	if (lastStatus) lastStatus.initialized = true;
+	return run;
 }
 
 export function syncWorkspaceStatusBadges(ctx: ExtensionContext): void {
-	const ui = ctx.ui as { setStatus?: (key: string, value: string | undefined) => void };
-	if (!ui?.setStatus || !ctx.cwd) return;
-	try {
-		const count = readReferenceLibrary(ctx.cwd).entries.length;
-		ui.setStatus("katip-lib", count > 0 ? `Kütüphane: ${count}` : undefined);
-	} catch {
-		ui.setStatus("katip-lib", undefined);
-	}
-	const binding = getSessionResearchBinding(ctx.cwd);
-	if (binding) {
-		try {
-			const run = readRun(ctx.cwd, binding.slug);
-			const active = !run.published && run.status !== "completed" && run.stage !== "done";
-			ui.setStatus("katip-run", active ? `Koşu: ${run.slug} (${labelStageTr(run.next ?? run.stage)})` : undefined);
-		} catch {
-			ui.setStatus("katip-run", undefined);
-		}
-	} else {
-		ui.setStatus("katip-run", undefined);
-	}
+	syncBadgesReturningRun(ctx);
 }
 
 export function registerPipelineWidget(pi: ExtensionAPI): void {
+	const lastStatus: { lib?: string; run?: string; initialized: boolean } = { initialized: false };
+	let lastWidgetKey: string | undefined;
+
 	const updateWidget = (ctx: ExtensionContext, activeTool?: string) => {
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
-		syncWorkspaceStatusBadges(ctx);
-		const state = resolvePipelineState(ctx.cwd, activeTool);
+		const run = syncBadgesReturningRun(ctx, lastStatus);
+		const state = buildPipelineStateFromRun(run, activeTool);
 		if (!state) {
-			ctx.ui.setWidget?.(PIPELINE_WIDGET_KEY, undefined);
+			if (lastWidgetKey !== undefined) {
+				lastWidgetKey = undefined;
+				ctx.ui.setWidget?.(PIPELINE_WIDGET_KEY, undefined);
+			}
 			return;
 		}
+		const widgetKey = `${state.slug}\0${state.workflow}\0${state.activeStepIndex}\0${state.detail ?? ""}\0${[...state.completedStages].join(",")}`;
+		if (widgetKey === lastWidgetKey) return;
+		lastWidgetKey = widgetKey;
 		ctx.ui.setWidget?.(
 			PIPELINE_WIDGET_KEY,
-			(_tui, theme) => ({
-				invalidate() {},
-				render: (width: number) => renderPipelineWidgetLines(state, theme, width),
-			}),
+			(_tui, theme) => {
+				let cachedW: number | undefined;
+				let cachedLines: string[] | undefined;
+				return {
+					invalidate() { cachedW = undefined; cachedLines = undefined; },
+					render: (width: number) => {
+						if (cachedLines && cachedW === width) return cachedLines;
+						cachedW = width;
+						cachedLines = renderPipelineWidgetLines(state, theme, width);
+						return cachedLines;
+					},
+				};
+			},
 			{ placement: "aboveEditor" },
 		);
 	};
 
 	const clearWidget = (ctx?: ExtensionContext) => {
+		lastWidgetKey = undefined;
 		ctx?.ui?.setWidget?.(PIPELINE_WIDGET_KEY, undefined);
 	};
 
 	pi.on("session_start", (_event, ctx) => {
-		syncWorkspaceStatusBadges(ctx);
+		lastStatus.initialized = false;
+		syncBadgesReturningRun(ctx, lastStatus);
 	});
 	pi.on("agent_start", (_event, ctx) => {
 		updateWidget(ctx);
@@ -144,7 +190,7 @@ export function registerPipelineWidget(pi: ExtensionAPI): void {
 	});
 	pi.on("agent_end", (_event, ctx) => {
 		clearWidget(ctx);
-		syncWorkspaceStatusBadges(ctx);
+		syncBadgesReturningRun(ctx, lastStatus);
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		clearWidget(ctx);

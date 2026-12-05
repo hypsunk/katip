@@ -43,20 +43,21 @@ type DisplayRow<T> =
 
 const DOUBLE_CLICK_DEFAULT_MS = 350;
 
-const TURKISH_ASCII_MAP: Record<string, string> = {
-	ç: "c",
-	ğ: "g",
-	ı: "i",
-	i: "i",
-	ö: "o",
-	ş: "s",
-	ü: "u",
+const ASCII_ONLY_RE = /^[\x00-\x7f]*$/;
+const TR_FOLD_ALL_RE = /[ÇĞİIÖŞÜçğıöşü]/g;
+const TR_FOLD_ALL_MAP: Readonly<Record<string, string>> = {
+	Ç: "c", ç: "c", Ğ: "g", ğ: "g", İ: "i", I: "i", ı: "i",
+	Ö: "o", ö: "o", Ş: "s", ş: "s", Ü: "u", ü: "u",
 };
 
 export function normalizeSearchText(text: string): string {
+	if (ASCII_ONLY_RE.test(text)) return text.toLowerCase().trim();
+	if (text.includes("\u0307")) {
+		return text.toLocaleLowerCase("tr-TR").replace(TR_FOLD_ALL_RE, (ch) => TR_FOLD_ALL_MAP[ch] ?? ch).trim();
+	}
 	return text
-		.toLocaleLowerCase("tr-TR")
-		.replace(/[çğıiöşü]/g, (ch) => TURKISH_ASCII_MAP[ch] ?? ch)
+		.replace(TR_FOLD_ALL_RE, (ch) => TR_FOLD_ALL_MAP[ch] ?? ch)
+		.toLowerCase()
 		.trim();
 }
 
@@ -142,13 +143,15 @@ function createPickerCore<T, R>(
 		mode.onConfirmSingle?.(target?.value);
 	};
 
+	const precomputedHaystacks = options.items.map((item) =>
+		normalizeSearchText(`${item.category} ${item.label} ${item.description ?? ""} ${item.badge ?? ""}`),
+	);
+
 	const rebuildRows = () => {
 		const q = normalizeSearchText(searchInput.getValue());
-		const filtered = options.items.filter((item) => {
-			if (!q) return true;
-			const haystack = normalizeSearchText(`${item.category} ${item.label} ${item.description ?? ""} ${item.badge ?? ""}`);
-			return haystack.includes(q);
-		});
+		const filtered = q
+			? options.items.filter((_item, idx) => precomputedHaystacks[idx]!.includes(q))
+			: options.items;
 
 		const grouped = new Map<string, OverlayPickerItem<T>[]>();
 		for (const item of filtered) {

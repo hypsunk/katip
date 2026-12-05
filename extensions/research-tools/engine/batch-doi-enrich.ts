@@ -1,7 +1,7 @@
 // Toplu DOI zenginleştirme, PMC tam metin bağları (Europe PMC XML / NCBI BioC),
 // sınırlı gövdeli HTTP okuma ve .env yedek okuma yardımcıları.
 // Hem `batch-scrape-matrix.ts` hem `batch-reconcile.ts` tarafından paylaşılır.
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -24,7 +24,8 @@ import {
 	linkPreprintRelation,
 	preferOaStatus,
 } from "../../../scripts/lib/research/inventory-biblio.mjs";
-import { readEnvFallbackValue } from "../../../dist/config/env-file.js";
+import { readEnvFallbackValue, resolveGlobalEnvPath } from "../../../dist/config/env-file.js";
+import { runWithBoundedConcurrency } from "../shared.js";
 import { buildPmcFullTextLinks, type PmcFullTextLinks } from "../databases/science-database-bioc.js";
 import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "../databases/science-database-http.js";
 
@@ -61,21 +62,61 @@ export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void>
 	});
 }
 
+const EMPTY_ENV: NodeJS.ProcessEnv = Object.freeze({});
+const ENV_FILE_CACHE = new Map<string, { mtimeMs: number; size: number; ino: number; values: Map<string, string | undefined>; invalid: boolean }>();
+const ENV_FILE_CACHE_MAX = 24;
+
+function getLiveProcessEnv(key: string): string | undefined {
+	// Node's `process.env` getter is already case-insensitive on Windows (libuv).
+	const val = process.env[key];
+	return val !== undefined ? val : undefined;
+}
+
+function readCachedEnvFileKey(filePath: string, key: string): string | undefined {
+	let mtimeMs: number;
+	let size: number;
+	let ino: number;
+	try {
+		const st = statSync(filePath);
+		mtimeMs = st.mtimeMs;
+		size = st.size;
+		ino = st.ino;
+	} catch {
+		ENV_FILE_CACHE.delete(filePath);
+		return undefined;
+	}
+	let entry = ENV_FILE_CACHE.get(filePath);
+	if (!entry || entry.mtimeMs !== mtimeMs || entry.size !== size || entry.ino !== ino) {
+		if (ENV_FILE_CACHE.size >= ENV_FILE_CACHE_MAX && !entry) {
+			const oldest = ENV_FILE_CACHE.keys().next().value;
+			if (oldest !== undefined) ENV_FILE_CACHE.delete(oldest);
+		}
+		entry = { mtimeMs, size, ino, values: new Map(), invalid: false };
+		ENV_FILE_CACHE.set(filePath, entry);
+	}
+	if (entry.invalid) return undefined;
+	const lookupKey = process.platform === "win32" ? key.toUpperCase() : key;
+	if (entry.values.has(lookupKey)) return entry.values.get(lookupKey);
+	try {
+		const val = readEnvFallbackValue(key, EMPTY_ENV, { fallbackPath: filePath });
+		entry.values.set(lookupKey, val);
+		return val;
+	} catch {
+		entry.invalid = true;
+		return undefined;
+	}
+}
+
 /** Ortam değişkenini süreç ortamı > çalışma alanı `.env` > `~/.katip/.env` sırasıyla okur. */
 export function readResearchEnvValue(key: string, workspaceRoot?: string): string | undefined {
+	const live = getLiveProcessEnv(key);
+	if (live !== undefined) return live;
 	if (workspaceRoot) {
-		const localEnv = join(workspaceRoot, ".env");
-		if (existsSync(localEnv)) {
-			try {
-				const fromLocal = readEnvFallbackValue(key, process.env, { fallbackPath: localEnv });
-				if (fromLocal !== undefined) return fromLocal;
-			} catch {
-				// Bozuk yerel .env genel ~/.katip/.env yedeğini engellemez.
-			}
-		}
+		const fromLocal = readCachedEnvFileKey(join(workspaceRoot, ".env"), key);
+		if (fromLocal !== undefined) return fromLocal;
 	}
 	try {
-		return readEnvFallbackValue(key, process.env);
+		return readCachedEnvFileKey(resolveGlobalEnvPath(process.env), key);
 	} catch {
 		return process.env[key];
 	}
@@ -166,14 +207,42 @@ export async function fetchJsonWithTimeout(url: URL, init: RequestInit = {}, sig
 
 export function reconstructOpenAlexAbstract(index: unknown): string | undefined {
 	if (!index || typeof index !== "object" || Array.isArray(index)) return undefined;
-	const tokens: string[] = [];
-	for (const [word, positions] of Object.entries(index as Record<string, unknown>)) {
+	const rec = index as Record<string, unknown>;
+	let maxPos = -1;
+	for (const word in rec) {
+		if (!Object.hasOwn(rec, word)) continue;
+		const positions = rec[word];
 		if (!Array.isArray(positions)) continue;
-		for (const pos of positions) {
-			if (typeof pos === "number" && Number.isInteger(pos) && pos >= 0 && pos < 10_000) tokens[pos] = word;
+		for (let i = 0; i < positions.length; i += 1) {
+			const pos = positions[i];
+			if (typeof pos === "number" && Number.isInteger(pos) && pos >= 0 && pos < 10_000 && pos > maxPos) {
+				maxPos = pos;
+			}
 		}
 	}
-	return tokens.filter(Boolean).join(" ").replace(/\s+/gu, " ").trim() || undefined;
+	if (maxPos < 0) return undefined;
+	const tokens = new Array<string>(maxPos + 1).fill("");
+	for (const word in rec) {
+		if (!Object.hasOwn(rec, word) || !word) continue;
+		const positions = rec[word];
+		if (!Array.isArray(positions)) continue;
+		for (let i = 0; i < positions.length; i += 1) {
+			const pos = positions[i];
+			if (typeof pos === "number" && Number.isInteger(pos) && pos >= 0 && pos <= maxPos) {
+				tokens[pos] = word;
+			}
+		}
+	}
+	let count = 0;
+	for (let i = 0; i <= maxPos; i += 1) {
+		const tok = tokens[i]!;
+		if (tok.length > 0) tokens[count++] = tok;
+	}
+	if (count === 0) return undefined;
+	tokens.length = count;
+	const joined = tokens.join(" ");
+	const normalized = joined.includes("  ") || /[\t\r\n\u00a0]/.test(joined) ? joined.replace(/\s+/gu, " ").trim() : joined.trim();
+	return normalized || undefined;
 }
 
 const RETRYABLE_HTTP = new Set([429, 502, 503, 504]);
@@ -243,10 +312,9 @@ export async function hydrateOpenAlexBatch(
 	};
 
 	const chunks = chunkArray(safeDois, OPENALEX_BATCH_CHUNK);
-	for (let i = 0; i < chunks.length; i += 1) {
-		const chunk = chunks[i]!;
+	const oaConcurrency = apiKey || mailto ? 3 : 2;
+	await runWithBoundedConcurrency(chunks, oaConcurrency, async (chunk) => {
 		checkAborted(ctx.signal);
-		if (i > 0) await sleepWithSignal(150, ctx.signal);
 		const url = new URL("https://api.openalex.org/works");
 		url.search = new URLSearchParams({
 			filter: `doi:${chunk.map((d) => `https://doi.org/${d}`).join("|")}`,
@@ -257,9 +325,9 @@ export async function hydrateOpenAlexBatch(
 
 		const payload = asObj(await fetchJsonWithRetry(url, {}, ctx.signal));
 		for (const rawWork of asArray(payload.results)) mapWork(asObj(rawWork));
-	}
+	});
 
-	for (const doi of specialDois) {
+	await runWithBoundedConcurrency(specialDois, oaConcurrency, async (doi) => {
 		checkAborted(ctx.signal);
 		try {
 			const url = new URL(`https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}`);
@@ -270,7 +338,7 @@ export async function hydrateOpenAlexBatch(
 			if (ctx.signal?.aborted) throw error;
 			// Özel karakterli tekil DOI başarısızlığı diğerlerini etkilemez.
 		}
-	}
+	});
 	return out;
 }
 
@@ -390,21 +458,22 @@ function recordConflict(target: ScrapeRecord, note: string): void {
 	if (!target.conflicts.includes(note)) target.conflicts.push(note);
 }
 
-export function mergeScrapeInto(target: ScrapeRecord, incoming: ScrapeRecord): void {
-	const normTargetTitle = normalizeTitle(target.title);
-	const normIncomingTitle = normalizeTitle(incoming.title);
+export function mergeScrapeInto(
+	target: ScrapeRecord,
+	incoming: ScrapeRecord,
+	precomputedNorms?: { targetNormTitle?: string; incomingNormTitle?: string },
+): void {
 	if (target.title === "(Başlıksız kayıt)" && incoming.title !== "(Başlıksız kayıt)") {
 		target.title = incoming.title;
-	} else if (
-		incoming.title !== "(Başlıksız kayıt)"
-		&& target.title !== "(Başlıksız kayıt)"
-		&& normTargetTitle && normIncomingTitle
-		&& normTargetTitle !== normIncomingTitle
-	) {
-		if (incoming.title.length > target.title.length + 12 && normIncomingTitle.startsWith(normTargetTitle)) {
-			target.title = incoming.title;
-		} else {
-			recordConflict(target, `başlık: "${target.title}" ≠ "${incoming.title}" (${incoming.sources[0] ?? "kaynak"})`);
+	} else if (incoming.title !== "(Başlıksız kayıt)" && target.title !== "(Başlıksız kayıt)" && target.title !== incoming.title) {
+		const normTargetTitle = precomputedNorms?.targetNormTitle ?? normalizeTitle(target.title);
+		const normIncomingTitle = precomputedNorms?.incomingNormTitle ?? normalizeTitle(incoming.title);
+		if (normTargetTitle && normIncomingTitle && normTargetTitle !== normIncomingTitle) {
+			if (incoming.title.length > target.title.length + 12 && normIncomingTitle.startsWith(normTargetTitle)) {
+				target.title = incoming.title;
+			} else {
+				recordConflict(target, `başlık: "${target.title}" ≠ "${incoming.title}" (${incoming.sources[0] ?? "kaynak"})`);
+			}
 		}
 	}
 	if (incoming.authors.length > target.authors.length) target.authors = [...incoming.authors];
@@ -451,16 +520,6 @@ function stripAuthorAffiliationSuffix(raw: string): string {
 	return raw.replace(/\s*\([^)]*\)\s*$/gu, "").trim();
 }
 
-function firstAuthorSurname(rec: ScrapeRecord): string {
-	const rawFirst = rec.authors[0];
-	if (!rawFirst) return "";
-	const cleaned = stripAuthorAffiliationSuffix(rawFirst) || rawFirst;
-	const parsed = parseAuthorName(cleaned);
-	return parsed?.family
-		? foldTurkish(parsed.family).toLowerCase().trim()
-		: foldTurkish(cleaned).toLowerCase().trim();
-}
-
 export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 	const out: ScrapeRecord[] = [];
 	const byDoi = new Map<string, ScrapeRecord>();
@@ -469,61 +528,89 @@ export function dedupeScrapeRecords(rows: ScrapeRecord[]): ScrapeRecord[] {
 	const byPmcid = new Map<string, ScrapeRecord>();
 	const byTitle = new Map<string, ScrapeRecord>();
 	const byNormTitle = new Map<string, ScrapeRecord[]>();
-	const titleKeyOf = (rec: ScrapeRecord): string | null => {
-		const norm = normalizeTitle(rec.title);
-		const surname = firstAuthorSurname(rec);
-		return norm && (surname || rec.year) ? `${norm}::${surname}::${rec.year ?? ""}` : null;
-	};
-	const findCompatibleTitleMatch = (row: ScrapeRecord, norm: string): ScrapeRecord | undefined => {
-		if (!norm) return undefined;
-		const bucket = byNormTitle.get(norm);
-		if (!bucket || bucket.length === 0) return undefined;
-		const rowSurname = firstAuthorSurname(row);
-		for (const cand of bucket) {
-			const candSurname = firstAuthorSurname(cand);
-			const yearsCompatible = cand.year === null || row.year === null || cand.year === row.year;
-			const surnamesCompatible = !candSurname || !rowSurname || candSurname === rowSurname;
-			if (!yearsCompatible || !surnamesCompatible) continue;
-			// En az bir tarafta yazar veya yıl eksikse (veya ikisi de aynıysa) tam normalize başlıkla birleştir.
-			if (canMergeRecords(cand, row)) return cand;
-			linkPreprintRelation(cand, row);
+	const surnameMemo = new Map<string, string>();
+	const targetMeta = new Map<ScrapeRecord, { title: string; normTitle: string | undefined; firstAuthor: string | undefined; surname: string }>();
+	const getSurname = (rawFirst: string | undefined): string => {
+		if (!rawFirst) return "";
+		let cached = surnameMemo.get(rawFirst);
+		if (cached === undefined) {
+			const cleaned = stripAuthorAffiliationSuffix(rawFirst) || rawFirst;
+			const parsed = parseAuthorName(cleaned);
+			cached = parsed?.family
+				? foldTurkish(parsed.family).toLowerCase().trim()
+				: foldTurkish(cleaned).toLowerCase().trim();
+			surnameMemo.set(rawFirst, cached);
 		}
+		return cached;
+	};
+	const makeTitleKey = (norm: string | undefined, surname: string, year: number | null): string | null =>
+		norm && (surname || year) ? `${norm}::${surname}::${year ?? ""}` : null;
+	const tryCandidate = (cand: ScrapeRecord | undefined, row: ScrapeRecord): ScrapeRecord | undefined => {
+		if (!cand) return undefined;
+		if (canMergeRecords(cand, row)) return cand;
+		linkPreprintRelation(cand, row);
 		return undefined;
 	};
-	for (const row of rows) {
+	for (let i = 0; i < rows.length; i += 1) {
+		const row = rows[i]!;
 		const normTitle = normalizeTitle(row.title);
-		const tKey = titleKeyOf(row);
+		const rowFirstAuthor = row.authors[0];
+		const rowSurname = getSurname(rowFirstAuthor);
+		const tKey = makeTitleKey(normTitle, rowSurname, row.year);
 		let matched = row.doi ? byDoi.get(row.doi.toLowerCase()) : undefined;
-		for (const cand of [
-			row.arxivId ? byArxiv.get(row.arxivId.toLowerCase()) : undefined,
-			row.pmid ? byPmid.get(row.pmid) : undefined,
-			row.pmcid ? byPmcid.get(row.pmcid.toUpperCase()) : undefined,
-			tKey ? byTitle.get(tKey) : undefined,
-		]) {
-			if (matched || !cand) continue;
-			if (canMergeRecords(cand, row)) matched = cand;
-			else linkPreprintRelation(cand, row);
-		}
+		if (!matched && row.arxivId) matched = tryCandidate(byArxiv.get(row.arxivId.toLowerCase()), row);
+		if (!matched && row.pmid) matched = tryCandidate(byPmid.get(row.pmid), row);
+		if (!matched && row.pmcid) matched = tryCandidate(byPmcid.get(row.pmcid.toUpperCase()), row);
+		if (!matched && tKey) matched = tryCandidate(byTitle.get(tKey), row);
 		if (!matched && normTitle) {
-			matched = findCompatibleTitleMatch(row, normTitle);
+			const bucket = byNormTitle.get(normTitle);
+			if (bucket) {
+				for (let j = 0; j < bucket.length; j += 1) {
+					const cand = bucket[j]!;
+					if (cand.year !== null && row.year !== null && cand.year !== row.year) continue;
+					const candMeta = targetMeta.get(cand);
+					const candSurname = candMeta && candMeta.firstAuthor === cand.authors[0] ? candMeta.surname : getSurname(cand.authors[0]);
+					if (candSurname && rowSurname && candSurname !== rowSurname) continue;
+					if (canMergeRecords(cand, row)) { matched = cand; break; }
+					linkPreprintRelation(cand, row);
+				}
+			}
 		}
 		const target = matched ?? {
 			...row, authors: [...row.authors], fullTextUrls: [...(row.fullTextUrls ?? [])], pdfUrls: [...(row.pdfUrls ?? [])],
 			repositoryUrls: [...(row.repositoryUrls ?? [])], sources: [...row.sources], queryVariants: [...(row.queryVariants ?? [])], conflicts: [...(row.conflicts ?? [])],
 		};
-		if (matched) mergeScrapeInto(target, row);
-		else { attachPmcFullTextLinks(target); out.push(target); }
+		if (matched) {
+			const prevMeta = targetMeta.get(target);
+			const prevTitle = target.title;
+			const prevFirst = target.authors[0];
+			const prevYear = target.year;
+			mergeScrapeInto(target, row, { targetNormTitle: prevMeta?.title === prevTitle ? prevMeta.normTitle : undefined, incomingNormTitle: normTitle });
+			const tNorm = target.title === prevTitle && prevMeta ? prevMeta.normTitle : (target.title === row.title ? normTitle : normalizeTitle(target.title));
+			const tFirst = target.authors[0];
+			const tSurname = tFirst === prevFirst && prevMeta ? prevMeta.surname : (tFirst === rowFirstAuthor ? rowSurname : getSurname(tFirst));
+			targetMeta.set(target, { title: target.title, normTitle: tNorm, firstAuthor: tFirst, surname: tSurname });
+			if (target.title !== prevTitle || tFirst !== prevFirst || target.year !== prevYear) {
+				const targetTKey = makeTitleKey(tNorm, tSurname, target.year);
+				if (targetTKey) byTitle.set(targetTKey, target);
+			}
+		} else {
+			attachPmcFullTextLinks(target);
+			out.push(target);
+			targetMeta.set(target, { title: target.title, normTitle, firstAuthor: target.authors[0], surname: rowSurname });
+		}
 		if (target.doi) byDoi.set(target.doi.toLowerCase(), target);
 		if (target.arxivId) byArxiv.set(target.arxivId.toLowerCase(), target);
 		if (target.pmid) byPmid.set(target.pmid, target);
 		if (target.pmcid) byPmcid.set(target.pmcid.toUpperCase(), target);
 		if (tKey) byTitle.set(tKey, target);
-		const targetTKey = titleKeyOf(target);
-		if (targetTKey) byTitle.set(targetTKey, target);
 		if (normTitle) {
-			const bucket = byNormTitle.get(normTitle) ?? [];
-			if (!bucket.includes(target)) bucket.push(target);
-			byNormTitle.set(normTitle, bucket);
+			const bucket = byNormTitle.get(normTitle);
+			if (bucket) {
+				if (!bucket.includes(target)) bucket.push(target);
+			} else {
+				byNormTitle.set(normTitle, [target]);
+			}
 		}
 	}
 	return out;

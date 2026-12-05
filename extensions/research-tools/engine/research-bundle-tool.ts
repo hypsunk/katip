@@ -97,7 +97,41 @@ const numberField = (rec: Record<string, unknown> | undefined, key: string): num
 	typeof rec?.[key] === "number" && Number.isFinite(rec[key]) ? (rec[key] as number) : undefined;
 const truncateArtifact = (text: string): { text: string; truncated: boolean } =>
 	text.length <= MAX_ARTIFACT_CHARS ? { text, truncated: false } : { text: text.slice(0, MAX_ARTIFACT_CHARS), truncated: true };
-const shortHash = (value: string): string => sha256(value).slice("sha256:".length, "sha256:".length + 12);
+const shortHashFromDigest = (digest: string): string => digest.slice("sha256:".length, "sha256:".length + 12);
+const shortHash = (value: string): string => shortHashFromDigest(sha256(value));
+const REALPATH_ROOT_CACHE = new Map<string, string>();
+const ARTIFACT_DIGEST_CACHE = new WeakMap<Artifact, { sig: number; contentHash: string; id: string }>();
+
+function artifactQuickSig(artifact: Artifact): number {
+	if (artifact.kind === "text") return artifact.text.length;
+	if (artifact.kind === "pages") return artifact.pages.reduce((s, p) => s + p.text.length, 0) * 31 + artifact.pages.length;
+	return artifact.sections.reduce((s, sec) => s + sec.text.length, 0) * 37 + artifact.sections.length;
+}
+
+function getArtifactDigest(artifact: Artifact, needText: boolean): { contentHash: string; id: string; text?: string } {
+	const sig = artifactQuickSig(artifact);
+	const cached = ARTIFACT_DIGEST_CACHE.get(artifact);
+	if (cached && cached.sig === sig && !needText) return cached;
+	const text = `${JSON.stringify(artifact)}\n`;
+	if (cached && cached.sig === sig) return { contentHash: cached.contentHash, id: cached.id, text };
+	const contentHash = sha256(text);
+	const id = `n-${shortHashFromDigest(contentHash)}`;
+	ARTIFACT_DIGEST_CACHE.set(artifact, { sig, contentHash, id });
+	return { contentHash, id, text };
+}
+
+function getCachedRealRoot(workspaceRoot: string): string {
+	let real = REALPATH_ROOT_CACHE.get(workspaceRoot);
+	if (real === undefined) {
+		real = realpathSync.native(workspaceRoot);
+		if (REALPATH_ROOT_CACHE.size >= 32) {
+			const oldest = REALPATH_ROOT_CACHE.keys().next().value;
+			if (oldest !== undefined) REALPATH_ROOT_CACHE.delete(oldest);
+		}
+		REALPATH_ROOT_CACHE.set(workspaceRoot, real);
+	}
+	return real;
+}
 const sectionList = (artifact: Artifact): { section: string; length: number }[] =>
 	artifact.kind === "sections" ? artifact.sections.map((item) => ({ section: item.section, length: item.text.length })) : [];
 const pageList = (artifact: Artifact): number[] => (artifact.kind === "pages" ? artifact.pages.map((item) => item.page) : []);
@@ -471,7 +505,7 @@ function captureLocalRead(
 	let realRoot: string;
 	let realFile: string;
 	try {
-		realRoot = realpathSync.native(workspaceRoot);
+		realRoot = getCachedRealRoot(workspaceRoot);
 		realFile = realpathSync.native(resolved.absolute);
 		if (!isWithinRealRoot(realRoot, realFile)) return [];
 		const stat = statSync(realFile);
@@ -587,20 +621,25 @@ export function materializeSnapshots(input: {
 	const sourcesDir = sourcesLocation.absolute;
 	mkdirSync(sourcesDir, { recursive: true });
 	const sources = new Map<string, MaterializedSource>();
+	const seenSnapshotIds = new Set<string>();
 	const snapshots: MaterializedSnapshot[] = [];
 	const inspection: SnapshotInspection[] = [];
 	for (const receipt of input.receipts) {
-		const artifactText = `${JSON.stringify(receipt.artifact)}\n`;
-		const contentHash = sha256(artifactText);
-		const id = `n-${shortHash(artifactText)}`;
+		const digest = getArtifactDigest(receipt.artifact, false);
+		const contentHash = digest.contentHash;
+		const id = digest.id;
 		const sourceKey = receipt.url ? `url:${receipt.url}` : `local:${receipt.localLabel ?? receipt.title}`;
 		const sourceId = `s-${shortHash(sourceKey)}`;
 		if (!sources.has(sourceId)) {
 			sources.set(sourceId, { id: sourceId, url: receipt.url, title: receipt.title, integrity: "unknown", integrityEvidenceRef: null, localLabel: receipt.localLabel });
 		}
 		const target = join(sourcesDir, `${id}.json`);
-		if (!existsSync(target)) writeFileSync(target, artifactText, "utf8");
-		if (snapshots.some((item) => item.id === id)) continue;
+		if (!existsSync(target)) {
+			const artifactText = digest.text ?? `${JSON.stringify(receipt.artifact)}\n`;
+			writeFileSync(target, artifactText, "utf8");
+		}
+		if (seenSnapshotIds.has(id)) continue;
+		seenSnapshotIds.add(id);
 		snapshots.push({
 			id, sourceId, origin: "tool_output", scope: receipt.scope, capturedAt: receipt.capturedAt,
 			artifactPath: `${sourcesLocation.relative}/${id}.json`,
@@ -690,12 +729,16 @@ export function extractObservedIntegrityByDoi(input: {
 	const scannedSnapshots = new Set<string>();
 
 	for (const receipt of input.receipts ?? []) {
-		if (asRecord(receipt.raw)?.source !== "integrity") continue;
-		if (receipt.artifact.kind !== "text") continue;
-		const artifactText = `${JSON.stringify(receipt.artifact)}\n`;
-		const snapshotId = `n-${shortHash(artifactText)}`;
+		const cached = ARTIFACT_DIGEST_CACHE.get(receipt.artifact);
+		const isIntegrityRaw = asRecord(receipt.raw)?.source === "integrity";
+		if (!isIntegrityRaw && (!cached || cached.sig !== artifactQuickSig(receipt.artifact))) continue;
+		const snapshotId = cached && cached.sig === artifactQuickSig(receipt.artifact)
+			? cached.id
+			: getArtifactDigest(receipt.artifact, false).id;
 		if (!toolSnapshotIds.has(snapshotId)) continue;
 		scannedSnapshots.add(snapshotId);
+		if (receipt.artifact.kind !== "text") continue;
+		if (!isIntegrityRaw && !receipt.artifact.text.includes('"integrity"')) continue;
 		for (const row of parseIntegrityResultsFromText(receipt.artifact.text)) {
 			recordRow(row.doi, row.status, snapshotId);
 		}
@@ -738,11 +781,15 @@ export function materializeInventoryIntegritySnapshot(input: {
 	status: ResolvedIntegrityStatus;
 	notices?: unknown[];
 	capturedAt?: string | null;
+	resolvedSourcesLocation?: { absolute: string; relative: string };
 }): MaterializedSnapshot {
-	const document = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: input.documentPath, label: "belge", mustExist: true });
-	const sourcesLocation = resolveEvidenceSourcesDir(input.workspaceRoot, document);
+	const sourcesLocation = input.resolvedSourcesLocation ?? (() => {
+		const document = resolveWorkspacePath({ workspaceRoot: input.workspaceRoot, target: input.documentPath, label: "belge", mustExist: true });
+		const loc = resolveEvidenceSourcesDir(input.workspaceRoot, document);
+		mkdirSync(loc.absolute, { recursive: true });
+		return loc;
+	})();
 	const sourcesDir = sourcesLocation.absolute;
-	mkdirSync(sourcesDir, { recursive: true });
 	const payload = {
 		source: "integrity",
 		origin: "katip_kimlik_uzlastir",

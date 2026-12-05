@@ -333,6 +333,7 @@ export function registerResearchWorkflow(pi: ExtensionAPI, paths: { appRoot: str
 	const katipJs = resolve(paths.appRoot, "bin", "katip.js");
 
 	let activeSessionGen = 0;
+	let workflowResourcesModPromise: Promise<typeof import("pi-subagents/workflow-resources")> | undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
 		const gen = ++activeSessionGen;
@@ -345,7 +346,8 @@ export function registerResearchWorkflow(pi: ExtensionAPI, paths: { appRoot: str
 			return;
 		}
 		try {
-			const { registerWorkflowResource } = await import("pi-subagents/workflow-resources");
+			workflowResourcesModPromise ??= import("pi-subagents/workflow-resources");
+			const { registerWorkflowResource } = await workflowResourcesModPromise;
 			if (gen !== activeSessionGen) return;
 			registration = registerWorkflowResource({
 				sessionId,

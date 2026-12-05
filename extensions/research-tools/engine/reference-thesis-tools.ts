@@ -114,8 +114,36 @@ export interface PiToolOutcome {
 	isError?: boolean;
 }
 
+function toJsonValue(value: unknown): JsonValue {
+	if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : null;
+	if (value instanceof Date) return value.toISOString();
+	if (Array.isArray(value)) {
+		const out = new Array<JsonValue>(value.length);
+		for (let i = 0; i < value.length; i += 1) {
+			const item = value[i];
+			out[i] = item === undefined || typeof item === "function" || typeof item === "symbol" ? null : toJsonValue(item);
+		}
+		return out;
+	}
+	if (typeof value === "object") {
+		const toJSON = (value as { toJSON?: unknown }).toJSON;
+		if (typeof toJSON === "function") return toJsonValue(toJSON.call(value));
+		const out: JsonObject = {};
+		const rec = value as Record<string, unknown>;
+		for (const key in rec) {
+			if (!Object.hasOwn(rec, key)) continue;
+			const v = rec[key];
+			if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+			out[key] = toJsonValue(v);
+		}
+		return out;
+	}
+	return null;
+}
+
 function makeOutcome(text: string, data: Record<string, unknown>, isError = false): PiToolOutcome {
-	const structured = JSON.parse(JSON.stringify(data)) as JsonObject;
+	const structured = toJsonValue(data) as JsonObject;
 	return {
 		...(isError ? { isError: true } : {}),
 		content: [{ type: "text", text }],

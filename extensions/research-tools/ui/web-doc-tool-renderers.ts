@@ -74,7 +74,7 @@ function resolveUrlFetchFailures(details: RenderDetails | undefined, text: strin
 	} else if (raw && typeof raw === "object") {
 		for (const [url, error] of Object.entries(raw)) push(url, error);
 	}
-	if (failures.length > 0) return failures;
+	if (failures.length > 0 || !text.includes(": Error - ")) return failures;
 	let inFetchedHeader = false;
 	for (const line of text.split(/\r?\n/)) {
 		const trimmed = line.trim();
@@ -95,6 +95,18 @@ function resolveUrlFetchFailures(details: RenderDetails | undefined, text: strin
 	return failures;
 }
 
+function firstNonEmptyLine(text: string): string | undefined {
+	let start = 0;
+	while (start <= text.length) {
+		const nl = text.indexOf("\n", start);
+		const line = nl === -1 ? text.slice(start) : text.slice(start, nl);
+		if (line.trim()) return line;
+		if (nl === -1) break;
+		start = nl + 1;
+	}
+	return undefined;
+}
+
 function isNoisyPreviewLine(line: string, skipProvider = false): boolean {
 	const trimmed = line.trim();
 	if (!trimmed) return true;
@@ -111,11 +123,16 @@ function extractCleanPreviewLines(
 	skipProvider = false,
 ): string[] {
 	const out: string[] = [];
-	for (const raw of text.split("\n")) {
-		if (isNoisyPreviewLine(raw, skipProvider)) continue;
-		const clipped = clip(raw, maxChars);
-		if (clipped) out.push(clipped);
-		if (out.length >= maxLines) break;
+	let start = 0;
+	while (start <= text.length && out.length < maxLines) {
+		const nl = text.indexOf("\n", start);
+		const raw = nl === -1 ? text.slice(start) : text.slice(start, nl);
+		if (!isNoisyPreviewLine(raw, skipProvider)) {
+			const clipped = clip(raw, maxChars);
+			if (clipped) out.push(clipped);
+		}
+		if (nl === -1) break;
+		start = nl + 1;
 	}
 	return out;
 }
@@ -858,11 +875,11 @@ export function createWebDocToolRenderer(toolName: string): ToolRenderers {
 			if (context.isError || result.isError || details?.error) {
 				const errMsg = typeof details?.error === "string"
 					? details.error
-					: text.split("\n").find((l) => l.trim()) ?? "İşlem başarısız oldu";
-				const previewLines = extractCleanPreviewLines(text, 2, 96).map((l) => theme.fg("dim", l));
+					: firstNonEmptyLine(text) ?? "İşlem başarısız oldu";
+				const previewLines = expanded ? [] : extractCleanPreviewLines(text, 2, 96).map((l) => theme.fg("dim", l));
 				return buildFilledResultCard(
 					theme.fg("error", `✗ ${clip(errMsg, 96)}`),
-					summarizeLines(text, theme, 12),
+					expanded ? summarizeLines(text, theme, 12) : [],
 					expanded,
 					context.durationMs,
 					theme,
@@ -884,8 +901,8 @@ export function createWebDocToolRenderer(toolName: string): ToolRenderers {
 					head = theme.fg("success", `✓ ${clip(details?.title ?? "İçerik", 54)}`)
 						+ theme.fg("dim", ` (${details?.contentLength ?? text.length} karakter)`);
 				}
-				const previewLines = extractCleanPreviewLines(text, 3, 96).map((l) => theme.fg("dim", l));
-				return buildFilledResultCard(head, summarizeLines(text, theme, 16), expanded, context.durationMs, theme, {
+				const previewLines = expanded ? [] : extractCleanPreviewLines(text, 3, 96).map((l) => theme.fg("dim", l));
+				return buildFilledResultCard(head, expanded ? summarizeLines(text, theme, 16) : [], expanded, context.durationMs, theme, {
 					bgToken: "toolSuccessBg",
 					railColor: "success",
 				}, pad, previewLines);
@@ -904,8 +921,8 @@ export function createWebDocToolRenderer(toolName: string): ToolRenderers {
 					detailLines.push(outLine);
 					previewLines.push(outLine);
 				}
-				detailLines.push(...summarizeLines(text, theme, 14));
-				previewLines.push(...extractCleanPreviewLines(text, 2, 96).map((l) => theme.fg("dim", l)));
+				if (expanded) detailLines.push(...summarizeLines(text, theme, 14));
+				else previewLines.push(...extractCleanPreviewLines(text, 2, 96).map((l) => theme.fg("dim", l)));
 				return buildFilledResultCard(
 					theme.fg("success", `✓ ${pages}`) + theme.fg("dim", `${shots}${fmt}`),
 					detailLines,
@@ -949,12 +966,12 @@ export function createWebDocToolRenderer(toolName: string): ToolRenderers {
 			}
 
 			const defaultLabel = toolName === "web_enable" ? "Web araçları etkinleştirildi" : "Kaynak kontrolü tamamlandı";
-			const firstLine = clip(text.split("\n").find((l) => l.trim()) ?? defaultLabel, 82);
+			const firstLine = clip(firstNonEmptyLine(text) ?? defaultLabel, 82);
 			const previewCount = toolName === "web_enable" ? 2 : 3;
-			const previewLines = extractCleanPreviewLines(text, previewCount, 96).map((l) => theme.fg("dim", l));
+			const previewLines = expanded ? [] : extractCleanPreviewLines(text, previewCount, 96).map((l) => theme.fg("dim", l));
 			return buildFilledResultCard(
 				theme.fg("success", `✓ ${firstLine}`),
-				summarizeLines(text, theme, 16),
+				expanded ? summarizeLines(text, theme, 16) : [],
 				expanded,
 				context.durationMs,
 				theme,
@@ -973,8 +990,14 @@ function wrapInnerComponent(
 	outputPad: number,
 	rightOnFirstRow?: string,
 ): Component {
+	let cachedSafeW = -1;
+	let cachedInnerRef: string[] | undefined;
+	let cachedInnerLen = -1;
+	let cachedLines: string[] | undefined;
 	return {
 		invalidate() {
+			cachedLines = undefined;
+			cachedInnerRef = undefined;
 			inner.invalidate?.();
 		},
 		render(width: number): string[] {
@@ -984,33 +1007,48 @@ function wrapInnerComponent(
 			const cardW = Math.max(4, safeW - padCount * 2);
 			const innerW = Math.max(1, cardW - 3);
 
-			const rendered = inner.render(innerW).slice();
-			while (rendered.length > 0 && visibleWidth(rendered[0]!) === 0) rendered.shift();
-			while (rendered.length > 0 && visibleWidth(rendered[rendered.length - 1]!) === 0) rendered.pop();
-			if (rendered.length === 0) return [];
+			const rawRendered = inner.render(innerW);
+			if (cachedLines && cachedSafeW === safeW && cachedInnerRef === rawRendered && cachedInnerLen === rawRendered.length) {
+				return cachedLines;
+			}
+			let start = 0;
+			let end = rawRendered.length;
+			while (start < end && visibleWidth(rawRendered[start]!) === 0) start += 1;
+			while (end > start && visibleWidth(rawRendered[end - 1]!) === 0) end -= 1;
+			if (start >= end) {
+				cachedSafeW = safeW; cachedInnerRef = rawRendered; cachedInnerLen = rawRendered.length; cachedLines = [];
+				return cachedLines;
+			}
 
 			const rail = theme.fg(style.railColor, "▌");
 			const bgAnsi = typeof theme.getBgAnsi === "function" ? theme.getBgAnsi(style.bgToken) : "";
-
-			return rendered.map((rawLine, index) => {
+			const out = new Array<string>(end - start);
+			for (let idx = 0; idx < out.length; idx += 1) {
+				const rawLine = rawRendered[start + idx]!;
 				if (rawLine.includes("\x1b_G") || rawLine.includes("\x1b]1337;File=")) {
-					return rawLine;
+					out[idx] = rawLine;
+					continue;
 				}
-				const fittedLeft = visibleWidth(rawLine) > innerW ? truncateToWidth(rawLine, innerW, "…") : rawLine;
+				const rw0 = visibleWidth(rawLine);
+				const fittedLeft = rw0 > innerW ? truncateToWidth(rawLine, innerW, "…") : rawLine;
 				let content = fittedLeft;
-				if (index === 0 && rightOnFirstRow) {
+				let contentW = rw0 > innerW ? visibleWidth(fittedLeft) : rw0;
+				if (idx === 0 && rightOnFirstRow) {
 					const trimmedLeft = fittedLeft.replace(/ +$/, "");
 					const rw = visibleWidth(rightOnFirstRow);
 					const lw = visibleWidth(trimmedLeft);
 					if (lw + rw + 2 <= innerW) {
 						content = `${trimmedLeft}${" ".repeat(innerW - lw - rw)}${rightOnFirstRow}`;
+						contentW = innerW;
 					}
 				}
-				const padRight = " ".repeat(Math.max(0, innerW - visibleWidth(content)));
+				const padRight = " ".repeat(Math.max(0, innerW - contentW));
 				const body = reapplyBgAfterResets(`${rail} ${content}${padRight} `, bgAnsi);
 				const line = `${outerPad}${theme.bg(style.bgToken, body)}${outerPad}`;
-				return visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line;
-			});
+				out[idx] = visibleWidth(line) > safeW ? truncateToWidth(line, safeW, "") : line;
+			}
+			cachedSafeW = safeW; cachedInnerRef = rawRendered; cachedInnerLen = rawRendered.length; cachedLines = out;
+			return out;
 		},
 	};
 }
@@ -1056,10 +1094,10 @@ export function wrapUpstreamToolRenderer(toolName: string, upstream: ToolRendere
 				);
 			}
 			const text = extractText(result);
-			const first = clip(text.split("\n").find((l) => l.trim()) ?? "Tamamlandı", 84);
+			const first = clip(firstNonEmptyLine(text) ?? "Tamamlandı", 84);
 			const head = context.isError || result.isError ? theme.fg("error", `✗ ${first}`) : theme.fg("success", `✓ ${first}`);
-			const previewLines = extractCleanPreviewLines(text, 2, 96).map((l) => theme.fg("dim", l));
-			return buildFilledResultCard(head, summarizeLines(text, theme, 15), options.expanded, context.durationMs, theme, style, pad, previewLines);
+			const previewLines = options.expanded ? [] : extractCleanPreviewLines(text, 2, 96).map((l) => theme.fg("dim", l));
+			return buildFilledResultCard(head, options.expanded ? summarizeLines(text, theme, 15) : [], options.expanded, context.durationMs, theme, style, pad, previewLines);
 		},
 	};
 }

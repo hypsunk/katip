@@ -349,11 +349,9 @@ function renderReconcileResult(details: RenderDetails | undefined, text: string,
 			return Boolean(rec && typeof rec.channel === "string" && relevant.has(String(rec.channel)));
 		})
 		: details?.channelStats;
-	const previewFeedback = formatChannelFeedbackRows(
-		Array.isArray(enrichmentStats) && enrichmentStats.length > 0 ? enrichmentStats : details?.channelStats,
-		theme,
-	);
+	const useEnrichment = Array.isArray(enrichmentStats) && enrichmentStats.length > 0;
 	const fullFeedback = formatChannelFeedbackRows(details?.channelStats, theme);
+	const previewFeedback = useEnrichment ? formatChannelFeedbackRows(enrichmentStats, theme) : fullFeedback;
 
 	const formatRecordLine = (rec: unknown): string | undefined => {
 		const r = asRecord(rec);
@@ -714,11 +712,18 @@ function createRendererFor(toolName: string): ToolRenderers {
 	};
 }
 
+const RENDERER_CACHE = new Map<string, ToolRenderers>();
+
 export function resolveKatipToolRenderer(toolName: string): ToolRenderers | undefined {
-	if (toolName === SUBAGENT_TOOL_NAME) return createSubagentToolRenderer();
-	if (BUILTIN_TOOL_NAMES.has(toolName)) return createBuiltinToolRenderer(toolName);
-	if (WEB_DOC_TOOL_NAMES.has(toolName)) return createWebDocToolRenderer(toolName);
-	return toolName in TOOL_LABELS ? createRendererFor(toolName) : undefined;
+	const cached = RENDERER_CACHE.get(toolName);
+	if (cached) return cached;
+	let created: ToolRenderers | undefined;
+	if (toolName === SUBAGENT_TOOL_NAME) created = createSubagentToolRenderer();
+	else if (BUILTIN_TOOL_NAMES.has(toolName)) created = createBuiltinToolRenderer(toolName);
+	else if (WEB_DOC_TOOL_NAMES.has(toolName)) created = createWebDocToolRenderer(toolName);
+	else if (toolName in TOOL_LABELS) created = createRendererFor(toolName);
+	if (created) RENDERER_CACHE.set(toolName, created);
+	return created;
 }
 
 export function registerKatipToolRenderers(pi: ExtensionAPI): void {

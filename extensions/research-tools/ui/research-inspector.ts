@@ -16,9 +16,9 @@ import {
 
 import {
 	checkRun,
-	readChannelReceipts,
 	readRun,
 	summarizeChannelReceipts,
+	type ChannelReceipt,
 } from "../../../scripts/lib/research/index.mjs";
 import { formatAttemptLabel, formatWebSearchLabel, labelStageTr, labelStatusTr } from "./labels-tr.js";
 
@@ -159,6 +159,70 @@ function collectThesisWorkspaceItems(cwd: string): ResearchRunInspectorItem[] {
 	return out;
 }
 
+interface LedgerIndex {
+	byRunId: Map<string, ChannelReceipt[]>;
+	bySlug: Map<string, Array<{ seq: number; entry: ChannelReceipt }>>;
+	untagged: Array<{ seq: number; tsMs: number; entry: ChannelReceipt }>;
+}
+
+function loadChannelLedgerIndex(cwd: string): LedgerIndex {
+	const index: LedgerIndex = { byRunId: new Map(), bySlug: new Map(), untagged: [] };
+	const ledgerPath = join(cwd, "outputs", ".drafts", "channel-ledger.jsonl");
+	if (!existsSync(ledgerPath)) return index;
+	let raw: string;
+	try {
+		raw = readFileSync(ledgerPath, "utf8");
+	} catch {
+		return index;
+	}
+	const lines = raw.split("\n");
+	for (let i = 0; i < lines.length; i += 1) {
+		const line = lines[i]!;
+		if (!line.trim()) continue;
+		let entry: ChannelReceipt;
+		try {
+			entry = JSON.parse(line) as ChannelReceipt;
+		} catch {
+			continue;
+		}
+		if (!entry || typeof entry !== "object") continue;
+		if (typeof entry.runId === "string") {
+			const bucket = index.byRunId.get(entry.runId);
+			if (bucket) bucket.push(entry);
+			else index.byRunId.set(entry.runId, [entry]);
+		}
+		if (typeof entry.run === "string") {
+			const bucket = index.bySlug.get(entry.run);
+			if (bucket) bucket.push({ seq: i, entry });
+			else index.bySlug.set(entry.run, [{ seq: i, entry }]);
+		} else if (entry.run == null) {
+			const tsMs = typeof entry.ts === "string" ? Date.parse(entry.ts) : Number.NaN;
+			if (Number.isFinite(tsMs)) index.untagged.push({ seq: i, tsMs, entry });
+		}
+	}
+	return index;
+}
+
+function selectRunReceipts(index: LedgerIndex, slug: string, runId: unknown, since: unknown): ChannelReceipt[] {
+	if (typeof runId === "string") return index.byRunId.get(runId) ?? [];
+	const bySlug = index.bySlug.get(slug) ?? [];
+	const sinceMs = typeof since === "string" ? Date.parse(since) : Number.NaN;
+	if (!Number.isFinite(sinceMs) || index.untagged.length === 0) return bySlug.map((r) => r.entry);
+	const matchedUntagged = index.untagged.filter((u) => u.tsMs >= sinceMs);
+	if (matchedUntagged.length === 0) return bySlug.map((r) => r.entry);
+	if (bySlug.length === 0) return matchedUntagged.map((u) => u.entry);
+	const merged: ChannelReceipt[] = [];
+	let a = 0;
+	let b = 0;
+	while (a < bySlug.length && b < matchedUntagged.length) {
+		if (bySlug[a]!.seq <= matchedUntagged[b]!.seq) merged.push(bySlug[a++]!.entry);
+		else merged.push(matchedUntagged[b++]!.entry);
+	}
+	while (a < bySlug.length) merged.push(bySlug[a++]!.entry);
+	while (b < matchedUntagged.length) merged.push(matchedUntagged[b++]!.entry);
+	return merged;
+}
+
 export function collectResearchRunItems(cwd: string): ResearchRunInspectorItem[] {
 	const items: ResearchRunInspectorItem[] = [];
 	const plansDir = join(cwd, "outputs", ".plans");
@@ -170,6 +234,7 @@ export function collectResearchRunItems(cwd: string): ResearchRunInspectorItem[]
 			files = [];
 		}
 	}
+	const ledgerIndex = files.length > 0 ? loadChannelLedgerIndex(cwd) : null;
 
 	for (const file of files) {
 		const fallbackSlug = file.replace(/\.state\.json$/u, "");
@@ -193,8 +258,17 @@ export function collectResearchRunItems(cwd: string): ResearchRunInspectorItem[]
 		const slug = asString(parsed.slug, fallbackSlug);
 		let channelSummary: ResearchChannelSummary | null = null;
 		try {
-			const state = readRun(cwd, slug);
-			const receipts = readChannelReceipts({ workspace: cwd, slug: state.slug, runId: state.runId, since: state.createdAt });
+			const rawState = parsed as Record<string, unknown>;
+			let runSlug = slug;
+			let runId = rawState.runId;
+			let createdAt = rawState.createdAt;
+			if (typeof runId !== "string" && typeof createdAt !== "string") {
+				const state = readRun(cwd, slug);
+				runSlug = state.slug;
+				runId = state.runId;
+				createdAt = state.createdAt;
+			}
+			const receipts = ledgerIndex ? selectRunReceipts(ledgerIndex, runSlug, runId, createdAt) : [];
 			channelSummary = summarizeChannelReceipts(receipts);
 		} catch {
 			channelSummary = null;
@@ -574,8 +648,11 @@ export function createResearchInspectorComponent(
 	return createResearchInspectorInternal(initialItems, tui, theme, keybindings, (sel) => done(sel?.slug), onRefresh);
 }
 
-export async function openResearchInspectorOverlayItem(ctx: ExtensionContext): Promise<ResearchInspectorSelection | undefined> {
-	const items = collectResearchRunItems(ctx.cwd);
+export async function openResearchInspectorOverlayItem(
+	ctx: ExtensionContext,
+	preloadedItems?: ResearchRunInspectorItem[],
+): Promise<ResearchInspectorSelection | undefined> {
+	const items = preloadedItems ?? collectResearchRunItems(ctx.cwd);
 	return ctx.ui.custom<ResearchInspectorSelection | undefined>(
 		(tui, theme, keybindings, done) =>
 			createResearchInspectorInternal(items, tui, theme, keybindings, done, () => collectResearchRunItems(ctx.cwd)),

@@ -43,15 +43,29 @@ function integrityBadgeOf(entry: ReferenceLibraryEntry): { raw: string; color: s
 	return { raw: "[·]", color: "dim" };
 }
 
-function matchesFilter(entry: ReferenceLibraryEntry, filter: IntegrityFilter, query: string): boolean {
-	const integrity = (entry.integrity ?? "").toLowerCase();
-	if (filter === "clean" && integrity !== "verified" && integrity !== "clean") return false;
-	if (filter === "issues" && !["retracted", "not_found", "metadata_mismatch", "concern"].includes(integrity)) return false;
-	if (filter === "missing_doi" && Boolean(entry.doi?.trim())) return false;
-	const q = query.trim().toLowerCase();
-	if (!q) return true;
-	const hay = `${entry.citekey} ${entry.title ?? ""} ${(entry.authors ?? []).join(" ")} ${entry.venue ?? ""} ${entry.year ?? ""} ${entry.doi ?? ""}`.toLowerCase();
-	return hay.includes(q);
+const ISSUE_INTEGRITIES = new Set(["retracted", "not_found", "metadata_mismatch", "concern"]);
+
+interface IndexedRefEntry {
+	entry: ReferenceLibraryEntry;
+	integrity: string;
+	hasDoi: boolean;
+	haystack: string;
+}
+
+function indexRefEntry(entry: ReferenceLibraryEntry): IndexedRefEntry {
+	return {
+		entry,
+		integrity: (entry.integrity ?? "").toLowerCase(),
+		hasDoi: Boolean(entry.doi?.trim()),
+		haystack: `${entry.citekey} ${entry.title ?? ""} ${(entry.authors ?? []).join(" ")} ${entry.venue ?? ""} ${entry.year ?? ""} ${entry.doi ?? ""}`.toLowerCase(),
+	};
+}
+
+function matchesIndexedFilter(item: IndexedRefEntry, filter: IntegrityFilter, q: string): boolean {
+	if (filter === "clean" && item.integrity !== "verified" && item.integrity !== "clean") return false;
+	if (filter === "issues" && !ISSUE_INTEGRITIES.has(item.integrity)) return false;
+	if (filter === "missing_doi" && item.hasDoi) return false;
+	return !q || item.haystack.includes(q);
 }
 
 export function createReferenceBrowserComponent(
@@ -61,6 +75,8 @@ export function createReferenceBrowserComponent(
 	keybindings: KeybindingsManager,
 	done: (result: ReferenceBrowserSelection | undefined) => void,
 ): Component & Focusable {
+	const indexedEntries = entries.map(indexRefEntry);
+	const formattedCache = new Map<string, string>();
 	let filter: IntegrityFilter = "all";
 	let styleIdx = 0;
 	let searchMode = false;
@@ -81,7 +97,8 @@ export function createReferenceBrowserComponent(
 
 	const invalidate = () => { cachedWidth = undefined; cachedLines = undefined; };
 	const recompute = () => {
-		filtered = entries.filter((e) => matchesFilter(e, filter, query));
+		const q = query.trim().toLowerCase();
+		filtered = indexedEntries.filter((it) => matchesIndexedFilter(it, filter, q)).map((it) => it.entry);
 		selectedIndex = Math.max(0, Math.min(selectedIndex, Math.max(0, filtered.length - 1)));
 		scrollTop = Math.min(scrollTop, selectedIndex);
 		invalidate();
@@ -148,7 +165,12 @@ export function createReferenceBrowserComponent(
 			const current = filtered[selectedIndex];
 			const detail: string[] = [];
 			if (current) {
-				const formatted = formatReferenceEntry(current, { style, locale: "tr-TR" });
+				const fmtKey = `${style}\0${current.citekey}`;
+				let formatted = formattedCache.get(fmtKey);
+				if (formatted === undefined) {
+					formatted = formatReferenceEntry(current, { style, locale: "tr-TR" });
+					formattedCache.set(fmtKey, formatted);
+				}
 				detail.push(boxRow(`${fg("dim", "Atıf:")} ${fg("accent", `[@${current.citekey}]`)} · ${fg("dim", "Bütünlük:")} ${labelStatusTr(current.integrity ?? "unverified")}${current.doi ? ` · DOI: ${current.doi}` : ""}`));
 				detail.push(boxRow(`${fg("dim", `${style.toUpperCase()}:`)} ${fg("text", formatted)}`));
 			}

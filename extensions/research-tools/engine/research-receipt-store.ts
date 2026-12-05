@@ -2,7 +2,7 @@
 // makbuzları etkin koşu bağlamıyla (`slug`, `runId`, `sessionId`, `recordedAt`)
 // etiketler ve `--devam` ile yeni oturum açıldığında `outputs/.drafts/.katip-receipts.jsonl`
 // üzerinden yalnızca ilgili koşunun makbuzlarını geri yükler.
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { activeResearchRun, foldSlugText, readRun, sha256 } from "../../../scripts/lib/research/index.mjs";
@@ -32,18 +32,24 @@ function receiptPriority(toolName: string): number {
 	return 1;
 }
 
-function receiptFingerprint(receipt: CapturedReceipt): string {
-	return sha256(
-		JSON.stringify({
-			slug: receipt.slug ?? null,
-			runId: receipt.runId ?? null,
-			toolName: receipt.toolName,
-			url: receipt.url,
-			localLabel: receipt.localLabel,
-			scope: receipt.scope,
-			artifact: receipt.artifact,
-		}),
-	);
+function receiptFingerprint(receipt: CapturedReceipt, preSerializedArtifact?: string): string {
+	const artifactJson = preSerializedArtifact ?? JSON.stringify(receipt.artifact);
+	const header = JSON.stringify({
+		slug: receipt.slug ?? null,
+		runId: receipt.runId ?? null,
+		toolName: receipt.toolName,
+		url: receipt.url,
+		localLabel: receipt.localLabel,
+		scope: receipt.scope,
+	});
+	return sha256(`${header.slice(0, -1)},"artifact":${artifactJson}}`);
+}
+
+function serializePersistedLine(hash: string, receipt: CapturedReceipt, artifactJson: string): string {
+	const { artifact: _omit, ...rest } = receipt;
+	const restJson = JSON.stringify(rest);
+	const receiptJson = restJson.length === 2 ? `{"artifact":${artifactJson}}` : `${restJson.slice(0, -1)},"artifact":${artifactJson}}`;
+	return `{"hash":${JSON.stringify(hash)},"receipt":${receiptJson}}\n`;
 }
 
 function resolveSessionId(ctx: unknown): string | null {
@@ -66,10 +72,28 @@ function inferSlugFromDocumentPath(documentPath: string | undefined): string | n
 	return foldSlugText(stripped || base) || null;
 }
 
+const CREATED_AT_HEAD_RE = /"createdAt"\s*:\s*"([^"\\]+)"/;
+
 function readInventoryCreatedAt(workspaceRoot: string, slug: string | null): string | null {
 	if (!slug || slug === "__arastir__") return null;
 	const path = join(workspaceRoot, "outputs", ".drafts", `${slug}-inventory.json`);
 	if (!existsSync(path)) return null;
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const buf = Buffer.allocUnsafe(1024);
+		const bytes = readSync(fd, buf, 0, 1024, 0);
+		const head = buf.toString("utf8", 0, bytes);
+		const m = CREATED_AT_HEAD_RE.exec(head);
+		if (m?.[1] && Number.isFinite(Date.parse(m[1]))) return m[1];
+		if (bytes < 1024) return null;
+	} catch {
+		return null;
+	} finally {
+		if (fd !== undefined) {
+			try { closeSync(fd); } catch {}
+		}
+	}
 	try {
 		const parsed = JSON.parse(readFileSync(path, "utf8")) as { createdAt?: unknown };
 		return typeof parsed?.createdAt === "string" && Number.isFinite(Date.parse(parsed.createdAt)) ? parsed.createdAt : null;
@@ -149,35 +173,48 @@ export function resolveReceiptFilter(input: {
 	return undefined;
 }
 
-function matchesFilter(receipt: CapturedReceipt, filter: ReceiptFilter): boolean {
-	const filterRunId = typeof filter.runId === "string" && filter.runId.length > 0 ? filter.runId : null;
-	const filterSlug = typeof filter.slug === "string" && filter.slug.length > 0 ? filter.slug : null;
+interface CompiledReceiptFilter {
+	runId: string | null;
+	slug: string | null;
+	sinceMs: number;
+	hasSince: boolean;
+	matchAll: boolean;
+}
+
+function compileReceiptFilter(filter: ReceiptFilter): CompiledReceiptFilter {
+	const runId = typeof filter.runId === "string" && filter.runId.length > 0 ? filter.runId : null;
+	const slug = typeof filter.slug === "string" && filter.slug.length > 0 ? filter.slug : null;
 	const sinceMs = typeof filter.since === "string" ? Date.parse(filter.since) : Number.NaN;
-	if (!filterRunId && !filterSlug && !Number.isFinite(sinceMs)) return true;
+	const hasSince = Number.isFinite(sinceMs);
+	return { runId, slug, sinceMs, hasSince, matchAll: !runId && !slug && !hasSince };
+}
 
-	const recRunId = typeof receipt.runId === "string" && receipt.runId.length > 0 ? receipt.runId : null;
-	const recSlug = typeof receipt.slug === "string" && receipt.slug.length > 0 ? receipt.slug : null;
+function receiptTsOk(receipt: CapturedReceipt, sinceMs: number): boolean {
 	const tsStr = receipt.recordedAt ?? receipt.capturedAt;
-	const tsMs = typeof tsStr === "string" ? Date.parse(tsStr) : Number.NaN;
+	if (typeof tsStr !== "string") return false;
+	const tsMs = Date.parse(tsStr);
+	return Number.isFinite(tsMs) && tsMs >= sinceMs;
+}
 
+function matchesCompiledFilter(receipt: CapturedReceipt, f: CompiledReceiptFilter): boolean {
+	if (f.matchAll) return true;
+	const recRunId = typeof receipt.runId === "string" && receipt.runId.length > 0 ? receipt.runId : null;
 	if (recRunId) {
-		if (filterRunId) return recRunId === filterRunId;
-		if (filterSlug) return recSlug === filterSlug;
-		return !Number.isFinite(sinceMs) || (Number.isFinite(tsMs) && tsMs >= sinceMs);
+		if (f.runId) return recRunId === f.runId;
+		if (f.slug) return (typeof receipt.slug === "string" && receipt.slug.length > 0 ? receipt.slug : null) === f.slug;
+		return !f.hasSince || receiptTsOk(receipt, f.sinceMs);
 	}
+	const recSlug = typeof receipt.slug === "string" && receipt.slug.length > 0 ? receipt.slug : null;
 	if (recSlug) {
-		if (filterSlug) {
-			if (recSlug !== filterSlug) return false;
-			return !Number.isFinite(sinceMs) || (Number.isFinite(tsMs) && tsMs >= sinceMs);
+		if (f.slug) {
+			if (recSlug !== f.slug) return false;
+			return !f.hasSince || receiptTsOk(receipt, f.sinceMs);
 		}
-		if (filterRunId) return false;
-		return !Number.isFinite(sinceMs) || (Number.isFinite(tsMs) && tsMs >= sinceMs);
+		if (f.runId) return false;
+		return !f.hasSince || receiptTsOk(receipt, f.sinceMs);
 	}
 	// Eski/etiketsiz makbuz (slug ve runId yok): yalnız recordedAt >= runCreatedAt ise uyumludur.
-	if (Number.isFinite(sinceMs)) {
-		return Number.isFinite(tsMs) && tsMs >= sinceMs;
-	}
-	return false;
+	return f.hasSince && receiptTsOk(receipt, f.sinceMs);
 }
 
 export class WorkspaceReceiptStore {
@@ -215,7 +252,7 @@ export class WorkspaceReceiptStore {
 		const bucket = this.ensureLoaded(workspaceRoot);
 		const filePath = join(workspaceRoot, RECEIPT_FILE_RELATIVE);
 		const defaultRecordedAt = scope?.recordedAt ?? new Date().toISOString();
-		let dirReady = false;
+		const pendingLines: string[] = [];
 		for (const rawReceipt of receipts) {
 			const receipt: CapturedReceipt = {
 				...rawReceipt,
@@ -226,7 +263,8 @@ export class WorkspaceReceiptStore {
 					? { sessionId: rawReceipt.sessionId ?? scope?.sessionId ?? null }
 					: {}),
 			};
-			const hash = receiptFingerprint(receipt);
+			const artifactJson = JSON.stringify(receipt.artifact);
+			const hash = receiptFingerprint(receipt, artifactJson);
 			if (bucket.has(hash)) continue;
 			if (bucket.size >= MAX_PERSISTED_RECEIPTS) {
 				// Önce başka/eski koşulara ait veya daha düşük öncelikli makbuzları çıkar.
@@ -242,12 +280,12 @@ export class WorkspaceReceiptStore {
 				bucket.delete(evictedKey);
 			}
 			bucket.set(hash, receipt);
+			pendingLines.push(serializePersistedLine(hash, receipt, artifactJson));
+		}
+		if (pendingLines.length > 0) {
 			try {
-				if (!dirReady) {
-					mkdirSync(dirname(filePath), { recursive: true });
-					dirReady = true;
-				}
-				appendFileSync(filePath, `${JSON.stringify({ hash, receipt })}\n`, "utf8");
+				mkdirSync(dirname(filePath), { recursive: true });
+				appendFileSync(filePath, pendingLines.join(""), "utf8");
 			} catch {
 				// Disk yazılamazsa bellek içi kalır.
 			}
@@ -256,7 +294,15 @@ export class WorkspaceReceiptStore {
 
 	getReceipts(workspaceRoot: string, filter?: ReceiptFilter): CapturedReceipt[] {
 		const bucket = this.ensureLoaded(workspaceRoot);
-		const values = filter ? [...bucket.values()].filter((receipt) => matchesFilter(receipt, filter)) : [...bucket.values()];
+		const compiled = filter ? compileReceiptFilter(filter) : undefined;
+		const values: CapturedReceipt[] = [];
+		if (!compiled || compiled.matchAll) {
+			for (const receipt of bucket.values()) values.push(receipt);
+		} else {
+			for (const receipt of bucket.values()) {
+				if (matchesCompiledFilter(receipt, compiled)) values.push(receipt);
+			}
+		}
 		return values.sort((a, b) => receiptPriority(b.toolName) - receiptPriority(a.toolName));
 	}
 

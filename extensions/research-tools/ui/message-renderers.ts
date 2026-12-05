@@ -214,20 +214,27 @@ export function createKatipMessageRenderer(customType: KatipMessageType) {
 		message: { content: unknown; details?: KatipMessageDetails; customType?: string },
 		options: MessageRenderOptions,
 		theme: Theme,
-	): Component => ({
-		invalidate() {},
-		render: (width: number) =>
-			renderKatipMessageCardLines(
-				{
-					customType: message.customType ?? customType,
-					content: message.content,
-					details: message.details,
-				},
-				options,
-				theme,
-				width,
-			),
-	});
+	): Component => {
+		let cachedW: number | undefined;
+		let cachedLines: string[] | undefined;
+		const payload = {
+			customType: message.customType ?? customType,
+			content: message.content,
+			details: message.details,
+		};
+		return {
+			invalidate() {
+				cachedW = undefined;
+				cachedLines = undefined;
+			},
+			render(width: number) {
+				if (cachedLines && cachedW === width) return cachedLines;
+				cachedW = width;
+				cachedLines = renderKatipMessageCardLines(payload, options, theme, width);
+				return cachedLines;
+			},
+		};
+	};
 }
 
 export function registerKatipMessageRenderers(pi: ExtensionAPI): void {
