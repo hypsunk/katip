@@ -10,6 +10,9 @@ export declare function validateEvidenceBundleSync(input: {
 	workspace: string;
 	proposalPath: string;
 	documentPath: string;
+	documentText?: string;
+	proposal?: unknown;
+	skipStaleCheck?: boolean;
 }): EvidenceValidationResult;
 
 export declare function serializeEvidenceValidation(result: EvidenceValidationResult): string;

@@ -204,7 +204,7 @@ function computeSingleJournalSimilarity(claimed, candidate) {
 	for (const tok of setA) {
 		if (setB.has(tok)) overlap += 1;
 	}
-	const union = new Set([...setA, ...setB]).size;
+	const union = setA.size + setB.size - overlap;
 	const jaccard = union > 0 ? overlap / union : 0;
 	const minSize = Math.min(setA.size, setB.size);
 	const containment = minSize > 0 ? overlap / minSize : 0;
@@ -465,91 +465,114 @@ export async function lookupJournalMetadata(query, options = {}) {
 	let crossrefJournal;
 	let openAlexSource;
 
-	if (normalizedIssn) {
-		const crUrl = new URL(`${JOURNAL_CROSSREF_BASE}/journals/${encodeURIComponent(normalizedIssn)}`);
-		if (mailto) crUrl.searchParams.set("mailto", mailto);
-		endpoints.push(sanitizeEndpointUrl(crUrl));
+	const fetchRawJournal = async () => {
+		const rawSourcesChecked = [];
+		const rawEndpoints = [];
+		const rawErrors = [];
+		let crJournal;
+		let oaSource;
+		if (normalizedIssn) {
+			const crUrl = new URL(`${JOURNAL_CROSSREF_BASE}/journals/${encodeURIComponent(normalizedIssn)}`);
+			if (mailto) crUrl.searchParams.set("mailto", mailto);
+			rawEndpoints.push(sanitizeEndpointUrl(crUrl));
 
-		const oaUrl = new URL(`${JOURNAL_OPENALEX_BASE}/sources/issn:${encodeURIComponent(normalizedIssn)}`);
-		if (mailto) oaUrl.searchParams.set("mailto", mailto);
-		endpoints.push(sanitizeEndpointUrl(oaUrl));
+			const oaUrl = new URL(`${JOURNAL_OPENALEX_BASE}/sources/issn:${encodeURIComponent(normalizedIssn)}`);
+			if (mailto) oaUrl.searchParams.set("mailto", mailto);
+			rawEndpoints.push(sanitizeEndpointUrl(oaUrl));
 
-		const [crRes, oaRes] = await Promise.allSettled([
-			runPaced(options.pacer, mailto ? 350 : 1000, () =>
-				fetchJournalJson(crUrl, {
-					fetchFn: options.fetchFn,
-					timeoutMs: options.timeoutMs,
-					signal: options.signal,
-					headers: { "user-agent": buildUserAgent(mailto) },
-				}),
-			),
-			runPaced(options.pacer, 150, () =>
-				fetchJournalJson(oaUrl, {
-					fetchFn: options.fetchFn,
-					timeoutMs: options.timeoutMs,
-					signal: options.signal,
-					headers: { "user-agent": buildUserAgent(mailto) },
-				}),
-			),
-		]);
+			const [crRes, oaRes] = await Promise.allSettled([
+				runPaced(options.pacer, mailto ? 350 : 1000, () =>
+					fetchJournalJson(crUrl, {
+						fetchFn: options.fetchFn,
+						timeoutMs: options.timeoutMs,
+						signal: options.signal,
+						headers: { "user-agent": buildUserAgent(mailto) },
+					}),
+				),
+				runPaced(options.pacer, 150, () =>
+					fetchJournalJson(oaUrl, {
+						fetchFn: options.fetchFn,
+						timeoutMs: options.timeoutMs,
+						signal: options.signal,
+						headers: { "user-agent": buildUserAgent(mailto) },
+					}),
+				),
+			]);
 
-		if (crRes.status === "fulfilled") {
-			sourcesChecked.push("crossref");
-			if (!crRes.value.notFound) {
-				const msg = recordValue(recordValue(crRes.value.payload).message);
-				if (Object.keys(msg).length > 0) crossrefJournal = msg;
-			}
-		} else {
-			errors.push(`Crossref: ${errMsg(crRes.reason)}`);
-		}
-
-		if (oaRes.status === "fulfilled") {
-			sourcesChecked.push("openalex");
-			if (!oaRes.value.notFound) {
-				const src = recordValue(oaRes.value.payload);
-				if (Object.keys(src).length > 0) openAlexSource = src;
-			}
-		} else {
-			errors.push(`OpenAlex: ${errMsg(oaRes.reason)}`);
-		}
-	} else if (claimedTitle) {
-		const oaUrl = new URL(`${JOURNAL_OPENALEX_BASE}/sources`);
-		oaUrl.searchParams.set("search", claimedTitle);
-		oaUrl.searchParams.set("per-page", "5");
-		if (mailto) oaUrl.searchParams.set("mailto", mailto);
-		endpoints.push(sanitizeEndpointUrl(oaUrl));
-
-		try {
-			const oaRes = await runPaced(options.pacer, 150, () =>
-				fetchJournalJson(oaUrl, {
-					fetchFn: options.fetchFn,
-					timeoutMs: options.timeoutMs,
-					signal: options.signal,
-					headers: { "user-agent": buildUserAgent(mailto) },
-				}),
-			);
-			sourcesChecked.push("openalex");
-			const results = arrayValue(recordValue(oaRes.payload).results);
-			let bestScore = -1;
-			for (const item of results) {
-				const rec = recordValue(item);
-				const titles = [
-					stringValue(rec.display_name),
-					...arrayValue(rec.alternate_titles).map(stringValue),
-					...arrayValue(rec.former_titles).map(stringValue),
-				].filter(Boolean);
-				if (titles.length === 0) continue;
-				const cmp = compareJournalNames(claimedTitle, titles);
-				if (cmp.similarity > bestScore) {
-					bestScore = cmp.similarity;
-					openAlexSource = rec;
+			if (crRes.status === "fulfilled") {
+				rawSourcesChecked.push("crossref");
+				if (!crRes.value.notFound) {
+					const msg = recordValue(recordValue(crRes.value.payload).message);
+					if (Object.keys(msg).length > 0) crJournal = msg;
 				}
+			} else {
+				rawErrors.push(`Crossref: ${errMsg(crRes.reason)}`);
 			}
-			if (bestScore < 0.45) openAlexSource = undefined;
-		} catch (error) {
-			errors.push(`OpenAlex: ${errMsg(error)}`);
+
+			if (oaRes.status === "fulfilled") {
+				rawSourcesChecked.push("openalex");
+				if (!oaRes.value.notFound) {
+					const src = recordValue(oaRes.value.payload);
+					if (Object.keys(src).length > 0) oaSource = src;
+				}
+			} else {
+				rawErrors.push(`OpenAlex: ${errMsg(oaRes.reason)}`);
+			}
+		} else if (claimedTitle) {
+			const oaUrl = new URL(`${JOURNAL_OPENALEX_BASE}/sources`);
+			oaUrl.searchParams.set("search", claimedTitle);
+			oaUrl.searchParams.set("per-page", "5");
+			if (mailto) oaUrl.searchParams.set("mailto", mailto);
+			rawEndpoints.push(sanitizeEndpointUrl(oaUrl));
+
+			try {
+				const oaRes = await runPaced(options.pacer, 150, () =>
+					fetchJournalJson(oaUrl, {
+						fetchFn: options.fetchFn,
+						timeoutMs: options.timeoutMs,
+						signal: options.signal,
+						headers: { "user-agent": buildUserAgent(mailto) },
+					}),
+				);
+				rawSourcesChecked.push("openalex");
+				const results = arrayValue(recordValue(oaRes.payload).results);
+				let bestScore = -1;
+				for (const item of results) {
+					const rec = recordValue(item);
+					const titles = [
+						stringValue(rec.display_name),
+						...arrayValue(rec.alternate_titles).map(stringValue),
+						...arrayValue(rec.former_titles).map(stringValue),
+					].filter(Boolean);
+					if (titles.length === 0) continue;
+					const cmp = compareJournalNames(claimedTitle, titles);
+					if (cmp.similarity > bestScore) {
+						bestScore = cmp.similarity;
+						oaSource = rec;
+					}
+				}
+				if (bestScore < 0.45) oaSource = undefined;
+			} catch (error) {
+				rawErrors.push(`OpenAlex: ${errMsg(error)}`);
+			}
 		}
+		return { crJournal, oaSource, rawSourcesChecked, rawEndpoints, rawErrors };
+	};
+
+	const cacheKey = options.lookupCache instanceof Map
+		? (normalizedIssn ? `issn:${normalizedIssn}` : claimedTitle ? `title:${claimedTitle.toLowerCase()}` : null)
+		: null;
+	let rawPromise = cacheKey ? options.lookupCache.get(cacheKey) : undefined;
+	if (!rawPromise) {
+		rawPromise = fetchRawJournal();
+		if (cacheKey) options.lookupCache.set(cacheKey, rawPromise);
 	}
+	const raw = await rawPromise;
+	crossrefJournal = raw.crJournal;
+	openAlexSource = raw.oaSource;
+	sourcesChecked.push(...raw.rawSourcesChecked);
+	endpoints.push(...raw.rawEndpoints);
+	errors.push(...raw.rawErrors);
 
 	const found = Boolean(crossrefJournal || openAlexSource);
 	if (!found) {

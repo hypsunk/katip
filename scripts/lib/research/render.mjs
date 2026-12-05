@@ -715,6 +715,9 @@ export function renderResearchReport(input) {
 		);
 	}
 
+	const provenanceChannelStats = input.provenanceChannelStats !== undefined
+		? normalizeChannelStatsForWorkflow(input.provenanceChannelStats, input.workflow, input.mode, input.profile?.id)
+		: channelStats;
 	const provenance = renderProvenance({
 		slug: input.slug,
 		workflow: input.workflow,
@@ -732,7 +735,7 @@ export function renderResearchReport(input) {
 		validatedEvidence: input.validatedEvidence,
 		claimsValidatedPath: input.claimsValidatedPath,
 		reviewCommit: input.reviewCommit,
-		channelStats,
+		channelStats: provenanceChannelStats,
 		queryLog: input.queryLog,
 		lintWarnings: lint.warnings,
 	});

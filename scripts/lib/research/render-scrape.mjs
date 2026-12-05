@@ -359,24 +359,44 @@ function fieldOrDefault(value, fallback = "sağlanmadı") {
 	return str.length > 0 ? str : fallback;
 }
 
-export function sanitizeHomePath(text) {
-	if (typeof text !== "string" || text.length === 0) return "";
-	let out = text;
-	const home = homedir();
+const WIN_USERS_BS_RE = /[A-Za-z]:\\Users\\[^\\\s`"')]+(?=[\\]|$)/gu;
+const WIN_USERS_FS_RE = /[A-Za-z]:\/Users\/[^/\s`"')]+(?=[/]|$)/gu;
+const POSIX_USERS_RE = /(?<![A-Za-z0-9._:-])\/(?:Users|home)\/[^/\s`"')]+(?=[/]|$)/gu;
+const TILDE_BS_RE = /~\\([^\s`"')]+)/gu;
+const REGEX_ESC_RE = /[.*+?^${}()|[\]\\]/gu;
+let cachedHomeKey = null;
+let cachedHomePatterns = [];
+let cachedHomeHasSep = true;
+
+function getHomePatterns(home) {
+	if (home === cachedHomeKey) return cachedHomePatterns;
+	cachedHomeKey = home;
+	cachedHomePatterns = [];
+	cachedHomeHasSep = true;
 	if (home && home.length > 1) {
 		const trimmedHome = home.replace(/[\\/]+$/u, "");
+		cachedHomeHasSep = trimmedHome.includes("/") || trimmedHome.includes("\\");
 		const variants = new Set([trimmedHome, trimmedHome.replace(/\\/gu, "/"), trimmedHome.replace(/\//gu, "\\")]);
 		for (const variant of variants) {
 			if (!variant) continue;
-			const escaped = variant.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-			out = out.replace(new RegExp(`${escaped}(?=[\\\\/]|$)`, "giu"), "~");
+			cachedHomePatterns.push(new RegExp(`${variant.replace(REGEX_ESC_RE, "\\$&")}(?=[\\\\/]|$)`, "giu"));
 		}
 	}
-	out = out
-		.replace(/[A-Za-z]:\\Users\\[^\\\s`"')]+(?=[\\]|$)/gu, "~")
-		.replace(/[A-Za-z]:\/Users\/[^/\s`"')]+(?=[/]|$)/gu, "~")
-		.replace(/(?<![A-Za-z0-9._:-])\/(?:Users|home)\/[^/\s`"')]+(?=[/]|$)/gu, "~")
-		.replace(/~\\([^\s`"')]+)/gu, (_m, rest) => `~/${String(rest).replace(/\\/gu, "/")}`);
+	return cachedHomePatterns;
+}
+
+export function sanitizeHomePath(text) {
+	if (typeof text !== "string" || text.length === 0) return "";
+	const patterns = getHomePatterns(homedir());
+	const hasSep = text.includes("/") || text.includes("\\");
+	if (!hasSep && cachedHomeHasSep) return text;
+	let out = text;
+	for (let i = 0; i < patterns.length; i += 1) {
+		out = out.replace(patterns[i], "~");
+	}
+	if (out.includes("\\")) out = out.replace(WIN_USERS_BS_RE, "~");
+	if (out.includes("/")) out = out.replace(WIN_USERS_FS_RE, "~").replace(POSIX_USERS_RE, "~");
+	if (out.includes("~\\")) out = out.replace(TILDE_BS_RE, (_m, rest) => `~/${String(rest).replace(/\\/gu, "/")}`);
 	return out;
 }
 

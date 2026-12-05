@@ -40,15 +40,38 @@ const PREPRINT_SOURCE_LABELS = new Map([
 	["arxiv", "arXiv"],
 ]);
 
-const TITLE_STOPWORDS = new Set([
-	"a", "an", "the", "of", "on", "in", "for", "and", "or", "to", "with", "from", "by", "at", "as",
+const IDENTITY_TITLE_STOPWORDS = new Set([
+	"a", "an", "the", "of", "on", "in", "for", "and", "or", "to", "with", "from",
 	"bir", "ve", "ile", "icin", "uzerine", "uzerinde", "de", "da",
 ]);
+const EXTRA_TITLE_STOPWORDS = new Set(["by", "at", "as"]);
+const PREPRINT_ONLY_SOURCES = new Set([
+	"biorxiv", "medrxiv", "chemrxiv", "eartharxiv", "osf", "psyarxiv", "socarxiv", "arxiv",
+]);
+const TYPE_FIELDS = ["type", "type_crossref", "pubType", "publicationType", "publicationTypes", "articleTypes", "studyDesign"];
+const PREPRINT_TYPE_RE = /\b(?:preprint|posted[- ]?content)\b/iu;
+const URL_SERVER_RULES = [
+	[/biorxiv\.org/iu, "bioRxiv"],
+	[/medrxiv\.org/iu, "medRxiv"],
+	[/chemrxiv\.org/iu, "ChemRxiv"],
+	[/eartharxiv\.org/iu, "EarthArXiv"],
+	[/psyarxiv/iu, "PsyArXiv"],
+	[/socarxiv/iu, "SocArXiv"],
+	[/osf\.io\/preprints/iu, "OSF Preprints"],
+	[/researchsquare\.com/iu, "Research Square"],
+	[/preprints\.org/iu, "Preprints.org"],
+];
+const ARXIV_URL_RE = /arxiv\.org/iu;
+const NON_ALNUM_SPACE_RE = /[^\p{L}\p{N}\s]/gu;
+const WS_MULTI_RE = /\s+/gu;
+const WS_SPLIT_RE = /\s+/u;
+const JACCARD_THRESHOLD = 0.85;
 
 function cleanStr(value) {
 	if (typeof value !== "string") return undefined;
-	const trimmed = value.replace(/\s+/gu, " ").trim();
-	return trimmed.length > 0 ? trimmed : undefined;
+	const trimmed = value.trim();
+	if (trimmed.length === 0) return undefined;
+	return /[^\S ]| {2}/u.test(trimmed) ? trimmed.replace(WS_MULTI_RE, " ") : trimmed;
 }
 
 function asObj(value) {
@@ -76,11 +99,16 @@ function extractRelationDoi(relationObj, key) {
 
 function collectTypeStrings(row) {
 	const out = [];
-	for (const field of ["type", "type_crossref", "pubType", "publicationType", "publicationTypes", "articleTypes", "studyDesign"]) {
-		const raw = row[field];
-		const items = Array.isArray(raw) ? raw : [raw];
-		for (const item of items) {
-			const str = cleanStr(item);
+	for (let f = 0; f < TYPE_FIELDS.length; f += 1) {
+		const raw = row[TYPE_FIELDS[f]];
+		if (raw == null) continue;
+		if (Array.isArray(raw)) {
+			for (let i = 0; i < raw.length; i += 1) {
+				const str = cleanStr(raw[i]);
+				if (str) out.push(str);
+			}
+		} else {
+			const str = cleanStr(raw);
 			if (str) out.push(str);
 		}
 	}
@@ -108,16 +136,12 @@ export function detectPreprintServer(row) {
 		}
 	}
 	const url = cleanStr(src.url) ?? cleanStr(src.doiUrl) ?? "";
-	if (/biorxiv\.org/iu.test(url)) return "bioRxiv";
-	if (/medrxiv\.org/iu.test(url)) return "medRxiv";
-	if (/chemrxiv\.org/iu.test(url)) return "ChemRxiv";
-	if (/eartharxiv\.org/iu.test(url)) return "EarthArXiv";
-	if (/psyarxiv/iu.test(url)) return "PsyArXiv";
-	if (/socarxiv/iu.test(url)) return "SocArXiv";
-	if (/osf\.io\/preprints/iu.test(url)) return "OSF Preprints";
-	if (/researchsquare\.com/iu.test(url)) return "Research Square";
-	if (/preprints\.org/iu.test(url)) return "Preprints.org";
-	if (normalizeArxivId(src.arxivId ?? src.arxiv_id) || /arxiv\.org/iu.test(url)) return "arXiv";
+	if (url) {
+		for (let i = 0; i < URL_SERVER_RULES.length; i += 1) {
+			if (URL_SERVER_RULES[i][0].test(url)) return URL_SERVER_RULES[i][1];
+		}
+	}
+	if (normalizeArxivId(src.arxivId ?? src.arxiv_id) || (url && ARXIV_URL_RE.test(url))) return "arXiv";
 	return undefined;
 }
 
@@ -151,11 +175,9 @@ export function extractPreprintLinks(row) {
 	const hasPublishedOwnDoi = Boolean(doi && !ownDoiIsPreprint);
 
 	const typeStrings = collectTypeStrings(src);
-	const hasPreprintType = typeStrings.some((t) => /\b(?:preprint|posted[- ]?content)\b/iu.test(t));
+	const hasPreprintType = typeStrings.some((t) => PREPRINT_TYPE_RE.test(t));
 	const sources = Array.isArray(src.sources) ? src.sources.map((s) => String(s).toLowerCase()) : src.source ? [String(src.source).toLowerCase()] : [];
-	const hasPreprintOnlySource =
-		sources.length > 0 &&
-		sources.every((s) => ["biorxiv", "medrxiv", "chemrxiv", "eartharxiv", "osf", "psyarxiv", "socarxiv", "arxiv"].includes(s));
+	const hasPreprintOnlySource = sources.length > 0 && sources.every((s) => PREPRINT_ONLY_SOURCES.has(s));
 
 	let isPreprint = false;
 	if (ownDoiIsPreprint) {
@@ -182,35 +204,54 @@ export function extractPreprintLinks(row) {
 	};
 }
 
-function titleTokenSet(value) {
-	const raw = cleanStr(value);
-	if (!raw) return new Set();
-	const tokens = foldTurkish(raw)
-		.replace(/[^\p{L}\p{N}\s]/gu, " ")
-		.split(/\s+/u)
-		.filter((token) => token.length > 0 && !TITLE_STOPWORDS.has(token));
-	return new Set(tokens);
+function parseTitleFeatures(value) {
+	if (typeof value !== "string") return { normTitle: undefined, tokenSet: new Set() };
+	const raw = value.trim();
+	if (!raw) return { normTitle: undefined, tokenSet: new Set() };
+	const folded = foldTurkish(raw).replace(NON_ALNUM_SPACE_RE, " ").split(WS_SPLIT_RE);
+	const normWords = [];
+	const tokenSet = new Set();
+	for (let i = 0; i < folded.length; i += 1) {
+		const word = folded[i];
+		if (!word || IDENTITY_TITLE_STOPWORDS.has(word)) continue;
+		if (normWords.length < 12) normWords.push(word);
+		if (!EXTRA_TITLE_STOPWORDS.has(word)) tokenSet.add(word);
+	}
+	return {
+		normTitle: normWords.length > 0 ? normWords.join(" ") : undefined,
+		tokenSet,
+	};
+}
+
+function titleSimilarityFromFeatures(featA, featB) {
+	const { normTitle: normA, tokenSet: setA } = featA;
+	const { normTitle: normB, tokenSet: setB } = featB;
+	if (!normA || !normB) return { exact: false, jaccard: 0, strong: false };
+	if (normA === normB) {
+		const strong = setA.size >= 2 || normA.length >= 12;
+		return { exact: strong, jaccard: strong ? 1 : 0, strong };
+	}
+	const sizeA = setA.size;
+	const sizeB = setB.size;
+	const minTokens = Math.min(sizeA, sizeB);
+	if (minTokens < 3) return { exact: false, jaccard: 0, strong: false };
+	const maxTokens = Math.max(sizeA, sizeB);
+	if (minTokens / maxTokens < JACCARD_THRESHOLD) return { exact: false, jaccard: 0, strong: false };
+	const [smaller, larger] = sizeA <= sizeB ? [setA, setB] : [setB, setA];
+	let intersection = 0;
+	for (const token of smaller) {
+		if (larger.has(token)) intersection += 1;
+	}
+	const union = sizeA + sizeB - intersection;
+	const jaccard = union > 0 ? intersection / union : 0;
+	return { exact: false, jaccard, strong: jaccard >= JACCARD_THRESHOLD };
 }
 
 function titleSimilarity(titleA, titleB) {
 	const normA = normalizeTitle(titleA);
 	const normB = normalizeTitle(titleB);
 	if (!normA || !normB) return { exact: false, jaccard: 0, strong: false };
-	const setA = titleTokenSet(titleA);
-	const setB = titleTokenSet(titleB);
-	if (normA === normB) {
-		const strong = setA.size >= 2 || normA.length >= 12;
-		return { exact: strong, jaccard: strong ? 1 : 0, strong };
-	}
-	const minTokens = Math.min(setA.size, setB.size);
-	if (minTokens < 3) return { exact: false, jaccard: 0, strong: false };
-	let intersection = 0;
-	for (const token of setA) {
-		if (setB.has(token)) intersection += 1;
-	}
-	const union = setA.size + setB.size - intersection;
-	const jaccard = union > 0 ? intersection / union : 0;
-	return { exact: false, jaccard, strong: jaccard >= 0.85 };
+	return titleSimilarityFromFeatures(parseTitleFeatures(titleA), parseTitleFeatures(titleB));
 }
 
 /**
@@ -364,6 +405,30 @@ function defaultMergePreprintIntoPublished(published, preprint) {
 	published.isPreprint = false;
 }
 
+function pushMapIndex(map, key, idx) {
+	if (!key) return;
+	let list = map.get(key);
+	if (!list) {
+		list = [];
+		map.set(key, list);
+	}
+	if (!list.includes(idx)) list.push(idx);
+}
+
+function jaccardPrefixLen(size) {
+	const minOverlap = Math.ceil(JACCARD_THRESHOLD * size - 1e-9);
+	return Math.min(size, size - minOverlap + 1);
+}
+
+function sortedTokensByFreq(tokenSet, tokenFreq) {
+	const arr = [...tokenSet];
+	arr.sort((a, b) => {
+		const diff = (tokenFreq.get(a) ?? 0) - (tokenFreq.get(b) ?? 0);
+		return diff !== 0 ? diff : a < b ? -1 : a > b ? 1 : 0;
+	});
+	return arr;
+}
+
 /**
  * Eşleşen ön baskı + hakemli yayın çiftlerini birleştirir; hakemli yayın birincil kayıt
  * olarak kalır, ön baskı sürümleri `preprintOfDoi` ve `preprintVersions` içinde korunur.
@@ -377,38 +442,214 @@ export function collapsePreprintPairs(records, mergeIntoPublishedFn, options = {
 	const collapsedIndices = new Set();
 	const pairs = [];
 
-	// Aşama 1: Önce açık DOI bağlantılı çiftleri eşleştir (explicit_published_doi / explicit_preprint_doi).
-	const runPass = (requireExplicit) => {
-		for (let i = 0; i < items.length; i += 1) {
-			if (collapsedIndices.has(i)) continue;
-			const linksI = extractPreprintLinks(items[i]);
-			if (!linksI.isPreprint) continue;
+	const metas = items.map((rec) => {
+		const isObj = Boolean(rec && typeof rec === "object");
+		return {
+			links: extractPreprintLinks(rec),
+			doi: isObj ? normalizeDoi(rec.doi ?? rec.DOI ?? rec.doiUrl) : undefined,
+			rawTitle: isObj ? rec.title : undefined,
+			titleFeat: null,
+			firstAuthor: undefined, // undefined = lazy, null = none
+		};
+	});
 
-			for (let j = 0; j < items.length; j += 1) {
-				if (i === j || collapsedIndices.has(j)) continue;
-				const match = isPreprintPublishedPair(items[i], items[j]);
-				if (!match || match.preprint !== items[i]) continue;
-				const isExplicit = match.reason === "explicit_published_doi" || match.reason === "explicit_preprint_doi";
-				if (requireExplicit && !isExplicit) continue;
+	const ensureTitleFeat = (idx) => {
+		const m = metas[idx];
+		if (m.titleFeat === null) {
+			const rec = items[idx];
+			m.rawTitle = rec && typeof rec === "object" ? rec.title : undefined;
+			m.titleFeat = parseTitleFeatures(m.rawTitle);
+		}
+		return m.titleFeat;
+	};
 
-				defaultMergePreprintIntoPublished(match.published, match.preprint);
-				if (typeof mergeIntoPublishedFn === "function") {
-					mergeIntoPublishedFn(match.published, match.preprint, match);
+	const getFirstAuthor = (idx) => {
+		const m = metas[idx];
+		if (m.firstAuthor === undefined) {
+			const profs = extractAuthorProfiles(items[idx]);
+			m.firstAuthor = profs.length > 0 ? profs[0] : null;
+		}
+		return m.firstAuthor;
+	};
+
+	const pubByDoi = new Map();
+	const pubByPreprintOfDoi = new Map();
+	for (let j = 0; j < items.length; j += 1) {
+		const m = metas[j];
+		if (m.links.isPreprint) continue;
+		pushMapIndex(pubByDoi, m.doi, j);
+		pushMapIndex(pubByPreprintOfDoi, m.links.preprintOfDoi, j);
+	}
+
+	const applyMerge = (i, j, reason, titleIndexes) => {
+		const published = items[j];
+		const preprint = items[i];
+		const match = { published, preprint, reason };
+		defaultMergePreprintIntoPublished(published, preprint);
+		if (typeof mergeIntoPublishedFn === "function") {
+			mergeIntoPublishedFn(published, preprint, match);
+		}
+		collapsedIndices.add(i);
+		const pubDoiOut = normalizeDoi(published.doi ?? published.DOI);
+		const preDoiOut = normalizeDoi(preprint.doi ?? preprint.DOI);
+		pairs.push({
+			...(pubDoiOut ? { publishedDoi: pubDoiOut } : {}),
+			...(preDoiOut ? { preprintDoi: preDoiOut } : {}),
+			reason,
+		});
+		// Yayın kaydı güncellenmiş olabileceğinden dizinleri ve önbelleği tazele.
+		const mJ = metas[j];
+		mJ.links = extractPreprintLinks(published);
+		mJ.doi = normalizeDoi(published.doi ?? published.DOI ?? published.doiUrl);
+		mJ.firstAuthor = undefined;
+		if (!mJ.links.isPreprint) {
+			pushMapIndex(pubByDoi, mJ.doi, j);
+			pushMapIndex(pubByPreprintOfDoi, mJ.links.preprintOfDoi, j);
+			if (titleIndexes && published.title !== mJ.rawTitle) {
+				mJ.titleFeat = null;
+				const feat = ensureTitleFeat(j);
+				pushMapIndex(titleIndexes.byNormTitle, feat.normTitle, j);
+				if (feat.tokenSet.size >= 3) {
+					for (const tok of feat.tokenSet) {
+						pushMapIndex(titleIndexes.byPrefixToken, tok, j);
+					}
 				}
-				collapsedIndices.add(i);
-				pairs.push({
-					...(normalizeDoi(match.published.doi ?? match.published.DOI) ? { publishedDoi: normalizeDoi(match.published.doi ?? match.published.DOI) } : {}),
-					...(normalizeDoi(match.preprint.doi ?? match.preprint.DOI) ? { preprintDoi: normalizeDoi(match.preprint.doi ?? match.preprint.DOI) } : {}),
-					reason: match.reason,
-				});
-				break;
 			}
 		}
 	};
 
-	runPass(true);
+	const findBestExplicitPublished = (i) => {
+		const mI = metas[i];
+		let bestJ = -1;
+		let bestReason = null;
+		const byPub = mI.links.publishedVersionDoi ? pubByDoi.get(mI.links.publishedVersionDoi) : undefined;
+		if (byPub) {
+			for (let k = 0; k < byPub.length; k += 1) {
+				const j = byPub[k];
+				if (j === i || collapsedIndices.has(j) || metas[j].links.isPreprint) continue;
+				if (metas[j].doi !== mI.links.publishedVersionDoi) continue;
+				if (bestJ === -1 || j < bestJ) {
+					bestJ = j;
+					bestReason = "explicit_published_doi";
+				}
+			}
+		}
+		const byPre = mI.doi ? pubByPreprintOfDoi.get(mI.doi) : undefined;
+		if (byPre) {
+			for (let k = 0; k < byPre.length; k += 1) {
+				const j = byPre[k];
+				if (j === i || collapsedIndices.has(j) || metas[j].links.isPreprint) continue;
+				if (metas[j].links.preprintOfDoi !== mI.doi) continue;
+				if (bestJ === -1 || j < bestJ) {
+					bestJ = j;
+					bestReason = "explicit_preprint_doi";
+				}
+			}
+		}
+		return bestJ === -1 ? null : { j: bestJ, reason: bestReason };
+	};
+
+	// Aşama 1: Açık DOI bağlantılı çiftleri eşleştir (O(1) Map lookup, en küçük j öncelikli).
+	for (let i = 0; i < items.length; i += 1) {
+		if (collapsedIndices.has(i) || !metas[i].links.isPreprint) continue;
+		const hit = findBestExplicitPublished(i);
+		if (hit) applyMerge(i, hit.j, hit.reason, null);
+	}
+
+	// Aşama 2: Tam başlık + exact prefix-filtered Jaccard >= 0.85 + ilk yazar eşleşmesi.
 	if (!explicitOnly) {
-		runPass(false);
+		let hasRemainingPreprint = false;
+		for (let i = 0; i < items.length; i += 1) {
+			if (!collapsedIndices.has(i) && metas[i].links.isPreprint) {
+				hasRemainingPreprint = true;
+				break;
+			}
+		}
+		if (hasRemainingPreprint) {
+			const byNormTitle = new Map();
+			const tokenFreq = new Map();
+			const pubIndices = [];
+			for (let j = 0; j < items.length; j += 1) {
+				if (collapsedIndices.has(j) || metas[j].links.isPreprint) continue;
+				pubIndices.push(j);
+				const feat = ensureTitleFeat(j);
+				pushMapIndex(byNormTitle, feat.normTitle, j);
+				if (feat.tokenSet.size >= 3) {
+					for (const tok of feat.tokenSet) {
+						tokenFreq.set(tok, (tokenFreq.get(tok) ?? 0) + 1);
+					}
+				}
+			}
+			const byPrefixToken = new Map();
+			for (let p = 0; p < pubIndices.length; p += 1) {
+				const j = pubIndices[p];
+				const set = metas[j].titleFeat.tokenSet;
+				if (set.size < 3) continue;
+				const sorted = sortedTokensByFreq(set, tokenFreq);
+				const pLen = jaccardPrefixLen(sorted.length);
+				for (let t = 0; t < pLen; t += 1) {
+					pushMapIndex(byPrefixToken, sorted[t], j);
+				}
+			}
+			const titleIndexes = { byNormTitle, byPrefixToken };
+
+			for (let i = 0; i < items.length; i += 1) {
+				if (collapsedIndices.has(i) || !metas[i].links.isPreprint) continue;
+				const mI = metas[i];
+				const explicitHit = findBestExplicitPublished(i);
+				const featI = ensureTitleFeat(i);
+				const candSet = new Set();
+				if (explicitHit) candSet.add(explicitHit.j);
+				if (featI.normTitle) {
+					const exactList = byNormTitle.get(featI.normTitle);
+					if (exactList) {
+						for (let k = 0; k < exactList.length; k += 1) candSet.add(exactList[k]);
+					}
+				}
+				if (featI.tokenSet.size >= 3) {
+					const sorted = sortedTokensByFreq(featI.tokenSet, tokenFreq);
+					const pLen = jaccardPrefixLen(sorted.length);
+					for (let t = 0; t < pLen; t += 1) {
+						const bucket = byPrefixToken.get(sorted[t]);
+						if (!bucket) continue;
+						for (let k = 0; k < bucket.length; k += 1) candSet.add(bucket[k]);
+					}
+				}
+				if (candSet.size === 0) continue;
+				const candidates = [...candSet].sort((a, b) => a - b);
+				for (let k = 0; k < candidates.length; k += 1) {
+					const j = candidates[k];
+					if (j === i || collapsedIndices.has(j)) continue;
+					const mJ = metas[j];
+					if (mJ.links.isPreprint) continue;
+					if (mI.links.publishedVersionDoi && mJ.doi && mI.links.publishedVersionDoi === mJ.doi) {
+						applyMerge(i, j, "explicit_published_doi", titleIndexes);
+						break;
+					}
+					if (mJ.links.preprintOfDoi && mI.doi && mJ.links.preprintOfDoi === mI.doi) {
+						applyMerge(i, j, "explicit_preprint_doi", titleIndexes);
+						break;
+					}
+					if (mI.links.publishedVersionDoi && mJ.doi && mI.links.publishedVersionDoi !== mJ.doi) {
+						continue;
+					}
+					const sim = titleSimilarityFromFeatures(featI, ensureTitleFeat(j));
+					if (!sim.strong) continue;
+					const preFirst = getFirstAuthor(i);
+					if (!preFirst) continue;
+					const pubFirst = getFirstAuthor(j);
+					if (!pubFirst) continue;
+					if (!authorsMatch(preFirst, pubFirst, { allowSurnameOnly: true })) continue;
+					applyMerge(
+						i,
+						j,
+						sim.exact ? "title_exact_and_first_author" : "title_jaccard_and_first_author",
+						titleIndexes,
+					);
+					break;
+				}
+			}
+		}
 	}
 
 	const remaining = items.filter((_, idx) => !collapsedIndices.has(idx));

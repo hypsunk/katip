@@ -205,10 +205,15 @@ export function computePrisma(input) {
 			.filter((decision) => decision.decision === "include" && decision.primaryReason !== "E9")
 			.map((decision) => decision.reportId),
 	);
+	const reportById = new Map();
+	for (let i = 0; i < reports.length; i += 1) {
+		const item = reports[i];
+		if (!reportById.has(item.id)) reportById.set(item.id, item);
+	}
 	const studies = new Set();
 	let missingStudy = false;
 	for (const reportId of includedReportIds) {
-		const report = reports.find((item) => item.id === reportId);
+		const report = reportById.get(reportId);
 		if (!report || typeof report.studyId !== "string" || report.studyId.length === 0) {
 			missingStudy = true;
 			continue;

@@ -16,23 +16,39 @@ function recordValue(value) {
 	return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
+const TURKISH_FOLD_RE = /[\u0307ıİşğüöçâîû]/gu;
+const TURKISH_FOLD_MAP = {
+	"\u0307": "",
+	"ı": "i",
+	"İ": "i",
+	"ş": "s",
+	"ğ": "g",
+	"ü": "u",
+	"ö": "o",
+	"ç": "c",
+	"â": "a",
+	"î": "i",
+	"û": "u",
+};
+const ASCII_NON_ALNUM_SPACE_RE = /[^a-z0-9\s]/g;
+const UNICODE_NON_ALNUM_SPACE_RE = /[^\p{L}\p{N}\s]/gu;
+const UNICODE_NON_ALNUM_RE = /[^\p{L}\p{N}]/gu;
+const WS_SPLIT_RE = /\s+/;
+
+function isAsciiString(text) {
+	for (let i = 0; i < text.length; i += 1) {
+		if (text.charCodeAt(i) > 127) return false;
+	}
+	return true;
+}
+
 /** Türkçe küçük harf: "İ" → "i", "I" → "ı" (NFC + U+0307 temizliğiyle). */
 export function foldTurkish(text) {
+	if (isAsciiString(text)) return text.toLowerCase();
 	return text
 		.normalize("NFC")
-		.replace(/İ/g, "i")
-		.replace(/I/g, "ı")
 		.toLowerCase()
-		.replace(/\u0307/gu, "")
-		.replace(/[ıİ]/g, "i")
-		.replace(/[ş]/g, "s")
-		.replace(/[ğ]/g, "g")
-		.replace(/[ü]/g, "u")
-		.replace(/[ö]/g, "o")
-		.replace(/[ç]/g, "c")
-		.replace(/[â]/g, "a")
-		.replace(/[î]/g, "i")
-		.replace(/[û]/g, "u");
+		.replace(TURKISH_FOLD_RE, (ch) => TURKISH_FOLD_MAP[ch]);
 }
 
 const ZENODO_DOI_RE = /^10\.5281\/zenodo\.\d+$/i;
@@ -143,12 +159,20 @@ export function normalizePmcid(value) {
 export function normalizeTitle(value) {
 	const raw = stringValue(value);
 	if (!raw) return undefined;
-	const words = foldTurkish(raw)
-		.replace(/[^\p{L}\p{N}\s]/gu, " ")
-		.split(/\s+/)
-		.filter((word) => word && !TITLE_STOPWORDS.has(word));
+	const ascii = isAsciiString(raw);
+	const folded = ascii ? raw.toLowerCase() : foldTurkish(raw);
+	const parts = folded
+		.replace(ascii ? ASCII_NON_ALNUM_SPACE_RE : UNICODE_NON_ALNUM_SPACE_RE, " ")
+		.split(WS_SPLIT_RE);
+	const words = [];
+	for (let i = 0; i < parts.length; i += 1) {
+		const word = parts[i];
+		if (!word || TITLE_STOPWORDS.has(word)) continue;
+		words.push(word);
+		if (words.length === 12) break;
+	}
 	if (!words.length) return undefined;
-	return words.slice(0, 12).join(" ");
+	return words.join(" ");
 }
 
 export function recordFingerprint(record) {
@@ -174,7 +198,7 @@ function firstAuthor(row) {
 		(typeof authors?.[0] === "string" ? stringValue(authors[0]) : undefined) ??
 		stringValue(recordValue(authors?.[0]).name);
 	if (!candidate) return undefined;
-	return foldTurkish(candidate).replace(/[^\p{L}\p{N}]/gu, "");
+	return foldTurkish(candidate).replace(UNICODE_NON_ALNUM_RE, "");
 }
 
 function yearOf(row) {

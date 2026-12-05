@@ -568,6 +568,7 @@ export function initThesisWorkspace(input) {
 
 	const dir = thesisWorkspaceDir(root, norm);
 	ensureDir(dir);
+	const pendingLibraryRecords = [];
 
 	if (proposalSeed) {
 		const intro = [
@@ -592,7 +593,7 @@ export function initThesisWorkspace(input) {
 		}
 		if (method) chapterSeeds.set("bolum-03-yontem.md", `${method}${(!intro || hasNumCite(method)) ? bibBlock : ""}`);
 		if (proposalSeed.bibliographyRecords.length > 0) {
-			upsertRecordsToLibrary({ workspace: root, records: proposalSeed.bibliographyRecords, libraryPath: input.libraryPath });
+			pendingLibraryRecords.push(...proposalSeed.bibliographyRecords);
 		}
 	}
 
@@ -606,8 +607,11 @@ export function initThesisWorkspace(input) {
 			}
 		}
 		const { source, records } = litLoaded ?? { source: "none", records: [] };
-		if (records.length) upsertRecordsToLibrary({ workspace: root, records, libraryPath: input.libraryPath });
+		if (records.length) pendingLibraryRecords.push(...records);
 		literatureImport = { source, recordCount: records.length };
+	}
+	if (pendingLibraryRecords.length) {
+		upsertRecordsToLibrary({ workspace: root, records: pendingLibraryRecords, libraryPath: input.libraryPath });
 	}
 
 	const manifest = {
@@ -677,20 +681,21 @@ export function assembleThesis({ workspace, slug, libraryPath, outPath, citation
 	const effectiveStyle = rawStyle ? normalizeCitationStyle(rawStyle, "numeric") : "numeric";
 	const effectiveLocale = normalizeCslLocale(cleanOpt(locale) ?? cleanOpt(manifest.locale));
 	const libEntries = readReferenceLibrary(root, libraryPath)?.entries ?? [];
+	const chapterSpecs = resolveChapterSpecs(dir, manifest);
 	const sidecarPool = [
 		...libEntries,
 		...(cleanOpt(manifest.sourceLiteratureSlug)
 			? loadLiteratureRecords(root, requireSlug(manifest.sourceLiteratureSlug)).records
 			: []),
 		...loadInventoryItems(wsPath(root, join("outputs", ".drafts", `${norm}-inventory.json`), "tez ön envanteri").absolute),
-		...resolveChapterSpecs(dir, manifest).flatMap((s) => loadInventoryItems(join(dir, `${basename(s.file, ".md")}-inventory.json`))),
+		...chapterSpecs.flatMap((s) => loadInventoryItems(join(dir, `${basename(s.file, ".md")}-inventory.json`))),
 	];
 	const registry = createGlobalSourceRegistry(sidecarPool);
 	const unresolvedSet = new Set();
 	const chapters = [];
 	let totalSources = 0;
 
-	for (const spec of resolveChapterSpecs(dir, manifest)) {
+	for (const spec of chapterSpecs) {
 		const target = wsPath(root, join(dir, spec.file), "tez bölümü");
 		if (!existsSync(target.absolute)) continue;
 		const { heading, body: rawBody } = prepareChapterBody(readTextFile(target.absolute));
@@ -700,7 +705,7 @@ export function assembleThesis({ workspace, slug, libraryPath, outPath, citation
 		const localToGlobal = new Map();
 		for (const [n, src] of localSources.entries()) { localToGlobal.set(n, registry.register(src)); totalSources += 1; }
 		let body = rewriteNumericCitations(noBib, localToGlobal, { style: effectiveStyle, locale: effectiveLocale, sources: registry.sources });
-		const probe = resolveCitekeysInMarkdown(body, libEntries, { appendBibliography: false, style: "numeric" });
+		const probe = resolveCitekeysInMarkdown(body, libEntries, { appendBibliography: false, style: "numeric", probeOnly: true });
 		for (const k of probe.unresolvedCitekeys ?? []) unresolvedSet.add(k);
 
 		const resolvedList = probe.resolvedSources ?? [];
@@ -715,6 +720,7 @@ export function assembleThesis({ workspace, slug, libraryPath, outPath, citation
 			totalSources += resolvedList.length;
 			body = resolveCitekeysInMarkdown(body, libEntries, {
 				appendBibliography: false,
+				skipSourceCitations: true,
 				startingIndex: registry.sources.length + 1,
 				existingCitekeyToIndex: exactMap,
 				style: effectiveStyle,

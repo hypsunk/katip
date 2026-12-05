@@ -84,6 +84,7 @@ export declare function renderResearchReport(input: {
 	checklists?: Record<string, unknown>[];
 	scopeNotes?: string[];
 	channelStats?: ChannelStat[];
+	provenanceChannelStats?: ChannelStat[];
 	queryLog?: QueryLogEntry[];
 	verification?: string;
 	steps?: RunStep[];

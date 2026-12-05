@@ -1,5 +1,7 @@
 // Kanonik araştırma envanteri, çoklu kimlik tekilleştirme ve deterministik
 // kapsam/sorgu günlüğü Markdown tablo üretimi.
+const TR_COLLATOR = new Intl.Collator("tr");
+
 import { canonicalizeCorpusAuthors, extractAuthorProfiles } from "./author-identity.mjs";
 import { RESEARCH_CHANNELS } from "./coverage.mjs";
 import {
@@ -428,7 +430,7 @@ export function dedupeCanonicalRecords(rows, options = {}) {
 		if (citeDiff !== 0) return citeDiff;
 		const yearDiff = (right.year ?? 0) - (left.year ?? 0);
 		if (yearDiff !== 0) return yearDiff;
-		return left.title.localeCompare(right.title, "tr");
+		return TR_COLLATOR.compare(left.title, right.title);
 	});
 
 	records.forEach((record, index) => {
@@ -454,7 +456,7 @@ export function verifyMetadataMatch(candidate, target) {
 	for (const token of targetSet) {
 		if (candSet.has(token)) intersection += 1;
 	}
-	const union = new Set([...candSet, ...targetSet]).size;
+	const union = candSet.size + targetSet.size - intersection;
 	const jaccard = union > 0 ? intersection / union : 0;
 	if (jaccard < 0.8) {
 		return {

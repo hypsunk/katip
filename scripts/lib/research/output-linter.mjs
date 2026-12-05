@@ -78,8 +78,26 @@ function splitProseSentences(text) {
 	return sentences;
 }
 
+const HEADING_LINE_RE = /^#{1,6}\s+/u;
+const STUDY_CARD_HEADING_RE = /^###\s+#\d+\b/u;
+const INLINE_CODE_SPAN_RE = /`[^`]*`/gu;
+const MD_LINK_TEXT_RE = /\[([^\]]*)\]\([^)]*\)/gu;
+const HTTP_URL_RE = /https?:\/\/\S+/giu;
+let cachedTrailingCitationRe = null;
+
+function trailingCitationRe() {
+	if (!cachedTrailingCitationRe) {
+		cachedTrailingCitationRe = new RegExp(
+			`${CITATION_ANCHOR_RE.source}(?:\\s*[.!?]?|\\s*—\\s*_[^_]+_)?\\s*$`,
+			"u",
+		);
+	}
+	return cachedTrailingCitationRe;
+}
+
 function findUncitedNumericClaims(sections) {
 	const hits = [];
+	const trailingRe = trailingCitationRe();
 	for (const sec of sections) {
 		if (SKIP_NUMERIC_LINT_SECTIONS.test(sec.title.trim())) continue;
 		let inStudyCard = false;
@@ -87,22 +105,18 @@ function findUncitedNumericClaims(sections) {
 			if (splitTableCells(rawLine) !== null) continue;
 			const trimmed = rawLine.trim();
 			if (!trimmed) continue;
-			if (/^#{1,6}\s+/u.test(trimmed)) {
-				inStudyCard = /^###\s+#\d+\b/u.test(trimmed);
+			if (HEADING_LINE_RE.test(trimmed)) {
+				inStudyCard = STUDY_CARD_HEADING_RE.test(trimmed);
 				continue;
 			}
 			if (inStudyCard) continue;
-			const clean = trimmed
-				.replace(/`[^`]*`/gu, " ")
-				.replace(/\[([^\]]*)\]\([^)]*\)/gu, "$1")
-				.replace(/https?:\/\/\S+/giu, " ");
+			let clean = trimmed;
+			if (clean.includes("`")) clean = clean.replace(INLINE_CODE_SPAN_RE, " ");
+			if (clean.includes("[")) clean = clean.replace(MD_LINK_TEXT_RE, "$1");
+			if (clean.includes("://")) clean = clean.replace(HTTP_URL_RE, " ");
 			// Paragraf veya madde sonunda kaynak göndermesi varsa (ör. `... (#2, #1)` veya `... (#1) — _kanıt: orta_`),
 			// paragraf düzeyindeki atıf aynı paragraftaki sayısal bulguları kapsar.
-			const paragraphHasTrailingCitation = new RegExp(
-				`${CITATION_ANCHOR_RE.source}(?:\\s*[.!?]?|\\s*—\\s*_[^_]+_)?\\s*$`,
-				"u",
-			).test(clean);
-			if (paragraphHasTrailingCitation) continue;
+			if (trailingRe.test(clean)) continue;
 			const sentences = splitProseSentences(clean);
 			for (const sentence of sentences) {
 				const match = NUMERIC_CLAIM_RE.exec(sentence);

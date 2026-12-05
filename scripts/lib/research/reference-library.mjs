@@ -1,18 +1,24 @@
 // Referans kütüphanesi: BibTeX / CSL-JSON içe aktarma, tekilleştirme ve `[@citekey]` çözümleme.
-import { existsSync } from "node:fs";
 import { extname, join } from "node:path";
 
 import { authorsMatch, canonicalizeCorpusAuthors, extractAuthorProfiles, unifyAuthors } from "./author-identity.mjs";
 import { formatBibliography, formatCitationCluster, formatSingleReference, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
 import { allocateCitationKey } from "./export-scrape.mjs";
-import { areZenodoEquivalent, normalizeArxivId, normalizeDoi, normalizePmcid, normalizePmid, normalizeTitle } from "./identity.mjs";
+import { areZenodoEquivalent, foldTurkish, isZenodoDoi, normalizeArxivId, normalizeDoi, normalizePmcid, normalizePmid, normalizeTitle } from "./identity.mjs";
 import { enrichSourcesFromInventory } from "./inventory.mjs";
 import { formatApa7Citation } from "./render-scrape.mjs";
-import { lastStepFor } from "./store.mjs";
 import { ResearchError, readJsonFile, readTextFile, resolveWorkspacePath, resolveWorkspaceRoot, writeFileAtomicSync } from "./workspace.mjs";
-import { DEFAULT_REFERENCE_LIBRARY_RELATIVE, readReferenceLibrary } from "./reference-library-store.mjs";
+import { DEFAULT_REFERENCE_LIBRARY_RELATIVE, readReferenceLibrary, updateReferenceLibraryCache } from "./reference-library-store.mjs";
 
 export { DEFAULT_REFERENCE_LIBRARY_RELATIVE, readReferenceLibrary };
+
+function lastStepFor(state, stage) {
+	let found;
+	for (const step of state.steps) {
+		if (step.stage === stage) found = step;
+	}
+	return found;
+}
 
 const COMBINING = { '"': "\u0308", "'": "\u0301", "`": "\u0300", "^": "\u0302", "~": "\u0303", ".": "\u0307", "=": "\u0304", c: "\u0327", u: "\u0306", v: "\u030C", H: "\u030B", k: "\u0328", r: "\u030A" };
 const SPECIAL_LETTERS = { i: "ı", ss: "ß", o: "ø", O: "Ø", l: "ł", L: "Ł", ae: "æ", AE: "Æ", oe: "œ", OE: "Œ", aa: "å", AA: "Å" };
@@ -22,21 +28,62 @@ const INTEGRITY_RANK = { unknown: 0, unverified: 1, verified: 2, corrected: 3, c
 const CITEKEY_SEG_RE = /(?:^|\s)-?@([\p{L}\p{N}_](?:[\p{L}\p{N}_:./-]*[\p{L}\p{N}_])?)/u;
 const BIB_HEADING_RE = /^##\s+(?:Kaynakça|Kaynaklar)\b.*$/iu;
 const WS_COMMENT_RE = /(?:\s|%[^\n]*)*/yu;
+const NEED_COLLAPSE_WS_RE = /[^\S ]| {2}/u;
+const WS_MULTI_RE = /\s+/gu;
+const YEAR_4_RE = /\b(\d{4})\b/u;
+const DOI_URL_PREFIX_RE = /^(?:https?:\/\/)?(?:dx\.)?doi\.org\//iu;
+const DOI_URL_TRAIL_RE = /[),;>\]]+$/u;
+const LATEX_LBRACE_RE = /\\textbraceleft\{\}|\\\{/gu;
+const LATEX_RBRACE_RE = /\\textbraceright\{\}|\\\}/gu;
+const LATEX_BSLASH_RE = /\\textbackslash\{\}/gu;
+const LATEX_TILDE_RE = /\\textasciitilde\{\}/gu;
+const LATEX_CARET_RE = /\\textasciicircum\{\}/gu;
+const LATEX_ACCENT_1_RE = /\{\\(["'`^~.=])(?:\{(\\i|[A-Za-z])\}|\s*(\\i|[A-Za-z]))\}/gu;
+const LATEX_ACCENT_2_RE = /\\(["'`^~.=])(?:\{(\\i|[A-Za-z])\}|(\\i|[A-Za-z]))/gu;
+const LATEX_ACCENT_3_RE = /\{\\([cuvHkr])(?:\{([A-Za-z])\}|\s+([A-Za-z]))\}/gu;
+const LATEX_ACCENT_4_RE = /\\([cuvHkr])(?:\{([A-Za-z])\}|\s+([A-Za-z]))/gu;
+const LATEX_SPECIAL_RE = /\{\\(i|ss|ae|AE|oe|OE|aa|AA|[oOlL])\s*\}|\\(i|ss|ae|AE|oe|OE|aa|AA|[oOlL])(?:\{\}|(?![A-Za-z]))/gu;
+const LATEX_ESC_RE = /\\([&%_#$])/gu;
+const LATEX_BRACES_RE = /[{}]/gu;
+const LATEX_PUA_RE = /[\uE001-\uE003]/gu;
+const BIB_AND_RE = /\s+and\s+/iyu;
+const BIB_ALPHA_RE = /[A-Za-z]*/yu;
+const BIB_IDENT_RE = /[A-Za-z0-9_:-]*/yu;
+const BIB_KEY_BRACE_RE = /[^\s,}]*/yu;
+const BIB_KEY_PAREN_RE = /[^\s,)]*/yu;
+const BIB_BARE_VAL_RE = /[^\s,})#]*/yu;
+const UPPER_SHORT_RE = /^[\p{Lu}]{1,3}$/u;
+const NON_ALNUM_RE = /[^\p{L}\p{N}]/gu;
+const URL_TRAIL_RE = /[.,;)\]>]+$/u;
+const HTTP_PREFIX_RE = /^https?:\/\//iu;
+const TRAIL_SLASH_RE = /\/+$/u;
+const ANON_KEY_RE = /^anon(?:nd|\d{4})/iu;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/u;
+const H12_RE = /^#{1,2}\s+/u;
+const AFFIX_PUNCT_RE = /^[,;:.]/u;
+const REF_LINK_DEF_RE = /^\s{0,3}\[[^\]]+\]:\s/u;
+const SIMPLE_AUTHOR_OBJ_RICH_KEYS = [
+	"orcid", "ORCID", "orcidId", "orcid_id", "author", "authorId", "nameIdentifiers",
+	"canonicalName", "aliases", "fullName", "display_name", "inPublicationName", "raw_author_name",
+];
 
 function cleanString(value) {
 	if (typeof value === "number" && Number.isFinite(value)) return String(value);
-	return typeof value === "string" ? value.replace(/\r?\n/gu, " ").replace(/\s+/gu, " ").trim() || null : null;
+	if (typeof value !== "string") return null;
+	const trimmed = value.trim();
+	if (trimmed.length === 0) return null;
+	return NEED_COLLAPSE_WS_RE.test(trimmed) ? trimmed.replace(WS_MULTI_RE, " ") : trimmed;
 }
 function parseYear(value) {
 	if (typeof value === "number" && Number.isInteger(value) && value >= 1000 && value <= 3000) return value;
-	const match = typeof value === "string" ? value.match(/\b(\d{4})\b/u) : null;
+	const match = typeof value === "string" ? YEAR_4_RE.exec(value) : null;
 	const year = match ? Number.parseInt(match[1], 10) : Number.NaN;
 	return year >= 1000 && year <= 3000 ? year : null;
 }
 function isEscaped(text, index) {
 	let n = 0;
-	for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) n += 1;
-	return n % 2 === 1;
+	for (let i = index - 1; i >= 0 && text.charCodeAt(i) === 92; i -= 1) n += 1;
+	return (n & 1) === 1;
 }
 function applyAccent(match, cmd, braced, bare) {
 	const mark = COMBINING[cmd], ch = (braced ?? bare) === "\\i" ? "i" : (braced ?? bare);
@@ -44,17 +91,21 @@ function applyAccent(match, cmd, braced, bare) {
 }
 function decodeLatex(text) {
 	if (typeof text !== "string") return "";
+	if (!text.includes("\\") && !text.includes("{") && !text.includes("}")) {
+		const trimmed = text.trim();
+		return trimmed && NEED_COLLAPSE_WS_RE.test(trimmed) ? trimmed.replace(WS_MULTI_RE, " ") : trimmed;
+	}
 	return text
-		.replace(/\\textbraceleft\{\}|\\\{/gu, "\uE001").replace(/\\textbraceright\{\}|\\\}/gu, "\uE002")
-		.replace(/\\textbackslash\{\}/gu, "\uE003").replace(/\\textasciitilde\{\}/gu, "~").replace(/\\textasciicircum\{\}/gu, "^")
-		.replace(/\{\\(["'`^~.=])(?:\{(\\i|[A-Za-z])\}|\s*(\\i|[A-Za-z]))\}/gu, applyAccent)
-		.replace(/\\(["'`^~.=])(?:\{(\\i|[A-Za-z])\}|(\\i|[A-Za-z]))/gu, applyAccent)
-		.replace(/\{\\([cuvHkr])(?:\{([A-Za-z])\}|\s+([A-Za-z]))\}/gu, applyAccent)
-		.replace(/\\([cuvHkr])(?:\{([A-Za-z])\}|\s+([A-Za-z]))/gu, applyAccent)
-		.replace(/\{\\(i|ss|ae|AE|oe|OE|aa|AA|[oOlL])\s*\}|\\(i|ss|ae|AE|oe|OE|aa|AA|[oOlL])(?:\{\}|(?![A-Za-z]))/gu, (m, a, b) => SPECIAL_LETTERS[a ?? b] ?? m)
-		.replace(/\\([&%_#$])/gu, "$1").replace(/[{}]/gu, "")
-		.replace(/[\uE001-\uE003]/gu, (c) => (c === "\uE001" ? "{" : c === "\uE002" ? "}" : "\\"))
-		.replace(/\s+/gu, " ").trim();
+		.replace(LATEX_LBRACE_RE, "\uE001").replace(LATEX_RBRACE_RE, "\uE002")
+		.replace(LATEX_BSLASH_RE, "\uE003").replace(LATEX_TILDE_RE, "~").replace(LATEX_CARET_RE, "^")
+		.replace(LATEX_ACCENT_1_RE, applyAccent)
+		.replace(LATEX_ACCENT_2_RE, applyAccent)
+		.replace(LATEX_ACCENT_3_RE, applyAccent)
+		.replace(LATEX_ACCENT_4_RE, applyAccent)
+		.replace(LATEX_SPECIAL_RE, (m, a, b) => SPECIAL_LETTERS[a ?? b] ?? m)
+		.replace(LATEX_ESC_RE, "$1").replace(LATEX_BRACES_RE, "")
+		.replace(LATEX_PUA_RE, (c) => (c === "\uE001" ? "{" : c === "\uE002" ? "}" : "\\"))
+		.replace(WS_MULTI_RE, " ").trim();
 }
 function decodeRawId(value) {
 	return typeof value === "string" ? value.replace(/\\([&%_#{}])/gu, "$1").replace(/^\{+|\}+$/gu, "").replace(/\r?\n/gu, "").trim() || null : null;
@@ -83,8 +134,47 @@ function hasRichAuthorProfiles(profiles, explicit = false) {
 
 function extractDoiFromUrl(rawUrl) {
 	const cleaned = cleanString(rawUrl);
-	if (!cleaned || !/^(?:https?:\/\/)?(?:dx\.)?doi\.org\//iu.test(cleaned)) return null;
-	return normalizeDoi(cleaned.replace(/[),;>\]]+$/u, "")) ?? null;
+	if (!cleaned || !DOI_URL_PREFIX_RE.test(cleaned)) return null;
+	return normalizeDoi(cleaned.replace(DOI_URL_TRAIL_RE, "")) ?? null;
+}
+
+function isPlainSimpleAuthor(entry) {
+	if (typeof entry === "string") return true;
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+	for (let i = 0; i < SIMPLE_AUTHOR_OBJ_RICH_KEYS.length; i += 1) {
+		if (entry[SIMPLE_AUTHOR_OBJ_RICH_KEYS[i]] !== undefined) return false;
+	}
+	const hasGivenFamily =
+		entry.given !== undefined || entry.givenName !== undefined || entry.firstName !== undefined ||
+		entry.family !== undefined || entry.familyName !== undefined || entry.lastName !== undefined;
+	const forms = (hasGivenFamily ? 1 : 0) + (entry.literal !== undefined ? 1 : 0) + (entry.name !== undefined ? 1 : 0);
+	return forms <= 1;
+}
+
+function canSkipAuthorProfileExtraction(raw, authors) {
+	if (raw.authorships || raw.creators || raw.authorList || raw.contributors || raw.authorString || raw.firstAuthor || raw.first_author || raw.leadSponsor || raw.organization) {
+		return false;
+	}
+	const rawList = Array.isArray(raw.author) ? raw.author : Array.isArray(raw.authors) ? raw.authors : null;
+	if (!rawList) return false;
+	for (let i = 0; i < rawList.length; i += 1) {
+		if (!isPlainSimpleAuthor(rawList[i])) return false;
+	}
+	if (authors.length <= 1) return true;
+	const seenLast = new Set();
+	for (let i = 0; i < authors.length; i += 1) {
+		const a = authors[i];
+		if (typeof a !== "string" || a.includes(",") || a.includes("(")) return false;
+		const trimmed = a.trim();
+		const sp = trimmed.lastIndexOf(" ");
+		if (sp <= 0) return false;
+		const last = trimmed.slice(sp + 1);
+		if (last.length <= 4 && (last.includes(".") || UPPER_SHORT_RE.test(last))) return false;
+		const folded = foldTurkish(last).replace(NON_ALNUM_RE, "");
+		if (!folded || seenLast.has(folded)) return false;
+		seenLast.add(folded);
+	}
+	return true;
 }
 
 function buildEntry(raw) {
@@ -97,13 +187,22 @@ function buildEntry(raw) {
 	const genre = cleanString(raw.genre);
 	const edition = cleanString(raw.edition);
 	const explicitProfiles = Array.isArray(raw.authorProfiles) && raw.authorProfiles.length > 0;
-	const extractedProfiles = extractAuthorProfiles(raw);
-	const authors = Array.isArray(raw.authors) ? raw.authors.filter(Boolean) : extractedProfiles.map((p) => p.canonicalName);
+	const hasAuthorsArr = Array.isArray(raw.authors);
+	const filteredAuthors = hasAuthorsArr ? raw.authors.filter(Boolean) : null;
+	let extractedProfiles = null;
+	if (explicitProfiles || !hasAuthorsArr || !canSkipAuthorProfileExtraction(raw, filteredAuthors)) {
+		// `author` mevcutsa aynı listeyi `authors` üzerinden ikinci kez yutma.
+		const profileSource = Array.isArray(raw.author) && hasAuthorsArr
+			? { author: raw.author, authorProfiles: raw.authorProfiles }
+			: raw;
+		extractedProfiles = extractAuthorProfiles(profileSource);
+	}
+	const authors = filteredAuthors ?? extractedProfiles.map((p) => p.canonicalName);
 	return {
 		citekey: cleanString(raw.citekey) ?? "ref",
 		title: cleanString(raw.title) ?? "(Başlıksız kayıt)",
 		authors,
-		...(hasRichAuthorProfiles(extractedProfiles, explicitProfiles) ? { authorProfiles: extractedProfiles } : {}),
+		...(extractedProfiles && hasRichAuthorProfiles(extractedProfiles, explicitProfiles) ? { authorProfiles: extractedProfiles } : {}),
 		year: parseYear(raw.year),
 		venue: cleanString(raw.venue), volume: cleanString(raw.volume),
 		issue: cleanString(raw.issue), pages: cleanString(raw.pages),
@@ -123,10 +222,12 @@ function splitBibtexAuthors(raw) {
 	const parts = [];
 	let depth = 0, start = 0;
 	for (let i = 0; i < raw.length; i += 1) {
-		if (raw[i] === "{" && !isEscaped(raw, i)) depth += 1;
-		else if (raw[i] === "}" && !isEscaped(raw, i) && depth > 0) depth -= 1;
-		else if (depth === 0 && /\s/u.test(raw[i])) {
-			const match = raw.slice(i).match(/^\s+and\s+/iu);
+		const code = raw.charCodeAt(i);
+		if (code === 123 && !isEscaped(raw, i)) depth += 1;
+		else if (code === 125 && !isEscaped(raw, i) && depth > 0) depth -= 1;
+		else if (depth === 0 && (code <= 32 || code === 160 || code > 127)) {
+			BIB_AND_RE.lastIndex = i;
+			const match = BIB_AND_RE.exec(raw);
 			if (match) { parts.push(raw.slice(start, i)); i += match[0].length - 1; start = i + 1; }
 		}
 	}
@@ -178,8 +279,8 @@ function readBibtexValue(text, pos, macros) {
 			}
 			throw new ResearchError("E_REF_PARSE", "BibTeX alanında kapatılmamış tırnak işareti bulundu.");
 		}
-		let end = start;
-		while (end < text.length && !/[\s,})#]/u.test(text[end])) end += 1;
+		BIB_BARE_VAL_RE.lastIndex = start;
+		const end = start + (BIB_BARE_VAL_RE.exec(text)?.[0].length ?? 0);
 		const token = text.slice(start, end);
 		if (!token) throw new ResearchError("E_REF_PARSE", "BibTeX alan değeri bekleniyordu.");
 		return { value: macros.get(token.toLowerCase()) ?? token, next: end };
@@ -196,10 +297,9 @@ function readBibtexValue(text, pos, macros) {
 	return { value: combined, next: i };
 }
 
-function scanWhile(text, pos, re) {
-	let i = pos;
-	while (i < text.length && re.test(text[i])) i += 1;
-	return i;
+function scanSticky(text, pos, stickyRe) {
+	stickyRe.lastIndex = pos;
+	return pos + (stickyRe.exec(text)?.[0].length ?? 0);
 }
 
 /** BibTeX metnini ayrıştırıp standart `ReferenceLibraryEntry` dizisi döndürür. */
@@ -210,7 +310,7 @@ export function parseBibtex(text) {
 	for (let i = 0; i < text.length;) {
 		const atIdx = text.indexOf("@", i);
 		if (atIdx === -1) break;
-		const typeEnd = scanWhile(text, atIdx + 1, /[A-Za-z]/u);
+		const typeEnd = scanSticky(text, atIdx + 1, BIB_ALPHA_RE);
 		const entryType = text.slice(atIdx + 1, typeEnd).toLowerCase();
 		let pos = skipWs(text, typeEnd);
 		if (!entryType || (text[pos] !== "{" && text[pos] !== "(")) { i = atIdx + 1; continue; }
@@ -218,7 +318,7 @@ export function parseBibtex(text) {
 
 		if (entryType === "comment" || entryType === "preamble") { i = skipBalanced(text, pos, openChar, closeChar); continue; }
 		if (entryType === "string") {
-			const ns = skipWs(text, pos + 1), ne = scanWhile(text, ns, /[A-Za-z0-9_:-]/u);
+			const ns = skipWs(text, pos + 1), ne = scanSticky(text, ns, BIB_IDENT_RE);
 			pos = skipWs(text, ne);
 			if (ne > ns && text[pos] === "=") {
 				const parsed = readBibtexValue(text, pos + 1, macros);
@@ -230,7 +330,7 @@ export function parseBibtex(text) {
 		}
 
 		const ks = skipWs(text, pos + 1);
-		const ke = scanWhile(text, ks, closeChar === "}" ? /[^\s,}]/u : /[^\s,)]/u);
+		const ke = scanSticky(text, ks, closeChar === "}" ? BIB_KEY_BRACE_RE : BIB_KEY_PAREN_RE);
 		const citekey = text.slice(ks, ke).trim();
 		if (!citekey) throw new ResearchError("E_REF_PARSE", `@${entryType} kaydında citekey bulunamadı.`);
 
@@ -242,7 +342,7 @@ export function parseBibtex(text) {
 			pos = skipWs(text, pos);
 			if (text[pos] === ",") { pos += 1; continue; }
 			if (text[pos] === closeChar) { pos += 1; closed = true; break; }
-			const fe = scanWhile(text, pos, /[A-Za-z0-9_:-]/u);
+			const fe = scanSticky(text, pos, BIB_IDENT_RE);
 			const fieldName = text.slice(pos, fe).toLowerCase();
 			pos = skipWs(text, fe);
 			if (!fieldName || text[pos] !== "=") throw new ResearchError("E_REF_PARSE", `@${entryType}{${citekey}} içinde geçersiz alan sözdizimi.`);
@@ -328,56 +428,200 @@ function extractEntryArxivId(entry) {
 	return normalizeArxivId(entry.url);
 }
 
+const URL_NORM_CACHE_LIMIT = 4096;
+const urlNormCache = new Map();
+
 function normalizeLibraryUrl(raw) {
-	const cleaned = cleanString(raw)?.replace(/[.,;)\]>]+$/u, "");
-	if (!cleaned) return undefined;
-	if (/^https?:\/\//iu.test(cleaned)) {
+	if (typeof raw === "string") {
+		const hit = urlNormCache.get(raw);
+		if (hit !== undefined) return hit;
+	}
+	const cleaned = cleanString(raw)?.replace(URL_TRAIL_RE, "");
+	let result;
+	if (!cleaned) {
+		result = undefined;
+	} else if (HTTP_PREFIX_RE.test(cleaned)) {
 		try {
 			const u = new URL(cleaned);
-			return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/u, "")}${u.search}`;
+			result = `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname.replace(TRAIL_SLASH_RE, "")}${u.search}`;
 		} catch {
-			return cleaned.toLowerCase().replace(/\/+$/u, "");
+			result = cleaned.toLowerCase().replace(TRAIL_SLASH_RE, "");
 		}
+	} else {
+		result = cleaned.replace(/\\/gu, "/").replace(/^\.\//u, "").replace(TRAIL_SLASH_RE, "").toLowerCase();
 	}
-	return cleaned.replace(/\\/gu, "/").replace(/^\.\//u, "").replace(/\/+$/u, "").toLowerCase();
+	if (typeof raw === "string") {
+		if (urlNormCache.size >= URL_NORM_CACHE_LIMIT) urlNormCache.clear();
+		urlNormCache.set(raw, result);
+	}
+	return result;
 }
 
-function compatibleDois(existing, candidate) {
-	const d1 = normalizeDoi(existing?.doi);
-	const d2 = normalizeDoi(candidate?.doi);
-	if (!d1 || !d2 || d1 === d2) return true;
-	return areZenodoEquivalent(existing, candidate);
+function extractEntryMeta(entry) {
+	const doi = normalizeDoi(entry?.doi);
+	const isZenodo = Boolean(doi && isZenodoDoi(doi));
+	const directArxiv = entry && typeof entry === "object" ? normalizeArxivId(entry.arxivId ?? entry.arxiv_id) : undefined;
+	const doiArxiv = !directArxiv && doi?.startsWith("10.48550/arxiv.") ? normalizeArxivId(doi.slice("10.48550/arxiv.".length)) : undefined;
+	const arxiv = directArxiv ?? doiArxiv ?? (entry && typeof entry === "object" ? normalizeArxivId(entry.url) : undefined);
+	return {
+		doi,
+		isZenodo,
+		arxiv,
+		key: cleanString(entry?.citekey)?.toLowerCase(),
+		url: normalizeLibraryUrl(entry?.url),
+		title: normalizeTitle(entry?.title),
+		year: entry?.year ?? null,
+	};
 }
 
-function findMatchingIndex(entries, candidate) {
-	const candDoi = normalizeDoi(candidate.doi);
-	if (candDoi) {
-		const idx = entries.findIndex((x) => normalizeDoi(x.doi) === candDoi || areZenodoEquivalent(x, candidate));
-		if (idx !== -1) return idx;
+function insertSortedUnique(map, key, idx) {
+	if (!key) return;
+	let arr = map.get(key);
+	if (!arr) {
+		map.set(key, [idx]);
+		return;
 	}
-	const candArxiv = extractEntryArxivId(candidate);
-	if (candArxiv) {
-		const idx = entries.findIndex((x) => extractEntryArxivId(x) === candArxiv && compatibleDois(x, candidate));
-		if (idx !== -1) return idx;
+	const last = arr[arr.length - 1];
+	if (idx > last) {
+		arr.push(idx);
+		return;
 	}
-	const candKey = cleanString(candidate.citekey)?.toLowerCase();
-	if (candKey && candKey !== "__pending__") {
-		const idx = entries.findIndex((x) => cleanString(x.citekey)?.toLowerCase() === candKey);
-		if (idx !== -1) return idx;
+	if (idx === last) return;
+	let lo = 0, hi = arr.length - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1;
+		if (arr[mid] === idx) return;
+		if (arr[mid] < idx) lo = mid + 1;
+		else hi = mid - 1;
 	}
-	const candUrl = normalizeLibraryUrl(candidate.url);
-	if (candUrl) {
-		const idx = entries.findIndex((x) => normalizeLibraryUrl(x.url) === candUrl && compatibleDois(x, candidate));
-		if (idx !== -1) return idx;
+	arr.splice(lo, 0, idx);
+}
+
+function insertSortedUniqueArray(arr, idx) {
+	const len = arr.length;
+	if (len === 0 || idx > arr[len - 1]) { arr.push(idx); return; }
+	if (idx === arr[len - 1]) return;
+	let lo = 0, hi = len - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1;
+		if (arr[mid] === idx) return;
+		if (arr[mid] < idx) lo = mid + 1;
+		else hi = mid - 1;
 	}
-	const candTitle = normalizeTitle(candidate.title);
-	if (!candTitle) return -1;
-	if (candidate.year != null) {
-		const exactYear = entries.findIndex((x) => x.year === candidate.year && normalizeTitle(x.title) === candTitle && compatibleDois(x, candidate));
-		if (exactYear !== -1) return exactYear;
-		return entries.findIndex((x) => x.year == null && normalizeTitle(x.title) === candTitle && compatibleDois(x, candidate));
-	}
-	return entries.findIndex((x) => normalizeTitle(x.title) === candTitle && compatibleDois(x, candidate));
+	arr.splice(lo, 0, idx);
+}
+
+function createLibraryIndex(entries) {
+	const metas = new Array(entries.length);
+	const byDoi = new Map();
+	const zenodoIndices = [];
+	const byArxiv = new Map();
+	const byKey = new Map();
+	const byUrl = new Map();
+	const byTitleYear = new Map();
+	const byTitleNullYear = new Map();
+	const byTitleAny = new Map();
+
+	const indexAt = (idx, entry) => {
+		const meta = extractEntryMeta(entry);
+		metas[idx] = meta;
+		if (meta.doi) insertSortedUnique(byDoi, meta.doi, idx);
+		if (meta.isZenodo) insertSortedUniqueArray(zenodoIndices, idx);
+		if (meta.arxiv) insertSortedUnique(byArxiv, meta.arxiv, idx);
+		if (meta.key) insertSortedUnique(byKey, meta.key, idx);
+		if (meta.url) insertSortedUnique(byUrl, meta.url, idx);
+		if (meta.title) {
+			insertSortedUnique(byTitleAny, meta.title, idx);
+			if (meta.year != null) insertSortedUnique(byTitleYear, `${meta.title}\0${meta.year}`, idx);
+			else insertSortedUnique(byTitleNullYear, meta.title, idx);
+		}
+	};
+
+	for (let i = 0; i < entries.length; i += 1) indexAt(i, entries[i]);
+
+	const compatible = (idx, candidate, candMeta) => {
+		const m = metas[idx];
+		if (!m.doi || !candMeta.doi || m.doi === candMeta.doi) return true;
+		if (!m.isZenodo || !candMeta.isZenodo) return false;
+		return areZenodoEquivalent(entries[idx], candidate);
+	};
+
+	const find = (candidate) => {
+		const cand = extractEntryMeta(candidate);
+		if (cand.doi) {
+			let best = -1;
+			const doiHits = byDoi.get(cand.doi);
+			if (doiHits) {
+				for (let k = 0; k < doiHits.length; k += 1) {
+					const idx = doiHits[k];
+					if (metas[idx].doi === cand.doi) { best = idx; break; }
+				}
+			}
+			if (cand.isZenodo) {
+				for (let k = 0; k < zenodoIndices.length; k += 1) {
+					const idx = zenodoIndices[k];
+					if (best !== -1 && idx >= best) break;
+					if (metas[idx].isZenodo && areZenodoEquivalent(entries[idx], candidate)) { best = idx; break; }
+				}
+			}
+			if (best !== -1) return best;
+		}
+		if (cand.arxiv) {
+			const hits = byArxiv.get(cand.arxiv);
+			if (hits) {
+				for (let k = 0; k < hits.length; k += 1) {
+					const idx = hits[k];
+					if (metas[idx].arxiv === cand.arxiv && compatible(idx, candidate, cand)) return idx;
+				}
+			}
+		}
+		if (cand.key && cand.key !== "__pending__") {
+			const hits = byKey.get(cand.key);
+			if (hits) {
+				for (let k = 0; k < hits.length; k += 1) {
+					const idx = hits[k];
+					if (metas[idx].key === cand.key) return idx;
+				}
+			}
+		}
+		if (cand.url) {
+			const hits = byUrl.get(cand.url);
+			if (hits) {
+				for (let k = 0; k < hits.length; k += 1) {
+					const idx = hits[k];
+					if (metas[idx].url === cand.url && compatible(idx, candidate, cand)) return idx;
+				}
+			}
+		}
+		if (!cand.title) return -1;
+		if (candidate.year != null) {
+			const exactHits = byTitleYear.get(`${cand.title}\0${candidate.year}`);
+			if (exactHits) {
+				for (let k = 0; k < exactHits.length; k += 1) {
+					const idx = exactHits[k];
+					if (entries[idx].year === candidate.year && metas[idx].title === cand.title && compatible(idx, candidate, cand)) return idx;
+				}
+			}
+			const nullHits = byTitleNullYear.get(cand.title);
+			if (nullHits) {
+				for (let k = 0; k < nullHits.length; k += 1) {
+					const idx = nullHits[k];
+					if (entries[idx].year == null && metas[idx].title === cand.title && compatible(idx, candidate, cand)) return idx;
+				}
+			}
+			return -1;
+		}
+		const anyHits = byTitleAny.get(cand.title);
+		if (anyHits) {
+			for (let k = 0; k < anyHits.length; k += 1) {
+				const idx = anyHits[k];
+				if (metas[idx].title === cand.title && compatible(idx, candidate, cand)) return idx;
+			}
+		}
+		return -1;
+	};
+
+	return { find, indexAt };
 }
 
 function mergeEntry(existing, incoming, now) {
@@ -402,9 +646,9 @@ function mergeEntry(existing, incoming, now) {
 	const existingKey = cleanString(existing.citekey);
 	const incomingKey = cleanString(incoming.citekey);
 	const upgradeAnonKey =
-		existingKey && /^anon(?:nd|\d{4})/iu.test(existingKey)
+		existingKey && ANON_KEY_RE.test(existingKey)
 		&& (!Array.isArray(existing.authors) || existing.authors.length === 0)
-		&& incomingKey && incomingKey !== "__pending__" && !/^anon(?:nd|\d{4})/iu.test(incomingKey);
+		&& incomingKey && incomingKey !== "__pending__" && !ANON_KEY_RE.test(incomingKey);
 	const merged = {
 		citekey: (upgradeAnonKey ? incomingKey : existingKey) ?? incomingKey ?? "ref",
 		title: existing.title && existing.title !== "(Başlıksız kayıt)" ? existing.title : incoming.title,
@@ -459,21 +703,29 @@ function normalizeLibraryRecord(raw) {
 }
 
 function upsertEntriesIntoLibrary(workspaceRoot, libraryPath, items) {
-	const resolvedLibrary = resolveWorkspacePath({ workspaceRoot, target: libraryPath ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE, label: "kaynak kütüphanesi", mustExist: false });
+	const resolvedLibrary = resolveWorkspacePath({ workspaceRoot, target: libraryPath ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE, label: "kaynak kütüphanesi", mustExist: false, rootAlreadyResolved: true });
 	const entries = [...readReferenceLibrary(workspaceRoot, resolvedLibrary.relative).entries];
+	const index = createLibraryIndex(entries);
 	const usedKeys = new Set(entries.map((e) => cleanString(e?.citekey)?.toLowerCase()).filter(Boolean));
 	const now = new Date().toISOString();
 	let added = 0, updated = 0;
 	for (const item of items) {
 		const incoming = item.entry ?? item;
-		const idx = findMatchingIndex(entries, incoming);
+		const idx = index.find(incoming);
 		if (idx === -1) {
 			const citekey = incoming.citekey ?? allocateCitationKey(incoming, usedKeys);
 			usedKeys.add(citekey.toLowerCase());
-			entries.push({ ...incoming, citekey, addedAt: item.addedAt ?? incoming.addedAt ?? now });
+			const nextEntry = { ...incoming, citekey, addedAt: item.addedAt ?? incoming.addedAt ?? now };
+			const newIdx = entries.length;
+			entries.push(nextEntry);
+			index.indexAt(newIdx, nextEntry);
 			added += 1;
 		} else {
-			entries[idx] = mergeEntry(entries[idx], incoming, now);
+			const merged = mergeEntry(entries[idx], incoming, now);
+			entries[idx] = merged;
+			index.indexAt(idx, merged);
+			const mergedKey = cleanString(merged.citekey)?.toLowerCase();
+			if (mergedKey) usedKeys.add(mergedKey);
 			updated += 1;
 		}
 	}
@@ -487,6 +739,7 @@ function upsertEntriesIntoLibrary(workspaceRoot, libraryPath, items) {
 		return entry;
 	});
 	writeFileAtomicSync(resolvedLibrary.absolute, `${JSON.stringify({ schemaVersion: 1, updatedAt: now, entries: unifiedEntries }, null, 2)}\n`);
+	updateReferenceLibraryCache(resolvedLibrary.absolute, now, unifiedEntries);
 	return { libraryPath: resolvedLibrary.relative, added, updated, total: unifiedEntries.length, entries: unifiedEntries };
 }
 
@@ -647,7 +900,7 @@ export function formatReferenceEntry(entry, options = {}) {
 }
 
 function stepFence(line, fence) {
-	const match = line.match(/^ {0,3}(`{3,}|~{3,})/u);
+	const match = FENCE_RE.exec(line);
 	if (!match) return { fence, toggled: false };
 	const m = match[1];
 	if (!fence) return { fence: { char: m[0], len: m.length }, toggled: true };
@@ -661,7 +914,7 @@ function findBibSectionBounds(lines) {
 		fence = s.fence;
 		if (s.toggled || fence) continue;
 		if (start === -1 && BIB_HEADING_RE.test(lines[i])) start = i;
-		else if (start !== -1 && /^#{1,2}\s+/u.test(lines[i])) return { start, end: i };
+		else if (start !== -1 && H12_RE.test(lines[i])) return { start, end: i };
 	}
 	return start === -1 ? null : { start, end: lines.length };
 }
@@ -677,7 +930,7 @@ function extractCitationAffixes(item) {
 
 function attachAffixes(coreText, prefix, suffix) {
 	const pre = prefix ? `${prefix} ` : "";
-	const suf = suffix ? (/^[,;:.]/u.test(suffix) ? suffix : ` ${suffix}`) : "";
+	const suf = suffix ? (AFFIX_PUNCT_RE.test(suffix) ? suffix : ` ${suffix}`) : "";
 	return `${pre}${coreText}${suf}`;
 }
 
@@ -736,49 +989,68 @@ function formatResolvedBracket(items, resolveKey, formatOpts) {
 	return allResolved ? combined : `${combined}; [${unresolvedSegs.join("; ")}]`;
 }
 
+function scanBackticks(line, pos) {
+	let i = pos;
+	while (i < line.length && line.charCodeAt(i) === 96) i += 1;
+	return i;
+}
+
 function replaceCitekeysInLine(line, resolveKey, formatOpts) {
-	if (/^\s{0,3}\[[^\]]+\]:\s/u.test(line)) return line;
+	if (!line.includes("[") || !line.includes("@")) return line;
+	if (REF_LINK_DEF_RE.test(line)) return line;
+	const probeOnly = formatOpts.probeOnly === true;
 	let out = "";
 	for (let i = 0; i < line.length;) {
-		if (line[i] === "`") {
-			const runEnd = scanWhile(line, i, /`/u), run = runEnd - i;
+		const ch = line.charCodeAt(i);
+		if (ch === 96) {
+			const runEnd = scanBackticks(line, i), run = runEnd - i;
 			let pos = runEnd, end = runEnd;
 			while (pos < line.length) {
-				if (line[pos] !== "`") { pos += 1; continue; }
-				const next = scanWhile(line, pos, /`/u);
+				if (line.charCodeAt(pos) !== 96) { pos += 1; continue; }
+				const next = scanBackticks(line, pos);
 				if (next - pos === run) { end = next; break; }
 				pos = next;
 			}
-			out += line.slice(i, end); i = end; continue;
+			if (!probeOnly) out += line.slice(i, end);
+			i = end; continue;
 		}
-		if (line[i] === "]" && line[i + 1] === "(") {
+		if (ch === 93 && line.charCodeAt(i + 1) === 40) {
 			let depth = 1, end = i + 2;
 			while (end < line.length && depth > 0) {
-				if (line[end] === "\\" && end + 1 < line.length) { end += 2; continue; }
-				depth += line[end] === "(" ? 1 : line[end] === ")" ? -1 : 0;
+				if (line.charCodeAt(end) === 92 && end + 1 < line.length) { end += 2; continue; }
+				const c = line.charCodeAt(end);
+				depth += c === 40 ? 1 : c === 41 ? -1 : 0;
 				end += 1;
 			}
-			out += line.slice(i, end); i = end; continue;
+			if (!probeOnly) out += line.slice(i, end);
+			i = end; continue;
 		}
-		const closeIdx = line[i] === "[" ? line.indexOf("]", i + 1) : -1;
+		const closeIdx = ch === 91 ? line.indexOf("]", i + 1) : -1;
 		const nextChar = closeIdx === -1 ? "" : line[closeIdx + 1];
 		const inner = closeIdx !== -1 && nextChar !== "(" && nextChar !== ":" ? line.slice(i + 1, closeIdx) : "";
 		if (inner && !inner.includes("[") && inner.includes("@")) {
-			const items = inner.split(";").map((seg) => ({ seg: seg.trim(), match: seg.match(CITEKEY_SEG_RE) }));
+			const items = inner.split(";").map((seg) => ({ seg: seg.trim(), match: CITEKEY_SEG_RE.exec(seg) }));
 			if (items.every((item) => item.match)) {
-				const rendered = formatResolvedBracket(items, resolveKey, formatOpts);
-				out += rendered ?? line.slice(i, closeIdx + 1);
+				if (probeOnly) {
+					for (let k = 0; k < items.length; k += 1) resolveKey(items[k].match[1]);
+				} else {
+					const rendered = formatResolvedBracket(items, resolveKey, formatOpts);
+					out += rendered ?? line.slice(i, closeIdx + 1);
+				}
 				i = closeIdx + 1; continue;
 			}
 		}
-		out += line[i]; i += 1;
+		if (!probeOnly) out += line[i];
+		i += 1;
 	}
-	return out;
+	return probeOnly ? line : out;
 }
 
 /** Markdown içindeki `[@citekey]` atıflarını seçili CSL stiline (`numeric` | `apa` | `isnad` | `ieee` | `vancouver`) ve kaynakçaya çözer. */
 export function resolveCitekeysInMarkdown(markdown, entries, options = {}) {
-	const appendBibliography = options.appendBibliography !== false;
+	const probeOnly = options.probeOnly === true;
+	const appendBibliography = !probeOnly && options.appendBibliography !== false;
+	const skipSourceCitations = probeOnly || (options.skipSourceCitations === true && !appendBibliography);
 	const startingIndex = Number.isInteger(options.startingIndex) && options.startingIndex >= 1 ? options.startingIndex : 1;
 	const style = normalizeCitationStyle(options.style, "numeric");
 	const locale = normalizeCslLocale(options.locale);
@@ -799,7 +1071,12 @@ export function resolveCitekeysInMarkdown(markdown, entries, options = {}) {
 		let index = lowerToIndex.get(lower);
 		if (index === undefined) { index = nextIndex; nextIndex += 1; lowerToIndex.set(lower, index); citekeyToIndex[entry.citekey] = index; }
 		if (!resolvedByIndex.has(index)) {
-			resolvedByIndex.set(index, { index, citekey: entry.citekey, entry, citation: style === "numeric" ? formatReferenceEntry(entry) : "" });
+			resolvedByIndex.set(index, {
+				index,
+				citekey: entry.citekey,
+				entry,
+				citation: !skipSourceCitations && style === "numeric" ? formatReferenceEntry(entry) : "",
+			});
 		}
 		return { index, entry };
 	};
@@ -807,17 +1084,26 @@ export function resolveCitekeysInMarkdown(markdown, entries, options = {}) {
 	const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
 	const lines = markdown.split(/\r?\n/u);
 	const bibBounds = appendBibliography ? findBibSectionBounds(lines) : null;
-	const formatOpts = { style, locale, citekeyToIndex };
+	const formatOpts = { style, locale, citekeyToIndex, probeOnly };
 	let fence = null;
-	const rewritten = lines.map((line, idx) => {
-		if (bibBounds && idx >= bibBounds.start && idx < bibBounds.end) return line;
+	const rewritten = probeOnly ? null : new Array(lines.length);
+	for (let idx = 0; idx < lines.length; idx += 1) {
+		const line = lines[idx];
+		if (bibBounds && idx >= bibBounds.start && idx < bibBounds.end) {
+			rewritten[idx] = line;
+			continue;
+		}
 		const s = stepFence(line, fence);
 		fence = s.fence;
-		return s.toggled || fence ? line : replaceCitekeysInLine(line, resolveKey, formatOpts);
-	});
+		const nextLine = s.toggled || fence ? line : replaceCitekeysInLine(line, resolveKey, formatOpts);
+		if (rewritten) rewritten[idx] = nextLine;
+	}
 	const resolvedSources = [...resolvedByIndex.values()].sort((a, b) => a.index - b.index);
+	if (probeOnly) {
+		return { markdown, resolvedSources, citekeyToIndex, unresolvedCitekeys, style, locale };
+	}
 	let bibBodyLines = [];
-	if (resolvedSources.length > 0) {
+	if (resolvedSources.length > 0 && !skipSourceCitations) {
 		if (style === "numeric") {
 			bibBodyLines = resolvedSources.map((src) => `${src.index}. ${src.citation}`);
 		} else {

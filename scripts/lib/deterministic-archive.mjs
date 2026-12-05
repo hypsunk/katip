@@ -178,14 +178,14 @@ export function createDeterministicZip(rootPath, archivePath) {
 	const resolvedArchive = resolve(archivePath);
 	normalizeArchiveTreeTimestamps(resolvedRoot);
 
-	const tempRoot = mkdtempSync(join(tmpdir(), "katip-zip-"));
-	const listPath = resolve(tempRoot, "entries.txt");
-	writeEntryList(resolvedRoot, listPath);
 	const cwd = dirname(resolvedRoot);
 	const env = { ...process.env, COPYFILE_DISABLE: "1", TZ: "UTC" };
 
-	try {
-		if (process.platform === "win32") {
+	if (process.platform === "win32") {
+		const tempRoot = mkdtempSync(join(tmpdir(), "katip-zip-"));
+		const listPath = resolve(tempRoot, "entries.txt");
+		try {
+			writeEntryList(resolvedRoot, listPath);
 			runArchiveCommand(
 				"7z",
 				[
@@ -202,22 +202,22 @@ export function createDeterministicZip(rootPath, archivePath) {
 				],
 				{ cwd, env },
 			);
-		} else {
-			const entries = collectArchiveEntries(resolvedRoot);
-			const result = spawnSync("zip", ["-X", "-q", "-y", resolvedArchive, "-@"], {
-				cwd,
-				env,
-				input: `${entries.join("\n")}\n`,
-				encoding: "utf8",
-				stdio: ["pipe", "inherit", "inherit"],
-			});
-			if (result.error) throw new Error(`zip failed: ${result.error.message}`);
-			if (result.status !== 0) {
-				throw new Error(`zip failed with code ${result.status ?? 1}`);
-			}
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
 		}
-	} finally {
-		rmSync(tempRoot, { recursive: true, force: true });
+	} else {
+		const entries = collectArchiveEntries(resolvedRoot);
+		const result = spawnSync("zip", ["-X", "-q", "-y", resolvedArchive, "-@"], {
+			cwd,
+			env,
+			input: `${entries.join("\n")}\n`,
+			encoding: "utf8",
+			stdio: ["pipe", "inherit", "inherit"],
+		});
+		if (result.error) throw new Error(`zip failed: ${result.error.message}`);
+		if (result.status !== 0) {
+			throw new Error(`zip failed with code ${result.status ?? 1}`);
+		}
 	}
 	return resolvedArchive;
 }

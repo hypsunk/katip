@@ -74,14 +74,16 @@ export function resolveWorkspaceRoot(workspace) {
  * `target`ı workspace köküne göre çözer ve gerçek yolun içinde kaldığını doğrular.
  * `mustExist` doğruysa hedef var olan düzenli (symlink olmayan) bir dosya olmalıdır.
  */
-export function resolveWorkspacePath({ workspaceRoot, target, label = "path", mustExist = false }) {
+export function resolveWorkspacePath({ workspaceRoot, target, label = "path", mustExist = false, rootAlreadyResolved = false }) {
 	if (typeof target !== "string" || target.length === 0) {
 		throw new ResearchError("E_PATH_INVALID", `${label} boş olamaz.`);
 	}
 	if (target.includes("\0")) {
 		throw new ResearchError("E_PATH_INVALID", `${label} geçersiz karakter içeriyor.`);
 	}
-	const realRoot = existsSync(workspaceRoot) ? realpathSync.native(workspaceRoot) : resolve(workspaceRoot);
+	const realRoot = rootAlreadyResolved
+		? workspaceRoot
+		: existsSync(workspaceRoot) ? realpathSync.native(workspaceRoot) : resolve(workspaceRoot);
 	const absolute = isAbsolute(target) ? resolve(target) : resolve(realRoot, target);
 	const ancestorReal = realpathExistingAncestor(dirname(absolute));
 	if (!isInside(realRoot, ancestorReal) && ancestorReal !== realRoot) {
