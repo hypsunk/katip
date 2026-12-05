@@ -2,10 +2,13 @@
 // künye çözümlemesini sınırlı eşzamanlılıkla (3 işçi) yürütür.
 import {
 	extractCanonicalRow,
+	foldTurkish,
 	normalizeArxivId,
 	normalizeDoi,
 	normalizePmid,
 	normalizePmcid,
+	parseAuthorName,
+	parseCslAuthorName,
 	verifyMetadataMatch,
 	type CanonicalRecord,
 	type QueryLogEntry,
@@ -32,13 +35,93 @@ function asObj(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-function firstAuthorForLookup(authors: string[]): string | undefined {
+const AUTHOR_SUFFIX_RE =
+	/^(?:jr|sr|ii|iii|iv|vi|vii|viii|phd|ph\.d|md|m\.d|d\.o|dds|dvm|rn|mph|msc|m\.sc|bsc|b\.sc|dr|prof|esq|frs|facp|facc|frcp|mbbs)\.?$/iu;
+const LEADING_TITLE_RE = /^(?:(?:prof|doç|doc|dr)\.?\s+)+/iu;
+const ET_AL_RE = /\b(?:et\s+al|vd|ve\s+ark)(?:\.|\b)/giu;
+const NAME_PARTICLES = new Set([
+	"van", "von", "de", "del", "della", "der", "den", "des", "la", "le", "les",
+	"da", "das", "do", "dos", "di", "du", "ter", "ten", "te", "al", "el", "bin", "ibn", "st", "st.",
+]);
+
+function isAuthorSuffixToken(token: string, afterComma = false): boolean {
+	const cleaned = token.replace(/,+$/u, "").trim();
+	if (!cleaned) return false;
+	if (afterComma && cleaned === "DO") return true;
+	return AUTHOR_SUFFIX_RE.test(cleaned);
+}
+
+function stripAuthorSuffixes(raw: string): string {
+	if (raw.includes(",")) {
+		const segments = raw.split(",").map((s) => s.trim()).filter(Boolean);
+		const kept = segments.filter((seg, idx) => idx === 0 || !isAuthorSuffixToken(seg, true));
+		const rejoined = kept.length > 0 ? kept.join(", ") : raw;
+		if (rejoined.includes(",")) return rejoined;
+		raw = rejoined;
+	}
+	const parts = raw.split(/\s+/u).filter(Boolean);
+	while (parts.length > 1 && isAuthorSuffixToken(parts[parts.length - 1]!, false)) {
+		parts.pop();
+	}
+	return parts.join(" ");
+}
+
+function extractFamilyWithParticles(parts: string[]): string {
+	let familyStart = parts.length - 1;
+	while (familyStart > 1 && NAME_PARTICLES.has(parts[familyStart - 1]!.toLowerCase())) {
+		familyStart -= 1;
+	}
+	if (familyStart === 1 && parts.length === 2 && NAME_PARTICLES.has(parts[0]!.toLowerCase())) {
+		familyStart = 0;
+	}
+	return parts.slice(familyStart).join(" ");
+}
+
+/** İlk yazarın soyadını (aile adını) Crossref/OpenAlex künye sorgusu için çıkarır. */
+export function firstAuthorForLookup(authors: string[]): string | undefined {
 	if (!Array.isArray(authors) || authors.length === 0) return undefined;
-	const first = authors[0]?.replace(/\([^)]*\)/gu, "").trim();
-	if (!first) return undefined;
-	const parts = first.split(/\s+/u).filter(Boolean);
-	const token = parts[0]?.replace(/,+$/u, "");
-	return token || undefined;
+	for (const rawAuthor of authors) {
+		if (typeof rawAuthor !== "string") continue;
+		const stripped = rawAuthor
+			.replace(/\([^)]*\)/gu, " ")
+			.replace(ET_AL_RE, " ")
+			.replace(/\s+/gu, " ")
+			.trim();
+		if (!stripped) continue;
+		const withoutTitle = stripped.replace(LEADING_TITLE_RE, "").trim() || stripped;
+		const normalized = stripAuthorSuffixes(withoutTitle).trim();
+		if (!normalized) continue;
+
+		const parsedCsl = parseCslAuthorName(normalized);
+		const parsedIdentity = parseAuthorName(normalized);
+		if (parsedIdentity?.isOrg) return normalized;
+
+		if (normalized.includes(",")) {
+			const rawFamily = (parsedCsl && "family" in parsedCsl ? parsedCsl.family : normalized.split(",")[0])?.replace(/[,;:]+$/u, "").trim();
+			const family = rawFamily ? stripAuthorSuffixes(rawFamily) : undefined;
+			if (family) return family;
+		}
+
+		const parts = normalized.split(/\s+/u).map((p) => p.replace(/[,;:]+$/u, "")).filter((p) => /[\p{L}\p{N}]/u.test(p));
+		if (parts.length === 0) continue;
+		if (parts.length === 1) return parts[0]!.replace(/\.+$/u, "") || undefined;
+
+		if (parsedCsl && "family" in parsedCsl && parsedCsl.family) {
+			// PubMed baş harf biçimi ("Gupta A", "Lugo JP") vs 3 harfli büyük Türkçe soyadı ("Ali CAN").
+			if (parts.length === 2 && parsedCsl.family === parts[0]) {
+				const lastFolded = foldTurkish(parts[1]!).replace(/[^\p{L}\p{N}]/gu, "");
+				if (parsedIdentity && !parsedIdentity.isCommaFormat && lastFolded && parsedIdentity.family === lastFolded) {
+					return parts[1]!;
+				}
+				return parsedCsl.family;
+			}
+			const withParticles = extractFamilyWithParticles(parts);
+			return withParticles.length >= parsedCsl.family.length ? withParticles : parsedCsl.family;
+		}
+
+		return extractFamilyWithParticles(parts);
+	}
+	return undefined;
 }
 
 function buildCitationQuery(record: CanonicalRecord): string {

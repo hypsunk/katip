@@ -120,11 +120,25 @@ describe("research batch improvements (Faz 1-2)", () => {
 			assert.equal(Array.isArray(prepared.extraRecords), true);
 			assert.equal(prepared.extraRecords?.length, 1);
 
-			const guidelines = ((reconcileTool as unknown as { promptGuidelines?: string[] }).promptGuidelines ?? []).join("\n");
-			assert.match(guidelines, /fetch_content/);
-			assert.match(guidelines, /document_parse/);
-			assert.match(guidelines, /alpha_get_paper/);
-			assert.match(guidelines, /belge_parcala/);
+			const registeredSignedIn = new Map<string, Tool & { prepareArguments?: (args: unknown) => unknown }>();
+			registerBatchReconcileTool(
+				{ registerTool(tool: Tool) { registeredSignedIn.set(tool.name, tool as never); } } as never,
+				true,
+			);
+			const signedInGuidelines = ((registeredSignedIn.get("katip_kimlik_uzlastir") as unknown as { promptGuidelines?: string[] }).promptGuidelines ?? []).join("\n");
+			assert.match(signedInGuidelines, /fetch_content/);
+			assert.match(signedInGuidelines, /document_parse/);
+			assert.match(signedInGuidelines, /alpha_get_paper/);
+			assert.match(signedInGuidelines, /belge_parcala/);
+
+			const registeredSignedOut = new Map<string, Tool>();
+			registerBatchReconcileTool(
+				{ registerTool(tool: Tool) { registeredSignedOut.set(tool.name, tool); } } as never,
+				false,
+			);
+			const signedOutGuidelines = ((registeredSignedOut.get("katip_kimlik_uzlastir") as unknown as { promptGuidelines?: string[] }).promptGuidelines ?? []).join("\n");
+			assert.doesNotMatch(signedOutGuidelines, /alpha_get_paper/);
+			assert.match(signedOutGuidelines, /fetch_content/);
 		} finally {
 			rmSync(workspace, { recursive: true, force: true });
 		}
