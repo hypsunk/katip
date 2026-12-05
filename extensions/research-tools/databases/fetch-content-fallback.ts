@@ -521,24 +521,52 @@ function parseCrossrefItem(item: Record<string, unknown>, fallbackDoi?: string):
 	return { title, authors, venue, year, doi: stringField(item, "DOI") ?? fallbackDoi, abstract: rawAbs ? stripHtmlToText(rawAbs) : undefined };
 }
 
+function parseEuropePmcItem(item: Record<string, unknown>, fallbackDoi?: string): Omit<AcademicMetadataRecord, "endpoints" | "title"> & { title?: string } {
+	const rawAbs = stringField(item, "abstractText");
+	const ftEntries = (Array.isArray(asRecord(item.fullTextUrlList)?.fullTextUrl) ? (asRecord(item.fullTextUrlList)!.fullTextUrl as unknown[]) : []).map(asRecord);
+	const rawPdf = stringField(ftEntries.find((i) => stringField(i, "documentStyle")?.toLowerCase() === "pdf"), "url");
+	const rawOaHtml = stringField(ftEntries.find((i) => stringField(i, "availabilityCode")?.toUpperCase() === "OA" && stringField(i, "documentStyle")?.toLowerCase() !== "pdf"), "url");
+	const { oaPdfUrl, oaUrl } = classifyOaLinks([rawPdf], [rawOaHtml]);
+	const venue = stringField(item, "journalTitle") ?? stringField(asRecord(asRecord(item.journalInfo)?.journal), "title");
+	return {
+		title: stringField(item, "title"), authors: dedupeAuthors(stringField(item, "authorString")?.split(/,\s*/) ?? []),
+		venue, year: numberField(item, "pubYear"), doi: stringField(item, "doi") ?? fallbackDoi,
+		abstract: rawAbs ? stripHtmlToText(rawAbs) : undefined, oaPdfUrl, oaUrl,
+	};
+}
+
+function matchesOupEuropePmcItem(item: Record<string, unknown>, id: Extract<AcademicIdentifier, { kind: "oup" }>): boolean {
+	const code = id.articleCode.toLowerCase();
+	const isAlnumCode = /[a-z]/.test(code) && code.length >= 5;
+	const ftEntries = Array.isArray(asRecord(item.fullTextUrlList)?.fullTextUrl) ? (asRecord(item.fullTextUrlList)!.fullTextUrl as unknown[]) : [];
+	if (ftEntries.some((raw) => { const u = parseHttpUrl(stringField(asRecord(raw), "url") ?? ""); return u?.hostname.toLowerCase() === "academic.oup.com" && u.pathname.toLowerCase().includes(`/${code}.pdf`); })) return true;
+	const doi = stringField(item, "doi")?.toLowerCase();
+	if (!doi?.endsWith(`/${code}`)) return false;
+	const ji = asRecord(item.journalInfo);
+	const vol = stringField(ji, "volume") ?? stringField(item, "journalVolume");
+	const iss = stringField(ji, "issue") ?? stringField(item, "issue");
+	const pg = stringField(item, "pageInfo");
+	if (isAlnumCode) return !id.volume || !vol || vol === id.volume;
+	return Boolean(id.volume && id.page && vol === id.volume && (!id.issue || !iss || iss === id.issue) && (pg === id.page || pg?.startsWith(`${id.page}-`)));
+}
+
 function matchesOupCrossrefItem(item: Record<string, unknown>, id: Extract<AcademicIdentifier, { kind: "oup" }>): boolean {
 	const code = id.articleCode.toLowerCase();
+	const isAlnumCode = /[a-z]/.test(code) && code.length >= 5;
 	const doi = stringField(item, "DOI")?.toLowerCase();
-	if (doi && doi.endsWith(`/${code}`)) return true;
 	const links = Array.isArray(item.link) ? item.link : [];
-	if (links.some((l) => stringField(asRecord(l), "URL")?.toLowerCase().includes(`/${code}.pdf`))) return true;
-	if (id.volume && id.issue && id.page) {
-		const resUrl = stringField(asRecord(asRecord(item.resource)?.primary), "URL")?.toLowerCase() ?? "";
-		const sameJournal = Boolean(
-			doi?.includes(`/${id.journal}/`)
-			|| resUrl.includes(`/${id.journal}/`)
-			|| links.some((l) => stringField(asRecord(l), "URL")?.toLowerCase().includes(`/${id.journal}/`)),
-		);
-		const pg = stringField(item, "page");
-		if (sameJournal && stringField(item, "volume") === id.volume && stringField(item, "issue") === id.issue
-			&& (pg === id.page || pg?.startsWith(`${id.page}-`) || stringField(item, "article-number") === id.page)) return true;
-	}
-	return false;
+	const linkUrls = links.map((l) => parseHttpUrl(stringField(asRecord(l), "URL") ?? "")).filter((u): u is URL => Boolean(u));
+	const primaryUrl = parseHttpUrl(stringField(asRecord(asRecord(item.resource)?.primary), "URL") ?? "");
+	const oupUrls = [...(primaryUrl ? [primaryUrl] : []), ...linkUrls].filter((u) => u.hostname.toLowerCase() === "academic.oup.com");
+	if (oupUrls.some((u) => u.pathname.toLowerCase().includes(`/${code}.pdf`))) return true;
+	const isOupHosted = oupUrls.length > 0 || Boolean(doi?.startsWith("10.1093/"));
+	if (!isOupHosted) return false;
+	const vol = stringField(item, "volume");
+	const pg = stringField(item, "page");
+	const sameJournal = Boolean(doi?.includes(`/${id.journal}/`) || oupUrls.some((u) => u.pathname.toLowerCase().startsWith(`/${id.journal}/`)));
+	const volPageOk = Boolean(id.volume && id.issue && id.page && vol === id.volume && stringField(item, "issue") === id.issue && (pg === id.page || pg?.startsWith(`${id.page}-`) || stringField(item, "article-number") === id.page));
+	if (doi?.endsWith(`/${code}`)) return isAlnumCode ? (!id.volume || !vol || vol === id.volume) : (sameJournal && volPageOk);
+	return sameJournal && volPageOk;
 }
 
 function parseOpenAlexWork(work: Record<string, unknown>, endpoint: string): AcademicMetadataRecord | undefined {
@@ -654,14 +682,17 @@ export async function fetchAcademicApiMetadata(
 		}
 		if (!merged) await tryOpenAlex(`https://api.openalex.org/works?search=${encodeURIComponent(identifier.id)}&per-page=1`);
 	} else if (!merged && identifier.kind === "oup") {
-		await tryOpenAlex(`https://api.openalex.org/works?filter=locations.pdf_url:${encodeURIComponent(identifier.url)}&per-page=1`);
-		if (!merged && identifier.volume && identifier.issue && identifier.page && identifier.assetId) {
-			const landing = `https://academic.oup.com/${identifier.journal}/article/${identifier.volume}/${identifier.issue}/${identifier.page}/${identifier.assetId}`;
-			await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(landing)}&per-page=1`);
+		const epmcOupUrl = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(identifier.articleCode)}&format=json&resultType=core&pageSize=5`;
+		const epmcList = asRecord((await fetchJsonWithTimeout(epmcOupUrl, fetchApi, {}, options.signal))?.resultList);
+		const epmcHit = (Array.isArray(epmcList?.result) ? epmcList.result : []).map(asRecord).find((it): it is Record<string, unknown> => Boolean(it && matchesOupEuropePmcItem(it, identifier)));
+		if (epmcHit) {
+			addEndpoint(epmcOupUrl);
+			const parsed = parseEuropePmcItem(epmcHit);
+			if (parsed.title) merged = { ...parsed, title: parsed.title, endpoints };
 		}
 		if (!merged) {
 			const ua = buildCrossrefUserAgent(readEnv("CROSSREF_MAILTO") ?? readEnv("UNPAYWALL_EMAIL"));
-			const crOupUrl = `https://api.crossref.org/works?filter=prefix:10.1093&query.bibliographic=${encodeURIComponent(identifier.articleCode)}&rows=5`;
+			const crOupUrl = `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(identifier.articleCode)}&rows=5`;
 			const crPayload = await fetchJsonWithTimeout(crOupUrl, fetchApi, { "user-agent": ua }, options.signal);
 			const items = Array.isArray(asRecord(crPayload?.message)?.items) ? (asRecord(crPayload?.message)!.items as unknown[]) : [];
 			const match = items.map(asRecord).find((it): it is Record<string, unknown> => Boolean(it && matchesOupCrossrefItem(it, identifier)));
@@ -673,16 +704,12 @@ export async function fetchAcademicApiMetadata(
 		}
 	} else if (!merged && identifier.kind === "url") {
 		if (isLikelyPdfUrl(identifier.url)) {
-			const cleanPdf = identifier.url.split("?")[0]!;
-			await tryOpenAlex(`https://api.openalex.org/works?filter=locations.pdf_url:${encodeURIComponent(cleanPdf)}&per-page=1`);
-			const htmlAlt = !merged ? deriveAcademicHtmlFallbackUrl(identifier.url) : undefined;
-			if (!merged && htmlAlt) await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(htmlAlt)}&per-page=1`);
+			const htmlAlt = deriveAcademicHtmlFallbackUrl(identifier.url);
+			if (htmlAlt) await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(htmlAlt)}&per-page=1`);
 			if (!merged) {
-				try {
-					const u = new URL(cleanPdf);
-					const slug = (u.hostname === "nature.com" || u.hostname === "www.nature.com") ? NATURE_ARTICLE_SLUG_RE.exec(u.pathname)?.[1] : undefined;
-					if (slug) await tryOpenAlex(`https://api.openalex.org/works/https://doi.org/${encodeURIComponent(`10.1038/${slug}`)}`);
-				} catch { /* yok say */ }
+				const u = parseHttpUrl(identifier.url.split("?")[0]!);
+				const slug = u && (u.hostname === "nature.com" || u.hostname === "www.nature.com") ? NATURE_ARTICLE_SLUG_RE.exec(u.pathname)?.[1] : undefined;
+				if (slug) await tryOpenAlex(`https://api.openalex.org/works/https://doi.org/${encodeURIComponent(`10.1038/${slug}`)}`);
 			}
 		}
 		if (!merged) await tryOpenAlex(`https://api.openalex.org/works?filter=locations.landing_page_url:${encodeURIComponent(identifier.url)}&per-page=1`);
@@ -730,20 +757,9 @@ export async function fetchAcademicApiMetadata(
 		const first = Array.isArray(list?.result) ? asRecord(list.result[0]) : undefined;
 		if (first) {
 			addEndpoint(epmcUrl);
-			const epmcAbs = stringField(first, "abstractText");
-			const ftEntries = Array.isArray(asRecord(first.fullTextUrlList)?.fullTextUrl) ? (asRecord(first.fullTextUrlList)!.fullTextUrl as unknown[]) : [];
-			const rawPdf = stringField(ftEntries.map(asRecord).find((i) => stringField(i, "documentStyle")?.toLowerCase() === "pdf"), "url");
-			const { oaPdfUrl, oaUrl } = classifyOaLinks([rawPdf], []);
-			if (merged) {
-				merged = { ...merged, abstract: merged.abstract ?? (epmcAbs ? stripHtmlToText(epmcAbs) : undefined), oaPdfUrl: merged.oaPdfUrl ?? oaPdfUrl, oaUrl: merged.oaUrl ?? oaUrl, endpoints };
-			} else if (stringField(first, "title")) {
-				merged = {
-					title: stringField(first, "title")!,
-					authors: dedupeAuthors(stringField(first, "authorString")?.split(/,\s*/) ?? []),
-					venue: stringField(first, "journalTitle"), year: numberField(first, "pubYear"), doi: activeDoi,
-					abstract: epmcAbs ? stripHtmlToText(epmcAbs) : undefined, oaPdfUrl, oaUrl, endpoints,
-				};
-			}
+			const parsed = parseEuropePmcItem(first, activeDoi);
+			if (merged) merged = { ...merged, abstract: merged.abstract ?? parsed.abstract, oaPdfUrl: merged.oaPdfUrl ?? parsed.oaPdfUrl, oaUrl: merged.oaUrl ?? parsed.oaUrl, endpoints };
+			else if (parsed.title) merged = { ...parsed, title: parsed.title, doi: activeDoi, endpoints };
 		}
 	}
 

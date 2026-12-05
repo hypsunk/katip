@@ -69,6 +69,11 @@ function safeLimit(value: number | undefined): number {
 	return Math.max(1, Math.min(Math.floor(value), MAX_LIMIT));
 }
 
+function stripTrailingHighSurrogate(text: string): string {
+	const last = text.length > 0 ? text.charCodeAt(text.length - 1) : 0;
+	return last >= 0xd800 && last <= 0xdbff ? text.slice(0, -1) : text;
+}
+
 function truncateText(value: string | undefined, limit: number): string | undefined {
 	if (!value) return undefined;
 	const clean = value.replace(/\s+/g, " ").trim();
@@ -78,10 +83,10 @@ function truncateText(value: string | undefined, limit: number): string | undefi
 	if (nextChar && !/[\s.,;:!?)\]}]/.test(nextChar)) {
 		const lastSpace = slice.lastIndexOf(" ");
 		if (lastSpace >= Math.floor(limit * 0.6)) {
-			return `${slice.slice(0, lastSpace).trimEnd()}...`;
+			return `${stripTrailingHighSurrogate(slice.slice(0, lastSpace).trimEnd())}...`;
 		}
 	}
-	return `${slice.trimEnd()}...`;
+	return `${stripTrailingHighSurrogate(slice.trimEnd())}...`;
 }
 
 function findXmlTagEnd(xml: string, openIndex: number): number {

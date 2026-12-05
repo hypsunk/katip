@@ -133,7 +133,7 @@ test("ISS-04: rebuildBoundedFetchText caps large repaired batches, persists full
 	}
 });
 
-test("ISS-04: rebuildBoundedFetchText enforces strict UTF-8 byte cap on multi-byte text", () => {
+test("ISS-04: rebuildBoundedFetchText enforces strict UTF-8 byte + char caps on 3-byte tails and avoids lone surrogates", () => {
 	const cacheDir = mkdtempSync(join(tmpdir(), "katip-iss04-utf8-"));
 	try {
 		const turkish = "Kemik erimesi ölçümü şğüöçıİ — ".repeat(600);
@@ -142,8 +142,43 @@ test("ISS-04: rebuildBoundedFetchText enforces strict UTF-8 byte cap on multi-by
 			{ maxChars: 10_000, maxBytes: 1_500, cacheDir },
 		);
 		assert.equal(built.truncated, true);
+		assert.ok(built.text.length <= 10_000);
 		assert.ok(Buffer.byteLength(built.text, "utf8") <= 1_500);
-		assert.equal(built.text.includes("\uFFFD"), false, "no broken UTF-8 surrogates");
+		assert.equal(built.text.includes("\uFFFD"), false, "no broken UTF-8 replacement");
+
+		// 3-byte CJK tail: must never overshoot maxChars when byte trim appends ASCII footer
+		const cjkTail = `${"a".repeat(249)}${"中".repeat(51)}`;
+		const builtCjk = rebuildBoundedFetchText(
+			[{ url: "https://example.org/cjk", title: "C", content: cjkTail, error: null }],
+			{ maxChars: 300, maxBytes: 400, cacheDir },
+		);
+		assert.equal(builtCjk.truncated, true);
+		assert.ok(builtCjk.text.length <= 300, `overshot maxChars: ${builtCjk.text.length}`);
+		assert.ok(Buffer.byteLength(builtCjk.text, "utf8") <= 400, `overshot maxBytes: ${Buffer.byteLength(builtCjk.text, "utf8")}`);
+		const lastCjkCode = builtCjk.text.charCodeAt(builtCjk.text.length - 1);
+		assert.equal(lastCjkCode >= 0xd800 && lastCjkCode <= 0xdbff, false);
+
+		// Sweep where fullText.length <= maxChars while UTF-8 bytes > maxBytes (3-byte CJK tail)
+		for (const cjkCount of [140, 170, 200]) {
+			const builtCjkBranch = rebuildBoundedFetchText(
+				[{ url: "https://e.co/c", title: "C", content: `${"a".repeat(80)}${"中".repeat(cjkCount)}`, error: null }],
+				{ maxChars: 420, maxBytes: 440, persist: false },
+			);
+			assert.equal(builtCjkBranch.truncated, true);
+			assert.ok(builtCjkBranch.text.length <= 420, `cjk=${cjkCount} overshot maxChars: ${builtCjkBranch.text.length}`);
+			assert.ok(Buffer.byteLength(builtCjkBranch.text, "utf8") <= 440, `cjk=${cjkCount} overshot maxBytes: ${Buffer.byteLength(builtCjkBranch.text, "utf8")}`);
+			assert.equal(Buffer.from(builtCjkBranch.text, "utf8").toString("utf8"), builtCjkBranch.text);
+		}
+
+		// Tight SMP math italic surrogate pairs across boundaries (U+1D457, U+1D458)
+		const smpUnspaced = `x${"𝑗𝑘".repeat(400)}`;
+		const builtSmp = rebuildBoundedFetchText(
+			[{ url: "https://example.org/smp", title: `${"𝑗".repeat(120)}`, content: smpUnspaced, error: null }],
+			{ maxChars: 301, maxBytes: 900, cacheDir, persist: false },
+		);
+		assert.ok(builtSmp.text.length <= 301);
+		assert.ok(Buffer.byteLength(builtSmp.text, "utf8") <= 900);
+		assert.equal(Buffer.from(builtSmp.text, "utf8").toString("utf8"), builtSmp.text, "no dangling lone high surrogates");
 	} finally {
 		rmSync(cacheDir, { recursive: true, force: true });
 	}
@@ -247,6 +282,10 @@ test("ISS-07: parseJats strips leading <label>/<title>, truncates at word bounda
 				<title>10-Year Outcomes</title>
 				<p>Long-term cohort result.</p>
 			</sec>
+			<sec id="s4">
+				<title>4. Formula</title>
+				<p>${"x".repeat(2_999)}𝑗𝑘tail</p>
+			</sec>
 		</body>
 	</article>`;
 
@@ -267,7 +306,7 @@ test("ISS-07: parseJats strips leading <label>/<title>, truncates at word bounda
 		sectionInventory: Array<{ title?: string; charCount: number; truncated: boolean }>;
 	}>)[0]!;
 
-	const [s1, s2, s3] = row.sections;
+	const [s1, s2, s3, s4] = row.sections;
 	assert.equal(s1!.title, "1. Introduction");
 	assert.equal(s1!.textSnippet?.startsWith("1. Introduction"), false, "leading label/title must not repeat");
 	assert.equal(s1!.textSnippet?.startsWith("Introduction"), false);
@@ -284,6 +323,9 @@ test("ISS-07: parseJats strips leading <label>/<title>, truncates at word bounda
 	assert.equal(s2!.truncated, false);
 
 	assert.equal(s3!.title, "3 10-Year Outcomes", "label '3' does not collide with numeric title");
+	assert.equal(s4!.truncated, true);
+	assert.equal(Buffer.from(s4!.textSnippet!, "utf8").toString("utf8"), s4!.textSnippet!, "no lone high surrogate on SMP boundary");
+	assert.equal(s4!.textSnippet!.endsWith("..."), true);
 
 	// Verify formatPmcSections via PubMed/PMC hook surfaces charCount and truncation notice without duplicating headings
 	const run = createChain();
@@ -300,7 +342,9 @@ test("ISS-07: parseJats strips leading <label>/<title>, truncates at word bounda
 	assert.match(content, /## 1\. Introduction\n\na a /u);
 	assert.doesNotMatch(content, /## 1\. Introduction\n\n1\. Introduction/u);
 	assert.match(content, new RegExp(`Bölüm kısaltıldı: \\d+/${longParagraph.length} karakter gösteriliyor`, "u"));
-	assert.doesNotMatch(content, /## 2\. Clinical Aspects[\s\S]*Bölüm kısaltıldı/u);
+	const sec2Block = content.slice(content.indexOf("## 2. Clinical Aspects"), content.indexOf("## 3 10-Year Outcomes"));
+	assert.doesNotMatch(sec2Block, /Bölüm kısaltıldı/u);
+	assert.match(content, /## 4\. Formula[\s\S]*Bölüm kısaltıldı: 2999\/3007 karakter gösteriliyor/u);
 });
 
 // --- ISS-08: OA landing vs PDF label, author dedupe, OUP non-DOI PDF lookup, dynamic UA ---
@@ -435,24 +479,34 @@ test("ISS-08: resolves non-DOI OUP PDF URLs safely and rejects malformed/interna
 	assert.equal(extractAcademicIdentifier(`https://academic.oup.com/${"a".repeat(2_100)}.pdf`), undefined);
 	assert.equal(extractAcademicIdentifier("https://user:secret@academic.oup.com/edrv/article-pdf/47/4/468/67125105/bnag006.pdf")?.kind, "oup");
 
-	const seenUrls: string[] = [];
-	const mockFetch = (async (input: string | URL | Request) => {
+	// 1) Primary Europe PMC resolution (matches exact session 01a24723 society DOI 10.1210/endrev/bnag006)
+	const seenEpmcUrls: string[] = [];
+	const epmcMockFetch = (async (input: string | URL | Request) => {
 		const url = String(input instanceof Request ? input.url : input);
-		seenUrls.push(url);
-		if (url.includes("api.crossref.org/works?filter=prefix:10.1093&query.bibliographic=bnag006")) {
+		seenEpmcUrls.push(url);
+		assert.equal(url.includes("locations.pdf_url"), false, "must never call unsupported OpenAlex locations.pdf_url filter");
+		if (url.includes("europepmc/webservices/rest/search") && url.includes("query=bnag006")) {
 			return new Response(
 				JSON.stringify({
-					message: {
-						items: [
-							// Unrelated fuzzy hit must be rejected
-							{ DOI: "10.1093/other/xyz999", title: ["Wrong Unrelated Article"], volume: "47", issue: "4", page: "468" },
-							// Exact articleCode suffix match accepted
+					resultList: {
+						result: [
+							// Wrong volume must be rejected
+							{ doi: "10.1210/other/bnag006", title: "Wrong Volume Hit", journalInfo: { volume: "99", issue: "1" }, pageInfo: "1-10" },
+							// Exact session 01a24723 Endocrine Society article hosted on academic.oup.com
 							{
-								DOI: "10.1093/endrev/bnag006",
-								title: ["Endocrine Reviews Osteoporosis Update"],
-								author: [{ given: "Jane", family: "Doe" }, { given: "jane", family: "doe" }],
-								"container-title": ["Endocrine Reviews"],
-								issued: { "date-parts": [[2026]] },
+								doi: "10.1210/endrev/bnag006",
+								title: "Management of postmenopausal osteoporosis.",
+								authorString: "Jane Doe, jane  doe, John Roe",
+								journalInfo: { volume: "47", issue: "4", journal: { title: "Endocrine reviews" } },
+								pageInfo: "468-495",
+								pubYear: "2026",
+								abstractText: "Recovered OUP review abstract from Europe PMC.",
+								fullTextUrlList: {
+									fullTextUrl: [
+										{ availabilityCode: "S", documentStyle: "doi", url: "https://doi.org/10.1210/endrev/bnag006" },
+										{ availabilityCode: "OA", documentStyle: "html", url: "https://europepmc.org/articles/PMC13368380" },
+									],
+								},
 							},
 						],
 					},
@@ -460,22 +514,91 @@ test("ISS-08: resolves non-DOI OUP PDF URLs safely and rejects malformed/interna
 				{ status: 200, headers: { "content-type": "application/json" } },
 			);
 		}
-		if (url.includes("europepmc/webservices/rest/search") && url.includes("10.1093")) {
+		return new Response("{}", { status: 404 });
+	}) as typeof fetch;
+
+	const id = extractAcademicIdentifier(oupUrl)!;
+	const meta = await fetchAcademicApiMetadata(id, { fetchApi: epmcMockFetch, readEnv: () => undefined });
+	assert.equal(meta?.doi, "10.1210/endrev/bnag006");
+	assert.equal(meta?.title, "Management of postmenopausal osteoporosis.");
+	assert.equal(meta?.venue, "Endocrine reviews");
+	assert.deepEqual(meta?.authors, ["Jane Doe", "John Roe"]);
+	assert.equal(meta?.abstract, "Recovered OUP review abstract from Europe PMC.");
+	assert.equal(meta?.oaPdfUrl, undefined, "OA Europe PMC HTML link must not be labeled as PDF");
+	assert.equal(meta?.oaUrl, "https://europepmc.org/articles/PMC13368380");
+	assert.ok(seenEpmcUrls.every((u) => !u.includes("locations.pdf_url")));
+
+	// 2) Secondary Crossref fallback (non-10.1093 society prefix hosted on academic.oup.com, rejects unhosted & numeric false positives)
+	const crUrls: string[] = [];
+	const crMockFetch = (async (input: string | URL | Request) => {
+		const url = String(input instanceof Request ? input.url : input);
+		crUrls.push(url);
+		assert.equal(url.includes("locations.pdf_url"), false);
+		if (url.includes("api.crossref.org/works?query.bibliographic=bnag006")) {
+			assert.equal(url.includes("prefix:10.1093"), false, "must not lock Crossref query to 10.1093 only");
 			return new Response(
-				JSON.stringify({ resultList: { result: [{ title: "Endocrine Reviews Osteoporosis Update", abstractText: "Recovered OUP review abstract." }] } }),
+				JSON.stringify({
+					message: {
+						items: [
+							// Non-OUP host with matching suffix rejected
+							{ DOI: "10.9999/other/bnag006", title: ["Non-OUP Spoof"], resource: { primary: { URL: "https://other.example.org/bnag006" } } },
+							// OUP-hosted different journal same vol/issue/page rejected
+							{ DOI: "10.1093/other/xyz999", title: ["Wrong Journal"], volume: "47", issue: "4", page: "468" },
+							// OUP-hosted society journal accepted
+							{
+								DOI: "10.1210/endrev/bnag006",
+								title: ["Endocrine Reviews Update"],
+								author: [{ given: "Jane", family: "Doe" }, { given: "jane", family: "doe" }],
+								"container-title": ["Endocrine Reviews"],
+								issued: { "date-parts": [[2026]] },
+								volume: "47",
+								resource: { primary: { URL: "https://academic.oup.com/edrv/article/47/4/468/8498994" } },
+							},
+						],
+					},
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		}
+		if (url.includes("api.crossref.org/works?query.bibliographic=123456")) {
+			return new Response(
+				JSON.stringify({
+					message: {
+						items: [
+							// Purely numeric suffix WITHOUT same-journal + vol/page corroboration must be rejected
+							{ DOI: "10.1093/otherj/123456", title: ["Numeric Collision"], volume: "12", issue: "1", page: "99" },
+						],
+					},
+				}),
 				{ status: 200, headers: { "content-type": "application/json" } },
 			);
 		}
 		return new Response("{}", { status: 404 });
 	}) as typeof fetch;
 
-	const id = extractAcademicIdentifier(oupUrl)!;
-	const meta = await fetchAcademicApiMetadata(id, { fetchApi: mockFetch, readEnv: () => undefined });
-	assert.equal(meta?.doi, "10.1093/endrev/bnag006");
-	assert.equal(meta?.title, "Endocrine Reviews Osteoporosis Update");
-	assert.deepEqual(meta?.authors, ["Jane Doe"]);
-	assert.equal(meta?.abstract, "Recovered OUP review abstract.");
-	assert.ok(seenUrls.some((u) => u.includes("locations.pdf_url:")), "queries OpenAlex locations.pdf_url first");
+	const crMeta = await fetchAcademicApiMetadata(id, { fetchApi: crMockFetch, readEnv: () => undefined });
+	assert.equal(crMeta?.doi, "10.1210/endrev/bnag006");
+	assert.deepEqual(crMeta?.authors, ["Jane Doe"]);
+	assert.ok(crUrls.some((u) => u.includes("query.bibliographic=bnag006")));
+
+	const numId = extractAcademicIdentifier("https://academic.oup.com/edrv/article-pdf/47/4/468/67125105/123456.pdf")!;
+	const numMeta = await fetchAcademicApiMetadata(numId, { fetchApi: crMockFetch, readEnv: () => undefined });
+	assert.equal(numMeta, undefined, "purely numeric code requires same-journal + vol/page corroboration");
+
+	// 3) Generic kind:"url" PDF also never emits locations.pdf_url
+	const natureUrls: string[] = [];
+	await fetchAcademicApiMetadata(
+		{ kind: "url", url: "https://www.nature.com/articles/s41514-025-00269-2.pdf" },
+		{
+			fetchApi: (async (input: string | URL | Request) => {
+				natureUrls.push(String(input instanceof Request ? input.url : input));
+				return new Response("{}", { status: 404 });
+			}) as typeof fetch,
+			readEnv: () => undefined,
+		},
+	);
+	assert.ok(natureUrls.every((u) => !u.includes("locations.pdf_url")));
+	assert.ok(natureUrls.some((u) => u.includes("10.1038%2Fs41514-025-00269-2")));
 });
 
 // --- ISS-09: Summary-mode PDF path surfacing & generic filename collision warning ---

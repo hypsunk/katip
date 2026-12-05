@@ -295,6 +295,11 @@ export function annotateSummaryPdfStubs<T extends { type: string; text?: string 
 
 const countTextLines = (text: string): number => (text ? text.split("\n").length : 0);
 
+const stripTrailingHighSurrogate = (text: string): string => {
+	const code = text.length > 0 ? text.charCodeAt(text.length - 1) : 0;
+	return code >= 0xd800 && code <= 0xdbff ? text.slice(0, -1) : text;
+};
+
 function clipAtCleanBoundary(text: string, limit: number): string {
 	if (limit <= 0) return "";
 	if (text.length <= limit) return text;
@@ -302,11 +307,11 @@ function clipAtCleanBoundary(text: string, limit: number): string {
 	const nextChar = text.charAt(limit);
 	if (nextChar && !/[\s.,;:!?)\]}]/.test(nextChar)) {
 		const lastNl = slice.lastIndexOf("\n");
-		if (lastNl >= Math.floor(limit * 0.7)) return slice.slice(0, lastNl).trimEnd();
+		if (lastNl >= Math.floor(limit * 0.7)) return stripTrailingHighSurrogate(slice.slice(0, lastNl).trimEnd());
 		const lastSpace = slice.lastIndexOf(" ");
-		if (lastSpace >= Math.floor(limit * 0.6)) return slice.slice(0, lastSpace).trimEnd();
+		if (lastSpace >= Math.floor(limit * 0.6)) return stripTrailingHighSurrogate(slice.slice(0, lastSpace).trimEnd());
 	}
-	return slice.trimEnd();
+	return stripTrailingHighSurrogate(slice.trimEnd());
 }
 
 function trimToUtf8Bytes(text: string, maxBytes: number): string {
@@ -318,8 +323,7 @@ function trimToUtf8Bytes(text: string, maxBytes: number): string {
 		if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) lo = mid;
 		else hi = mid - 1;
 	}
-	const code = lo > 0 ? text.charCodeAt(lo - 1) : 0;
-	return text.slice(0, code >= 0xd800 && code <= 0xdbff ? lo - 1 : lo);
+	return stripTrailingHighSurrogate(text.slice(0, lo));
 }
 
 function persistRepairedFetchText(fullText: string, cacheDir?: string): string | undefined {
@@ -377,7 +381,7 @@ export function rebuildBoundedFetchText(
 	let headerChars = "## Fetched URLs\n\n".length;
 	for (let i = 0; i < bulletLines.length; i += 1) {
 		const rawLine = bulletLines[i]!;
-		const line = rawLine.length > 320 ? `${rawLine.slice(0, 317)}...` : rawLine;
+		const line = rawLine.length > 320 ? `${stripTrailingHighSurrogate(rawLine.slice(0, 317))}...` : rawLine;
 		if (keptBullets.length > 0 && headerChars + line.length + 1 > headerCap) { keptBullets.push(`- ... (+${bulletLines.length - i} URL daha)`); break; }
 		keptBullets.push(line);
 		headerChars += line.length + 1;
@@ -399,7 +403,7 @@ export function rebuildBoundedFetchText(
 	const parts: string[] = [prefix];
 	for (let i = 0; i < bodyItems.length; i += 1) {
 		const item = bodyItems[i]!;
-		const heading = item.heading.length > 160 ? `${item.heading.slice(0, 157)}...` : item.heading;
+		const heading = item.heading.length > 160 ? `${stripTrailingHighSurrogate(item.heading.slice(0, 157))}...` : item.heading;
 		const allow = allowances[i]!;
 		if (allow >= item.content.length) parts.push(`## ${heading}\n\n${item.content}\n`);
 		else if (allow < 80) parts.push(`## ${heading}\n\n*[İçerik satır içi bütçe nedeniyle atlandı (${item.content.length} karakter)${loc}]*\n`);
@@ -410,13 +414,16 @@ export function rebuildBoundedFetchText(
 	}
 	let text = parts.join("\n").trimEnd();
 	const footer = fullTextPath ? `\n\n[kırpıldı; tam metin: ${fullTextPath}]` : "\n\n[kırpıldı]";
-	if (text.length > maxChars) {
-		const keep = Math.max(0, maxChars - footer.length);
-		text = keep > 0 ? `${clipAtCleanBoundary(text, keep)}${footer}` : text.slice(0, maxChars);
-	}
-	if (Buffer.byteLength(text, "utf8") > maxBytes) {
-		const keepBytes = Math.max(0, maxBytes - Buffer.byteLength(footer, "utf8"));
-		text = keepBytes > 0 ? `${trimToUtf8Bytes(text, keepBytes).trimEnd()}${footer}` : trimToUtf8Bytes(text, maxBytes);
+	if (text.length > maxChars || Buffer.byteLength(text, "utf8") > maxBytes) {
+		const keepChars = maxChars - footer.length;
+		const keepBytes = maxBytes - Buffer.byteLength(footer, "utf8");
+		if (keepChars > 0 && keepBytes > 0) {
+			let head = clipAtCleanBoundary(text, keepChars);
+			if (Buffer.byteLength(head, "utf8") > keepBytes) head = trimToUtf8Bytes(head, keepBytes).trimEnd();
+			text = `${stripTrailingHighSurrogate(head)}${footer}`;
+		} else {
+			text = stripTrailingHighSurrogate(trimToUtf8Bytes(text.slice(0, maxChars), maxBytes));
+		}
 	}
 	return { text, truncated: true, totalBytes, shownBytes: Buffer.byteLength(text, "utf8"), totalLines, shownLines: countTextLines(text), ...(fullTextPath ? { fullTextPath } : {}) };
 }
