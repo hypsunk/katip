@@ -1,6 +1,6 @@
 import { createRequestPacer } from "./request-pacer.js";
 import { EUROPE_PMC_DOCS, EUROPE_PMC_REST_BASE, fetchEuropePmcJson, stripXmlTagsPreservingInequalities } from "./science-database-europepmc-http.js";
-import { requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
+import { ScienceDatabaseRequestError } from "./science-database-http.js";
 
 const preprintPacer = createRequestPacer();
 const PREPRINT_MIN_GAP_MS = 200;
@@ -18,7 +18,14 @@ const PREPRINT_API_BASE = "https://api.biorxiv.org";
 const DEFAULT_LIMIT = 5;
 // Dispatcher sayfalama penceresi en fazla 100 satır ister, dilimlemeyi kendisi yapar; bu yalnızca güvenlik tavanıdır.
 const MAX_LIMIT = 100;
-const REQUEST_TIMEOUT_MS = 25_000;
+// Keşif kanalının 22 sn'lik üst zaman aşımının altında tutulur; yavaş bioRxiv/medRxiv
+// istekleri dış kanal kesmesine çarpmadan istemci içinde temiz sonlanır.
+export const REQUEST_TIMEOUT_MS = 18_000;
+let requestTimeoutMs = REQUEST_TIMEOUT_MS;
+
+export function setPreprintRequestTimeoutForTests(ms?: number): void {
+	requestTimeoutMs = typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : REQUEST_TIMEOUT_MS;
+}
 const DEFAULT_WINDOW_DAYS = 60;
 const RECENT_COUNT_WINDOW_DAYS = 90;
 // Europe PMC tek istekte en fazla 1000 satır verir; üstü sessizce kırpılır.
@@ -121,33 +128,78 @@ function preprintEndpoint(path: string): URL {
 	return new URL(`${PREPRINT_API_BASE}${path}`);
 }
 
-async function fetchJson(url: URL, signal?: AbortSignal): Promise<unknown> {
-	return preprintPacer(PREPRINT_MIN_GAP_MS, async () => {
-		const response = await fetch(url, {
-			headers: {
-				accept: "application/json",
-				"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
-			},
-			signal: requestSignal(signal, REQUEST_TIMEOUT_MS),
-		});
-		if (!response.ok) {
-			void response.body?.cancel?.().catch(() => {});
-			throw new ScienceDatabaseRequestError(
-				`Ön baskı veri tabanı isteği başarısız: ${response.status} ${response.statusText}`,
-				response.status,
-			);
-		}
-		const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-		const trimmed = (await response.text()).trimStart();
-		if (contentType.includes("text/html") || trimmed.startsWith("<")) {
-			throw new ScienceDatabaseRequestError("Ön baskı veri tabanı JSON yerine HTML yanıtı döndürdü.", response.status);
-		}
-		try {
-			return JSON.parse(trimmed);
-		} catch {
-			throw new ScienceDatabaseRequestError("Ön baskı veri tabanı yanıtı geçerli JSON değil.", response.status);
-		}
-	});
+function throwIfAborted(signal?: AbortSignal): void {
+	if (!signal?.aborted) return;
+	if (signal.reason instanceof Error) throw signal.reason;
+	throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+}
+
+function createPreprintTimeoutError(timeoutMs: number, label: string): Error {
+	const duration = timeoutMs >= 1000
+		? `${(timeoutMs / 1000).toFixed(timeoutMs % 1000 === 0 ? 0 : 1)} sn`
+		: `${timeoutMs} ms`;
+	return new DOMException(`${label} isteği zaman aşımına uğradı (${duration}).`, "TimeoutError");
+}
+
+async function withTimeoutSignal<T>(
+	parentSignal: AbortSignal | undefined,
+	label: string,
+	run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	throwIfAborted(parentSignal);
+	const timeoutMs = requestTimeoutMs;
+	const controller = new AbortController();
+	let timedOut = false;
+	const onParentAbort = (): void => {
+		controller.abort(parentSignal!.reason ?? new DOMException("This operation was aborted", "AbortError"));
+	};
+	parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort(createPreprintTimeoutError(timeoutMs, label));
+	}, timeoutMs);
+	(timer as { unref?: () => void }).unref?.();
+	try {
+		return await run(controller.signal);
+	} catch (error) {
+		if (timedOut && !parentSignal?.aborted) throw createPreprintTimeoutError(timeoutMs, label);
+		throw error;
+	} finally {
+		clearTimeout(timer);
+		parentSignal?.removeEventListener("abort", onParentAbort);
+	}
+}
+
+async function fetchJson(url: URL, signal?: AbortSignal, label: PreprintServer | "ön baskı" = "ön baskı"): Promise<unknown> {
+	throwIfAborted(signal);
+	return preprintPacer(PREPRINT_MIN_GAP_MS, () =>
+		withTimeoutSignal(signal, label, async (effectiveSignal) => {
+			const response = await fetch(url, {
+				headers: {
+					accept: "application/json",
+					"user-agent": "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)",
+				},
+				signal: effectiveSignal,
+			});
+			if (!response.ok) {
+				void response.body?.cancel?.().catch(() => {});
+				throw new ScienceDatabaseRequestError(
+					`Ön baskı veri tabanı isteği başarısız: ${response.status} ${response.statusText}`,
+					response.status,
+				);
+			}
+			const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+			const trimmed = (await response.text()).trimStart();
+			if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+				throw new ScienceDatabaseRequestError("Ön baskı veri tabanı JSON yerine HTML yanıtı döndürdü.", response.status);
+			}
+			try {
+				return JSON.parse(trimmed);
+			} catch {
+				throw new ScienceDatabaseRequestError("Ön baskı veri tabanı yanıtı geçerli JSON değil.", response.status);
+			}
+		}),
+	);
 }
 
 function normalizePreprintDoi(query: string): string | undefined {
@@ -401,7 +453,7 @@ async function searchEuropePmcTopic(params: SearchParams, server: PreprintServer
 		pageSize: String(pageSize),
 		format: "json",
 	}).toString();
-	const payload = await fetchEuropePmcJson(url, params.signal);
+	const payload = await withTimeoutSignal(params.signal, server, (effectiveSignal) => fetchEuropePmcJson(url, effectiveSignal));
 	const hitCount = numberValue(payload.hitCount);
 	const rawResults = recordValue(payload.resultList).result;
 	if (hitCount === undefined || hitCount < 0 || !Array.isArray(rawResults)) throw new Error(TOPIC_ENVELOPE_MESSAGE);
@@ -481,7 +533,7 @@ async function fetchPreprintCollection(server: PreprintServer, doi: string | und
 	if (!doi && options.recentCount !== undefined) {
 		const range = resolveWindow(options);
 		const firstUrl = preprintEndpoint(`/details/${server}/${range.dateFrom}/${range.dateTo}/0/json${categorySuffix(options.category)}`);
-		const firstPayload = recordValue(await fetchJson(firstUrl, signal));
+		const firstPayload = recordValue(await fetchJson(firstUrl, signal, server));
 		const firstCollection = arrayValue(firstPayload.collection);
 		const total = totalFromMessage(messageValue(firstPayload), firstCollection.length);
 		const cursor = Math.max(total - options.recentCount, 0) + options.cursor;
@@ -494,7 +546,7 @@ async function fetchPreprintCollection(server: PreprintServer, doi: string | und
 		}
 		url = preprintEndpoint(`/details/${server}/${range.dateFrom}/${range.dateTo}/${cursor}/json${categorySuffix(options.category)}`);
 	}
-	const payload = recordValue(await fetchJson(url, signal));
+	const payload = recordValue(await fetchJson(url, signal, server));
 	const collection = arrayValue(payload.collection);
 	return {
 		collection,
@@ -518,7 +570,7 @@ async function searchFunderPreprints(params: SearchParams, server: PreprintServe
 	const range = resolveWindow(options);
 	const rorId = normalizeRorId(query, options);
 	const url = preprintEndpoint(`/funder/${server}/${range.dateFrom}/${range.dateTo}/${rorId}/${options.cursor}/json${categorySuffix(options.category)}`);
-	const payload = recordValue(await fetchJson(url, params.signal));
+	const payload = recordValue(await fetchJson(url, params.signal, server));
 	const collection = arrayValue(payload.collection);
 	const results: Array<Record<string, unknown>> = [];
 	for (let i = 0; i < collection.length && results.length < limit; i += 1) {
@@ -553,7 +605,7 @@ async function searchPublishedPreprints(params: SearchParams, server: PreprintSe
 	} else {
 		url = preprintEndpoint(`/pubs/${server}/${range.dateFrom}/${range.dateTo}/${options.cursor}/json`);
 	}
-	const payload = recordValue(await fetchJson(url, params.signal));
+	const payload = recordValue(await fetchJson(url, params.signal, server));
 	const collection = arrayValue(payload.collection);
 	const results = collection.slice(0, limit).map(normalizePublishedRecord);
 	return {
@@ -603,7 +655,7 @@ async function preprintStats(
 		? `/sum/${options.interval}/json`
 		: `/usage/${options.interval}/${server}/json`;
 	const url = preprintEndpoint(endpointPath);
-	const payload = recordValue(await fetchJson(url, signal));
+	const payload = recordValue(await fetchJson(url, signal, server));
 	const rowsKey = Object.keys(payload).find((key) => key !== "messages");
 	const rows = arrayValue(rowsKey ? payload[rowsKey] : []).map(recordValue).filter((row) => keepStatsRow(row, options.through));
 	return {

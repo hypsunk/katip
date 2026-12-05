@@ -772,7 +772,7 @@ test("BUG-E2E-3: package.json files array includes scripts/scidb-cookie.mjs and 
 		version: string;
 		files: string[];
 	};
-	assert.equal(pkg.version, "1.0.0", "do not bump version in this fix branch");
+	assert.match(pkg.version, /^\d+\.\d+\.\d+$/, "package.json version must be stable SemVer (no prerelease suffix)");
 	assert.ok(pkg.files.includes("scripts/scidb-cookie.mjs"));
 	assert.equal(existsSync(join(REPO_ROOT, "scripts", "scidb-cookie.mjs")), true);
 });

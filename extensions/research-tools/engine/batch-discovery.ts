@@ -298,6 +298,24 @@ async function runWithConcurrencyPool<T, R>(
 	return results;
 }
 
+function conciseOutcomeReason(rows: readonly CallOutcome[], fallback: string, maxChars = 120): string {
+	const counts = new Map<string, number>();
+	for (const item of rows) {
+		const text = cleanText(item.error).replace(/\.+$/u, "");
+		if (text) counts.set(text, (counts.get(text) ?? 0) + 1);
+	}
+	let primary = "";
+	let bestCount = 0;
+	for (const [text, count] of counts) {
+		if (count > bestCount) {
+			primary = text;
+			bestCount = count;
+		}
+	}
+	if (!primary) return fallback;
+	return primary.length <= maxChars ? primary : `${primary.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
 function summarizeChannelStats(
 	channels: ScienceDatabaseSource[],
 	callOutcomes: CallOutcome[],
@@ -307,23 +325,40 @@ function summarizeChannelStats(
 		const rows = callOutcomes.filter((item) => item.channel === channel && item.status !== "n/a");
 		if (rows.length === 0) return { channel, status: "n/a", returned: null, detail: skippedReasons.get(channel) ?? "çalıştırılmadı" };
 		const okRows = rows.filter((item) => item.status === "ok" || item.status === "empty");
+		const errorRows = rows.filter((item) => item.status === "error");
+		const blockedRows = rows.filter((item) => item.status === "blocked");
 		if (okRows.length === 0) {
-			const blockedRow = rows.find((item) => item.status === "blocked");
+			const isBlocked = blockedRows.length > 0;
+			const reason = conciseOutcomeReason(
+				isBlocked ? blockedRows : errorRows,
+				isBlocked ? "bot koruması / erişim engeli" : "servis hatası",
+				140,
+			);
+			let detail = reason;
+			if (rows.length > 1) {
+				detail = isBlocked
+					? `${blockedRows.length}/${rows.length} sorgu engellendi${errorRows.length > 0 ? `, ${errorRows.length} hata` : ""}: ${reason}`
+					: `${errorRows.length}/${rows.length} sorgu hata: ${reason}`;
+			}
 			return {
 				channel,
-				status: blockedRow ? "blocked" : "error",
+				status: isBlocked ? "blocked" : "error",
 				returned: 0,
-				detail: (blockedRow?.error ?? rows[0]?.error)?.slice(0, 140) || (blockedRow ? "bot koruması / erişim engeli" : "servis hatası"),
+				detail,
 			};
 		}
 		const returnedSum = okRows.reduce((sum, item) => sum + item.returned, 0);
 		const maxQueryTotal = okRows.reduce((max, item) => (typeof item.totalCount === "number" && item.totalCount > (max ?? -1) ? item.totalCount : max), undefined as number | undefined);
 		const safeTotalCount = maxQueryTotal !== undefined ? Math.max(maxQueryTotal, returnedSum) : undefined;
-		const hadError = rows.some((item) => item.status === "error");
-		const hadBlocked = rows.some((item) => item.status === "blocked");
 		const detailParts: string[] = [];
-		if (hadError) detailParts.push("kısmi hata ile tamamlandı");
-		else if (hadBlocked) detailParts.push("kısmi engel ile tamamlandı");
+		if (errorRows.length > 0) {
+			const reason = conciseOutcomeReason(errorRows, "servis hatası");
+			detailParts.push(`kısmi hata: ${errorRows.length}/${rows.length} sorgu — ${reason}`);
+		}
+		if (blockedRows.length > 0) {
+			const reason = conciseOutcomeReason(blockedRows, "bot koruması / erişim engeli");
+			detailParts.push(`kısmi engel: ${blockedRows.length}/${rows.length} sorgu — ${reason}`);
+		}
 		if (maxQueryTotal !== undefined && returnedSum > maxQueryTotal) {
 			detailParts.push(`${okRows.length} sorgu toplamı; tekil sorgu üst sınırı: ${maxQueryTotal}`);
 		}
@@ -488,21 +523,23 @@ function formatDiscoveryPreviewLines(records: readonly CanonicalRecord[], channe
 	if (records.length === 0) return lines;
 
 	const top = records.slice(0, 15);
-	const header = `Ön sıralanan ilk ${top.length}/${records.length} kayıt:`;
-	const previewLines: string[] = [header];
-	let usedBytes = Buffer.byteLength(lines.concat(header).join("\n"), "utf8");
+	const makeHeader = (shown: number) => `Ön sıralanan ilk ${shown}/${records.length} kayıt:`;
+	const prefixBytes = lines.length > 0 ? Buffer.byteLength(lines.join("\n"), "utf8") + 1 : 0;
+	const previewRows: string[] = [];
+	let rowsBytes = 0;
 	for (const rec of top) {
 		const year = rec.year ?? "yok";
 		const title = compactPreviewTitle(rec.title || "(başlıksız)");
 		const source = (rec.sources?.slice(0, 2).join(",")) || "-";
 		const idTag = rec.doi ? `doi:${rec.doi}` : rec.arxivId ? `arXiv:${rec.arxivId}` : rec.pmid ? `PMID:${rec.pmid}` : "-";
 		const row = `${rec.recordId}: ${year} | ${title} | ${source} | ${idTag}`;
-		const nextBytes = usedBytes + 1 + Buffer.byteLength(row, "utf8");
-		if (nextBytes > MAX_DISCOVERY_PREVIEW_BYTES) break;
-		previewLines.push(row);
-		usedBytes = nextBytes;
+		const nextRowsBytes = rowsBytes + 1 + Buffer.byteLength(row, "utf8");
+		const headerBytes = Buffer.byteLength(makeHeader(previewRows.length + 1), "utf8");
+		if (prefixBytes + headerBytes + nextRowsBytes > MAX_DISCOVERY_PREVIEW_BYTES) break;
+		previewRows.push(row);
+		rowsBytes = nextRowsBytes;
 	}
-	if (previewLines.length > 1) lines.push(...previewLines);
+	if (previewRows.length > 0) lines.push(makeHeader(previewRows.length), ...previewRows);
 	return lines;
 }
 
