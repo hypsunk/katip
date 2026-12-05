@@ -1,28 +1,13 @@
 // `katip kaynak` — model çağırmayan yerel referans kütüphanesi komutları.
 import { resolve } from "node:path";
 
-import {
-	type ReferenceIntegrityInput,
-	type ReferenceIntegrityReport,
-	type VerifyReferencesIntegrityOptions,
+import type {
+	ReferenceIntegrityInput,
+	ReferenceIntegrityReport,
+	VerifyReferencesIntegrityOptions,
 } from "../../scripts/lib/research/doi-integrity.mjs";
-import { verifySourcesGate } from "../../scripts/lib/research/verify-gate.mjs";
-import { withCliSpinner } from "../ui/cli-spinner.js";
-import { formatBibliography } from "../../scripts/lib/research/csl-formatter.mjs";
-import {
-	DEFAULT_REFERENCE_LIBRARY_RELATIVE,
-	formatReferenceEntry,
-	importReferencesToLibrary,
-	readReferenceLibrary,
-	resolveCitekeysInMarkdown,
-} from "../../scripts/lib/research/reference-library.mjs";
-import {
-	ResearchError,
-	readTextFile,
-	resolveWorkspacePath,
-	resolveWorkspaceRoot,
-	writeFileAtomicSync,
-} from "../../scripts/lib/research/workspace.mjs";
+
+const DEFAULT_REFERENCE_LIBRARY_RELATIVE = "outputs/.library/references.json";
 
 type CitationStyle = "apa" | "isnad" | "ieee" | "vancouver" | "numeric";
 
@@ -146,7 +131,9 @@ function parseOptionArgs(
 }
 
 function formatError(error: unknown): string {
-	if (error instanceof ResearchError) return `${error.code}: ${error.message}`;
+	if (error instanceof Error && error.name === "ResearchError" && "code" in error && typeof (error as { code?: unknown }).code === "string") {
+		return `${(error as { code: string }).code}: ${error.message}`;
+	}
 	return error instanceof Error ? error.message : String(error);
 }
 
@@ -168,6 +155,7 @@ export async function handleReferencesCommand(input: ReferencesCommandInput): Pr
 				writeError("Kullanım: katip kaynak ice-aktar <dosya.bib|.json> [--kutuphane <yol>]");
 				return 1;
 			}
+			const { importReferencesToLibrary } = await import("../../scripts/lib/research/reference-library.mjs");
 			const result = importReferencesToLibrary({
 				workspace,
 				inputPath: parsed.positional,
@@ -184,6 +172,7 @@ export async function handleReferencesCommand(input: ReferencesCommandInput): Pr
 			const parsed = parseOptionArgs(input.args, {
 				allowPositional: false, allowOutput: false, allowStyle: true, allowVerifyFlags: false,
 			});
+			const { formatReferenceEntry, readReferenceLibrary } = await import("../../scripts/lib/research/reference-library.mjs");
 			const library = readReferenceLibrary(workspace, parsed.libraryPath);
 			const target = parsed.libraryPath ?? DEFAULT_REFERENCE_LIBRARY_RELATIVE;
 			if (library.entries.length === 0) {
@@ -193,6 +182,7 @@ export async function handleReferencesCommand(input: ReferencesCommandInput): Pr
 			writeLine(`Toplam ${library.entries.length} kaynak (${target}):`);
 			const fmtOptions = parsed.style || parsed.locale ? { style: parsed.style, locale: parsed.locale } : undefined;
 			if (parsed.style && parsed.style !== "numeric") {
+				const { formatBibliography } = await import("../../scripts/lib/research/csl-formatter.mjs");
 				const bib = formatBibliography(library.entries, { style: parsed.style, locale: parsed.locale, nosort: true });
 				const textById = new Map(bib.entries.map((item) => [item.id.toLowerCase(), item.text]));
 				library.entries.forEach((entry, idx) => {
@@ -218,6 +208,13 @@ export async function handleReferencesCommand(input: ReferencesCommandInput): Pr
 				writeError("Kullanım: katip kaynak coz <belge.md> [--cikti <yol>] [--kutuphane <yol>] [--stil <apa|isnad|ieee|vancouver|numeric>] [--dil <tr-TR|en-US>]");
 				return 1;
 			}
+			const [
+				{ readReferenceLibrary, resolveCitekeysInMarkdown },
+				{ readTextFile, resolveWorkspacePath, resolveWorkspaceRoot, writeFileAtomicSync },
+			] = await Promise.all([
+				import("../../scripts/lib/research/reference-library.mjs"),
+				import("../../scripts/lib/research/workspace.mjs"),
+			]);
 			const workspaceRoot = resolveWorkspaceRoot(workspace);
 			const resolvedIn = resolveWorkspacePath({ workspaceRoot, target: parsed.positional, label: "belge", mustExist: true });
 			const resolvedOut = resolveWorkspacePath({ workspaceRoot, target: parsed.outputPath ?? parsed.positional, label: "çıktı belgesi", mustExist: false });
@@ -241,6 +238,11 @@ export async function handleReferencesCommand(input: ReferencesCommandInput): Pr
 			const parsed = parseOptionArgs(input.args, {
 				allowPositional: false, allowOutput: false, allowStyle: false, allowVerifyFlags: true,
 			});
+			const [{ readReferenceLibrary }, { verifySourcesGate }, { withCliSpinner }] = await Promise.all([
+				import("../../scripts/lib/research/reference-library.mjs"),
+				import("../../scripts/lib/research/verify-gate.mjs"),
+				import("../ui/cli-spinner.js"),
+			]);
 			const library = readReferenceLibrary(workspace, parsed.libraryPath);
 			const gate = await withCliSpinner("Kaynak bütünlüğü doğrulanıyor", ({ update }) =>
 				verifySourcesGate(library.entries, {

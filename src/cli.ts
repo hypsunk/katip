@@ -7,20 +7,21 @@ import { fileURLToPath } from "node:url";
 import { ensureKatipAgentDir } from "./bootstrap/home.js";
 import { ensureKatipHome, getDefaultSessionDir, getKatipAgentDir, getKatipHome } from "./config/paths.js";
 import { loadCliEnv, type ProjectEnvContext } from "./config/env-file.js";
-import { launchPiChat, runPi } from "./pi/launch.js";
 import {
 	canSkipModelRuntimeValidationFast,
 	getCurrentModelSpecFast,
+	getCurrentModelSpecFromSettings,
 	getModelsJsonPathFast,
 	hasCompletedSetupFast,
 	isKatipSettingsUpToDateFast,
+	isLocalModelProviderFast,
+	isRecord,
 	normalizeThinkingLevel,
+	readModelsJsonFast,
 	readSettingsJsonFast,
 	type ThinkingLevel,
 } from "./pi/settings-fast.js";
 import { BUNDLED_PI_PACKAGES, buildPiEnv, findWindowsBash, WINDOWS_BASH_MISSING_NOTICE, type PiRuntimeOptions } from "./pi/runtime.js";
-import { getConfiguredServiceTier, normalizeServiceTier, setConfiguredServiceTier } from "./model/service-tier.js";
-import { providerNeedsCapabilities } from "./model/models-json.js";
 import {
 	parseKatipArgs,
 	resolveFiniteResearchCommand,
@@ -119,9 +120,10 @@ export async function runBundledAlphaCli(appRoot: string, args: string[], option
 async function handleAlphaCommand(action: string | undefined): Promise<void> {
 	const {
 		getUserName: getAlphaUserName,
+		getValidToken: getValidAlphaToken,
 		login: loginAlpha,
 		logout: logoutAlpha,
-	} = await import("@companion-ai/alpha-hub/lib");
+	} = await import("@companion-ai/alpha-hub/lib/auth");
 
 	if (action === "login") {
 		const result = await loginAlpha();
@@ -143,10 +145,7 @@ async function handleAlphaCommand(action: string | undefined): Promise<void> {
 	}
 
 	if (!action || action === "status") {
-		const [{ getValidToken: getValidAlphaToken }, { verifyAlphaAuthStatus }] = await Promise.all([
-			import("@companion-ai/alpha-hub/lib/auth"),
-			import("./alpha-auth-status.js"),
-		]);
+		const { verifyAlphaAuthStatus } = await import("./alpha-auth-status.js");
 		const status = await verifyAlphaAuthStatus({ getValidToken: getValidAlphaToken });
 		if (status.authenticated) {
 			const name = status.name ?? getAlphaUserName();
@@ -200,6 +199,7 @@ async function handleModelCommand(subcommand: string | undefined, args: string[]
 	}
 
 	if (subcommand === "katman") {
+		const { getConfiguredServiceTier, normalizeServiceTier, setConfiguredServiceTier } = await import("./model/service-tier.js");
 		const requested = args[0];
 		if (!requested) {
 			console.log(getConfiguredServiceTier(katipSettingsPath) ?? "ayarlanmamış");
@@ -223,14 +223,7 @@ async function handleModelCommand(subcommand: string | undefined, args: string[]
 	}
 
 	if (subcommand === "yardim") {
-		const [{ printHelpLine }, { printSection }] = await Promise.all([
-			import("./commands/help.js"),
-			import("./ui/terminal.js"),
-		]);
-		printSection("Model Yönetimi");
-		for (const command of cliCommandSections.find((section) => section.title === "Model Yönetimi")?.commands ?? []) {
-			printHelpLine(command.usage, command.description);
-		}
+		await printModelHelp();
 		return;
 	}
 
@@ -257,9 +250,24 @@ async function handleUpdateCommand(piOptions: PiRuntimeOptions, source?: string)
 	}
 }
 
-async function handlePackagesCommand(subcommand: string | undefined, args: string[], piOptions: PiRuntimeOptions): Promise<void> {
+async function printModelHelp(): Promise<void> {
+	const [{ printHelpLine }, { printSection }] = await Promise.all([
+		import("./commands/help.js"),
+		import("./ui/terminal-core.js"),
+	]);
+	printSection("Model Yönetimi");
+	for (const command of cliCommandSections.find((section) => section.title === "Model Yönetimi")?.commands ?? []) {
+		printHelpLine(command.usage, command.description);
+	}
+}
+
+async function handlePackagesCommand(
+	subcommand: string | undefined,
+	args: string[],
+	piOptions: PiRuntimeOptions,
+	preloadedSettings?: Record<string, unknown>,
+): Promise<void> {
 	const [
-		{ SettingsManager },
 		{
 			installPiPackage,
 			listOptionalPackagePresets,
@@ -267,23 +275,36 @@ async function handlePackagesCommand(subcommand: string | undefined, args: strin
 			removePiPackage,
 			resolvePackageSource,
 		},
-		{ printInfo, printPanel, printSection },
+		{ printInfo, printSection, tryPrintSimplePanel },
 	] = await Promise.all([
-		import("@earendil-works/pi-coding-agent"),
 		import("./pi/packages.js"),
-		import("./ui/terminal.js"),
+		import("./ui/terminal-core.js"),
 	]);
 
+	const settingsPath = resolve(piOptions.katipAgentDir, "settings.json");
+	const fastSettings = preloadedSettings ?? readSettingsJsonFast(settingsPath);
+	let packageEntries: unknown[];
+	if (fastSettings !== undefined) {
+		packageEntries = Array.isArray(fastSettings.packages) ? fastSettings.packages : [];
+	} else if (existsSync(settingsPath)) {
+		const { SettingsManager } = await import("@earendil-works/pi-coding-agent");
+		packageEntries = SettingsManager.create(process.cwd(), piOptions.katipAgentDir, { projectTrusted: false }).getPackages();
+	} else {
+		packageEntries = [];
+	}
 	const configuredSources = new Set(
-		SettingsManager.create(process.cwd(), piOptions.katipAgentDir, { projectTrusted: false })
-			.getPackages()
-			.map((entry) => (typeof entry === "string" ? entry : entry.source)),
+		packageEntries
+			.map((entry) => (typeof entry === "string" ? entry : isRecord(entry) && typeof entry.source === "string" ? entry.source : undefined))
+			.filter((source): source is string => Boolean(source)),
 	);
 
 	if (!subcommand || subcommand === "liste") {
-		printPanel("KATIP Paketleri", [
-			"Temel paketler KATIP ile birlikte gelir ve onunla güncellenir.",
-		]);
+		const panelTitle = "KATIP Paketleri";
+		const panelLines = ["Temel paketler KATIP ile birlikte gelir ve onunla güncellenir."];
+		if (!tryPrintSimplePanel(panelTitle, panelLines)) {
+			const { printPanel } = await import("./ui/terminal.js");
+			printPanel(panelTitle, panelLines);
+		}
 		printSection("Temel Paketler");
 		for (const name of BUNDLED_PI_PACKAGES) {
 			printInfo(name);
@@ -449,6 +470,7 @@ export async function shouldRunInteractiveSetup(
 	currentModelSpec: string | undefined,
 	isInteractiveTerminal: boolean,
 	authPath: string,
+	fastOptions?: { setupCompleted?: boolean; modelsJson?: Record<string, unknown> | null | undefined },
 ): Promise<boolean> {
 	if (explicitModelSpec || !isInteractiveTerminal) {
 		return false;
@@ -456,7 +478,7 @@ export async function shouldRunInteractiveSetup(
 	if (!currentModelSpec) {
 		return true;
 	}
-	if (canSkipModelRuntimeValidationFast(currentModelSpec, authPath)) {
+	if (canSkipModelRuntimeValidationFast(currentModelSpec, authPath, process.env, fastOptions)) {
 		return false;
 	}
 
@@ -492,7 +514,6 @@ function reportSetupResult(completed: boolean): Promise<void> {
 export async function main(): Promise<void> {
 	const here = dirname(fileURLToPath(import.meta.url));
 	const appRoot = resolve(here, "..");
-	const katipVersion = loadPackageVersion(appRoot).version;
 	const rawArgs = process.argv.slice(2);
 	// Alpha ve alt komut passthrough kendi bayraklarını taşır; strict ayrıştırıcıyı atlar.
 	const alphaPassthrough = resolveAlphaPassthroughArgs(rawArgs);
@@ -512,7 +533,7 @@ export async function main(): Promise<void> {
 	);
 	if (subcommandPassthrough && subcommandPassthrough.command !== "docx") {
 		if (subcommandPassthrough.command === "arastirma") {
-			const { runResearchCommand } = await import("./commands/research.js");
+			const { runResearchCommand } = await import("./commands/research-cli.js");
 			process.exitCode = await runResearchCommand({
 				subcommand: subcommandPassthrough.subcommand,
 				args: subcommandPassthrough.args,
@@ -537,7 +558,7 @@ export async function main(): Promise<void> {
 		// Sonlu, model çağırmayan yol: ayar ve Pi başlatma uygulanmaz.
 		const finite = resolveFiniteResearchCommand(parsedArgs);
 		if (finite) {
-			const { runResearchCommand } = await import("./commands/research.js");
+			const { runResearchCommand } = await import("./commands/research-cli.js");
 			process.exitCode = await runResearchCommand({
 				...finite,
 				settingsPath: resolve(getKatipAgentDir(), "settings.json"),
@@ -546,7 +567,7 @@ export async function main(): Promise<void> {
 			return;
 		}
 	}
-	await runMain({ here, appRoot, katipVersion: katipVersion, parsedArgs, subcommandPassthrough, projectEnv });
+	await runMain({ here, appRoot, alphaPassthrough, parsedArgs, subcommandPassthrough, projectEnv });
 }
 
 async function resolveSessionDir(
@@ -555,18 +576,23 @@ async function resolveSessionDir(
 	katipAgentDir: string,
 	katipSettingsPath: string,
 	cliSessionDir: string | undefined,
+	preloadedGlobalSettings?: Record<string, unknown>,
 ): Promise<string> {
 	const explicit = cliSessionDir ?? process.env.PI_CODING_AGENT_SESSION_DIR;
 	if (explicit) return resolve(workingDir, explicit);
 	const projectSettingsPath = resolve(workingDir, ".pi", "settings.json");
 	if (existsSync(projectSettingsPath)) {
-		const { SettingsManager } = await import("@earendil-works/pi-coding-agent");
-		return resolve(
-			workingDir,
-			SettingsManager.create(workingDir, katipAgentDir).getSessionDir() ?? getDefaultSessionDir(katipHome),
-		);
+		const projectSettings = readSettingsJsonFast(projectSettingsPath);
+		// Skip importing Pi's SettingsManager when strict JSON parses cleanly and defines no sessionDir.
+		if (projectSettings === undefined || typeof projectSettings.sessionDir === "string") {
+			const { SettingsManager } = await import("@earendil-works/pi-coding-agent");
+			return resolve(
+				workingDir,
+				SettingsManager.create(workingDir, katipAgentDir).getSessionDir() ?? getDefaultSessionDir(katipHome),
+			);
+		}
 	}
-	const globalSettings = readSettingsJsonFast(katipSettingsPath);
+	const globalSettings = preloadedGlobalSettings ?? readSettingsJsonFast(katipSettingsPath);
 	const configured = typeof globalSettings?.sessionDir === "string" ? globalSettings.sessionDir : undefined;
 	return resolve(workingDir, configured ?? getDefaultSessionDir(katipHome));
 }
@@ -577,34 +603,45 @@ async function ensureKatipSettingsIfNeeded(
 	appRoot: string,
 	defaultThinkingLevel: ThinkingLevel,
 	katipAuthPath: string,
-): Promise<void> {
-	if (isKatipSettingsUpToDateFast(katipSettingsPath, bundledSettingsPath, appRoot, defaultThinkingLevel, katipAuthPath)) {
-		return;
+	preloadedCurrent?: Record<string, unknown>,
+): Promise<boolean> {
+	if (isKatipSettingsUpToDateFast(katipSettingsPath, bundledSettingsPath, appRoot, defaultThinkingLevel, katipAuthPath, preloadedCurrent)) {
+		return false;
 	}
 	const { ensureKatipSettings } = await import("./pi/settings.js");
 	await ensureKatipSettings(katipSettingsPath, bundledSettingsPath, appRoot, defaultThinkingLevel, katipAuthPath);
+	return true;
+}
+
+function providerNeedsCapabilitiesInObject(modelsJson: Record<string, unknown> | null, providerId: string): boolean {
+	if (!modelsJson || !isRecord(modelsJson.providers)) return false;
+	const provider = modelsJson.providers[providerId];
+	const models = isRecord(provider) ? provider.models : undefined;
+	if (!Array.isArray(models) || models.length === 0) return false;
+	return models.some((model) => !model || typeof model !== "object" || !("reasoning" in model));
 }
 
 async function runMain(input: {
 	here: string;
 	appRoot: string;
-	katipVersion: string | undefined;
+	alphaPassthrough?: AlphaPassthroughArgs;
 	parsedArgs?: KatipCliArgs;
 	subcommandPassthrough?: SubcommandPassthroughArgs | null;
 	projectEnv: ProjectEnvContext;
 }): Promise<void> {
-	const { appRoot, katipVersion: katipVersion } = input;
-	const bundledSettingsPath = resolve(appRoot, ".katip", "settings.json");
-	const katipHome = getKatipHome();
-	const katipAgentDir = getKatipAgentDir(katipHome);
-
-	ensureKatipHome(katipHome);
-	ensureKatipAgentDir(appRoot, katipAgentDir);
+	const { appRoot } = input;
 
 	if (input.subcommandPassthrough?.command === "docx") {
+		const katipHome = getKatipHome();
+		const katipAgentDir = getKatipAgentDir(katipHome);
+		const sub = input.subcommandPassthrough.subcommand;
+		if (sub && sub !== "yardim" && sub !== "--help" && sub !== "-h") {
+			ensureKatipHome(katipHome);
+			ensureKatipAgentDir(appRoot, katipAgentDir);
+		}
 		const { handleDocxCommand } = await import("./commands/docx.js");
 		process.exitCode = await handleDocxCommand({
-			subcommand: input.subcommandPassthrough.subcommand,
+			subcommand: sub,
 			args: input.subcommandPassthrough.args,
 			cwd: resolve(input.subcommandPassthrough.cwd ?? process.cwd()),
 			settingsPath: resolve(katipAgentDir, "settings.json"),
@@ -613,8 +650,7 @@ async function runMain(input: {
 		return;
 	}
 
-	const rawArgs = process.argv.slice(2);
-	const alphaPassthrough = resolveAlphaPassthroughArgs(rawArgs);
+	const alphaPassthrough = input.alphaPassthrough;
 	if (alphaPassthrough && alphaPassthrough.args[0] !== "status") {
 		await runBundledAlphaCli(appRoot, alphaPassthrough.args, { cwd: alphaPassthrough.cwd });
 		return;
@@ -622,6 +658,7 @@ async function runMain(input: {
 
 	const resolvedArgs = input.parsedArgs ?? parseKatipArgs(process.argv.slice(2));
 	const { values, positionals } = resolvedArgs;
+	const [command, ...rest] = positionals;
 
 	if (values.help) {
 		const { isFullHelpRequested, printHelp } = await import("./commands/help.js");
@@ -630,6 +667,7 @@ async function runMain(input: {
 	}
 
 	if (values.version) {
+		const katipVersion = loadPackageVersion(appRoot).version;
 		if (katipVersion) {
 			console.log(katipVersion);
 			return;
@@ -637,25 +675,73 @@ async function runMain(input: {
 		throw new Error("Kurulu KATIP sürümü belirlenemedi.");
 	}
 
+	if (!values.export && !values["alpha-login"] && !values["alpha-logout"] && !values["alpha-status"] && values.devam === undefined) {
+		if (command && Object.hasOwn(REMOVED_COMMANDS, command)) {
+			console.error(`\`katip ${command}\` komutu artık kullanılamıyor. Geçerli komutları görmek için \`katip yardim\` komutunu çalıştırın.`);
+			process.exitCode = 1;
+			return;
+		}
+		if (command === "yardim") {
+			const { isFullHelpRequested, printHelp } = await import("./commands/help.js");
+			printHelp(appRoot, { showAll: isFullHelpRequested(values, rest) });
+			return;
+		}
+		if (command === "model" && rest[0] === "yardim") {
+			await printModelHelp();
+			return;
+		}
+	}
+
+	const bundledSettingsPath = resolve(appRoot, ".katip", "settings.json");
+	const katipHome = getKatipHome();
+	const katipAgentDir = getKatipAgentDir(katipHome);
+	ensureKatipHome(katipHome);
+	ensureKatipAgentDir(appRoot, katipAgentDir);
+
 	const workingDir = resolve(values.cwd ?? process.cwd());
 	const katipSettingsPath = resolve(katipAgentDir, "settings.json");
 	const katipAuthPath = resolve(katipAgentDir, "auth.json");
+	let cachedSettings = readSettingsJsonFast(katipSettingsPath);
 	// Pi's order: --session-dir, then PI_CODING_AGENT_SESSION_DIR, then the sessionDir
 	// setting; KATIP's own default comes last.
-	const sessionDir = await resolveSessionDir(workingDir, katipHome, katipAgentDir, katipSettingsPath, values["session-dir"]);
+	const sessionDir = await resolveSessionDir(workingDir, katipHome, katipAgentDir, katipSettingsPath, values["session-dir"], cachedSettings);
 	const { defaultThinkingLevel, launchThinkingLevel } = resolveThinkingConfig(values.thinking ?? process.env.KATIP_THINKING);
+	const getKatipVersion = (() => {
+		let loaded: string | undefined;
+		let done = false;
+		return () => {
+			if (!done) {
+				loaded = loadPackageVersion(appRoot).version;
+				done = true;
+			}
+			return loaded;
+		};
+	})();
 	const piOptions: PiRuntimeOptions = {
 		appRoot,
 		workingDir,
 		sessionDir,
 		katipAgentDir: katipAgentDir,
-		katipVersion: katipVersion,
+		get katipVersion() {
+			return getKatipVersion();
+		},
 		projectEnv: input.projectEnv,
 	};
 
-	await ensureKatipSettingsIfNeeded(katipSettingsPath, bundledSettingsPath, appRoot, defaultThinkingLevel, katipAuthPath);
+	const settingsRewritten = await ensureKatipSettingsIfNeeded(
+		katipSettingsPath,
+		bundledSettingsPath,
+		appRoot,
+		defaultThinkingLevel,
+		katipAuthPath,
+		cachedSettings,
+	);
+	if (settingsRewritten) {
+		cachedSettings = readSettingsJsonFast(katipSettingsPath);
+	}
 
 	if (values.export) {
+		const { runPi } = await import("./pi/launch.js");
 		process.exitCode = await runPi(piOptions, ["--export", values.export, ...positionals], buildPiEnv(piOptions));
 		return;
 	}
@@ -675,7 +761,6 @@ async function runMain(input: {
 		return;
 	}
 
-	const [command, ...rest] = positionals;
 	if (command && Object.hasOwn(REMOVED_COMMANDS, command)) {
 		console.error(`\`katip ${command}\` komutu artık kullanılamıyor. Geçerli komutları görmek için \`katip yardim\` komutunu çalıştırın.`);
 		process.exitCode = 1;
@@ -779,7 +864,7 @@ async function runMain(input: {
 	}
 
 	if (command === "paketler") {
-		await handlePackagesCommand(rest[0], rest.slice(1), piOptions);
+		await handlePackagesCommand(rest[0], rest.slice(1), piOptions, cachedSettings);
 		return;
 	}
 
@@ -799,12 +884,15 @@ async function runMain(input: {
 
 	const requestedExplicitModelSpec = values.model ?? process.env.KATIP_MODEL;
 	let explicitModelSpec = requestedExplicitModelSpec;
-	const explicitServiceTier = normalizeServiceTier(values["service-tier"] ?? process.env.KATIP_SERVICE_TIER);
+	const rawServiceTier = values["service-tier"] ?? process.env.KATIP_SERVICE_TIER;
+	const explicitServiceTier = rawServiceTier
+		? (await import("./model/service-tier.js")).normalizeServiceTier(rawServiceTier)
+		: undefined;
 	const mode = values.mode;
 	if (mode !== undefined && mode !== "text" && mode !== "json" && mode !== "rpc") {
 		throw new Error("Bilinmeyen kip. text, json veya rpc kullanın.");
 	}
-	if ((values["service-tier"] ?? process.env.KATIP_SERVICE_TIER) && !explicitServiceTier) {
+	if (rawServiceTier && !explicitServiceTier) {
 		throw new Error("Bilinmeyen hizmet katmanı. auto, default, flex, priority veya standard_only kullanın.");
 	}
 	if (explicitServiceTier) {
@@ -828,14 +916,26 @@ async function runMain(input: {
 		explicitModelSpec = canonicalModelSpec;
 	}
 
-	const workflowCommandNames = new Set(readPromptSpecs(appRoot).filter((s) => s.topLevelCli).map((s) => s.name));
 	const effectiveCommand = resume ? resume.workflow : command;
+	const needsWorkflowLookup = Boolean(effectiveCommand && effectiveCommand !== "sohbet" && !values.prompt);
+	const workflowCommandNames = needsWorkflowLookup
+		? new Set(readPromptSpecs(appRoot).filter((s) => s.topLevelCli).map((s) => s.name))
+		: new Set<string>();
 	const resumeRest = resume ? ["--devam", resume.slug] : rest;
 	const workflowRest = appendWorkflowFlagPositionals(effectiveCommand, resumeRest, values);
 	const promptOptions = resolvePiPromptOptions(effectiveCommand, workflowRest, values.prompt, workflowCommandNames);
 	const promptGiven = Boolean(promptOptions.oneShotPrompt || promptOptions.initialPrompt);
-	const currentModelSpec = getCurrentModelSpecFast(katipSettingsPath);
+	const currentModelSpec = getCurrentModelSpecFromSettings(cachedSettings);
 	const interactiveTerminal = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+	let cachedModelsJson: Record<string, unknown> | null | undefined;
+	let modelsJsonLoaded = false;
+	const getCachedModelsJson = () => {
+		if (!modelsJsonLoaded) {
+			cachedModelsJson = readModelsJsonFast(katipAuthPath);
+			modelsJsonLoaded = true;
+		}
+		return cachedModelsJson;
+	};
 	// The first interactive launch offers the full review once; every later
 	// launch only repairs a broken model.
 	const plainSession =
@@ -847,7 +947,8 @@ async function runMain(input: {
 		!values.resume &&
 		!values.session &&
 		!values.fork;
-	if (plainSession && interactiveTerminal && !hasCompletedSetupFast(katipAuthPath)) {
+	const setupCompleted = interactiveTerminal ? hasCompletedSetupFast(katipAuthPath) : undefined;
+	if (plainSession && interactiveTerminal && !setupCompleted) {
 		const { runSetup } = await import("./setup/setup.js");
 		await runSetup({
 			settingsPath: katipSettingsPath,
@@ -877,7 +978,14 @@ async function runMain(input: {
 			return;
 		}
 		await ensureKatipSettingsIfNeeded(katipSettingsPath, bundledSettingsPath, appRoot, defaultThinkingLevel, katipAuthPath);
-	} else if (await shouldRunInteractiveSetup(explicitModelSpec, currentModelSpec, interactiveTerminal, katipAuthPath)) {
+		cachedSettings = readSettingsJsonFast(katipSettingsPath);
+		modelsJsonLoaded = false;
+	} else if (
+		await shouldRunInteractiveSetup(explicitModelSpec, currentModelSpec, interactiveTerminal, katipAuthPath, {
+			setupCompleted,
+			modelsJson: interactiveTerminal && !explicitModelSpec && currentModelSpec ? getCachedModelsJson() : undefined,
+		})
+	) {
 		const { runSetup } = await import("./setup/setup.js");
 		await runSetup({
 			settingsPath: katipSettingsPath,
@@ -897,14 +1005,21 @@ async function runMain(input: {
 			return;
 		}
 		await ensureKatipSettingsIfNeeded(katipSettingsPath, bundledSettingsPath, appRoot, defaultThinkingLevel, katipAuthPath);
+		cachedSettings = readSettingsJsonFast(katipSettingsPath);
+		modelsJsonLoaded = false;
 	}
-	if (!explicitModelSpec && mode !== "rpc" && !(process.stdin.isTTY && process.stdout.isTTY)) {
-		const { getAuthenticatedModelRecords } = await import("./model/catalog.js");
-		if ((await getAuthenticatedModelRecords(katipAuthPath)).length === 0) {
-			const { noModelMessage } = await import("./setup/prompts.js");
-			console.error(noModelMessage(promptGiven));
-			process.exitCode = 1;
-			return;
+	if (!explicitModelSpec && mode !== "rpc" && !interactiveTerminal) {
+		const canSkip = canSkipModelRuntimeValidationFast(currentModelSpec, katipAuthPath, process.env, {
+			modelsJson: currentModelSpec ? getCachedModelsJson() : undefined,
+		});
+		if (!canSkip) {
+			const { getAuthenticatedModelRecords } = await import("./model/catalog.js");
+			if ((await getAuthenticatedModelRecords(katipAuthPath)).length === 0) {
+				const { noModelMessage } = await import("./setup/prompts.js");
+				console.error(noModelMessage(promptGiven));
+				process.exitCode = 1;
+				return;
+			}
 		}
 	}
 
@@ -919,46 +1034,63 @@ async function runMain(input: {
 	];
 	let preLaunchNotice: string | undefined;
 	if (effectiveCommand && workflowCommandNames.has(effectiveCommand) && mode !== "rpc" && mode !== "json" && process.stdout.isTTY) {
-		const effectiveSpec = explicitModelSpec ?? getCurrentModelSpecFast(katipSettingsPath);
+		const effectiveSpec = explicitModelSpec ?? getCurrentModelSpecFromSettings(cachedSettings);
 		const providerId = effectiveSpec?.split("/")[0] ?? "";
 		if (effectiveSpec) {
-			const { isLocalModelProvider } = await import("./model/custom-provider-setup.js");
-			if (await isLocalModelProvider(katipAuthPath, providerId)) {
+			const fastLocal = isLocalModelProviderFast(katipAuthPath, providerId, getCachedModelsJson());
+			const isLocal = fastLocal !== undefined
+				? fastLocal
+				: await (await import("./model/custom-provider-setup.js")).isLocalModelProvider(katipAuthPath, providerId);
+			if (isLocal) {
 				preLaunchNotice = buildLocalModelWorkflowNotice(effectiveSpec, effectiveCommand);
 			}
 		}
 	}
+	let windowsBash: { path: string; addDir?: string } | null | undefined;
 	if (process.platform === "win32" && mode !== "rpc" && mode !== "json" && process.stdout.isTTY) {
-		const globalSettings = readSettingsJsonFast(katipSettingsPath);
-		const configuredShellPath = typeof globalSettings?.shellPath === "string" ? globalSettings.shellPath : undefined;
-		if (!configuredShellPath && !findWindowsBash()) {
-			preLaunchNotice = [preLaunchNotice, WINDOWS_BASH_MISSING_NOTICE].filter(Boolean).join("\n");
+		const configuredShellPath = typeof cachedSettings?.shellPath === "string" ? cachedSettings.shellPath : undefined;
+		if (!configuredShellPath) {
+			windowsBash = findWindowsBash() ?? null;
+			if (!windowsBash) {
+				preLaunchNotice = [preLaunchNotice, WINDOWS_BASH_MISSING_NOTICE].filter(Boolean).join("\n");
+			}
 		}
 	}
 
 	// Eski models.json kayıtları Evren'in düşünme yeteneğini taşımaz; bir kez
 	// arka planda sessizce tazele ki etkileşimli açılışı ağ isteğiyle kilitlemesin.
-	if (mode !== "rpc" && mode !== "json" && providerNeedsCapabilities(getModelsJsonPathFast(katipAuthPath), "evren")) {
-		void import("./model/evren.js")
-			.then(({ refreshEvrenCapabilities }) => refreshEvrenCapabilities(katipAuthPath))
-			.catch(() => {});
+	if (mode !== "rpc" && mode !== "json") {
+		const modelsSnapshot = getCachedModelsJson();
+		const needsEvrenRefresh = modelsSnapshot !== undefined
+			? providerNeedsCapabilitiesInObject(modelsSnapshot, "evren")
+			: (await import("./model/models-json.js")).providerNeedsCapabilities(getModelsJsonPathFast(katipAuthPath), "evren");
+		if (needsEvrenRefresh) {
+			void import("./model/evren.js")
+				.then(({ refreshEvrenCapabilities }) => refreshEvrenCapabilities(katipAuthPath))
+				.catch(() => {});
+		}
 	}
 
 	if (values["no-splash"]) process.env.KATIP_NO_SPLASH = "1";
 	if (values["no-anim"]) process.env.KATIP_NO_ANIM = "1";
 
-	await launchPiChat({
-		...piOptions,
-		mode,
-		thinkingLevel: launchThinkingLevel,
-		explicitModelSpec,
-		// ACP adapters such as pi-acp pass --no-themes with --mode rpc.
-		piArgs: [
-			...piArgs,
-			...(values["no-themes"] ? ["--no-themes"] : []),
-			...(values["tui-mode"] ? ["--tui-mode", values["tui-mode"]] : []),
-		],
-		preLaunchNotice,
-		...promptOptions,
-	});
+	const { launchPiChat } = await import("./pi/launch.js");
+	await launchPiChat(
+		{
+			...piOptions,
+			katipVersion: getKatipVersion(),
+			mode,
+			thinkingLevel: launchThinkingLevel,
+			explicitModelSpec,
+			// ACP adapters such as pi-acp pass --no-themes with --mode rpc.
+			piArgs: [
+				...piArgs,
+				...(values["no-themes"] ? ["--no-themes"] : []),
+				...(values["tui-mode"] ? ["--tui-mode", values["tui-mode"]] : []),
+			],
+			preLaunchNotice,
+			...promptOptions,
+		},
+		{ cachedSettings, windowsBash },
+	);
 }

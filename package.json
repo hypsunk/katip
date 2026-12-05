@@ -54,7 +54,7 @@
   ],
   "scripts": {
     "preinstall": "node ./scripts/check-node-version.mjs",
-    "build": "tsc -p tsconfig.build.json && node ./scripts/build-extensions.mjs",
+    "build": "node ./scripts/build-extensions.mjs --with-tsc",
     "build:native-bundle": "node ./scripts/build-native-bundle.mjs",
     "dev": "tsx src/index.ts",
     "prepack": "node ./scripts/clean-publish-artifacts.mjs && npm run build",

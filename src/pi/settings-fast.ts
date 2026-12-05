@@ -1,10 +1,11 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { parseJsonText } from "../config/json-file.js";
 import { getKatipStateDir } from "../config/paths.js";
 import { PI_PROVIDER_ENV_HINTS } from "../model/api-key-providers.js";
+import { magpieBaseUrl } from "../model/magpie.js";
 import { migrateBareEnvApiKeys } from "../model/models-json.js";
 import {
 	BUNDLED_PI_PACKAGES,
@@ -85,7 +86,6 @@ export function readConfigObject(path: string, label: string): { source: string;
 }
 
 export function readSettingsJsonFast(settingsPath: string): Record<string, unknown> | undefined {
-	if (!existsSync(settingsPath)) return undefined;
 	try {
 		const parsed = parseJsonText(readFileSync(settingsPath, "utf8"));
 		return isRecord(parsed) ? parsed : undefined;
@@ -94,17 +94,19 @@ export function readSettingsJsonFast(settingsPath: string): Record<string, unkno
 	}
 }
 
-export function getCurrentModelSpecFast(settingsPath: string): string | undefined {
-	const settings = readSettingsJsonFast(settingsPath);
+export function getCurrentModelSpecFromSettings(settings: Record<string, unknown> | undefined): string | undefined {
 	const provider = typeof settings?.defaultProvider === "string" ? settings.defaultProvider : undefined;
 	const model = typeof settings?.defaultModel === "string" ? settings.defaultModel : undefined;
 	return provider && model ? `${provider}/${model}` : undefined;
 }
 
+export function getCurrentModelSpecFast(settingsPath: string): string | undefined {
+	return getCurrentModelSpecFromSettings(readSettingsJsonFast(settingsPath));
+}
+
 export function hasCompletedSetupFast(authPath: string): boolean {
 	try {
 		const markerPath = resolve(getKatipStateDir(resolve(dirname(authPath), "..")), "setup.json");
-		if (!existsSync(markerPath)) return false;
 		const parsed = parseJsonText(readFileSync(markerPath, "utf8"));
 		return isRecord(parsed) && parsed.completed === true;
 	} catch {
@@ -116,18 +118,40 @@ export function getModelsJsonPathFast(authPath: string): string {
 	return resolve(dirname(authPath), "models.json");
 }
 
+type ManifestCacheEntry = { mtimeMs: number; size: number; name?: string; piExtensions: string[] };
+const manifestCache = new Map<string, ManifestCacheEntry>();
+
+function readManifestCached(manifestPath: string): ManifestCacheEntry | undefined {
+	try {
+		const st = statSync(manifestPath);
+		const prev = manifestCache.get(manifestPath);
+		if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+			return prev;
+		}
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+			name?: unknown;
+			pi?: { extensions?: unknown };
+		};
+		const rawEntries = Array.isArray(manifest.pi?.extensions) ? manifest.pi.extensions : [];
+		const entry: ManifestCacheEntry = {
+			mtimeMs: st.mtimeMs,
+			size: st.size,
+			name: typeof manifest.name === "string" ? manifest.name : undefined,
+			piExtensions: rawEntries.filter((item): item is string => typeof item === "string" && item.length > 0),
+		};
+		manifestCache.set(manifestPath, entry);
+		return entry;
+	} catch {
+		return undefined;
+	}
+}
+
 function packageSourceName(source: string): string | undefined {
 	if (source.startsWith("npm:")) {
 		return source.slice("npm:".length).match(/^(@?[^@]+)/)?.[1];
 	}
-	const manifestPath = join(source, "package.json");
-	if (existsSync(manifestPath)) {
-		try {
-			return (JSON.parse(readFileSync(manifestPath, "utf8")) as { name?: string }).name;
-		} catch {
-			return undefined;
-		}
-	}
+	const manifest = readManifestCached(join(source, "package.json"));
+	if (manifest) return manifest.name;
 	return source.match(/[\\/]node_modules[\\/](pi-btw)[\\/]?$/)?.[1];
 }
 
@@ -135,7 +159,8 @@ function packageSourceName(source: string): string | undefined {
 // sessions see the same resources as the main session. Replace duplicate
 // managed entries and omit incompatible retired package presets.
 export function reconcileKatipPackages(packages: unknown, appRoot: string): KatipPackageSource[] {
-	const katipName = (JSON.parse(readFileSync(join(appRoot, "package.json"), "utf8")) as { name: string }).name;
+	const katipName = readManifestCached(join(appRoot, "package.json"))?.name
+		?? (JSON.parse(readFileSync(join(appRoot, "package.json"), "utf8")) as { name: string }).name;
 	const managedNames = new Set<string>([
 		katipName,
 		"@companion-ai/alpha-hub",
@@ -161,17 +186,9 @@ export function reconcileKatipPackages(packages: unknown, appRoot: string): Kati
 
 /** Reads a bundled package's own `pi.extensions` entries, resolved to absolute paths. */
 function readPiExtensionEntries(packageRoot: string): string[] {
-	const manifestPath = join(packageRoot, "package.json");
-	if (!existsSync(manifestPath)) return [];
-	try {
-		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { pi?: { extensions?: unknown } };
-		const entries = Array.isArray(manifest.pi?.extensions) ? manifest.pi.extensions : [];
-		return entries
-			.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
-			.map((entry) => resolve(packageRoot, entry));
-	} catch {
-		return [];
-	}
+	const manifest = readManifestCached(join(packageRoot, "package.json"));
+	if (!manifest) return [];
+	return manifest.piExtensions.map((entry) => resolve(packageRoot, entry));
 }
 
 // Foreground subagents run inside the parent process and never load its
@@ -327,11 +344,12 @@ export function isKatipSettingsUpToDateFast(
 	appRoot: string,
 	defaultThinkingLevel: ThinkingLevel,
 	authPath: string,
+	preloadedCurrent?: Record<string, unknown>,
 ): boolean {
-	if (!existsSync(settingsPath)) return false;
+	if (!preloadedCurrent && !existsSync(settingsPath)) return false;
 	// Validates subagent config (throws on invalid config just like ensureKatipSettings).
 	if (prepareSubagentDefaults(settingsPath) !== undefined) return false;
-	const current = readConfigObject(settingsPath, "KATIP ayarları").value;
+	const current = preloadedCurrent ?? readConfigObject(settingsPath, "KATIP ayarları").value;
 	const defaults = readConfigObject(bundledSettingsPath, "paketle gelen KATIP ayarları").value;
 	migrateBareEnvApiKeys(getModelsJsonPathFast(authPath));
 
@@ -413,14 +431,89 @@ export function hasUntrustedProjectResources(cwd: string, agentDir: string): boo
 	}
 }
 
-export function isSplashGateConfiguredInSettings(settingsPath: string): boolean {
-	const settings = readSettingsJsonFast(settingsPath);
+export function isSplashGateConfiguredInSettings(
+	settingsPath: string,
+	preloadedSettings?: Record<string, unknown>,
+): boolean {
+	const settings = preloadedSettings ?? readSettingsJsonFast(settingsPath);
 	const packages = settings?.packages;
 	if (!Array.isArray(packages)) return false;
 	return packages.some((entry) => {
 		const source = typeof entry === "string" ? entry : isRecord(entry) ? entry.source : undefined;
 		return isManagedSplashGateExtension(source);
 	});
+}
+
+const LOCAL_PROVIDER_IDS_FAST = new Set(["ollama", "lm-studio", "vllm", "llama.cpp", "llama-cpp", "llamacpp"]);
+const LOCAL_BASE_URL_RE = /^(https?:\/\/)?(localhost|127\.0\.0\.1|0\.0\.0\.0)(:|\/|$)/i;
+
+/**
+ * Pure-JSON fast path mirroring `isLocalModelProvider` without importing
+ * `@earendil-works/pi-coding-agent` (~700ms saved on interactive workflow launches).
+ * Returns `undefined` when `models.json` fails strict JSON parsing (e.g. JSONC comments)
+ * so callers fall back to full `ModelRuntime` parsing.
+ */
+export function isLocalModelProviderFast(
+	authPath: string,
+	providerId: string,
+	preloadedModels?: Record<string, unknown> | null,
+): boolean | undefined {
+	if (!providerId) return false;
+	if (LOCAL_PROVIDER_IDS_FAST.has(providerId)) return true;
+	if (providerId === "magpie") {
+		if (LOCAL_BASE_URL_RE.test(magpieBaseUrl())) return true;
+	}
+	let parsed: unknown;
+	if (preloadedModels !== undefined) {
+		if (preloadedModels === null) return false;
+		parsed = preloadedModels;
+	} else {
+		const modelsPath = getModelsJsonPathFast(authPath);
+		let raw: string;
+		try {
+			raw = readFileSync(modelsPath, "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+			return undefined;
+		}
+		if (!raw.trim()) return false;
+		try {
+			parsed = parseJsonText(raw);
+		} catch {
+			return undefined;
+		}
+	}
+	if (!isRecord(parsed)) return undefined;
+	const provider = isRecord(parsed.providers) ? parsed.providers[providerId] : undefined;
+	if (!isRecord(provider)) return false;
+	if (typeof provider.baseUrl === "string" && LOCAL_BASE_URL_RE.test(provider.baseUrl)) return true;
+	if (Array.isArray(provider.models)) {
+		return provider.models.some(
+			(model) => isRecord(model) && typeof model.baseUrl === "string" && LOCAL_BASE_URL_RE.test(model.baseUrl),
+		);
+	}
+	return false;
+}
+
+/**
+ * Reads `models.json` once under strict JSON parsing. Returns `null` when absent
+ * or empty, and `undefined` when unreadable or non-strict (e.g. JSONC comments).
+ */
+export function readModelsJsonFast(authPath: string): Record<string, unknown> | null | undefined {
+	let raw: string;
+	try {
+		raw = readFileSync(getModelsJsonPathFast(authPath), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+		return undefined;
+	}
+	if (!raw.trim()) return null;
+	try {
+		const parsed = parseJsonText(raw);
+		return isRecord(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 const PRO_CLASS_MODEL_PATTERN = /(?:^|[-_.:/])pro(?:$|[-_.:/])/i;
@@ -478,8 +571,10 @@ export function canSkipModelRuntimeValidationFast(
 	currentModelSpec: string | undefined,
 	authPath: string,
 	env: NodeJS.ProcessEnv = process.env,
+	options?: { setupCompleted?: boolean; modelsJson?: Record<string, unknown> | null | undefined },
 ): boolean {
-	if (!currentModelSpec || !hasCompletedSetupFast(authPath)) return false;
+	const setupCompleted = options?.setupCompleted ?? hasCompletedSetupFast(authPath);
+	if (!currentModelSpec || !setupCompleted) return false;
 	if (isProClassModelSpecFast(currentModelSpec)) return false;
 	const slashIndex = currentModelSpec.indexOf("/");
 	if (slashIndex <= 0 || slashIndex === currentModelSpec.length - 1) return false;
@@ -487,27 +582,28 @@ export function canSkipModelRuntimeValidationFast(
 	const modelId = currentModelSpec.slice(slashIndex + 1);
 
 	let authData: Record<string, unknown> = {};
-	if (existsSync(authPath)) {
-		try {
-			const parsed = JSON.parse(readFileSync(authPath, "utf8")) as unknown;
-			if (!isRecord(parsed)) return false;
-			authData = parsed;
-		} catch {
+	try {
+		const parsed = JSON.parse(readFileSync(authPath, "utf8")) as unknown;
+		if (!isRecord(parsed)) return false;
+		authData = parsed;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
 			// Malformed auth.json must fall through to ModelRuntime so the exact error is reported.
 			return false;
 		}
 	}
 
 	let modelsProvider: Record<string, unknown> | undefined;
-	const modelsPath = getModelsJsonPathFast(authPath);
-	if (existsSync(modelsPath)) {
-		try {
-			const parsed = parseJsonText(readFileSync(modelsPath, "utf8"));
-			if (isRecord(parsed) && isRecord(parsed.providers) && isRecord(parsed.providers[provider])) {
-				modelsProvider = parsed.providers[provider];
-			}
-		} catch {
-			return false;
+	if (options && "modelsJson" in options) {
+		if (options.modelsJson === undefined) return false;
+		if (options.modelsJson && isRecord(options.modelsJson.providers) && isRecord(options.modelsJson.providers[provider])) {
+			modelsProvider = options.modelsJson.providers[provider];
+		}
+	} else {
+		const modelsParsed = readModelsJsonFast(authPath);
+		if (modelsParsed === undefined) return false;
+		if (modelsParsed && isRecord(modelsParsed.providers) && isRecord(modelsParsed.providers[provider])) {
+			modelsProvider = modelsParsed.providers[provider];
 		}
 	}
 

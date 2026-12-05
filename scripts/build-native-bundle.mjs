@@ -2,7 +2,7 @@ import { chmodSync, cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readdi
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	createDeterministicTarGz,
 	createDeterministicZip,
@@ -80,24 +80,71 @@ function run(command, args, options = {}) {
 	}
 }
 
-function runCapture(command, args, options = {}) {
+function runAsync(command, args, options = {}) {
 	const resolvedCommand = process.platform === "win32" && command === "npm" ? "npm.cmd" : command;
 	const invocation = resolveChildProcessCommand(resolvedCommand, args);
-	const result = spawnSync(invocation.command, invocation.args, {
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-		shell: invocation.shell,
-		windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-		...options,
+	return new Promise((resolvePromise, rejectPromise) => {
+		const child = spawn(invocation.command, invocation.args, {
+			stdio: "inherit",
+			shell: invocation.shell,
+			windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+			...options,
+		});
+		child.on("error", (error) => {
+			rejectPromise(new Error(`${resolvedCommand} ${args.join(" ")} başarısız: ${error.message}`));
+		});
+		child.on("close", (status) => {
+			if (status !== 0) {
+				rejectPromise(new Error(`${resolvedCommand} ${args.join(" ")} başarısız; çıkış kodu ${status ?? 1}`));
+				return;
+			}
+			resolvePromise();
+		});
 	});
-	if (result.error) {
-		fail(`${resolvedCommand} ${args.join(" ")} başarısız: ${result.error.message}`);
+}
+
+function runCaptureAsync(command, args, options = {}) {
+	const resolvedCommand = process.platform === "win32" && command === "npm" ? "npm.cmd" : command;
+	const invocation = resolveChildProcessCommand(resolvedCommand, args);
+	return new Promise((resolvePromise, rejectPromise) => {
+		const child = spawn(invocation.command, invocation.args, {
+			stdio: ["ignore", "pipe", "pipe"],
+			shell: invocation.shell,
+			windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+			...options,
+		});
+		const stdoutChunks = [];
+		const stderrChunks = [];
+		child.stdout?.on("data", (chunk) => stdoutChunks.push(chunk));
+		child.stderr?.on("data", (chunk) => stderrChunks.push(chunk));
+		child.on("error", (error) => {
+			rejectPromise(new Error(`${resolvedCommand} ${args.join(" ")} başarısız: ${error.message}`));
+		});
+		child.on("close", (status) => {
+			const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
+			const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
+			if (status !== 0) {
+				rejectPromise(new Error(`${resolvedCommand} ${args.join(" ")} başarısız: ${stderr || stdout || "bilinmeyen hata"}`));
+				return;
+			}
+			resolvePromise(stdout);
+		});
+	});
+}
+
+function moveDirectory(source, destination) {
+	try {
+		renameSync(source, destination);
+	} catch (error) {
+		if (error && error.code === "EXDEV") {
+			// Keep npm's relative .bin links; cpSync otherwise rewrites them to absolute
+			// staging paths that dangle once the bundle is unpacked elsewhere.
+			cpSync(source, destination, { recursive: true, verbatimSymlinks: true });
+			rmSync(source, { recursive: true, force: true });
+			return;
+		}
+		throw error;
 	}
-	if (result.status !== 0) {
-		const errorOutput = result.stderr?.trim() || result.stdout?.trim() || "bilinmeyen hata";
-		fail(`${resolvedCommand} ${args.join(" ")} başarısız: ${errorOutput}`);
-	}
-	return result.stdout.trim();
 }
 
 function commandExists(command) {
@@ -219,7 +266,7 @@ function pruneForeignEsbuildBinaries(depsDir, target) {
 	}
 }
 
-function installAppDependencies(appDir, stagingRoot, target) {
+async function installAppDependencies(appDir, stagingRoot, target) {
 	logStep("üretim bağımlılıkları kuruluyor...");
 	const depsDir = resolve(stagingRoot, "prod-deps");
 	rmSync(depsDir, { recursive: true, force: true });
@@ -228,23 +275,30 @@ function installAppDependencies(appDir, stagingRoot, target) {
 	cpSync(resolve(appRoot, "package.json"), resolve(depsDir, "package.json"));
 	cpSync(packageLockPath, resolve(depsDir, "package-lock.json"));
 
-	run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel", "error"], {
+	await runAsync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel", "error"], {
 		cwd: depsDir,
 	});
 	pruneForeignEsbuildBinaries(depsDir, target);
 
-	// Keep npm's relative .bin links; cpSync otherwise rewrites them to absolute
-	// staging paths that dangle once the bundle is unpacked elsewhere.
-	cpSync(resolve(depsDir, "node_modules"), resolve(appDir, "node_modules"), { recursive: true, verbatimSymlinks: true });
+	// Both dirs live under stagingRoot (same volume), so renameSync is O(1) and preserves relative .bin links.
+	moveDirectory(resolve(depsDir, "node_modules"), resolve(appDir, "node_modules"));
 }
 
-function extractTarball(archivePath, destination, compressionFlag) {
-	run("tar", [compressionFlag, archivePath, "-C", destination]);
+async function extractTarball(archivePath, destination, compressionFlag) {
+	await runAsync("tar", [compressionFlag, archivePath, "-C", destination]);
 }
 
-function extractZip(archivePath, destination) {
+async function extractZip(archivePath, destination) {
 	if (process.platform === "win32") {
-		run("powershell", [
+		if (commandExists("tar.exe")) {
+			await runAsync("tar.exe", ["-xf", archivePath, "-C", destination]);
+			return;
+		}
+		if (commandExists("7z")) {
+			await runAsync("7z", ["x", "-y", "-bd", `-o${destination}`, archivePath]);
+			return;
+		}
+		await runAsync("powershell", [
 			"-NoProfile",
 			"-Command",
 			`Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destination.replace(/'/g, "''")}' -Force`,
@@ -252,7 +306,7 @@ function extractZip(archivePath, destination) {
 		return;
 	}
 
-	run("unzip", ["-q", archivePath, "-d", destination]);
+	await runAsync("unzip", ["-q", archivePath, "-d", destination]);
 }
 
 function findSingleDirectory(path) {
@@ -267,7 +321,7 @@ function findSingleDirectory(path) {
 	return child;
 }
 
-function installBundledNode(bundleRoot, target, stagingRoot) {
+async function installBundledNode(bundleRoot, target, stagingRoot) {
 	const archiveName = nodeArchiveName(target);
 	const archivePath = resolve(stagingRoot, archiveName);
 	const url = `https://nodejs.org/dist/v${bundledNodeVersion}/${archiveName}`;
@@ -281,7 +335,7 @@ function installBundledNode(bundleRoot, target, stagingRoot) {
 	}
 
 	logStep(`${target.id} için Node.js ${bundledNodeVersion} indiriliyor...`);
-	run("curl", ["-fsSL", url, "-o", archivePath]);
+	await runAsync("curl", ["-fsSL", url, "-o", archivePath]);
 	const actualSha256 = createHash("sha256").update(readFileSync(archivePath)).digest("hex");
 	if (actualSha256 !== expectedSha256) {
 		fail(`${archiveName} Node.js arşivinin SHA-256 değeri eşleşmiyor: beklenen ${expectedSha256}, bulunan ${actualSha256}`);
@@ -291,9 +345,9 @@ function installBundledNode(bundleRoot, target, stagingRoot) {
 	const extractRoot = resolve(stagingRoot, "node-dist");
 	mkdirSync(extractRoot, { recursive: true });
 	if (archiveName.endsWith(".zip")) {
-		extractZip(archivePath, extractRoot);
+		await extractZip(archivePath, extractRoot);
 	} else {
-		extractTarball(archivePath, extractRoot, "-xJf");
+		await extractTarball(archivePath, extractRoot, "-xJf");
 	}
 
 	const extractedDir = findSingleDirectory(extractRoot);
@@ -353,7 +407,7 @@ function writeLauncher(bundleRoot, target) {
 	);
 }
 
-function validateBundle(bundleRoot, target) {
+async function validateBundle(bundleRoot, target) {
 	logStep("paketlenmiş yerel bağımlılıklar doğrulanıyor...");
 	const nodeExecutable = resolveBundledNodeExecutable(bundleRoot, target);
 
@@ -373,27 +427,23 @@ function validateBundle(bundleRoot, target) {
 		]
 		: [{ command: resolve(bundleRoot, "katip"), prefix: [] }];
 
-	for (const launcher of launchers) {
-		const versionOutput = runCapture(
-			launcher.command,
-			[...launcher.prefix, "--version"],
-			{ cwd: bundleRoot },
-		);
-		if (versionOutput.split(/\r?\n/).at(-1)?.trim() !== packageJson.version) {
-			fail(`${launcher.command} başlatıcısının sürümü eşleşmiyor: ${versionOutput}`);
-		}
-		const helpOutput = runCapture(
-			launcher.command,
-			[...launcher.prefix, "yardim"],
-			{ cwd: bundleRoot },
-		);
-		if (!helpOutput.trim()) {
-			fail(`Başlatıcı boş yardım metni döndürdü: ${launcher.command}`);
-		}
-	}
-	run(nodeExecutable, [resolve(appRoot, "scripts", "check-pi-rpc.mjs"), resolve(bundleRoot, "app", "bin", "katip.js")], {
-		cwd: bundleRoot,
-	});
+	await Promise.all([
+		...launchers.map(async (launcher) => {
+			const [versionOutput, helpOutput] = await Promise.all([
+				runCaptureAsync(launcher.command, [...launcher.prefix, "--version"], { cwd: bundleRoot }),
+				runCaptureAsync(launcher.command, [...launcher.prefix, "yardim"], { cwd: bundleRoot }),
+			]);
+			if (versionOutput.split(/\r?\n/).at(-1)?.trim() !== packageJson.version) {
+				fail(`${launcher.command} başlatıcısının sürümü eşleşmiyor: ${versionOutput}`);
+			}
+			if (!helpOutput.trim()) {
+				fail(`Başlatıcı boş yardım metni döndürdü: ${launcher.command}`);
+			}
+		}),
+		runAsync(nodeExecutable, [resolve(appRoot, "scripts", "check-pi-rpc.mjs"), resolve(bundleRoot, "app", "bin", "katip.js")], {
+			cwd: bundleRoot,
+		}),
+	]);
 }
 
 async function packBundle(bundleRoot, target, outDir) {
@@ -427,12 +477,14 @@ async function main() {
 		mkdirSync(appDir, { recursive: true });
 
 		copyPackageFiles(appDir);
-		installAppDependencies(appDir, stagingRoot, target);
-		installBundledNode(bundleRoot, target, stagingRoot);
+		await Promise.all([
+			installAppDependencies(appDir, stagingRoot, target),
+			installBundledNode(bundleRoot, target, stagingRoot),
+		]).catch((error) => fail(error instanceof Error ? error.message : String(error)));
 		run(process.execPath, [resolve(appRoot, "scripts", "npm-audit.mjs")], { cwd: appDir });
 
 		writeLauncher(bundleRoot, target);
-		validateBundle(bundleRoot, target);
+		await validateBundle(bundleRoot, target).catch((error) => fail(error instanceof Error ? error.message : String(error)));
 
 		const archivePath = await packBundle(bundleRoot, target, outDir);
 		console.log(`[katip] yerel dağıtım arşivi hazır: ${archivePath}`);

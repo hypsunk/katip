@@ -55,11 +55,31 @@ function collectLoadedProjectEnvKeys(projectEnv: ProjectEnvContext): string[] {
 	return loaded;
 }
 
+const requireCacheByAppRoot = new Map<string, NodeRequire>();
+const packageRootHitCache = new Map<string, string>();
+
+function getAppRequire(appRoot: string): NodeRequire {
+	let req = requireCacheByAppRoot.get(appRoot);
+	if (!req) {
+		req = createRequire(resolve(appRoot, "package.json"));
+		requireCacheByAppRoot.set(appRoot, req);
+	}
+	return req;
+}
+
 export function resolvePackageRoot(appRoot: string, packageName: string): string | undefined {
-	const lookupPaths = createRequire(resolve(appRoot, "package.json")).resolve.paths(packageName) ?? [];
-	return lookupPaths
+	const cacheKey = `${appRoot}\0${packageName}`;
+	const cached = packageRootHitCache.get(cacheKey);
+	if (cached !== undefined) {
+		if (existsSync(resolve(cached, "package.json"))) return cached;
+		packageRootHitCache.delete(cacheKey);
+	}
+	const lookupPaths = getAppRequire(appRoot).resolve.paths(packageName) ?? [];
+	const found = lookupPaths
 		.map((nodeModulesPath) => resolve(nodeModulesPath, packageName))
 		.find((packageRoot) => existsSync(resolve(packageRoot, "package.json")));
+	if (found) packageRootHitCache.set(cacheKey, found);
+	return found;
 }
 
 export function resolvePiCliPath(appRoot: string): string | undefined {
@@ -342,7 +362,11 @@ export function findWindowsBash(
 export const WINDOWS_BASH_MISSING_NOTICE =
 	"Bash bulunamadı: KATIP kabuk komutlarını Bash ile çalıştırır; bu komutlar başarısız olacaktır. Git for Windows'u yükleyin (https://git-scm.com/download/win) veya ~/.katip/agent/settings.json içindeki shellPath değerini başka bir bash.exe yolu olarak ayarlayın.";
 
-export function buildPiEnv(options: PiRuntimeOptions, executables?: ResolvedExecutables): NodeJS.ProcessEnv {
+export function buildPiEnv(
+	options: PiRuntimeOptions,
+	executables?: ResolvedExecutables,
+	windowsBash?: { path: string; addDir?: string } | null,
+): NodeJS.ProcessEnv {
 	const binPath = [getKatipCommandShimDir(options.katipAgentDir), resolve(options.appRoot, "node_modules", ".bin")].join(delimiter);
 	const pandocPath =
 		process.env.PANDOC_PATH ??
@@ -353,6 +377,12 @@ export function buildPiEnv(options: PiRuntimeOptions, executables?: ResolvedExec
 	const browserPath =
 		process.env.PUPPETEER_EXECUTABLE_PATH ??
 		(executables ? executables.browser : resolveBrowser());
+	const resolvedBash =
+		process.platform !== "win32"
+			? undefined
+			: windowsBash === undefined
+				? findWindowsBash()
+				: (windowsBash ?? undefined);
 	// Names and a path only: the values stay in this process.
 	const projectEnvMetadata = options.projectEnv
 		? {
@@ -362,7 +392,7 @@ export function buildPiEnv(options: PiRuntimeOptions, executables?: ResolvedExec
 		: {};
 	return {
 		...process.env,
-		PATH: [binPath, process.env.PATH ?? "", process.platform === "win32" ? findWindowsBash()?.addDir : undefined]
+		PATH: [binPath, process.env.PATH ?? "", resolvedBash?.addDir]
 			.filter(Boolean)
 			.join(delimiter),
 		KATIP_VERSION: options.katipVersion,

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { delimiter, join, posix, resolve, win32 } from "node:path";
 
 import { BROWSER_FALLBACK_PATHS } from "../system/executables.js";
-import { readEnvFallbackValue } from "./env-file.js";
+import { createEnvFallbackReader } from "./env-file.js";
 import { expandHomePath } from "./paths.js";
 
 // Shared with SciDB: a real Chrome/Edge is what passes Cloudflare Turnstile and
@@ -44,7 +44,7 @@ export type ResolveChromeOptions = {
 
 function readEnvValue(env: NodeJS.ProcessEnv, key: string, caseInsensitive = process.platform === "win32"): string | undefined {
 	if (Object.hasOwn(env, key) && env[key] !== undefined) return env[key];
-	if (!caseInsensitive) return undefined;
+	if (!caseInsensitive || (env === process.env && process.platform === "win32")) return undefined;
 	const target = key.toUpperCase();
 	for (const [entryKey, value] of Object.entries(env)) {
 		if (value !== undefined && entryKey.toUpperCase() === target) return value;
@@ -52,15 +52,21 @@ function readEnvValue(env: NodeJS.ProcessEnv, key: string, caseInsensitive = pro
 	return undefined;
 }
 
-function readConfigEnv(env: NodeJS.ProcessEnv, key: string, caseInsensitive = process.platform === "win32"): string | undefined {
-	if (env === process.env) {
+function makeConfigEnvReader(env: NodeJS.ProcessEnv, caseInsensitive = process.platform === "win32"): (key: string) => string | undefined {
+	if (env !== process.env) {
+		return (key: string) => readEnvValue(env, key, caseInsensitive);
+	}
+	const fallbackReader = createEnvFallbackReader(env);
+	let fallbackBroken = false;
+	return (key: string) => {
+		if (fallbackBroken) return readEnvValue(env, key, caseInsensitive);
 		try {
-			return readEnvFallbackValue(key, env);
+			return fallbackReader(key);
 		} catch {
+			fallbackBroken = true;
 			return readEnvValue(env, key, caseInsensitive);
 		}
-	}
-	return readEnvValue(env, key, caseInsensitive);
+	};
 }
 
 function parseClampedNumber(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -109,7 +115,7 @@ export function resolveChromeExecutablePath(
 ): string | undefined {
 	const platform = options.platform ?? process.platform;
 	const isWin = platform === "win32";
-	const lookup = options.readKey ?? ((key: string) => readConfigEnv(env, key, isWin));
+	const lookup = options.readKey ?? makeConfigEnvReader(env, isWin);
 	for (const key of CHROME_PATH_KEYS) {
 		const configured = lookup(key)?.trim();
 		if (configured && exists(configured)) return configured;
@@ -122,8 +128,10 @@ export function resolveChromeExecutablePath(
 	const dirs = splitPathDirs(rawPath, pathDelimiter, isWin);
 	const joinDir = isWin ? win32.join : posix.join;
 	for (const name of PATH_CHROME_COMMANDS[platform] ?? []) {
-		const match = dirs.map((dir) => joinDir(dir, name)).find((candidate) => exists(candidate));
-		if (match) return match;
+		for (const dir of dirs) {
+			const candidate = joinDir(dir, name);
+			if (exists(candidate)) return candidate;
+		}
 	}
 	return undefined;
 }
@@ -136,7 +144,7 @@ export function getFetchBrowserConfig(
 	const env = typeof readEnv === "function" ? readEnv() : readEnv;
 	const platform = options.platform ?? process.platform;
 	const isWin = platform === "win32";
-	const read = (key: string): string | undefined => readConfigEnv(env, key, isWin);
+	const read = makeConfigEnvReader(env, isWin);
 	const configuredProfile = read("KATIP_FETCH_BROWSER_PROFILE")?.trim();
 	const katipHome = resolve(expandHomePath(read("KATIP_HOME")?.trim() || homedir()), ".katip");
 	const profileDir = resolve(
@@ -145,7 +153,7 @@ export function getFetchBrowserConfig(
 	return {
 		enabled: read("KATIP_FETCH_BROWSER")?.trim() !== "0",
 		headless: read("KATIP_FETCH_BROWSER_HEADLESS")?.trim() === "1",
-		chromePath: resolveChromeExecutablePath(env, exists, options),
+		chromePath: resolveChromeExecutablePath(env, exists, { ...options, readKey: read }),
 		profileDir,
 		port: parseFetchBrowserPort(read("KATIP_FETCH_BROWSER_PORT")) ?? 0,
 		timeoutMs: parseFetchBrowserTimeoutMs(read("KATIP_FETCH_BROWSER_TIMEOUT_MS")),

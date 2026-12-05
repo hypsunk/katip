@@ -1,4 +1,3 @@
-import { runPi } from "./launch.js";
 import { buildPiEnv, type PiRuntimeOptions } from "./runtime.js";
 
 type OptionalPackagePreset = {
@@ -37,13 +36,16 @@ export function resolvePackageSource(name: string): string {
 // Package installs and updates go through Pi's own package manager so they
 // land in <agentDir>/npm exactly as `pi install` / `pi update` would.
 export async function installPiPackage(options: PiRuntimeOptions, source: string): Promise<number> {
+	const { runPi } = await import("./launch.js");
 	return runPi(options, ["install", source], buildPiEnv(options));
 }
 
 export async function removePiPackage(options: PiRuntimeOptions, source: string): Promise<number> {
+	const { runPi } = await import("./launch.js");
 	return runPi(options, ["remove", source], buildPiEnv(options));
 }
 
 export async function updatePiPackages(options: PiRuntimeOptions, source?: string): Promise<number> {
+	const { runPi } = await import("./launch.js");
 	return runPi(options, source ? ["update", source] : ["update", "--extensions"], buildPiEnv(options));
 }

@@ -38,6 +38,14 @@ if (process.argv.length === 3 && (process.argv[2] === "--version" || process.arg
   process.exit(0);
 }
 
+// Enable Node's on-disk V8 bytecode cache after the Node version check and `--version` fast path.
+try {
+  const nodeModule = await import("node:module");
+  nodeModule.enableCompileCache?.();
+} catch {
+  // Ignore on read-only filesystems or restricted environments.
+}
+
 // Pi is a peer dependency, as Pi requires of extension packages, and npm skips
 // peers when legacy-peer-deps is on.
 try {
@@ -49,4 +57,5 @@ try {
   process.exit(1);
 }
 
+globalThis[Symbol.for("katip.nodeVersionVerified")] = true;
 await import(pathToFileURL(resolve(here, "..", "dist", "index.js")).href);

@@ -48,16 +48,33 @@ const WATER_RAMP: readonly { readonly min: number; readonly char: string }[] = [
 	{ min: 0.24, char: "░" },
 ];
 
+type SplashMarkMetrics = {
+	mark2x: readonly string[];
+	mark2xWidth: number;
+	mark2xHeight: number;
+	mark1xWidth: number;
+	mark1xHeight: number;
+};
+
+let cachedMarkMetrics: SplashMarkMetrics | undefined;
+
 /** Brand mark at 2x: every glyph doubled horizontally, every row doubled vertically. */
-const MARK_2X: readonly string[] = KATIP_ASCII_LOGO.flatMap((line) => {
-	let wide = "";
-	for (const char of line) wide += char === " " ? "  " : `${char}${char}`;
-	return [wide, wide];
-});
-const MARK_2X_WIDTH = Math.max(...MARK_2X.map((line) => line.length));
-const MARK_2X_HEIGHT = MARK_2X.length;
-const MARK_1X_WIDTH = Math.max(...KATIP_ASCII_LOGO.map((line) => line.length));
-const MARK_1X_HEIGHT = KATIP_ASCII_LOGO.length;
+function getMarkMetrics(): SplashMarkMetrics {
+	if (cachedMarkMetrics) return cachedMarkMetrics;
+	const mark2x = KATIP_ASCII_LOGO.flatMap((line) => {
+		let wide = "";
+		for (const char of line) wide += char === " " ? "  " : `${char}${char}`;
+		return [wide, wide];
+	});
+	cachedMarkMetrics = {
+		mark2x,
+		mark2xWidth: Math.max(...mark2x.map((line) => line.length)),
+		mark2xHeight: mark2x.length,
+		mark1xWidth: Math.max(...KATIP_ASCII_LOGO.map((line) => line.length)),
+		mark1xHeight: KATIP_ASCII_LOGO.length,
+	};
+	return cachedMarkMetrics;
+}
 
 function sgr(red: number, green: number, blue: number): string {
 	return `\x1b[38;2;${red};${green};${blue}m`;
@@ -93,9 +110,11 @@ function gradientEscape(t: number, shinePos: number, shineStrength: number): str
 	return sgr(quantize(red), quantize(green), quantize(blue));
 }
 
+const scratchHeroLut = new Array<string>(LUT_SIZE + 1);
+const scratchWaterLut = new Array<string>(LUT_SIZE + 1);
+
 /** One frame's gradient table; sampling 512 times per frame is far cheaper than per cell. */
-function buildGradientLut(shinePos: number, shineStrength: number): string[] {
-	const lut = new Array<string>(LUT_SIZE + 1);
+function fillGradientLut(lut: string[], shinePos: number, shineStrength: number): string[] {
 	for (let index = 0; index <= LUT_SIZE; index++) {
 		lut[index] = gradientEscape(index / LUT_SIZE, shinePos, shineStrength);
 	}
@@ -104,14 +123,72 @@ function buildGradientLut(shinePos: number, shineStrength: number): string[] {
 
 // The water samples three sines per cell; a lookup table keeps the frame inside budget.
 const SIN_SIZE = 2048;
-const SIN_LUT = new Float64Array(SIN_SIZE);
-for (let index = 0; index < SIN_SIZE; index++) SIN_LUT[index] = Math.sin((index / SIN_SIZE) * Math.PI * 2);
+const TWO_PI = Math.PI * 2;
+let cachedSinLut: Float64Array | undefined;
 
-function sinApprox(radians: number): number {
-	let index = ((radians / (Math.PI * 2)) % 1) * SIN_SIZE;
-	if (index < 0) index += SIN_SIZE;
-	return SIN_LUT[index | 0] as number;
+function getSinLut(): Float64Array {
+	if (cachedSinLut) return cachedSinLut;
+	const lut = new Float64Array(SIN_SIZE);
+	for (let index = 0; index < SIN_SIZE; index++) lut[index] = Math.sin((index / SIN_SIZE) * TWO_PI);
+	cachedSinLut = lut;
+	return lut;
 }
+
+type WaterGeometryCache = {
+	w: number;
+	h: number;
+	waterTop: number;
+	arg1: Float64Array;
+	arg2: Float64Array;
+	arg3: Float64Array;
+	edgePow: Float64Array;
+	rowFade: Float64Array;
+	jitterOffset: Float64Array;
+};
+
+let cachedWaterGeometry: WaterGeometryCache | undefined;
+
+function getWaterGeometry(w: number, h: number, waterTop: number): WaterGeometryCache {
+	if (cachedWaterGeometry && cachedWaterGeometry.w === w && cachedWaterGeometry.h === h && cachedWaterGeometry.waterTop === waterTop) {
+		return cachedWaterGeometry;
+	}
+	const waterHeight = Math.max(1, h - waterTop);
+	const rows = h - waterTop;
+	const cellCount = rows * w;
+	const cx = Math.floor(w / 2);
+	const halfW = w * 0.5;
+	const arg1 = new Float64Array(cellCount);
+	const arg2 = new Float64Array(cellCount);
+	const arg3 = new Float64Array(cellCount);
+	const edgePow = new Float64Array(w);
+	const rowFade = new Float64Array(rows);
+	const jitterOffset = new Float64Array(cellCount);
+	for (let x = 0; x < w; x++) {
+		const edge = Math.max(0, 1 - Math.abs(x - cx) / halfW);
+		edgePow[x] = edge ** 0.7;
+	}
+	for (let row = 0; row < rows; row++) {
+		const y = waterTop + row;
+		rowFade[row] = Math.max(0, 1 - (row / waterHeight) * 0.55);
+		const rowOffset = row * w;
+		const dySq = row * row;
+		const yTerm2 = y * 0.45;
+		const dyTerm3 = row * 0.5;
+		for (let x = 0; x < w; x++) {
+			const dx = (x - cx) / 2;
+			const ci = rowOffset + x;
+			arg1[ci] = Math.sqrt(dx * dx + dySq) * 0.55;
+			arg2[ci] = x * 0.22 + yTerm2;
+			arg3[ci] = Math.abs(dx) * 0.8 + dyTerm3;
+			jitterOffset[ci] = (waterJitter(x, y) - 0.5) * 0.06;
+		}
+	}
+	cachedWaterGeometry = { w, h, waterTop, arg1, arg2, arg3, edgePow, rowFade, jitterOffset };
+	return cachedWaterGeometry;
+}
+
+let scratchChars: string[] = [];
+let scratchSgrs: string[] = [];
 
 /** Static value-jitter in [0,1) that softens the water's threshold banding. */
 function waterJitter(x: number, y: number): number {
@@ -119,38 +196,6 @@ function waterJitter(x: number, y: number): number {
 	hash = Math.imul(hash ^ (hash >>> 13), 1274126177);
 	hash ^= hash >>> 16;
 	return (hash >>> 0) / 4294967296;
-}
-
-function starBucket(x: number, y: number, frame: number): number {
-	const hash = (x * 73856093) ^ (y * 19349663) ^ (frame * 83492791);
-	return Math.abs(hash) % 220;
-}
-
-/**
- * Rippling water amplitude in [0,1] at (x, y): three travelling sines interfere,
- * then a radial falloff around the horizontal centre and a downward fade keep the
- * ripples under the mark and dissolve them toward the edges and the bottom.
- */
-function waterAmplitude(
-	x: number,
-	y: number,
-	cx: number,
-	waterTop: number,
-	waterHeight: number,
-	width: number,
-	time: number,
-): number {
-	const dx = (x - cx) / 2;
-	const dy = y - waterTop;
-	const distance = Math.sqrt(dx * dx + dy * dy);
-	const wave =
-		0.5 * sinApprox(distance * 0.55 - time) +
-		0.3 * sinApprox(x * 0.22 + y * 0.45 - time * 0.7) +
-		0.2 * sinApprox(Math.abs(dx) * 0.8 + dy * 0.5 - time * 1.4);
-	const level = 0.5 + 0.5 * wave;
-	const edge = Math.max(0, 1 - Math.abs(x - cx) / (width * 0.5));
-	const fade = Math.max(0, 1 - (dy / Math.max(1, waterHeight)) * 0.55);
-	return level * edge ** 0.7 * fade;
 }
 
 function waterChar(amplitude: number): string | null {
@@ -173,15 +218,20 @@ export function renderSplashFrame(width: number, height: number, elapsedMs: numb
 	const phase = progress * 1.6;
 	const frame = Math.floor(elapsed / SPLASH_TICK_MS);
 
-	const chars = new Array<string>(w * h).fill(" ");
-	const sgrs = new Array<string>(w * h).fill("");
+	const total = w * h;
+	if (scratchChars.length < total) {
+		scratchChars = new Array<string>(total);
+		scratchSgrs = new Array<string>(total);
+	}
+	scratchChars.fill(" ", 0, total);
+	scratchSgrs.fill("", 0, total);
 
 	if (w >= SCENE_MIN_WIDTH && h >= SCENE_MIN_HEIGHT) {
-		paintScene(w, h, progress, phase, frame, chars, sgrs);
+		paintScene(w, h, progress, phase, frame, scratchChars, scratchSgrs);
 	} else {
-		paintCompact(w, h, progress, phase, chars, sgrs);
+		paintCompact(w, h, progress, phase, scratchChars, scratchSgrs);
 	}
-	return emit(w, h, chars, sgrs);
+	return emit(w, h, scratchChars, scratchSgrs);
 }
 
 type Painter = (x: number, y: number, char: string, style: string) => void;
@@ -204,14 +254,16 @@ function paintScene(
 	chars: string[],
 	sgrs: string[],
 ): void {
+	const { mark2x, mark2xWidth, mark2xHeight } = getMarkMetrics();
+	const sinLut = getSinLut();
 	const put = makePainter(w, h, chars, sgrs);
 	const span = w + h - 1;
 	const shinePos = (progress * 2.2) % 1;
 	const shineStrength = 0.9 * (1 - progress * 0.25);
-	const heroLut = buildGradientLut(shinePos, shineStrength);
+	const heroLut = fillGradientLut(scratchHeroLut, shinePos, shineStrength);
 	// The water shares the screen-wide gradient so the scene reads as one light source;
 	// only a whisper of the shine carries into the surface.
-	const waterLut = buildGradientLut(shinePos, shineStrength * 0.15);
+	const waterLut = fillGradientLut(scratchWaterLut, shinePos, shineStrength * 0.15);
 	const lutIndex = (x: number, y: number): number => {
 		const base = (x + (h - 1 - y)) / span + phase;
 		const t = base % 1;
@@ -220,47 +272,77 @@ function paintScene(
 	};
 
 	const logoTop = Math.max(2, Math.floor(h * 0.14));
-	const logoLeft = Math.floor((w - MARK_2X_WIDTH) / 2);
+	const logoLeft = Math.floor((w - mark2xWidth) / 2);
 	const subtitleVisible = progress > 0.2;
-	const subtitleRow = logoTop + MARK_2X_HEIGHT;
+	const subtitleRow = logoTop + mark2xHeight;
 	const waterTop = Math.min(h - 1, subtitleRow + (subtitleVisible ? 1 : 0));
-	const waterHeight = Math.max(1, h - waterTop);
-	const cx = Math.floor(w / 2);
 	const waterTime = frame * 0.12;
+	const waterTime07 = waterTime * 0.7;
+	const waterTime14 = waterTime * 1.4;
+	const geo = getWaterGeometry(w, h, waterTop);
+	const { arg1, arg2, arg3, edgePow, rowFade, jitterOffset } = geo;
 
 	// 1. Water surface, painted first so the mark and the hint sit on top of it.
 	for (let y = waterTop; y < h; y++) {
+		const row = y - waterTop;
+		const rowOffset = row * w;
+		const gridBase = y * w;
+		const fade = rowFade[row] as number;
+		const hMinus1MinusY = h - 1 - y;
 		for (let x = 0; x < w; x++) {
-			const amplitude =
-				waterAmplitude(x, y, cx, waterTop, waterHeight, w, waterTime) + (waterJitter(x, y) - 0.5) * 0.06;
+			const ci = rowOffset + x;
+			let i1 = (((arg1[ci] as number) - waterTime) / TWO_PI % 1) * SIN_SIZE;
+			if (i1 < 0) i1 += SIN_SIZE;
+			let i2 = (((arg2[ci] as number) - waterTime07) / TWO_PI % 1) * SIN_SIZE;
+			if (i2 < 0) i2 += SIN_SIZE;
+			let i3 = (((arg3[ci] as number) - waterTime14) / TWO_PI % 1) * SIN_SIZE;
+			if (i3 < 0) i3 += SIN_SIZE;
+			const wave =
+				0.5 * (sinLut[i1 | 0] as number) +
+				0.3 * (sinLut[i2 | 0] as number) +
+				0.2 * (sinLut[i3 | 0] as number);
+			const amplitude = (0.5 + 0.5 * wave) * (edgePow[x] as number) * fade + (jitterOffset[ci] as number);
 			const char = waterChar(amplitude);
 			if (char === null) continue;
-			put(x, y, char, waterLut[lutIndex(x, y)] as string);
+			const base = (x + hMinus1MinusY) / span + phase;
+			const t = base % 1;
+			let li = Math.floor((t < 0 ? t + 1 : t) * LUT_SIZE);
+			if (li > LUT_SIZE) li = LUT_SIZE;
+			chars[gridBase + x] = char;
+			sgrs[gridBase + x] = waterLut[li] as string;
 		}
 	}
 
 	// 2. Sparse twinkling sky above the water line; the bucket changes every 8 frames.
-	const starFrame = frame >> 3;
-	for (let y = 0; y < waterTop - 1; y++) {
+	const starFrameHash = (frame >> 3) * 83492791;
+	const skyBottom = waterTop - 1;
+	for (let y = 0; y < skyBottom; y++) {
+		const yfHash = (y * 19349663) ^ starFrameHash;
+		const gridBase = y * w;
 		for (let x = 0; x < w; x++) {
-			const bucket = starBucket(x, y, starFrame);
-			if (bucket === 0) put(x, y, "✦", STAR_BRIGHT_SGR);
-			else if (bucket === 1) put(x, y, "·", STAR_FAINT_SGR);
+			const bucket = Math.abs((x * 73856093) ^ yfHash) % 220;
+			if (bucket === 0) {
+				chars[gridBase + x] = "✦";
+				sgrs[gridBase + x] = STAR_BRIGHT_SGR;
+			} else if (bucket === 1) {
+				chars[gridBase + x] = "·";
+				sgrs[gridBase + x] = STAR_FAINT_SGR;
+			}
 		}
 	}
 
 	// 3. Hero mark, revealed in diagonal order while p < 0.15. Its box is cleared
 	// first so sky stars cannot shine through the gaps inside the letterforms.
 	const wipeFront = progress < 0.15 ? progress / 0.15 : 1;
-	for (let row = 0; row < MARK_2X_HEIGHT; row++) {
+	for (let row = 0; row < mark2xHeight; row++) {
 		const y = logoTop + row;
 		if (y >= h) break;
-		for (let col = -1; col <= MARK_2X_WIDTH; col++) put(logoLeft + col, y, " ", "");
+		for (let col = -1; col <= mark2xWidth; col++) put(logoLeft + col, y, " ", "");
 	}
-	for (let row = 0; row < MARK_2X_HEIGHT; row++) {
+	for (let row = 0; row < mark2xHeight; row++) {
 		const y = logoTop + row;
 		if (y >= h) break;
-		const line = MARK_2X[row] as string;
+		const line = mark2x[row] as string;
 		for (let col = 0; col < line.length; col++) {
 			const char = line[col] as string;
 			if (char === " ") continue;
@@ -290,14 +372,15 @@ function paintScene(
 }
 
 function paintCompact(w: number, h: number, progress: number, phase: number, chars: string[], sgrs: string[]): void {
+	const { mark1xWidth, mark1xHeight } = getMarkMetrics();
 	const put = makePainter(w, h, chars, sgrs);
 	const span = w + h - 1;
 	const shinePos = (progress * 2.2) % 1;
 	const shineStrength = 0.9 * (1 - progress * 0.25);
-	const lut = buildGradientLut(shinePos, shineStrength);
-	const top = Math.max(0, Math.floor((h - MARK_1X_HEIGHT) / 2));
-	const left = Math.floor((w - MARK_1X_WIDTH) / 2);
-	for (let row = 0; row < MARK_1X_HEIGHT; row++) {
+	const lut = fillGradientLut(scratchHeroLut, shinePos, shineStrength);
+	const top = Math.max(0, Math.floor((h - mark1xHeight) / 2));
+	const left = Math.floor((w - mark1xWidth) / 2);
+	for (let row = 0; row < mark1xHeight; row++) {
 		const y = top + row;
 		if (y >= h) break;
 		const line = KATIP_ASCII_LOGO[row] as string;

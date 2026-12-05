@@ -4,7 +4,7 @@ import type { ProjectEnvContext } from "../config/env-file.js";
 import { normalizeEnvKey, saveProjectEnv } from "../config/env-file.js";
 import { parseJsonText } from "../config/json-file.js";
 import { getPiWebSearchConfigPath, savePiWebAccessCredentialReferences } from "../pi/web-access.js";
-import { printError, printInfo, printSection, printSuccess, printWarning } from "../ui/terminal.js";
+import { printError, printInfo, printSection, printSuccess, printWarning } from "../ui/terminal-core.js";
 import {
 	RESEARCH_GROUPS,
 	RESEARCH_GROUP_NOTES,

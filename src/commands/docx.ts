@@ -1,30 +1,10 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
-import {
-	formatIntegrityReportTurkish,
-	type ReferenceIntegrityInput,
-	type VerifyReferencesIntegrityOptions,
+import type {
+	ReferenceIntegrityInput,
+	VerifyReferencesIntegrityOptions,
 } from "../../scripts/lib/research/doi-integrity.mjs";
-import { verifySourcesGate } from "../../scripts/lib/research/verify-gate.mjs";
-import { withCliSpinner } from "../ui/cli-spinner.js";
-import { readReferenceLibrary } from "../../scripts/lib/research/reference-library.mjs";
-import { assembleThesis, readThesisManifest } from "../../scripts/lib/research/thesis-assembler.mjs";
-import { readJsonFile, resolveWorkspaceRoot } from "../../scripts/lib/research/workspace.mjs";
-import { parseKatipWorkspace } from "../docx/parser.js";
-import { formatPreflightReportTurkish } from "../docx/preflight.js";
-import { listBuiltinDocxProfiles, loadDocxProfile } from "../docx/profiles.js";
-import { detectDocxEngines, exportLiteraturDocx } from "../docx/registry.js";
-import { resolveWorkspaceDocxArtifacts } from "../docx/report-paths.js";
-import {
-	expandFormatToPlugins,
-	formatDocxExportLabel,
-	normalizeDocxCitationStyle,
-	normalizeDocxExportFormat,
-	normalizeDocxLocale,
-	resolveActiveDocxExport,
-	setConfiguredDocxExport,
-} from "../docx/settings.js";
 import type { DocxExportFormat, ExportLiteraturDocxOptions } from "../docx/types.js";
 
 const SUPPORTED_STYLES = new Set(["apa", "isnad", "ieee", "numeric", "vancouver"]);
@@ -95,7 +75,10 @@ function readFlagValue(args: string[], index: number, flag: string): { value: st
 	return { value: val, nextIndex: index + 1 };
 }
 
-function parseUretArgs(args: string[]): ParsedUretArgs {
+function parseUretArgs(
+	args: string[],
+	normalizeFormat: (raw: string) => DocxExportFormat | undefined,
+): ParsedUretArgs {
 	const out: ParsedUretArgs = {
 		thesisMode: false, blindReview: false, preflight: false, verify: false, offlineOnly: false, strict: false,
 	};
@@ -104,7 +87,7 @@ function parseUretArgs(args: string[]): ParsedUretArgs {
 		const flag = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
 		if (flag === "--bicim" || flag === "-b") {
 			const res = readFlagValue(args, i, flag);
-			const normalized = normalizeDocxExportFormat(res.value);
+			const normalized = normalizeFormat(res.value);
 			if (!normalized) throw new Error(`Geçersiz --bicim değeri: ${res.value}`);
 			out.format = normalized;
 			i = res.nextIndex;
@@ -155,12 +138,13 @@ function parseUretArgs(args: string[]): ParsedUretArgs {
 	return out;
 }
 
-function collectSourcesForVerification(
+async function collectSourcesForVerification(
 	workspace: string,
 	slug: string | undefined,
 	reportPath: string | undefined,
 	inventoryRelPath: string | undefined,
-): ReferenceIntegrityInput[] {
+): Promise<ReferenceIntegrityInput[]> {
+	const { readJsonFile, resolveWorkspaceRoot } = await import("../../scripts/lib/research/workspace.mjs");
 	const root = resolveWorkspaceRoot(workspace);
 	const readInventoryItems = (absPath: string): ReferenceIntegrityInput[] => {
 		if (!existsSync(absPath)) return [];
@@ -173,6 +157,7 @@ function collectSourcesForVerification(
 	}
 	if (slug) {
 		try {
+			const { resolveWorkspaceDocxArtifacts } = await import("../docx/report-paths.js");
 			const artifacts = resolveWorkspaceDocxArtifacts(root, slug, { reportPath });
 			if (artifacts.inventory.endsWith("-tez-inventory.json")) {
 				const items = readInventoryItems(artifacts.inventory);
@@ -183,6 +168,7 @@ function collectSourcesForVerification(
 		}
 	}
 	try {
+		const { parseKatipWorkspace } = await import("../docx/parser.js");
 		const ir = parseKatipWorkspace({ workspace: root, slug, reportPath });
 		if (ir.sources.length > 0) {
 			return ir.sources.map((src) => ({ citekey: src.citekey, title: src.title, doi: src.doi, url: src.url }));
@@ -190,6 +176,7 @@ function collectSourcesForVerification(
 	} catch {
 		// IR parse edilemezse yerel referans kütüphanesine düş.
 	}
+	const { readReferenceLibrary } = await import("../../scripts/lib/research/reference-library.mjs");
 	return readReferenceLibrary(root).entries.map((entry) => ({
 		citekey: entry.citekey,
 		title: entry.title,
@@ -212,6 +199,10 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 	}
 
 	if (subcommand === "durum") {
+		const [{ formatDocxExportLabel, resolveActiveDocxExport }, { detectDocxEngines }] = await Promise.all([
+			import("../docx/settings.js"),
+			import("../docx/registry.js"),
+		]);
 		const active = resolveActiveDocxExport(input.settingsPath);
 		const engines = detectDocxEngines(input.appRoot);
 		writeLine(`Biçim: ${formatDocxExportLabel(active.format)}`);
@@ -233,6 +224,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 
 	if (subcommand === "profiller") {
 		try {
+			const { listBuiltinDocxProfiles } = await import("../docx/profiles.js");
 			const profiles = listBuiltinDocxProfiles(input.appRoot);
 			writeLine(`Yerleşik DOCX profilleri (${profiles.length}):`);
 			for (const p of profiles) {
@@ -252,8 +244,16 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 			writeError(usageMsg);
 			return 1;
 		}
-		const validateProfile = (profileVal: string): boolean => {
+		const {
+			formatDocxExportLabel,
+			normalizeDocxCitationStyle,
+			normalizeDocxExportFormat,
+			normalizeDocxLocale,
+			setConfiguredDocxExport,
+		} = await import("../docx/settings.js");
+		const validateProfile = async (profileVal: string): Promise<boolean> => {
 			try {
+				const { loadDocxProfile } = await import("../docx/profiles.js");
 				loadDocxProfile({ profile: profileVal, appRoot: input.appRoot, workspace });
 				return true;
 			} catch (error) {
@@ -278,7 +278,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 				return 1;
 			}
 			if (firstKey === "profil") {
-				if (!validateProfile(val)) return 1;
+				if (!(await validateProfile(val))) return 1;
 				emitSaved(setConfiguredDocxExport(input.settingsPath, { profile: val }));
 				return 0;
 			}
@@ -350,7 +350,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 			writeError(usageMsg);
 			return 1;
 		}
-		if (profile && !validateProfile(profile)) return 1;
+		if (profile && !(await validateProfile(profile))) return 1;
 		const effectiveSavedProfile = profile ?? (format === "kaeu" ? "kaeu" : undefined);
 
 		emitSaved(
@@ -367,7 +367,8 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 
 	if (subcommand === "uret") {
 		try {
-			const parsed = parseUretArgs(input.args);
+			const { expandFormatToPlugins, normalizeDocxExportFormat, resolveActiveDocxExport } = await import("../docx/settings.js");
+			const parsed = parseUretArgs(input.args, normalizeDocxExportFormat);
 			if (parsed.thesisMode && parsed.reportPath) {
 				writeError("DOCX üretim hatası: --tez ve --rapor birlikte kullanılamaz.");
 				return 1;
@@ -397,6 +398,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 			let manifestStyle: string | undefined;
 			let manifestLocale: string | undefined;
 			if (parsed.thesisMode && parsed.slug) {
+				const { assembleThesis, readThesisManifest } = await import("../../scripts/lib/research/thesis-assembler.mjs");
 				const manifest = readThesisManifest(workspace, parsed.slug);
 				const assembled = assembleThesis({
 					workspace,
@@ -417,7 +419,11 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 			}
 
 			if (parsed.verify) {
-				const entries = collectSourcesForVerification(workspace, parsed.slug, reportPath, assembledInventoryPath);
+				const [entries, { verifySourcesGate }, { withCliSpinner }] = await Promise.all([
+					collectSourcesForVerification(workspace, parsed.slug, reportPath, assembledInventoryPath),
+					import("../../scripts/lib/research/verify-gate.mjs"),
+					import("../ui/cli-spinner.js"),
+				]);
 				const gate = await withCliSpinner("Kaynakça DOI doğrulaması", ({ update }) =>
 					verifySourcesGate(entries, {
 						...input.integrityOptions,
@@ -449,7 +455,11 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 				...(parsed.blindReview ? { blindReview: true } : {}),
 				...(parsed.preflight ? { preflight: true } : {}),
 			};
+			const { exportLiteraturDocx } = await import("../docx/registry.js");
 			const runResult = await exportLiteraturDocx(exportOptions);
+			const formatPreflight = runResult.results.some((item) => item.preflight)
+				? (await import("../docx/preflight.js")).formatPreflightReportTurkish
+				: undefined;
 
 			let preflightStrictFailed = false;
 			for (const item of runResult.results) {
@@ -467,7 +477,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 				}
 				const preflightErrorSet = new Set(item.preflight?.errors ?? []);
 				if (item.preflight) {
-					writeLine(formatPreflightReportTurkish(item.preflight));
+					writeLine(formatPreflight!(item.preflight));
 					if (parsed.preflight && parsed.strict && !item.preflight.ok) {
 						preflightStrictFailed = true;
 					}

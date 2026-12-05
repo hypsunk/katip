@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 const UNSAFE_PROVIDER_ID = /[./\\]/;
@@ -18,10 +18,6 @@ type ModelsJson = {
 };
 
 function readModelsJson(modelsJsonPath: string): { ok: true; value: ModelsJson } | { ok: false; error: string } {
-	if (!existsSync(modelsJsonPath)) {
-		return { ok: true, value: { providers: {} } };
-	}
-
 	try {
 		const raw = readFileSync(modelsJsonPath, "utf8").trim();
 		if (!raw) {
@@ -33,6 +29,9 @@ function readModelsJson(modelsJsonPath: string): { ok: true; value: ModelsJson }
 		}
 		return { ok: true, value: parsed as ModelsJson };
 	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return { ok: true, value: { providers: {} } };
+		}
 		return {
 			ok: false,
 			error: `models.json okunamadı: ${error instanceof Error ? error.message : String(error)}`,
@@ -121,9 +120,8 @@ export function apiKeyReference(value: string): string {
 // LiteLLM or custom provider sent "LITELLM_MASTER_KEY" as its key. Returns the
 // providers it rewrote to $NAME.
 export function migrateBareEnvApiKeys(modelsJsonPath: string): string[] {
-	if (!existsSync(modelsJsonPath)) return [];
 	const read = readModelsJson(modelsJsonPath);
-	if (!read.ok) return [];
+	if (!read.ok || !read.value.providers) return [];
 	const providers = { ...(read.value.providers ?? {}) };
 	const migrated = Object.keys(providers).filter((id) => {
 		const apiKey = (providers[id] as { apiKey?: unknown } | undefined)?.apiKey;

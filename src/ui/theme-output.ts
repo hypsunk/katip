@@ -1,17 +1,30 @@
 import { Writable } from "node:stream";
 
-import { getCliPalette } from "./terminal.js";
+import { detectTerminalAppearance, getCliPalette } from "./terminal-core.js";
+
+const DARK_PAL = getCliPalette({ KATIP_THEME: "dark" });
+const LIGHT_PAL = getCliPalette({ KATIP_THEME: "light" });
+
+const DARK_FG_MAP: Readonly<Record<string, string>> = Object.freeze({
+	"31": DARK_PAL.rose,
+	"32": DARK_PAL.sage,
+	"33": DARK_PAL.yellow,
+	"35": DARK_PAL.mauve,
+	"36": DARK_PAL.mauve,
+	"90": DARK_PAL.ash,
+});
+
+const LIGHT_FG_MAP: Readonly<Record<string, string>> = Object.freeze({
+	"31": LIGHT_PAL.rose,
+	"32": LIGHT_PAL.sage,
+	"33": LIGHT_PAL.yellow,
+	"35": LIGHT_PAL.mauve,
+	"36": LIGHT_PAL.mauve,
+	"90": LIGHT_PAL.ash,
+});
 
 function foregroundMap(): Readonly<Record<string, string>> {
-	const pal = getCliPalette();
-	return {
-		"31": pal.rose,
-		"32": pal.sage,
-		"33": pal.yellow,
-		"35": pal.mauve,
-		"36": pal.mauve,
-		"90": pal.ash,
-	};
+	return detectTerminalAppearance() === "light" ? LIGHT_FG_MAP : DARK_FG_MAP;
 }
 
 /** Extended colour introducers whose following parameters are data, not codes. */
@@ -24,6 +37,7 @@ function rewriteSgr(params: string): string {
 	if (params === "") return "\x1b[m";
 
 	const parts = params.split(";");
+	const fgMap = foregroundMap();
 	const out: string[] = [];
 	let pending: string[] = [];
 	const flush = (): void => {
@@ -52,7 +66,7 @@ function rewriteSgr(params: string): string {
 			continue;
 		}
 
-		const mapped = foregroundMap()[part];
+		const mapped = fgMap[part];
 		if (mapped) {
 			flush();
 			out.push(mapped);

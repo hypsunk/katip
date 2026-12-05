@@ -1,9 +1,13 @@
 import { resolve } from "node:path";
 import { getKatipAgentDir } from "./config/paths.js";
-import { ensureSupportedNodeVersion } from "./system/node-version.js";
+
+const NODE_VERIFIED_SYMBOL = Symbol.for("katip.nodeVersionVerified");
 
 async function run(): Promise<void> {
-	ensureSupportedNodeVersion();
+	if (!(globalThis as Record<symbol, unknown>)[NODE_VERIFIED_SYMBOL]) {
+		const { ensureSupportedNodeVersion } = await import("./system/node-version.js");
+		ensureSupportedNodeVersion();
+	}
 	// Bundled alpha-hub login hints use the third-party `katip alpha login` command.
 	process.env.ALPHA_HUB_CLI ??= "katip alpha";
 	const { main } = await import("./cli.js");
