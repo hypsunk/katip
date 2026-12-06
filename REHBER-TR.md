@@ -143,23 +143,26 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 
 ### SciDB çerezi nasıl alınır?
 
-`katip_science_database_search` (`source: "scidb"`) Anna's Archive SciDB sayfalarını DOI ile çözer. Site DDoS-Guard kullandığı için çerez istemci TLS/HTTP2 parmak izine bağlıdır; normal kullanımda elle çerez gerekmez:
+`katip_science_database_search` (`source: "scidb"`), açık erişim bağlantısı (`unpaywall`, `pmc`, `europepmc`, `arxiv`, `iascholar`, `core`) bulunmayan DOI kayıtları için **isteğe bağlı bir kapalı erişim PDF yedeğidir** (ön baskı veya konu keşif kanalı değildir):
 
-1. KATIP SciDB kullanılmadan önce resmî aynaları (`annas-archive.gl`, `.pk`, `.gd` + varsa `ANNAS_ARCHIVE_MIRRORS`) 5 sn bütçeli paralel sağlık yoklamasıyla (Happy-Eyeballs) test eder, ISS engel sayfalarını (HTTP 451 / BTK engeli) ve zaman aşımına düşen aynaları eleyip en hızlı çalışan aynayı `~/.katip/.state/scidb-mirror.json` içinde 30 dk önbellekler (`ANNAS_ARCHIVE_MIRROR` ile tek ayna sabitlenebilir, `KATIP_SCIDB_PROBE=0` ile yoklama kapatılabilir).
-2. DDoS-Guard challenge dönerse KATIP kullanıcının Chrome/Edge tarayıcısını DevTools protokolüyle açar, doğrulamayı geçer ve profili `~/.katip/.state/scidb-browser` altında tutar.
+1. KATIP SciDB kullanılmadan önce resmî aynaları (`annas-archive.gl`, `.pk`, `.gd` + varsa `ANNAS_ARCHIVE_MIRRORS`) 5 sn bütçeli paralel sağlık yoklamasıyla test eder; ISS engel sayfalarını (HTTP 451 / BTK engeli), DNS/TLS sıfırlamalarını (`ECONNRESET`) ve zaman aşımına düşen aynaları eleyip erişilebilir aynayı `~/.katip/.state/scidb-mirror.json` içinde 30 dk önbellekler. Tüm resmî aynalar ağ/altyapı hatasıyla başarısız olursa `10 dk` soğuma (`infraBlockedUntil`) kaydedilir ve kalan DOI'ler devre kesiciyle hızla atlanır (`ANNAS_ARCHIVE_MIRROR` ile tek ayna sabitlenebilir, `KATIP_SCIDB_PROBE=0` ile yoklama kapatılabilir).
+2. **DDoS-Guard / Cloudflare Turnstile / CAPTCHA doğrulamaları ve bölgesel ağ/TLS sıfırlamaları (`ECONNRESET`) otomatik atlanmaz, tıklanmaz veya beklenmez.** `KATIP_SCIDB_BROWSER` varsayılan olarak **kapalıdır** (yalnızca `1` veya `true` ile isteğe bağlı açılır ve doğrulama sayfası gördüğünde hızlıca durur).
 
-Tarayıcı açılamayan ortamlarda (CI veya arayüzsüz sunucular) elle çerez yedeği kullanılabilir:
+Erişilebilir bir ağda kendi tarayıcı oturumunuzdan geçerli çerez vermek için:
 
-1. Tarayıcıda `https://annas-archive.gl/scidb/10.1038/nature14539` adresini açıp doğrulamanın geçmesini bekleyin.
+1. Kendi tarayıcınızda `https://annas-archive.gl/scidb/10.1038/nature14539` (veya erişilebilir bir resmî ayna) adresini açın.
 2. `F12` → `Network` → `Doc` filtresiyle `200` dönen isteği seçin ve `Request Headers` altındaki `Cookie:` değerinin **tamamını** kopyalayın.
-3. Proje kökündeki `.env` dosyasına tek satır olarak ekleyin: `ANNAS_ARCHIVE_COOKIE="<değer>"` (farklı bir tarayıcı kullandıysanız `ANNAS_ARCHIVE_USER_AGENT` ekleyin).
-4. `npm run scidb:cookie` (veya `node scripts/scidb-cookie.mjs`) ile `TAMAM (HTTP 200)` çıktısını doğrulayın.
+3. Proje kökündeki `.env` veya genel `~/.katip/.env` dosyasına tek satır olarak ekleyin: `ANNAS_ARCHIVE_COOKIE="<değer>"` (farklı bir tarayıcı kullandıysanız `ANNAS_ARCHIVE_USER_AGENT` ekleyin).
+4. `npm run scidb:cookie` (veya `node scripts/scidb-cookie.mjs`) ile `TAMAM (HTTP 200)` çıktısını doğrulayın. (Ağınız resmî aynalara TLS/SNI sıfırlaması `ECONNRESET` uyguluyorsa çerez bunu çözmez; açık erişim kanallarını kullanın veya `KATIP_SKIP_SCIDB=1` ile SciDB adımını kapatın.)
 
 | Değişken | Etki |
 | --- | --- |
-| `KATIP_SCIDB_BROWSER=0` | Otomatik tarayıcıyı kapatır; yalnızca `ANNAS_ARCHIVE_COOKIE` kullanır |
+| `KATIP_SKIP_SCIDB=1` | Toplu uzlaştırma (`katip_kimlik_uzlastir`) ve `/scrape` sırasında SciDB adımını tamamen atlar (`n/a`) |
+| `KATIP_SCIDB_BROWSER=1` | İsteğe bağlı CDP tarayıcı desteğini açar (varsayılan kapalıdır; doğrulama sayfalarını atlamaz) |
+| `ANNAS_ARCHIVE_MIRROR` | Tek bir resmî `https://` SciDB aynasını sabitler (ör. `https://annas-archive.pk`) |
+| `ANNAS_ARCHIVE_MIRRORS` | Resmî havuzun önüne eklenecek özel `https://` ayna listesi (virgül veya boşlukla ayrılmış) |
 | `KATIP_CHROME_PATH` | Chrome/Edge çalıştırılabilir dosyasının tam yolu (SciDB ve Web Getir ortak) |
-| `KATIP_SCIDB_BROWSER_HEADLESS=0` | Varsayılan sessiz `--headless=new` yerine simge durumuna küçültülmüş tarayıcı penceresi kullanır (`KATIP_SCIDB_BROWSER_IDLE_MS` ile boşta kapanma süresi ayarlanabilir; varsayılan `15000` ms) |
+| `KATIP_SCIDB_BROWSER_HEADLESS=0` | `KATIP_SCIDB_BROWSER=1` iken sessiz `--headless=new` yerine simge durumuna küçültülmüş pencere kullanır (`KATIP_SCIDB_BROWSER_IDLE_MS` varsayılan `15000` ms) |
 
 ---
 

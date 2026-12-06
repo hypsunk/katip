@@ -1,16 +1,24 @@
 #!/usr/bin/env node
-// SciDB çerez doğrulayıcı: elle verilen ANNAS_ARCHIVE_COOKIE değerinin çalışıp
-// çalışmadığını tek komutla gösterir. Normal kullanımda çerez gerekmez; KATIP
-// DDoS-Guard kontrolünü kullanıcının kendi tarayıcısıyla geçer. Bu araç yalnızca
-// tarayıcı açılamayan ortamlardaki (KATIP_SCIDB_BROWSER=0) yedek yolu sınar.
+// SciDB çerez doğrulayıcı: kullanıcının kendi oturumundan verdiği
+// ANNAS_ARCHIVE_COOKIE değerinin çalışıp çalışmadığını tek komutla sınar.
+// Not: SciDB isteğe bağlı bir kapalı erişim PDF yedeğidir (ön baskı kanalı
+// değildir). KATIP anti-bot/CAPTCHA/DDoS-Guard doğrulamalarını otomatik
+// atlamaz ve KATIP_SCIDB_BROWSER varsayılan olarak kapalıdır (opt-in: 1/true).
 // Bağımlılık yok, Node 22 (global fetch) yeterli.
 //
 // Gizlilik: çerez DEĞERİ hiçbir koşulda yazdırılmaz; yalnızca çerez adları ve
 // toplam uzunluk basılır.
 
 import { BlockList, isIP } from "node:net";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 const DEFAULT_BASE = "https://annas-archive.gl";
+const OFFICIAL_MIRRORS = [
+	"https://annas-archive.gl",
+	"https://annas-archive.pk",
+	"https://annas-archive.gd",
+];
 const DEFAULT_USER_AGENT =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const PROBE_PATH = "/scidb/10.1038/nature14539";
@@ -53,22 +61,52 @@ function isSafeHttpsUrl(raw) {
 // çerezin hangi kaynaktan geldiği ayrıca raporlanır.
 let cookieSource = "yok";
 
+function resolveGlobalEnvPath() {
+	const rawHome = process.env.KATIP_HOME?.trim();
+	const expanded = !rawHome ? homedir() : rawHome === "~" ? homedir() : /^~[\\/]/u.test(rawHome) ? join(homedir(), rawHome.slice(2)) : rawHome;
+	return join(resolve(expanded, ".katip"), ".env");
+}
+
+function errorCodesOf(error) {
+	const codes = [];
+	const seen = new Set();
+	const walk = (value, depth) => {
+		if (!value || typeof value !== "object" || seen.has(value) || depth > 5) return;
+		seen.add(value);
+		if ("code" in value && typeof value.code === "string" && value.code && !codes.includes(value.code)) codes.push(value.code);
+		if (value instanceof AggregateError) for (const nested of value.errors) walk(nested, depth + 1);
+		if ("cause" in value) walk(value.cause, depth + 1);
+	};
+	walk(error, 0);
+	return codes;
+}
+
 function loadEnv() {
 	const flagIndex = process.argv.indexOf("--env");
 	const explicit = flagIndex >= 0 ? process.argv[flagIndex + 1] : undefined;
 	const fromShell = process.env.ANNAS_ARCHIVE_COOKIE !== undefined;
+	let loadedLocal = false;
 	try {
 		if (explicit) process.loadEnvFile(explicit);
 		else process.loadEnvFile();
+		loadedLocal = !fromShell && process.env.ANNAS_ARCHIVE_COOKIE !== undefined;
 	} catch (error) {
 		if (explicit) {
 			console.log(`HATA: belirtilen --env dosyası yüklenemedi (${explicit}): ${error instanceof Error ? error.message : String(error)}`);
 			process.exit(2);
 		}
-		// .env yoksa veya okunamıyorsa ortam değişkenleriyle devam edilir.
+		// .env yoksa veya okunamıyorsa ~/.katip/.env ve ortam değişkenleriyle devam edilir.
+	}
+	if (!explicit) {
+		try {
+			process.loadEnvFile(resolveGlobalEnvPath());
+		} catch {
+			// ~/.katip/.env yoksa sessizce devam edilir.
+		}
 	}
 	if (fromShell) cookieSource = "kabuk";
-	else if (process.env.ANNAS_ARCHIVE_COOKIE !== undefined) cookieSource = "dosya";
+	else if (loadedLocal) cookieSource = "dosya";
+	else if (process.env.ANNAS_ARCHIVE_COOKIE !== undefined) cookieSource = "global";
 }
 
 function scidbBase() {
@@ -112,8 +150,10 @@ function recipe(base) {
 	console.log(`1. Chrome/Edge: ${base}${PROBE_PATH} adresini açın, "Checking your browser" ekranı geçip kayıt sayfası görünene kadar bekleyin.`);
 	console.log("2. F12 → Network → Doc (veya Fetch/XHR) → sayfayı yenileyin → durumu 200 olan belge isteğine tıklayın.");
 	console.log("3. Headers → Request Headers → Cookie satırının TAMAMINI kopyalayın (__ddg1_/__ddg5_/__ddg8_ dahil, yalnızca sonuncusu değil).");
-	console.log("4. Proje kökündeki .env dosyasına tek satır: ANNAS_ARCHIVE_COOKIE=\"<kopyalanan değer>\"");
+	console.log("4. Proje kökündeki .env veya genel ~/.katip/.env dosyasına tek satır: ANNAS_ARCHIVE_COOKIE=\"<kopyalanan değer>\"");
 	console.log("5. Doğrulayın: node scripts/scidb-cookie.mjs (200 = hazır).");
+	console.log(`Resmî aynalar: ${OFFICIAL_MIRRORS.join(", ")} (sabitleme: ANNAS_ARCHIVE_MIRROR; özel liste: ANNAS_ARCHIVE_MIRRORS).`);
+	console.log("SciDB adımını toplu uzlaştırmada kapatmak için: KATIP_SKIP_SCIDB=1.");
 	console.log("Çerez IP'ye ve tarayıcı parmak izine bağlıdır: ağ değişirse yenileyin; çerezi Firefox/Safari'den aldıysanız ANNAS_ARCHIVE_USER_AGENT değişkenine o tarayıcının User-Agent değerini yazın.");
 }
 
@@ -237,7 +277,14 @@ async function main() {
 	}
 	if (seedCookies.size) jar.set(baseOrigin, seedCookies);
 
-	const sourceLabel = cookieSource === "kabuk" ? "kabuk ortamı (ANNAS_ARCHIVE_COOKIE)" : cookieSource === "dosya" ? ".env dosyası" : "bilinmiyor";
+	const sourceLabel =
+		cookieSource === "kabuk"
+			? "kabuk ortamı (ANNAS_ARCHIVE_COOKIE)"
+			: cookieSource === "dosya"
+				? ".env dosyası"
+				: cookieSource === "global"
+					? "~/.katip/.env dosyası"
+					: "bilinmiyor";
 	console.log(`Çerez okundu: ${cookieNames(cookie).join(", ") || "(ad bulunamadı)"} (${cookie.length} karakter).`);
 	console.log(`Kaynak: ${sourceLabel}`);
 	if (cookieSource === "kabuk") {
@@ -286,8 +333,18 @@ async function main() {
 			break;
 		}
 	} catch (error) {
-		console.log(`AĞ HATASI: ${error instanceof Error ? error.message : String(error)}`);
+		const codes = errorCodesOf(error);
+		const codeSuffix = codes.length > 0 ? ` [kod: ${codes.join(", ")}]` : "";
+		console.log(`AĞ HATASI: ${error instanceof Error ? error.message : String(error)}${codeSuffix}`);
 		console.log(`İstek: ${current}`);
+		if (codes.some((c) => c === "ECONNRESET" || c === "ECONNABORTED" || c === "UND_ERR_SOCKET")) {
+			console.log("Teşhis: TLS/ağ bağlantısı sıfırlandı (ECONNRESET) — bölgesel ağ/ISS kısıtı veya uç sıfırlaması olabilir; çerez bu ağ hatasını gidermez.");
+		} else if (codes.some((c) => c === "ENOTFOUND" || c === "EAI_AGAIN")) {
+			console.log("Teşhis: Alan adı çözümlenemedi (DNS engeli veya geçici DNS hatası).");
+		} else if (codes.some((c) => c === "ETIMEDOUT" || c === "UND_ERR_CONNECT_TIMEOUT")) {
+			console.log("Teşhis: Bağlantı zaman aşımına uğradı.");
+		}
+		console.log(`Resmî aynalar: ${OFFICIAL_MIRRORS.join(", ")} — erişilebilen bir ayna varsa ANNAS_ARCHIVE_MIRROR (veya ANNAS_ARCHIVE_MIRRORS) ayarlayın; aksi hâlde açık erişim kanallarını kullanın veya KATIP_SKIP_SCIDB=1 verin.`);
 		process.exitCode = 2;
 		return;
 	}

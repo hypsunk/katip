@@ -76,7 +76,7 @@ export const RESEARCH_GROUP_NOTES: Readonly<Record<ResearchGroup["id"], string>>
 	web: "Seçim anahtar yapılandırmasıdır; arama kanalını açıp kapatmaz. auto, all ve DuckDuckGo kimlik gerektirmez.",
 	document:
 		"pi-docparser yerel LiteParse/Tesseract kullanır ve anahtar istemez. Cloudflare Clairic, cloudflare-workers-ai model sağlayıcı kimliğini kullanır; model adımında ayarlanır.",
-	scidb: "Normal Chrome/Edge doğrulaması anahtar istemez. Çerez isteğe bağlıdır; burada oturum açma veya çerez toplama yapılmaz.",
+	scidb: "SciDB isteğe bağlı bir kapalı erişim PDF yedeğidir (ön baskı kanalı değildir). Doğrulama sayfaları otomatik atlanmaz ve KATIP_SCIDB_BROWSER varsayılan kapalıdır; burada oturum açma veya çerez toplama yapılmaz. Kendi oturum çerezinizi veya erişilebilir bir resmî aynayı isteğe bağlı verebilirsiniz (atlamak için KATIP_SKIP_SCIDB=1).",
 };
 
 export const RESEARCH_GROUPS: readonly ResearchGroup[] = [
