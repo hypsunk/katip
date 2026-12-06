@@ -29,7 +29,6 @@ Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hı
 3. **Kimlik, erişim ve bütünlüğü uzlaştır (`katip_kimlik_uzlastir`):**
    - `katip_kimlik_uzlastir` aracını `{ slug, extraRecords? }` ile çağır (`web_search` veya `alpha_search` sonuçlarından akademik çalışma çıktıysa `extraRecords` içinde ekle).
    - Araç alaka sırasıyla düzenlenmiş tekil kayıtlar için Crossref/OpenAlex künye çözümünü, DOI için arXiv/SciDB/Unpaywall sorgusunu ve toplu `integrity` denetimini tamamlayıp sana `R1..Rn` kayıtlarını (varsa `studyDesign`, `isPreprint`, `oaStatus`, `oaLandingUrl`) ve `fullTextUrl`, `pmcid`, `openAccessPdf`, `scidbPdf` erişim bağlantılarını döndürür.
-   - Kanal durum ve rollerini son yanıtta karıştırma: API/hız sınırı (`429`) hataları `error`, eksik yapılandırma (ör. `UNPAYWALL_EMAIL` yok), ağ/altyapı engeli veya devre kesici atlamaları `blocked` olarak raporlanır; `arxiv` yalnızca DOI→arXiv kimlik eşlemesidir (`biorxiv`/`medrxiv` ön baskı taramasından ayrıdır), `scidb` ise bir ön baskı kanalı değil, açık erişim bağlantısı bulunmayan kayıtlar için isteğe bağlı kapalı erişim PDF yedek kanalıdır.
 
 4. **En alakalı makaleleri gerçekten oku:**
    - İlk elemenin ardından konuya en doğrudan yanıt veren, `integrity !== "retracted"` (`retracted` olmayan) ve `fullTextUrl` / `pmcid` / `openAccessPdf` / `scidbPdf` üzerinden erişilebilen **en iyi 3–6 çalışmayı** seç.
@@ -64,5 +63,5 @@ Kullanıcıya yalnızca başlık listesi vermek **YASAKTIR**. Yayın başarılı
 
 1. **Soruya Doğrudan Yanıt:** Okunan makalelere dayalı 2–3 akıcı paragrafla konuyu ve kanıtların ne gösterdiğini açıkla.
 2. **Okunan Çalışmalardan Öne Çıkan Bulgular ve Çıkarımlar:** Tematik veya maddeli biçimde somut bulgular, koşullar ve yazar-yıl dayanakları (hangi bulguların tam metinden, hangilerinin yalnızca özetten geldiğini dürüstçe ayırarak).
-3. **Dikkat Edilmesi Gerekenler ve Sınırlılıklar:** Kanıt gücü, çalışmalar arası çelişkiler ve kapsam kısıtları.
+3. **Dikkat Edilmesi Gerekenler ve Sınırlılıklar:** Kanıt gücü, çalışmalar arası çelişkiler ve kapsam kısıtları. Kanal durum ve rollerini karıştırma: API/hız sınırı (`429`) hataları `error`, eksik yapılandırma (ör. `UNPAYWALL_EMAIL` yok), ağ/altyapı engeli veya devre kesici atlamaları `blocked` olarak raporlanır; `arxiv` yalnızca DOI→arXiv kimlik eşlemesidir (`biorxiv`/`medrxiv` ön baskı taramasından ayrıdır), `scidb` ise bir ön baskı kanalı değil, açık erişim bağlantısı bulunmayan kayıtlar için isteğe bağlı kapalı erişim PDF yedek kanalıdır.
 4. **Rapor ve Kaynak Kökeni:** Aracın döndürdüğü `outputs/<slug>-hizli.md` ve `outputs/<slug>-hizli.provenance.md` dosyalarının mutlak `file:///...` bağlantılarını ver (ham kapsam veya günlük tablolarını sohbete kopyalama). Sona `/docx <slug>`, `/derinarastir <slug>` veya `/literatur <slug>` gibi sonraki adım komut önerileri yazma; KATIP arayüzü bunları düzenleyicinin üstündeki Sonraki Adımlar çubuğunda otomatik gösterir.
