@@ -62,6 +62,7 @@ Patch release **v1.0.3** resolves the **arXiv OpenAlex 3-way fallback**, **SciDB
 - **SciDB Infra-Block Cache, Breaker &amp; Truncation (`scidb-mirrors.ts`, `science-database-scidb.ts`, `batch-scrape.ts`, `scripts/scidb-cookie.mjs`):** Deduplicates redundant `scidb-mirror.json` writes with concise non-wrapped reasons, scopes in-memory `scidbInfraBlockedUntil` by mirror pool / pinned `ANNAS_ARCHIVE_MIRROR`, and rejects persisted entries with forward clock skew (`>60s`) or oversized TTL (`>10m`). Adds `KATIP_SKIP_SCIDB`, active `isScidbInfraBlocked()`, and immediate circuit-breaker parity to `batch-scrape.ts`. Replaces hardcoded `"çerez engeli"` with dynamic block-category labels (e.g., `ECONNRESET` network/TLS reset, DDoS-Guard/Turnstile, timeout) and clean word-boundary truncation (`truncateCleanText`). **Note:** Optional SciDB mirrors remain subject to external regional TLS/network resets and anti-bot gates; KATIP never bypasses them.
 - **Reconciler Reuse, Merge Attribution &amp; URL-less OA Rescue (`batch-reconcile*.ts`, `inventory-biblio.mjs`, `inventory.d.mts`):** `enrichRecordsByDoiBatch` returns normalized `returnedDois` and forwards them into Wave A and delta arXiv lookups to skip duplicate OpenAlex GETs. Records with `oaStatus: "open"` lacking any actual URL (`openAccessPdf`/`oaLandingUrl`/`pmcid`/`arxivId`) now route through OpenAlex enrichment and Unpaywall before SciDB. `mergeRecordInto` propagates `arxivDoiErrorSource`, `arxivDoiFallbackSource`, `scidbSkipReason`, `scidbBlockCategory`, and `scidbBlockReason` and clears stale error/block metadata on recovery (fixing duplicate-merge error count mismatches). Partial circuit-breaker runs (`not_found >= 1` + `blocked >= 1`) and single blocked DOIs now report `"blocked"` (preserving `"error"` for generic transport errors); `not_found` logs group by `semanticscholar-batch` vs `openalex-batch`, and `summaryText` aligns with `channelStats.detail` via `formatArxivErrorAttribution`.
 - **Prompt &amp; Docs Clarity (`prompts/derinarastir.md`, `prompts/arastir.md`, `science-database-dispatch.ts`, `REHBER-TR.md`, `src/setup/research-fields.ts`):** Fixes the contradictory `derinarastir.md` line that labeled errors as `blocked`, distinguishes `error` vs `blocked` in both workflows, and clarifies that `arxiv` is a DOI→arXiv identifier resolver (separate from `biorxiv`/`medrxiv` preprint discovery) and `scidb` is an optional closed-access PDF fallback (not a preprint channel). Removes stale auto-browser claims and adds `~/.katip/.env` fallback + error cause codes to `scidb-cookie.mjs`.
+- **Verification Snapshot (`session-01a24ba9-{arxiv,scidb,reconcile}.test.ts`):** **`1,790` passed / `0` failed / `3` skipped** (`1,793` total, `97` suites), `npm run build` (`96` extension files / `1,836.7 KB`), `npm run typecheck` (`0` errors), `npm run architecture:check` (`533` files, `0` violations), and `node scripts/check-pi-rpc.mjs` (`79` Pi RPC commands, empty `stderr`).
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -106,7 +107,7 @@ Every factual claim is routed through real scholarly APIs via `katip_science_dat
 | **Turkish National Archives** | 4 | `trdizin` *(clean `authorAffiliations`)*, `yoktez`, `dergipark`, `harman` *(ULAKBİM)* |
 | **Open Access, Data &amp; Repositories** | 7 | `doaj`, `core` *(v3)*, `openaire`, `datacite`, `osf`, `zenodo`, `iascholar` *(Internet Archive / Fatcat v2)* |
 | **Domain &amp; Scholarly Graph** | 5 | `dblp` *(CS)*, `eric` *(Education)*, `lens` *(patents/ORCID)*, `dimensions` *(RCR/FCR DOI metrics; topic search via key)*, `orcid` |
-| **Access &amp; Full-Text Resolvers** | 2 | `unpaywall` *(DOI + `UNPAYWALL_EMAIL`)*, `scidb` *(DOI, parallel mirror probe)* |
+| **Access &amp; Full-Text Resolvers** | 2 | `unpaywall` *(DOI + `UNPAYWALL_EMAIL`)*, `scidb` *(DOI, optional closed-access PDF fallback — not a preprint channel, parallel mirror probe)* |
 | **Verification, Citations &amp; Merge** | 6 | `citations` *(sentence context)*, `cited_by` *(4-source forward citations)*, `opencitations`, `integrity` *(Crossref + DataCite + OpenAlex + Retraction Watch)*, `journal_check` *(ISSN checksum &amp; status)*, `merge` *(preprint↔published + ORCID dedup)* |
 
 > Most channels work **without any API key** (`trdizin`, `dergipark`, `yoktez`, `harman`, `arxiv`, `biorxiv`, `medrxiv`, `chemrxiv`, `eartharxiv`, `psyarxiv`, `socarxiv`, `europepmc`, `doaj`, `bioc`, `clinicaltrials`, `dblp`, `eric`, `iascholar`, `orcid`, `cited_by`, `journal_check`).
@@ -252,6 +253,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
   | `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `NCBI_API_KEY`, `CROSSREF_MAILTO`, `DATACITE_MAILTO` | Higher rate limits &amp; polite pools on major scholarly indexes |
   | `LENS_API_KEY`, `DIMENSIONS_API_KEY`, `HF_TOKEN` | Optional keys for Lens patent search, Dimensions DSL v2 topic search, and gated Hugging Face datasets |
   | `OPENAIRE_API_TOKEN`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN` | Optional bearer tokens for higher page caps / rate limits |
+  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0` | Optional closed-access PDF fallback (`scidb`) controls: skip stage, pin mirror, supply user cookie (`node scripts/scidb-cookie.mjs`), and opt-in browser mode (default off; DDoS-Guard/Turnstile gates are never bypassed) |
   | `KATIP_RETRACTION_WATCH=1` | Opt-in local download/caching (~67 MB CSV, 7-day TTL) of Retraction Watch inside `~/.katip/cache/` |
   | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE` | Override default DOCX export settings from `~/.katip/agent/settings.json` |
   | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM` | Data directory and terminal UI behavior overrides |
@@ -436,7 +438,7 @@ Available inside the interactive KATIP TUI (run `/kisayollar` anytime). On macOS
   ├── metadata/                    # Command catalog (commands.mjs) & 5 built-in DOCX YAML profiles
   ├── assets/                      # Hero banner (banner.jpg) & 12 dark/light SVG diagrams
   ├── docs/                        # Extended DOCX export documentation
-  ├── tests/                       # Unit & integration test suite (node:test, 1,606 tests)
+  ├── tests/                       # Unit & integration test suite (node:test, 1,793 tests / 97 suites)
   └── outputs/ papers/ notes/      # Generated workspace artifacts (gitignored)
   ```
 </details>
