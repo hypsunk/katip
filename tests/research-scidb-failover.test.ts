@@ -21,6 +21,7 @@ afterEach(() => {
 	globalThis.fetch = originalFetch;
 	delete process.env.ANNAS_ARCHIVE_COOKIE;
 	delete process.env.ANNAS_ARCHIVE_MIRROR;
+	delete process.env.KATIP_SCIDB_BROWSER;
 	resetSciDbTransportForTests();
 });
 
@@ -93,6 +94,7 @@ for (const [label, makeError, expectedGlAttempts] of [
 }
 
 test("SciDB'de tüm aynalar düşünce her host ve kod raporlanır, kayıt yok denmez", async () => {
+	process.env.KATIP_SCIDB_BROWSER = "0";
 	globalThis.fetch = (async (input: string | URL) => {
 		const host = hostOf(String(input));
 		if (host === "annas-archive.gl") throw new TypeError("fetch failed");
@@ -126,10 +128,9 @@ test("SciDB iptali/zaman aşımı ayna değiştirmez", async () => {
 	assert.deepEqual(seen, ["https://annas-archive.gl/scidb/10.1038/nature14539/"]);
 });
 
-// DDoS-Guard doğrulaması bir ağ hatası değildir: host yanıt verdi, sayfayı
-// vermedi. Bu durumda sıradaki ayna denenmez; otomatik tarayıcı (CDP) yedeği
-// devreye girer ve bu ortamda çalışamıyorsa çerez/tarayıcı yönlendirmesi döner.
-test("SciDB bot doğrulaması ayna yürüyüşünü durdurup tarayıcı yedeğini bildirir", async () => {
+// DDoS-Guard doğrulaması bir ağ hatası değildir; tarayıcı kapalıyken HTTP
+// challenge kaydedilir, ayna yürüyüşü sürer ve sonuç "kayıt yok" olmaz.
+test("SciDB bot doğrulaması tarayıcı kapalıyken tüm aynalarda raporlanır ve kalıcı engel yazmaz", async () => {
 	process.env.KATIP_SCIDB_BROWSER = "0";
 	const seen: string[] = [];
 	globalThis.fetch = (async (input: string | URL) => {
@@ -142,22 +143,22 @@ test("SciDB bot doğrulaması ayna yürüyüşünü durdurup tarayıcı yedeğin
 	try {
 		await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), (error: unknown) => {
 			assert.ok(error instanceof SciDbBlockedError);
-			assert.match(error.message, /DDoS-Guard/);
-			assert.match(error.message, /ANNAS_ARCHIVE_COOKIE/);
+			assert.match(error.message, /DDoS-Guard|Turnstile/i);
+			assert.equal(error.blockCategory, "bot_challenge");
+			assert.equal(error.infraBlocked, false);
+			assert.equal(error.manualCheckRequired, false);
 			return true;
 		});
+		assert.equal(isScidbInfraBlocked(), false);
 	} finally {
 		delete process.env.KATIP_SCIDB_BROWSER;
 	}
-	// Tek ayna denendi: HTTP yanıtı alan bir host için failover yok.
-	assert.deepEqual(seen, [SCIDB_OFFICIAL_MIRRORS[0]! + "/scidb/10.1038/nature14539/"]);
+	// HTTP yanıtı alan üç ayna da challenge döndürür; hiçbiri kayıt sayılmaz.
+	assert.deepEqual(seen, SCIDB_OFFICIAL_MIRRORS.map((mirror) => `${mirror}/scidb/10.1038/nature14539/`));
 });
 
 // TICKET SÖZLEŞMESİ: "hepsi düşünce tarayıcı/CDP yedeğine ulaşılır".
-// Bugünkü kod, ağ hatasıyla düşen aynalardan sonra CDP yolunu hiç çağırmıyor
-// (science-database-scidb.ts:389 yalnız 403 doğrulama dalında). Tarayıcı yolu
-// kapalıyken bile kullanıcı yedek yolun denendiğini/skip edildiğini görmeli.
-// Bu test bu yüzden BAŞARISIZ kalıyor; kaynak dosya bu dilimin kapsamı dışında.
+// Tarayıcı kapalıyken bile kullanıcı yedek yolun denendiğini/skip edildiğini görmeli.
 test("SciDB tüm aynalar ağ hatasıyla düşünce tarayıcı yedeği bildirilir", async () => {
 	process.env.KATIP_SCIDB_BROWSER = "0";
 	globalThis.fetch = (async () => {
@@ -277,7 +278,7 @@ test("SciDB tarayıcı yedeği ilk ayna hata verince break yapmaz, sonraki aynad
 	assert.deepEqual(browserHosts, ["annas-archive.pk"]);
 });
 
-test("SciDB 403/503 challenge yolunda tarayıcı başlatmadan hızlı hata verir", async () => {
+test("SciDB HTTP challenge sonrası tarayıcı yedeğine geçer ve manuel doğrulamayı kalıcı engel yazmadan bildirir", async () => {
 	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
 	const httpHosts: string[] = [];
 	const browserHosts: string[] = [];
@@ -290,7 +291,7 @@ test("SciDB 403/503 challenge yolunda tarayıcı başlatmadan hızlı hata verir
 		enabled: () => true,
 		fetchViaBrowser: async (url) => {
 			browserHosts.push(hostOf(url));
-			return { body: recordPage("Should Not Spawn"), status: 200, url };
+			throw new ScidbBrowserError("manuel doğrulama", { manualCheckRequired: true });
 		},
 	});
 
@@ -298,13 +299,56 @@ test("SciDB 403/503 challenge yolunda tarayıcı başlatmadan hızlı hata verir
 		() => searchSciDb({ query: "10.1038/nature14539", limit: 1 }),
 		(error: unknown) => {
 			assert.ok(error instanceof SciDbBlockedError);
-			assert.equal(error.browserAttempted, false);
-			assert.match(error.message, /DDoS-Guard|Turnstile/i);
+			assert.equal(error.browserAttempted, true);
+			assert.equal(error.manualCheckRequired, true);
+			assert.equal(error.blockCategory, "bot_challenge");
+			assert.equal(error.infraBlocked, false);
+			assert.match(error.message, /scidb:clearance/);
 			return true;
 		},
 	);
-	assert.deepEqual(httpHosts, ["annas-archive.gl"]);
-	assert.deepEqual(browserHosts, []);
+	assert.deepEqual(httpHosts, SCIDB_OFFICIAL_MIRRORS.map((mirror) => hostOf(mirror)));
+	assert.deepEqual(browserHosts, SCIDB_OFFICIAL_MIRRORS.map((mirror) => hostOf(mirror)));
+});
+
+test("SciDB tek aynadaki manuel doğrulama diğer ayna hatalarına rağmen kalıcı engel yazmadan raporlanır", async () => {
+	process.env.KATIP_SCIDB_BROWSER = "1";
+	setSciDbTransportHooksForTests({ retryDelayMs: 0 });
+	globalThis.fetch = (async () =>
+		new Response("<html><title>DDoS-Guard</title>Checking your browser</html>", { status: 403 })) as typeof fetch;
+	const browserHosts: string[] = [];
+	setSciDbBrowserHooksForTests({
+		enabled: () => true,
+		fetchViaBrowser: async (url) => {
+			const host = hostOf(url);
+			browserHosts.push(host);
+			if (host === "annas-archive.gl") {
+				throw new ScidbBrowserError("manuel doğrulama", { manualCheckRequired: true });
+			}
+			if (host === "annas-archive.pk") {
+				throw new ScidbBrowserError("DDoS-Guard JS challenge", { challengeDetected: true });
+			}
+			throw new ScidbBrowserError("chrome-error net::ERR_CONNECTION_RESET", { networkBlocked: true });
+		},
+	});
+
+	await assert.rejects(
+		() => searchSciDb({ query: "10.1038/nature14539", limit: 1 }),
+		(error: unknown) => {
+			assert.ok(error instanceof SciDbBlockedError);
+			assert.equal(error.manualCheckRequired, true);
+			assert.equal(error.blockCategory, "bot_challenge");
+			assert.equal(error.infraBlocked, false);
+			assert.equal(error.allMirrorsExhausted, false);
+			assert.equal(error.browserAttempted, true);
+			assert.match(error.message, /scidb:clearance/);
+			assert.match(error.message, /annas-archive\.gl/);
+			assert.match(error.shortReason, /scidb:clearance/);
+			assert.match(error.shortReason, /annas-archive\.gl/);
+			return true;
+		},
+	);
+	assert.deepEqual(browserHosts, SCIDB_OFFICIAL_MIRRORS.map((mirror) => hostOf(mirror)));
 });
 
 test("SciDB allowInteractiveBrowser=false küresel infra-block zehirlemez", async () => {

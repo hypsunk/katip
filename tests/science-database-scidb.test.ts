@@ -38,6 +38,9 @@ import { join } from "node:path";
 // The mocked fetch handlers answer instantly, so the 1500 ms provider gap would
 // only add wall time; the bypass is read per call, after this module loaded.
 process.env.KATIP_NO_REQUEST_PACING = "1";
+// These cases pin the HTTP transport; the browser fallback is on by default now
+// and would launch Chrome against the mocked fetch otherwise.
+process.env.KATIP_SCIDB_BROWSER = "0";
 
 const originalFetch = globalThis.fetch;
 
@@ -309,7 +312,7 @@ test("a search on a failover mirror builds record links on that mirror", async (
 	});
 });
 
-test("HTTP 429 and browser-disabled challenges do not switch mirrors, while 5xx retries and fails over cleanly", async () => {
+test("HTTP 429 stays on one mirror while browser-disabled challenges exhaust all mirrors, and 5xx retries fail over cleanly", async () => {
 	resetSciDbTransportForTests();
 	const seen429: string[] = [];
 	globalThis.fetch = (async (input: string | URL) => {
@@ -339,7 +342,7 @@ test("HTTP 429 and browser-disabled challenges do not switch mirrors, while 5xx 
 		return new Response("<html><title>DDoS-Guard</title>Checking your browser before accessing</html>", { status: 403 });
 	}) as unknown as typeof fetch;
 	await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), SciDbBlockedError);
-	assert.deepEqual(challenged, ["https://annas-archive.gl/scidb/10.1038/nature14539/"]);
+	assert.deepEqual(challenged, SCIDB_OFFICIAL_MIRRORS.map((mirror) => `${mirror}/scidb/10.1038/nature14539/`));
 });
 
 test("an explicit ANNAS_ARCHIVE_MIRROR pin retries transiently but never leaves that host", async () => {

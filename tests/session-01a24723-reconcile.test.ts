@@ -39,6 +39,10 @@ import {
 	runBatchReconcile,
 } from "../extensions/research-tools/engine/batch-reconcile.js";
 
+// Breaker/infra-block assertions here model the HTTP transport; the browser
+// fallback is on by default and intentionally ignores persisted HTTP cooldowns.
+process.env.KATIP_SCIDB_BROWSER = "0";
+
 function makeTempWorkspace(): string {
 	return mkdtempSync(join(tmpdir(), "katip-01a24723-rec-"));
 }

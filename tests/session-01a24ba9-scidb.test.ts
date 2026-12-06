@@ -97,6 +97,7 @@ describe("session 01a24ba9 SciDB Wave 2A regressions (B1, B2, B3, B7, B8)", () =
 	it("B1: persists concise reason once, skips redundant disk overwrites, and prevents double-wrapped cached notes", async (t) => {
 		const home = makeTempHome(t, "katip-scidb-b1-");
 		process.env.KATIP_SCIDB_PROBE = "1";
+		process.env.KATIP_SCIDB_BROWSER = "0";
 		resetSciDbTransportForTests();
 
 		globalThis.fetch = (async () => {
@@ -179,6 +180,7 @@ describe("session 01a24ba9 SciDB Wave 2A regressions (B1, B2, B3, B7, B8)", () =
 	});
 
 	it("B2: keys in-memory infra-block by mirror pool and pinned ANNAS_ARCHIVE_MIRROR", () => {
+		process.env.KATIP_SCIDB_BROWSER = "0";
 		const t0 = 10_000_000;
 		markScidbInfraBlocked("annas-archive.gl (ECONNRESET)", t0);
 		assert.equal(isScidbInfraBlocked(t0), true);
@@ -296,9 +298,10 @@ describe("session 01a24ba9 SciDB Wave 2A regressions (B1, B2, B3, B7, B8)", () =
 		assert.equal(httpPaths.length, probeFetchCount);
 	});
 
-	it("B3: KATIP_SCIDB_PROBE=0 with browser default-off sets infraBlocked=true and persists cooldown on 3/3 network/ISP failures", async (t) => {
+	it("B3: KATIP_SCIDB_PROBE=0 with browser disabled sets infraBlocked=true and persists cooldown on 3/3 network/ISP failures", async (t) => {
 		const home = makeTempHome(t, "katip-scidb-b3-nopr-");
 		process.env.KATIP_SCIDB_PROBE = "0";
+		process.env.KATIP_SCIDB_BROWSER = "0";
 		setSciDbTransportHooksForTests({ retryDelayMs: 0 });
 		resetSciDbTransportForTests();
 		setSciDbTransportHooksForTests({ retryDelayMs: 0 });
@@ -379,6 +382,7 @@ describe("session 01a24ba9 SciDB Wave 2A regressions (B1, B2, B3, B7, B8)", () =
 		delete process.env.KATIP_SKIP_SCIDB;
 
 		// 2) Active global infra-block causes 0 scidb calls.
+		process.env.KATIP_SCIDB_BROWSER = "0";
 		markScidbInfraBlocked("annas-archive.gl (network_reset: bağlantı sıfırlandı (ECONNRESET))");
 		const preBlockedCalls: string[] = [];
 		await runBatchScrape(
@@ -437,9 +441,46 @@ describe("session 01a24ba9 SciDB Wave 2A regressions (B1, B2, B3, B7, B8)", () =
 			},
 		);
 		assert.ok(tripCalls.length >= 1 && tripCalls.length <= 3, `expected immediate trip (<=3 in-flight), got ${tripCalls.length}`);
+
+		// 4) manualCheckRequired also trips immediately (no Chrome launch per DOI).
+		resetSciDbTransportForTests();
+		const manualCheckCalls: string[] = [];
+		const manualCheckParams: Array<Record<string, unknown>> = [];
+		await runBatchScrape(
+			{
+				workspace: ws,
+				slug: "manual-check-trip-case",
+				turkishDirect: "kuru göz",
+				englishDirect: "dry eye",
+				channels: ["pubmed"],
+				exportFormats: [],
+				saveToLibrary: false,
+				verifyIntegrity: false,
+			},
+			{
+				searchFn: async (params) => {
+					if (params.source === "pubmed" && !params.query.startsWith("10.")) {
+						return { results: makeDiscoveryResults() };
+					}
+					if (params.source === "scidb") {
+						manualCheckCalls.push(params.query);
+						manualCheckParams.push(params as unknown as Record<string, unknown>);
+						throw new SciDbBlockedError("manuel doğrulama", {
+							manualCheckRequired: true,
+							blockCategory: "bot_challenge",
+							shortReason: "DDoS-Guard manuel doğrulaması (CAPTCHA) gerekiyor",
+						});
+					}
+					return { results: [] };
+				},
+			},
+		);
+		assert.ok(manualCheckCalls.length >= 1 && manualCheckCalls.length <= 3, `expected immediate manual-check trip (<=3 in-flight), got ${manualCheckCalls.length}`);
+		assert.ok(manualCheckParams.every((params) => !("allowInteractiveBrowser" in params)), "batch must not force allowInteractiveBrowser=false");
 	});
 
-	it("B8: cookieDiagnosis mentions ~/.katip/.env and scidb-cookie.mjs loads ~/.katip/.env + prints cause codes without leaking values", async (t) => {
+	it("B8: HTTP 403 reports bot_challenge without spawning Chrome; scidb-cookie.mjs loads ~/.katip/.env + prints cause codes without leaking values", async (t) => {
+		process.env.KATIP_SCIDB_BROWSER = "0";
 		globalThis.fetch = (async () =>
 			new Response("<html><title>DDoS-Guard</title>Checking your browser</html>", { status: 403 })) as typeof fetch;
 		await assert.rejects(
@@ -447,7 +488,8 @@ describe("session 01a24ba9 SciDB Wave 2A regressions (B1, B2, B3, B7, B8)", () =
 			(err: unknown) => {
 				assert.ok(err instanceof SciDbBlockedError);
 				assert.equal(err.blockCategory, "bot_challenge");
-				assert.match(err.message, /~\/\.katip\/\.env/);
+				assert.equal(err.manualCheckRequired, false);
+				assert.match(err.message, /KATIP_SCIDB_BROWSER=0/);
 				return true;
 			},
 		);
@@ -486,21 +528,27 @@ describe("session 01a24ba9 SciDB Wave 2A regressions (B1, B2, B3, B7, B8)", () =
 		assert.match(combined, /ANNAS_ARCHIVE_MIRRORS/);
 	});
 
-	it("B8: tool guidance, setup notes, and REHBER-TR.md reflect default-off browser, fail-fast compliance, and closed-access fallback role", () => {
+	it("B8: tool guidance, setup notes, and REHBER-TR.md reflect default-on browser, manual clearance, and closed-access fallback role", () => {
 		const scidbGuideline = SCIENCE_DATABASE_TOOL_DOCS.promptGuidelines.find((g) => g.includes('source: "scidb"')) ?? "";
 		assert.ok(scidbGuideline.length > 0);
 		assert.doesNotMatch(scidbGuideline, /tarayıcısını otomatik açar/i);
 		assert.match(scidbGuideline, /kapalı erişim/i);
 		assert.match(scidbGuideline, /ön baskı/i);
-		assert.match(scidbGuideline, /KATIP_SCIDB_BROWSER/);
+		assert.match(scidbGuideline, /varsayılan olarak açıktır/i);
+		assert.match(scidbGuideline, /KATIP_SCIDB_BROWSER=0/);
+		assert.match(scidbGuideline, /scidb:clearance/);
 
 		assert.doesNotMatch(RESEARCH_GROUP_NOTES.scidb, /Normal Chrome\/Edge doğrulaması/i);
 		assert.match(RESEARCH_GROUP_NOTES.scidb, /kapalı erişim/i);
+		assert.match(RESEARCH_GROUP_NOTES.scidb, /varsayılan olarak açıktır/i);
+		assert.match(RESEARCH_GROUP_NOTES.scidb, /KATIP_SCIDB_BROWSER=0/);
+		assert.match(RESEARCH_GROUP_NOTES.scidb, /scidb:clearance/);
 		assert.match(RESEARCH_GROUP_NOTES.scidb, /KATIP_SKIP_SCIDB=1/);
 
 		const rehber = readFileSync(join(REPO_ROOT, "REHBER-TR.md"), "utf8");
 		assert.doesNotMatch(rehber, /DDoS-Guard challenge dönerse KATIP kullanıcının Chrome\/Edge/i);
-		assert.match(rehber, /KATIP_SCIDB_BROWSER=1/);
+		assert.match(rehber, /KATIP_SCIDB_BROWSER=0/);
+		assert.match(rehber, /scidb:clearance/);
 		assert.match(rehber, /KATIP_SKIP_SCIDB=1/);
 		assert.match(rehber, /kapalı erişim PDF yedeği/i);
 	});

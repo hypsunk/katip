@@ -4,7 +4,7 @@ import { normalizeArxivId, normalizeDoi, type CanonicalRecord, type QueryLogEntr
 import type { ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 import { buildArxivNotFoundLogEntries, extractArxivIdFromRecord, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
 import type { IntegrityParams } from "../databases/science-database-integrity.js";
-import { formatSciDbBlockReason, getScidbInfraBlockInfo, isScidbInfraBlocked, markScidbInfraBlocked, SciDbBlockedError, truncateCleanText } from "../databases/science-database-scidb.js";
+import { formatSciDbBlockReason, getScidbInfraBlockInfo, isScidbInfraBlocked, markScidbInfraBlocked, SciDbBlockedError, scidbInteractiveClearanceEnabled, scidbInteractiveClearanceTimeoutMs, truncateCleanText } from "../databases/science-database-scidb.js";
 import { readEnvFallbackValue } from "../../../dist/config/env-file.js";
 import { isBiomedicalRecord, isLikelyPdfUrl, type ReconcileRecord } from "./batch-reconcile-abstracts.js";
 import { clearSciDbBlockMeta, isAllMirrorsExhaustedInfraBlock, isSciDbInfraBlock, mergeCheckedDoiSets, readReturnedDoisFromResult, readSciDbErrorFlags, resolveSciDbResponseBlockMeta, setArxivFallbackMarker, type SciDbBlockMeta } from "./batch-reconcile-helpers.js";
@@ -448,21 +448,23 @@ export async function reconcileWaveB(input: {
 	const unpaywallEmail =
 		input.unpaywallEmail !== undefined ? (input.unpaywallEmail ?? "").trim() : (readEnvFallbackValue("UNPAYWALL_EMAIL") ?? "").trim();
 	const isInfraBlocked = input.isScidbInfraBlockedFn ?? isScidbInfraBlocked;
+	// İnteraktif DDoS-Guard çözümü için yalnızca ek süre payı (headroom): değerler her zaman artırılır,
+	// ancak insan beklemesi sadece bir manuel kontrol gerçekten tetiklendiğinde yaşanır.
+	const interactiveHeadroomMs = scidbInteractiveClearanceEnabled() ? scidbInteractiveClearanceTimeoutMs() + 15_000 : 0;
 	const scidbBudgetMs =
 		typeof input.scidbBudgetMs === "number" && Number.isFinite(input.scidbBudgetMs) && input.scidbBudgetMs > 0
 			? input.scidbBudgetMs
-			: SCIDB_STAGE_BUDGET_MS;
+			: SCIDB_STAGE_BUDGET_MS + interactiveHeadroomMs;
 	const hasExplicitPerDoiTimeout =
 		typeof input.scidbPerDoiTimeoutMs === "number" && Number.isFinite(input.scidbPerDoiTimeoutMs) && input.scidbPerDoiTimeoutMs > 0;
 	const warmPerDoiTimeoutMs = hasExplicitPerDoiTimeout ? input.scidbPerDoiTimeoutMs! : SCIDB_PER_DOI_TIMEOUT_MS;
-	const coldFirstDoiTimeoutMs =
+	const hasExplicitColdFirstTimeout =
 		typeof input.scidbColdFirstDoiTimeoutMs === "number" &&
 		Number.isFinite(input.scidbColdFirstDoiTimeoutMs) &&
-		input.scidbColdFirstDoiTimeoutMs > 0
-			? input.scidbColdFirstDoiTimeoutMs
-			: hasExplicitPerDoiTimeout
-				? warmPerDoiTimeoutMs
-				: SCIDB_COLD_FIRST_DOI_TIMEOUT_MS;
+		input.scidbColdFirstDoiTimeoutMs > 0;
+	const coldFirstDoiTimeoutMs = hasExplicitColdFirstTimeout
+		? input.scidbColdFirstDoiTimeoutMs!
+		: (hasExplicitPerDoiTimeout ? warmPerDoiTimeoutMs : SCIDB_COLD_FIRST_DOI_TIMEOUT_MS) + interactiveHeadroomMs;
 
 	const skipSciDb = Boolean(input.skipSciDb) || isSciDbSkippedByEnv();
 	let scidbDois: string[] = [];

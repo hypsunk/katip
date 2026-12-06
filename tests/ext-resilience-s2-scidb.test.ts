@@ -520,6 +520,7 @@ describe("SciDB timeout resilience, OA-first ordering, and fail-fast compliance"
 	});
 
 	it("trips SciDB breaker on 1 cold timeout, or 2 consecutive warm timeouts after a prior success", async () => {
+		process.env.KATIP_SCIDB_BROWSER = "0";
 		const coldRecs = [1, 2, 3].map((n) => makeRecord({ recordId: `C${n}`, title: `Cold ${n}`, doi: `10.1000/cold.${n}` }));
 		const coldQueried: string[] = [];
 		const coldSum = await reconcileWaveB({
@@ -575,6 +576,7 @@ describe("SciDB timeout resilience, OA-first ordering, and fail-fast compliance"
 		process.env.KATIP_HOME = home;
 		process.env.KATIP_NO_REQUEST_PACING = "1";
 		process.env.KATIP_SCIDB_PROBE = "1";
+		process.env.KATIP_SCIDB_BROWSER = "0";
 		resetSciDbTransportForTests();
 
 		const fetchedPaths: string[] = [];
@@ -612,6 +614,7 @@ describe("SciDB timeout resilience, OA-first ordering, and fail-fast compliance"
 
 	it("uses 1 attempt per mirror on HTTP timeout", async () => {
 		process.env.KATIP_NO_REQUEST_PACING = "1";
+		process.env.KATIP_SCIDB_BROWSER = "0";
 		setSciDbTransportHooksForTests({ requestTimeoutMs: 25, retryDelayMs: 0 });
 		const seenHosts: string[] = [];
 		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -625,94 +628,115 @@ describe("SciDB timeout resilience, OA-first ordering, and fail-fast compliance"
 		assert.equal(seenHosts.length, SCIDB_OFFICIAL_MIRRORS.length, `expected 1 attempt per mirror on timeout, got ${seenHosts.join(", ")}`);
 	});
 
-	it("keeps KATIP_SCIDB_BROWSER default-off, fails fast on HTTP bot challenge without spawning Chrome, and removes silent challenge polling from waitForChallenge", async () => {
+	it("defaults KATIP_SCIDB_BROWSER on, falls through HTTP bot challenge to the browser, and fails manual checks fast without polling", async () => {
 		delete process.env.KATIP_SCIDB_BROWSER;
-		assert.equal(scidbBrowserEnabled(), false);
-		process.env.KATIP_SCIDB_BROWSER = "0";
-		assert.equal(scidbBrowserEnabled(), false);
-		process.env.KATIP_SCIDB_BROWSER = "false";
-		assert.equal(scidbBrowserEnabled(), false);
-		process.env.KATIP_SCIDB_BROWSER = "1";
 		assert.equal(scidbBrowserEnabled(), true);
-		process.env.KATIP_SCIDB_BROWSER = "true";
-		assert.equal(scidbBrowserEnabled(), true);
+		for (const off of ["0", "false", "off", "no"]) {
+			process.env.KATIP_SCIDB_BROWSER = off;
+			assert.equal(scidbBrowserEnabled(), false, off);
+		}
+		for (const on of ["1", "true", "yes", "on"]) {
+			process.env.KATIP_SCIDB_BROWSER = on;
+			assert.equal(scidbBrowserEnabled(), true, on);
+		}
 
-		// Even if browser hook is enabled, HTTP bot challenge fails fast without calling fetchViaBrowser.
+		// HTTP bot challenge must not abort before the browser fallback runs.
+		delete process.env.KATIP_SCIDB_BROWSER;
 		process.env.KATIP_NO_REQUEST_PACING = "1";
+		process.env.KATIP_SCIDB_PROBE = "0";
 		let browserCalls = 0;
 		setSciDbBrowserHooksForTests({
 			enabled: () => true,
-			fetchViaBrowser: async (url) => { browserCalls += 1; return { body: "", status: 200, url }; },
+			fetchViaBrowser: async () => {
+				browserCalls += 1;
+				throw new ScidbBrowserError("manuel doğrulama", { manualCheckRequired: true });
+			},
 		});
 		globalThis.fetch = (async () =>
 			new Response("<html><title>Just a moment...</title><div class=\"cf-turnstile\"></div></html>", { status: 403 })) as typeof fetch;
 		await assert.rejects(
 			() => searchSciDb({ query: "10.1038/nature14539" }),
-			(err: unknown) => err instanceof SciDbBlockedError && err.browserAttempted === false && /DDoS-Guard|Turnstile/i.test(err.message),
+			(err: unknown) =>
+				err instanceof SciDbBlockedError &&
+				err.browserAttempted === true &&
+				err.manualCheckRequired === true &&
+				err.blockCategory === "bot_challenge" &&
+				err.infraBlocked === false &&
+				err.allMirrorsExhausted === false &&
+				/manuel doğrulama/i.test(err.message) &&
+				/scidb:clearance/.test(err.message),
 		);
-		assert.equal(browserCalls, 0);
+		assert.equal(browserCalls, SCIDB_OFFICIAL_MIRRORS.length);
 
-		// waitForChallenge fails fast on very first challenge snapshot (title or body marker) without polling.
+		// Manual-check snapshot fails fast on the very first eval (never solved).
 		let now = 0;
 		let evalCount = 0;
-		const challengeSocket: CdpSocket = {
+		const snapshotSocket = (snapshot: Record<string, unknown>): CdpSocket => ({
 			close: () => {},
 			send: async (method) => {
 				if (method === "Page.navigate") return {};
 				evalCount += 1;
-				return {
-					result: {
-						value: {
-							title: "DDoS-Guard",
-							href: "https://annas-archive.gl/scidb/10.1038/nature14539/",
-							readyState: "complete",
-							size: 1_800,
-						},
-					},
-				};
+				return { result: { value: snapshot } };
 			},
-		};
+		});
+		const manualCheckSocket = snapshotSocket({
+			title: "DDoS-Guard",
+			href: "https://annas-archive.gl/scidb/10.1038/nature14539/",
+			readyState: "complete",
+			size: 1_800,
+			sample: "<div class=\"ddg-captcha-page\">Complete the manual check</div>",
+		});
 		await assert.rejects(
-			() => waitForChallenge(challengeSocket, "annas-archive.gl", "https://annas-archive.gl/scidb/10.1038/nature14539/", {
+			() => waitForChallenge(manualCheckSocket, "annas-archive.gl", "https://annas-archive.gl/scidb/10.1038/nature14539/", {
 				now: () => now,
 				sleepMs: async (ms) => { now += ms; },
 				pollMs: 400,
 			}),
-			(err: unknown) => err instanceof ScidbBrowserError && err.challengeDetected === true,
+			(err: unknown) => err instanceof ScidbBrowserError && err.challengeDetected === true && err.manualCheckRequired === true,
 		);
 		assert.equal(evalCount, 1);
 		assert.equal(now, 400);
 
-		// Body sample Turnstile marker also fails fast even with neutral title.
+		// Body sample Turnstile marker is manual too, even with a neutral title.
 		now = 0;
 		evalCount = 0;
-		const bodyChallengeSocket: CdpSocket = {
-			close: () => {},
-			send: async (method) => {
-				if (method === "Page.navigate") return {};
-				evalCount += 1;
-				return {
-					result: {
-						value: {
-							title: "Loading...",
-							href: "https://annas-archive.gl/scidb/10.1038/nature14539/",
-							readyState: "complete",
-							size: 2_400,
-							sample: "<div class=\"cf-turnstile\" data-sitekey=\"x\"></div>",
-						},
-					},
-				};
-			},
-		};
+		const bodyChallengeSocket = snapshotSocket({
+			title: "Loading...",
+			href: "https://annas-archive.gl/scidb/10.1038/nature14539/",
+			readyState: "complete",
+			size: 2_400,
+			sample: "<div class=\"cf-turnstile\" data-sitekey=\"x\"></div>",
+		});
 		await assert.rejects(
 			() => waitForChallenge(bodyChallengeSocket, "annas-archive.gl", "https://annas-archive.gl/scidb/10.1038/nature14539/", {
 				now: () => now,
 				sleepMs: async (ms) => { now += ms; },
 				pollMs: 400,
 			}),
-			(err: unknown) => err instanceof ScidbBrowserError && err.challengeDetected === true,
+			(err: unknown) => err instanceof ScidbBrowserError && err.challengeDetected === true && err.manualCheckRequired === true,
 		);
 		assert.equal(evalCount, 1);
+
+		// DDoS-Guard's auto-passing JS challenge is waited out to the ready budget
+		// (no clicking/solving); only then is it reported as challengeDetected.
+		now = 0;
+		evalCount = 0;
+		const jsChallengeSocket = snapshotSocket({
+			title: "DDoS-Guard",
+			href: "https://annas-archive.gl/.well-known/ddos-guard/js-challenge/",
+			readyState: "complete",
+			size: 1_800,
+		});
+		await assert.rejects(
+			() => waitForChallenge(jsChallengeSocket, "annas-archive.gl", "https://annas-archive.gl/scidb/10.1038/nature14539/", {
+				now: () => now,
+				sleepMs: async (ms) => { now += ms; },
+				pollMs: 400,
+			}),
+			(err: unknown) => err instanceof ScidbBrowserError && err.challengeDetected === true && err.manualCheckRequired === false,
+		);
+		assert.ok(evalCount > 1, `expected polling before the ready budget, got ${evalCount} eval(s)`);
+		assert.ok(now >= 12_000, `expected the ready budget to elapse, got ${now}ms`);
 	});
 
 	it("reconcileWaveA pre-extracts arxivId from record url/oaLandingUrl without calling batchArxivLookupFn", async () => {

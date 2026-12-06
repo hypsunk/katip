@@ -4,6 +4,16 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v1.0.4 — 2026-12-06
+
+Kararlı bakım sürümü **v1.0.4**, SciDB kanalındaki `ECONNRESET` / DDoS-Guard engelini kullanıcı akışını kesmeden çözer: tarayıcı yedeği varsayılan açıktır, gezinme 10 denemeye kadar yeniden denenir ve manuel doğrulama gerektiğinde görünür bir Chrome penceresi açılıp kullanıcı kontrolü tamamlayınca çerezler alınarak aynı koşu otomatik sürdürülür (CAPTCHA asla otomatik çözülmez):
+
+- **Yeniden deneme, sınıflandırma ve varsayılan tarayıcı (`scidb-browser.ts`, `science-database-scidb.ts`):** `ERR_CONNECTION_RESET` ve otomatik geçen DDoS-Guard JS challenge'ı için 10 deneme / 30 sn ağ bütçesi / 45 sn çağrı zaman aşımı; tarayıcı yedeği varsayılan açık (`KATIP_SCIDB_BROWSER=0` kapatır); manuel CAPTCHA ayrı `manualCheckRequired` sinyaliyle raporlanır ve `ECONNRESET` ile karıştırılmaz; HTTP challenge artık tarayıcı döngüsünden önce fırlatılmaz.
+- **Otomatik etkileşimli clearance (`scidb-browser-interactive.ts`, `science-database-scidb.ts`, `batch-reconcile-access.ts`):** Manuel kontrol algılanınca kalıcı profilde görünür Chrome açılır, kullanıcı kontrolü çözer, araç gerçek sayfayı otomatik algılar (Enter yok), `Network.getAllCookies` ile annas-archive çerezlerini alır ve aynı isteği yeniden dener. Pencere çözümden sonra kapatılsa bile profildeki çerezle bir kez yeniden denenir. `KATIP_SCIDB_INTERACTIVE=0` kapatır; `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` bekleme süresini belirler (varsayılan `180000`, 30–600 sn).
+- **Devre kesici, ayna birleştirme ve bütçe (`batch-scrape.ts`, `batch-reconcile-access.ts`):** Tek aynadaki manuel doğrulama, diğer aynalar `network_reset`/challenge olsa bile `bot_challenge` olarak raporlanır ve kalıcı infra-block yazılmaz; batch DOI matrisi tarayıcı yolunu kullanır, manuel kontrol devre kesiciyi hemen açar; SciDB aşama bütçesi insan beklemesi için uzatılır.
+- **Belge ve akış (`README.md`, `README.en.md`, `REHBER-TR.md`, `.env.example`, `scripts/scidb-clearance.mjs`, `science-database-dispatch.ts`, `src/setup/research-fields.ts`):** Kullanıcı akışı, `KATIP_SCIDB_INTERACTIVE` / `KATIP_SCIDB_BROWSER` ayarları ve bir kerelik `npm run scidb:clearance` yedeği belgelendi; `scidb:clearance` görünür tarayıcı açar ve aynı profili kullanır.
+- **Doğrulama:** `npm run typecheck` (`0` hata), `npm run build` (`96` uzantı dosyası / `1.846,6 KB`), `npm run architecture:check` (`538` kaynak dosyası, `0` ihlal), `node scripts/check-pi-rpc.mjs` (`79` komut, `stderr` boş) ve bağımlı/hedefli **`248/248` test** geçti; canlı olarak görünür Chrome, otomatik sayfa algılama ve çerez yakalama doğrulandı.
+
 ## v1.0.3 — 2026-12-06
 
 Kararlı bakım sürümü **v1.0.3**, canlı `/arastir` oturum denetiminde (`01a24ba9`) tespit edilen **arXiv OpenAlex 3 yönlü yedek sınıflandırması**, **SciDB altyapı engel önbelleği ve devre kesicisi**, **URL'siz açık erişim yönlendirmesi**, **envanter birleştirme atıf kaybı** ve **istem durum/rol karışıklığı** bulgularını kapatır (`3` yeni regresyon test paketi: `tests/session-01a24ba9-{arxiv,scidb,reconcile}.test.ts`):

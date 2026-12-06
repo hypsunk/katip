@@ -728,10 +728,10 @@ test("generic PDF filename copy guard snapshots matching source, reuses identica
 
 // --- 5. .env.example contract ---
 
-test(".env.example defaults KATIP_FETCH_BROWSER, KATIP_SKIP_SCIDB, and KATIP_SCIDB_BROWSER to 0 without Turnstile auto-click claims", () => {
+test(".env.example keeps KATIP_FETCH_BROWSER and KATIP_SKIP_SCIDB at 0 while enabling KATIP_SCIDB_BROWSER by default without Turnstile auto-click claims", () => {
 	const envExample = readFileSync(".env.example", "utf8");
 	assert.match(envExample, /^KATIP_FETCH_BROWSER=0$/m);
 	assert.match(envExample, /^KATIP_SKIP_SCIDB=0$/m);
-	assert.match(envExample, /^KATIP_SCIDB_BROWSER=0$/m);
+	assert.match(envExample, /^KATIP_SCIDB_BROWSER=1$/m);
 	assert.doesNotMatch(envExample, /otomatik CDP tıklaması/u);
 });

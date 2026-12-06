@@ -53,6 +53,7 @@ const envKeys = [
 	"OPENALEX_MAILTO",
 	"ANNAS_ARCHIVE_MIRROR",
 	"ANNAS_ARCHIVE_COOKIE",
+	"KATIP_SCIDB_BROWSER",
 ] as const;
 const originalEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
 
@@ -96,7 +97,7 @@ function createVirtualClock() {
 	};
 }
 
-test("scidb-browser retries ERR_CONNECTION_RESET + chrome-error via Page.navigate and fails fast within 8s", async () => {
+test("scidb-browser retries ERR_CONNECTION_RESET + chrome-error via Page.navigate and fails fast within 30s", async () => {
 	const clock = createVirtualClock();
 	let navs = 0;
 	let reloads = 0;
@@ -141,7 +142,7 @@ test("scidb-browser retries ERR_CONNECTION_RESET + chrome-error via Page.navigat
 	);
 });
 
-test("scidb-browser retries chrome-error without synchronous errorText via Page.navigate and fails fast within 8s", async () => {
+test("scidb-browser retries chrome-error without synchronous errorText via Page.navigate and fails fast within 30s", async () => {
 	const clock = createVirtualClock();
 	let navs = 0;
 	let reloads = 0;
@@ -253,7 +254,7 @@ test("scidb-browser fails immediately on non-retryable ERR_NAME_NOT_RESOLVED wit
 	assert.equal(clock.elapsed(), 0);
 });
 
-test("scidb-browser fails fast without silent challenge polling when host serves a DDoS-Guard challenge", async () => {
+test("scidb-browser fails fast on a manual CAPTCHA check without solving it", async () => {
 	const clock = createVirtualClock();
 	let reloads = 0;
 	let evals = 0;
@@ -264,7 +265,17 @@ test("scidb-browser fails fast without silent challenge polling when host serves
 			if (method === "Page.reload") reloads += 1;
 			if (method === "Runtime.evaluate") {
 				evals += 1;
-				return { result: { value: "DDoS-Guard|https://annas-archive.gl/scidb/10.1038/nature14539/|complete|1800" } };
+				return {
+					result: {
+						value: {
+							title: "DDoS-Guard",
+							href: "https://annas-archive.gl/scidb/10.1038/nature14539/",
+							readyState: "complete",
+							size: 1_800,
+							sample: "<div class=\"ddg-captcha-page\">Complete the manual check</div>",
+						},
+					},
+				};
 			}
 			return {};
 		},
@@ -279,6 +290,7 @@ test("scidb-browser fails fast without silent challenge polling when host serves
 		(error: unknown) => {
 			assert.ok(error instanceof ScidbBrowserError);
 			assert.equal(error.challengeDetected, true);
+			assert.equal(error.manualCheckRequired, true);
 			return true;
 		},
 	);
@@ -287,7 +299,49 @@ test("scidb-browser fails fast without silent challenge polling when host serves
 	assert.ok(clock.elapsed() <= 500, `expected fail-fast <=500ms, got ${clock.elapsed()}ms`);
 });
 
+test("scidb-browser waits out the auto-passing DDoS-Guard JS challenge until the ready budget without solving it", async () => {
+	const clock = createVirtualClock();
+	let evals = 0;
+	const socket: CdpSocket = {
+		close: () => {},
+		send: async (method) => {
+			if (method === "Page.navigate") return {};
+			if (method === "Runtime.evaluate") {
+				evals += 1;
+				return {
+					result: {
+						value: {
+							title: "DDoS-Guard",
+							href: "https://annas-archive.gl/.well-known/ddos-guard/js-challenge/",
+							readyState: "complete",
+							size: 1_800,
+						},
+					},
+				};
+			}
+			return {};
+		},
+	};
+
+	await assert.rejects(
+		() =>
+			waitForChallenge(socket, "annas-archive.gl", "https://annas-archive.gl/scidb/10.1038/nature14539/", {
+				now: clock.now,
+				sleepMs: clock.sleepMs,
+			}),
+		(error: unknown) => {
+			assert.ok(error instanceof ScidbBrowserError);
+			assert.equal(error.challengeDetected, true);
+			assert.equal(error.manualCheckRequired, false);
+			return true;
+		},
+	);
+	assert.ok(evals > 1, `expected polling before the ready budget, got ${evals} eval(s)`);
+	assert.ok(clock.elapsed() >= 12_000, `expected the ready budget to elapse, got ${clock.elapsed()}ms`);
+});
+
 test("science-database-scidb infra-block cooldown lasts 10 minutes and resets cleanly for tests", () => {
+	process.env.KATIP_SCIDB_BROWSER = "0";
 	const t0 = 5_000_000;
 	assert.equal(SCIDB_INFRA_BLOCK_TTL_MS, 10 * 60 * 1000);
 	assert.equal(isScidbInfraBlocked(t0), false);
@@ -305,6 +359,7 @@ test("science-database-scidb infra-block cooldown lasts 10 minutes and resets cl
 
 test("science-database-scidb marks infra-block on network-dead mirrors + browser network block and skips next call immediately", async () => {
 	process.env.KATIP_NO_REQUEST_PACING = "1";
+	process.env.KATIP_SCIDB_BROWSER = "0";
 	let fetchCalls = 0;
 	let browserCalls = 0;
 	globalThis.fetch = (async () => {
@@ -328,6 +383,8 @@ test("science-database-scidb marks infra-block on network-dead mirrors + browser
 	// Each mirror retries once on transient ECONNRESET, and browser tries all 3 mirrors (no early break).
 	assert.equal(fetchCalls, SCIDB_OFFICIAL_MIRRORS.length * 2);
 	assert.equal(browserCalls, SCIDB_OFFICIAL_MIRRORS.length);
+	// Browser hook must be off for the persisted cooldown to be consulted.
+	setSciDbBrowserHooksForTests();
 	assert.equal(isScidbInfraBlocked(), true);
 
 	// Subsequent call returns immediate non-throwing skipped/infra-blocked result with 0 network/browser calls.
@@ -344,6 +401,7 @@ test("science-database-scidb marks infra-block on network-dead mirrors + browser
 
 test("science-database-scidb does NOT mark infra-block when browser returns a per-DOI HTTP 404", async () => {
 	process.env.KATIP_NO_REQUEST_PACING = "1";
+	process.env.KATIP_SCIDB_BROWSER = "0";
 	globalThis.fetch = (async () => {
 		throw networkError("ECONNRESET");
 	}) as typeof fetch;
@@ -353,6 +411,7 @@ test("science-database-scidb does NOT mark infra-block when browser returns a pe
 	});
 
 	await assert.rejects(() => searchSciDb({ query: "10.1038/nature14539" }), SciDbBlockedError);
+	setSciDbBrowserHooksForTests();
 	assert.equal(isScidbInfraBlocked(), false);
 });
 

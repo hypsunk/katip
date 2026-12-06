@@ -1,6 +1,6 @@
-// Opt-in (`KATIP_SCIDB_BROWSER=1|true`) CDP browser helper for SciDB pages.
-// Disabled by default; never clicks, solves, or waits out anti-bot/CAPTCHA
-// challenges — fails fast immediately if a challenge page is detected.
+// CDP browser helper for SciDB pages, on by default (`KATIP_SCIDB_BROWSER=0|false|off|no`
+// disables it). Waits out DDoS-Guard's JS challenge and never clicks or solves tokens:
+// a manual CAPTCHA opens a visible window (`KATIP_SCIDB_INTERACTIVE=0` restores fail-fast).
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -9,29 +9,34 @@ import { join } from "node:path";
 import { resolveChromeExecutablePath } from "../../../dist/config/fetch-browser-env.js";
 import { getKatipStateDir } from "../../../dist/config/paths.js";
 import { readDatabaseEnv } from "./database-env.js";
+import {
+	CHALLENGE_TITLE, isScidbBrowserChallenge, isScidbManualCheckPage, scidbNavigationFailure, scidbNavigationRetryable,
+} from "./scidb-browser-detect.js";
 import { registerScidbBrowserCloser } from "./scidb-browser-lifecycle.js";
+
+export { isScidbBrowserChallenge, isScidbManualCheckPage, scidbNavigationFailure, scidbNavigationRetryable } from "./scidb-browser-detect.js";
+export * from "./scidb-browser-interactive.js";
 
 export type ScidbBrowserPage = { body: string; status: number; url: string };
 
 export class ScidbBrowserError extends Error {
-	readonly networkBlocked: boolean;
-	readonly disconnected: boolean;
-	readonly challengeDetected: boolean;
-	constructor(message: string, options?: { networkBlocked?: boolean; disconnected?: boolean; challengeDetected?: boolean }) {
+	readonly networkBlocked: boolean; readonly disconnected: boolean; readonly challengeDetected: boolean; readonly manualCheckRequired: boolean;
+	constructor(message: string, options?: { networkBlocked?: boolean; disconnected?: boolean; challengeDetected?: boolean; manualCheckRequired?: boolean }) {
 		super(message);
 		this.networkBlocked = options?.networkBlocked === true;
 		this.disconnected = options?.disconnected === true;
 		this.challengeDetected = options?.challengeDetected === true;
+		this.manualCheckRequired = options?.manualCheckRequired === true;
 	}
 }
 
-const READY_BUDGET_MS = 8_000, CALL_TIMEOUT_MS = 20_000, LAUNCH_BUDGET_MS = 20_000;
+const READY_BUDGET_MS = 12_000, CALL_TIMEOUT_MS = 45_000, LAUNCH_BUDGET_MS = 20_000;
 const GRACEFUL_CLOSE_BUDGET_MS = 2_000, POLL_MS = 400;
 const CHALLENGE_BODY_SCAN_CHARS = 8_192, CHALLENGE_FULL_BODY_MAX_CHARS = 32_768;
-export const SCIDB_NETWORK_ERROR_BUDGET_MS = 8_000;
+export const SCIDB_NETWORK_ERROR_BUDGET_MS = 30_000;
 export const SCIDB_BROWSER_IDLE_CLOSE_MS = 15_000;
-export const SCIDB_MAX_ERROR_PAGE_RELOADS = 4;
-export const SCIDB_ERROR_PAGE_RETRY_DELAYS_MS = [350, 500, 700, 900] as const;
+export const SCIDB_MAX_ERROR_PAGE_RELOADS = 10;
+export const SCIDB_ERROR_PAGE_RETRY_DELAYS_MS = [400, 600, 900, 1200, 1500, 1800, 2200, 2600, 3000, 3400] as const;
 export const SCIDB_INPAGE_FETCH_RETRIES = 2;
 
 // KATIP_SCIDB_BROWSER_DEBUG=1 prints stage timings on stderr; the site changes its
@@ -39,18 +44,6 @@ export const SCIDB_INPAGE_FETCH_RETRIES = 2;
 const debug = (...parts: unknown[]): void => {
 	if (readDatabaseEnv("KATIP_SCIDB_BROWSER_DEBUG") === "1") console.error("[scidb-browser]", ...parts);
 };
-const CHALLENGE_TITLE =
-	/DDoS-Guard|Just a moment|Checking your browser|Attention Required|are you (?:a|are) robot|altcha/i;
-const CHALLENGE_BODY =
-	/DDoS-Guard|\.well-known\/ddos-guard|Checking your browser|Just a moment|cf-turnstile|cf-mitigated|challenges\.cloudflare\.com|are you (?:a|are) robot|altcha/i;
-
-export function isScidbBrowserChallenge(status: number, body: string): boolean {
-	if (status === 403) return true;
-	if (status !== 200 && status !== 202 && status !== 429 && status !== 503) return false;
-	if (status === 200 && /id=["']left-side-menu["']|js-aarecord-list-outer/i.test(body)) return false;
-	const sample = body.length <= CHALLENGE_FULL_BODY_MAX_CHARS ? body : body.slice(0, CHALLENGE_BODY_SCAN_CHARS);
-	return CHALLENGE_BODY.test(sample);
-}
 
 const abortError = (message = "Tarayıcı isteği iptal edildi."): ScidbBrowserError =>
 	new ScidbBrowserError(message, { disconnected: true });
@@ -68,6 +61,8 @@ const sleep = async (ms: number, signal?: AbortSignal): Promise<void> => {
 	});
 };
 
+export { debug as debugSciDbBrowser, sleep as sleepAbortable };
+
 async function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
 	if (signal.aborted) throw abortError();
@@ -82,10 +77,10 @@ async function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Pr
 	}
 }
 
-// Opt-in only: enabled exclusively when `KATIP_SCIDB_BROWSER` is "1" or "true".
+// On by default; only an explicit `KATIP_SCIDB_BROWSER=0|false|off|no` disables it.
 export function scidbBrowserEnabled(): boolean {
 	const raw = readDatabaseEnv("KATIP_SCIDB_BROWSER")?.trim().toLowerCase();
-	return raw === "1" || raw === "true";
+	return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "no";
 }
 
 export const scidbBrowserHeadless = (): boolean => readDatabaseEnv("KATIP_SCIDB_BROWSER_HEADLESS") !== "0";
@@ -97,20 +92,18 @@ export function scidbBrowserIdleCloseMs(): number {
 	return Number.isFinite(parsed) && parsed >= 0 ? parsed : SCIDB_BROWSER_IDLE_CLOSE_MS;
 }
 
-export function buildChromeLaunchArgs(options: { port: number; profile: string; headless: boolean; lang?: string }): string[] {
+export function buildChromeLaunchArgs(options: { port: number; profile: string; headless: boolean; visible?: boolean; lang?: string }): string[] {
 	const lang = options.lang?.trim() || "en-US";
 	return [
-		...(options.headless
-			? ["--headless=new", "--window-size=1280,900"]
-			: ["--window-position=-32000,-32000", "--window-size=1280,900", "--start-minimized"]),
+		...(options.headless ? ["--headless=new", "--window-size=1280,900"]
+			: options.visible ? ["--window-size=1280,900"] : ["--window-position=-32000,-32000", "--window-size=1280,900", "--start-minimized"]),
 		"--remote-debugging-address=127.0.0.1",
 		`--remote-debugging-port=${options.port}`,
 		`--user-data-dir=${options.profile}`,
 		`--lang=${lang}`,
-		"--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble",
-		"--hide-crash-restore-bubble", "--noerrdialogs", "--disable-infobars", "--disable-extensions",
-		"--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
-		"--disable-sync", "--metrics-recording-only",
+		"--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble", "--hide-crash-restore-bubble",
+		"--noerrdialogs", "--disable-infobars", "--disable-extensions", "--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding", "--disable-sync", "--metrics-recording-only",
 		// Chrome's native translate bubble is browser UI, not page content.
 		"--disable-features=Translate,TranslateUI",
 		"about:blank",
@@ -140,13 +133,9 @@ export function resolveChromePath(env: NodeJS.ProcessEnv = process.env, exists =
 
 const browserStateDir = (): string => join(getKatipStateDir(), "scidb-browser");
 
-export type CdpSocket = {
-	close: () => void;
-	isClosed?: () => boolean;
-	send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
-};
+export type CdpSocket = { close: () => void; isClosed?: () => boolean; send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>> };
 
-async function openSocket(port: number, expectHost: string, signal?: AbortSignal): Promise<CdpSocket> {
+export async function openSocket(port: number, expectHost: string, signal?: AbortSignal): Promise<CdpSocket> {
 	const deadline = Date.now() + LAUNCH_BUDGET_MS;
 	while (Date.now() < deadline) {
 		if (signal?.aborted) throw abortError();
@@ -355,7 +344,9 @@ async function portAlive(port: number, signal?: AbortSignal): Promise<boolean> {
 	}
 }
 
-async function launch(signal?: AbortSignal): Promise<Session> {
+export type LaunchOptions = { headless?: boolean; forceNew?: boolean; visible?: boolean };
+
+async function launch(options: LaunchOptions = {}, signal?: AbortSignal): Promise<Session> {
 	if (signal?.aborted) throw abortError();
 	const chrome = resolveChromePath();
 	if (!chrome) {
@@ -372,20 +363,25 @@ async function launch(signal?: AbortSignal): Promise<Session> {
 	// Reuse a live leftover browser if present; otherwise clear stale artifacts.
 	const existing = readPort(portFile);
 	if (existing && (await portAlive(existing, signal))) {
+		if (!options.forceNew) {
+			if (signal?.aborted) throw abortError();
+			const reused: Session = { port: existing, profile };
+			activeSession = reused;
+			installExitHooks();
+			return reused;
+		}
+		// A headed window needs the profile to itself, so a leftover browser is closed first.
+		await closeSessionGracefully({ port: existing, profile });
 		if (signal?.aborted) throw abortError();
-		const reused: Session = { port: existing, profile };
-		activeSession = reused;
-		installExitHooks();
-		return reused;
 	}
 	if (signal?.aborted) throw abortError();
 	if (existsSync(portFile)) { try { rmSync(portFile, { force: true }); } catch {} }
 	sanitizeChromeProfilePreferences(profile);
 
-	const headless = scidbBrowserHeadless();
+	const headless = options.headless ?? scidbBrowserHeadless();
 	const port = await freePort();
 	if (signal?.aborted) throw abortError();
-	const child = spawn(chrome, buildChromeLaunchArgs({ port, profile, headless }), { stdio: "ignore", windowsHide: true });
+	const child = spawn(chrome, buildChromeLaunchArgs({ port, profile, headless, visible: options.visible }), { stdio: "ignore", windowsHide: true });
 	child.on("error", () => {});
 	child.unref();
 	installExitHooks();
@@ -419,18 +415,18 @@ async function evaluate<T>(socket: CdpSocket, expression: string): Promise<T> {
 	return result.result?.value as T;
 }
 
-type PageSnapshot = { title: string; href: string; readyState: string; size: number; sample?: string };
+export type PageSnapshot = { title: string; href: string; readyState: string; size: number; sample?: string };
 
 const DISCONNECT_ERROR_RE =
 	/bağlantı(?:sı|sında)\s+(?:kapandı|kapatıldı|açılamadı|hata|zaman aşımı)|socket\s+(?:closed|hang up)|websocket\s+is\s+(?:not\s+open|closed)/i;
 
-function isDisconnectError(error: unknown, socket: CdpSocket): boolean {
+export function isDisconnectError(error: unknown, socket: CdpSocket): boolean {
 	if (socket.isClosed?.()) return true;
 	if (error instanceof ScidbBrowserError && error.disconnected) return true;
 	return DISCONNECT_ERROR_RE.test(error instanceof Error ? error.message : String(error));
 }
 
-async function currentPage(socket: CdpSocket): Promise<PageSnapshot> {
+export async function currentPage(socket: CdpSocket): Promise<PageSnapshot> {
 	try {
 		const expression =
 			"(() => { const html = document.documentElement.outerHTML; return { title: String(document.title), href: String(location.href), readyState: String(document.readyState), size: Number(html.length), sample: html.length <= 40000 ? html.slice(0, 8192) : '' }; })()";
@@ -460,30 +456,6 @@ async function currentPage(socket: CdpSocket): Promise<PageSnapshot> {
 	}
 }
 
-// A CDP navigation that failed at the network layer never reaches the challenge
-// page, so waiting out the budget would report "verification timed out" for a
-// host that is simply unreachable.
-export function scidbNavigationFailure(errorText: string | undefined): string | undefined {
-	if (typeof errorText !== "string") return undefined;
-	const trimmed = errorText.trim();
-	return /^net::ERR_/i.test(trimmed) ? trimmed : undefined;
-}
-
-const TRANSIENT_NAVIGATION_FAILURES = new Set([
-	"NET::ERR_CONNECTION_RESET", "NET::ERR_CONNECTION_CLOSED", "NET::ERR_CONNECTION_ABORTED",
-	"NET::ERR_CONNECTION_TIMED_OUT", "NET::ERR_EMPTY_RESPONSE", "NET::ERR_NETWORK_CHANGED",
-	"NET::ERR_TIMED_OUT", "NET::ERR_HTTP2_PROTOCOL_ERROR", "NET::ERR_SSL_PROTOCOL_ERROR",
-	"NET::ERR_QUIC_PROTOCOL_ERROR", "NET::ERR_SOCKET_NOT_CONNECTED",
-]);
-
-// Chrome often resets initial navigations to SciDB under DPI/middlebox resets and
-// connects on retries #2-#4, like refreshing the tab. Only transport failures are
-// retried; DNS, certificate and refusal errors keep their original report.
-export function scidbNavigationRetryable(errorText: string | undefined): boolean {
-	const failure = scidbNavigationFailure(errorText);
-	return failure !== undefined && TRANSIENT_NAVIGATION_FAILURES.has(failure.toUpperCase());
-}
-
 const BROWSER_NETWORK_ERROR_PATTERN =
 	/chrome-error:\/\/|chrome-error|net::ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_ABORTED|CONNECTION_REFUSED|CONNECTION_TIMED_OUT|TIMED_OUT|NAME_NOT_RESOLVED|EMPTY_RESPONSE|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|NETWORK_CHANGED|SSL_PROTOCOL_ERROR|HTTP2_PROTOCOL_ERROR|QUIC_PROTOCOL_ERROR|SOCKET_NOT_CONNECTED)/i;
 
@@ -494,19 +466,14 @@ export function isScidbBrowserNetworkError(error: unknown): boolean {
 }
 
 export type WaitForChallengeOptions = {
-	now?: () => number;
-	sleepMs?: (ms: number) => Promise<void>;
-	pollMs?: number;
-	readyBudgetMs?: number;
-	networkErrorBudgetMs?: number;
-	errorPageReloadDelayMs?: number;
-	maxErrorPageReloads?: number;
-	useReloadFirst?: boolean;
-	signal?: AbortSignal;
+	now?: () => number; sleepMs?: (ms: number) => Promise<void>; pollMs?: number;
+	readyBudgetMs?: number; networkErrorBudgetMs?: number; errorPageReloadDelayMs?: number;
+	maxErrorPageReloads?: number; useReloadFirst?: boolean; signal?: AbortSignal;
 };
 
-// Navigates to `url` with transient transport retries and fails fast immediately
-// if an anti-bot/CAPTCHA challenge page is served (no silent challenge polling).
+// Navigates to `url` with transient transport retries. DDoS-Guard's automatic JS
+// challenge is polled until `readyBudgetMs` (it passes by itself in seconds); a
+// manual CAPTCHA is reported immediately and never clicked, solved, or injected.
 export async function waitForChallenge(
 	socket: CdpSocket,
 	expectHost: string,
@@ -579,25 +546,40 @@ export async function waitForChallenge(
 		throw new ScidbBrowserError(`Tarayıcı ${url} adresini açamadı: ${failure}`, { networkBlocked: true });
 	}
 
-	const deadline = startedAt + readyBudgetMs;
+	const readyDeadline = startedAt + readyBudgetMs;
 	let ticks = 0;
 	let lastLength = -1;
-	while (now() < deadline) {
+	let challengeOnLastTick = false;
+	while (true) {
 		ensureActive();
-		const effectiveDeadline =
-			networkErrorStartedAt !== undefined ? Math.min(deadline, networkErrorStartedAt + networkErrorBudgetMs) : deadline;
-		const remaining = effectiveDeadline - now();
-		if (remaining > 0) await sleepAbortable(Math.min(pollMs, remaining));
+		// A chrome-error/about:blank page gets the full network-error budget; the 12s
+		// ready budget only bounds normal loading and automatic JS challenges.
+		const deadline = networkErrorStartedAt !== undefined
+			? networkErrorStartedAt + networkErrorBudgetMs
+			: readyDeadline;
+		const remaining = deadline - now();
+		if (remaining <= 0) break;
+		await sleepAbortable(Math.min(pollMs, remaining));
 		const page = await currentPage(socket);
 		if (ticks++ % 10 === 0) debug(`bekliyor: ${JSON.stringify(`${page.title}|${page.href}`.slice(0, 90))}`);
 		const { title, href, size: length, sample } = page;
 		const onErrorPage = href.startsWith("chrome-error://");
 		const onBlankPage = href === "about:blank" || href.startsWith("about:blank");
-		if (!onErrorPage && !onBlankPage && (CHALLENGE_TITLE.test(title) || (sample ? isScidbBrowserChallenge(200, sample) : false))) {
+		if (!onErrorPage && !onBlankPage && isScidbManualCheckPage(200, sample ?? "", title)) {
 			throw new ScidbBrowserError(
-				`SciDB anti-bot/CAPTCHA doğrulaması tespit edildi (${title || "doğrulama sayfası"}); doğrulama atlanmadı ve beklenmedi.`,
-				{ challengeDetected: true },
+				`SciDB manuel doğrulama (CAPTCHA) istiyor (${title || "doğrulama sayfası"}); doğrulama atlanmadı. ` +
+					"Bir kez `npm run scidb:clearance` çalıştırıp açılan tarayıcıda kontrolü elle tamamlayın, sonra yeniden deneyin.",
+				{ challengeDetected: true, manualCheckRequired: true },
 			);
+		}
+		const onChallenge =
+			!onErrorPage && !onBlankPage &&
+			(CHALLENGE_TITLE.test(title) || (sample ? isScidbBrowserChallenge(200, sample) : false));
+		challengeOnLastTick = onChallenge;
+		if (onChallenge) {
+			// DDoS-Guard's JS challenge passes by itself after a few seconds; keep
+			// polling without clicking, solving, or injecting anything.
+			debug(`JS doğrulaması sürüyor (${title || "doğrulama sayfası"}); otomatik geçmesi bekleniyor`);
 		}
 		if (onErrorPage || onBlankPage) {
 			if (networkErrorStartedAt === undefined) {
@@ -643,17 +625,26 @@ export async function waitForChallenge(
 		// The record page keeps a PDF viewport open, so readyState never settles; the
 		// page is ready once it is past the small challenge document and stops growing.
 		const settled =
-			!onErrorPage && !onBlankPage && href.includes(expectHost) && length > 4000 && length === lastLength && !CHALLENGE_TITLE.test(title);
+			!onErrorPage && !onBlankPage && !onChallenge && href.includes(expectHost) &&
+			length > 4000 && length === lastLength && !CHALLENGE_TITLE.test(title);
 		lastLength = length;
 		if (settled) return;
+	}
+	if (challengeOnLastTick) {
+		throw new ScidbBrowserError(
+			"SciDB anti-bot/CAPTCHA doğrulaması zamanında geçmedi; doğrulama atlanmadı ve elle müdahale edilmedi. " +
+				"Bir kez `npm run scidb:clearance` çalıştırıp kontrolü elle tamamlayabilirsiniz.",
+			{ challengeDetected: true },
+		);
 	}
 	throw new ScidbBrowserError(`Tarayıcı doğrulaması zamanında tamamlanmadı.${initialFailure ? ` İlk yükleme: ${initialFailure}.` : ""}`);
 }
 
-async function ensureSession(signal?: AbortSignal, retryCount = 0): Promise<Session> {
+export async function ensureSession(options: LaunchOptions = {}, signal?: AbortSignal, retryCount = 0): Promise<Session> {
 	if (signal?.aborted) throw abortError();
+	if (options.forceNew && (session || activeSession)) await closeScidbBrowser();
 	if (!session) {
-		session = launch(signal).catch((error: unknown) => {
+		session = launch(options, signal).catch((error: unknown) => {
 			session = undefined;
 			throw error;
 		});
@@ -665,7 +656,7 @@ async function ensureSession(signal?: AbortSignal, retryCount = 0): Promise<Sess
 		session = undefined;
 		readyHost = undefined;
 		if (retryCount >= 1) throw new ScidbBrowserError("Tarayıcı oturumu başlatıldıktan hemen sonra kapandı.");
-		return ensureSession(signal, retryCount + 1);
+		return ensureSession(options, signal, retryCount + 1);
 	}
 	return current;
 }
@@ -673,11 +664,23 @@ async function ensureSession(signal?: AbortSignal, retryCount = 0): Promise<Sess
 // One page target serves every read, so calls are serialized instead of racing.
 let queue: Promise<unknown> = Promise.resolve();
 
+export function enqueueBrowserTask<T>(task: () => Promise<T>): Promise<T> {
+	const run = queue.then(task);
+	queue = run.catch(() => undefined);
+	return run;
+}
+
+// Seams for the interactive-clearance module: keep the idle-close timer away while
+// a human is in the loop, and mark the host as challenge-cleared after success.
+export const beginSciDbBrowserCall = (): void => { activeCalls += 1; clearIdleTimer(); };
+export const endSciDbBrowserCall = (): void => { activeCalls = Math.max(0, activeCalls - 1); if (activeCalls === 0) scheduleIdleClose(); };
+export const setSciDbReadyHost = (host: string | undefined): void => { readyHost = host; };
+
 async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBrowserPage> {
 	if (callSignal?.aborted) throw abortError();
 	const started = Date.now();
 	const targetHost = new URL(url).host;
-	const { port } = await ensureSession(callSignal);
+	const { port } = await ensureSession({}, callSignal);
 	debug(`oturum hazır (${Date.now() - started}ms), port ${port}`);
 	const socket = await openSocket(port, targetHost, callSignal);
 	const onAbort = () => socket.close();
@@ -712,9 +715,18 @@ async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBro
 				}
 			}
 			const validShape = Boolean(page && typeof page.status === "number");
+			const isManualCheck = validShape && isScidbManualCheckPage(page!.status, page!.body);
 			const isChallenge = validShape && isScidbBrowserChallenge(page!.status, page!.body);
 			const isEmptyBody = validShape && page!.status !== 404 && page!.body.trim().length === 0;
 			const isTransient = !validShape || page!.status === 0 || page!.status >= 500 || isEmptyBody;
+			if (isManualCheck) {
+				readyHost = undefined;
+				throw new ScidbBrowserError(
+					`SciDB manuel doğrulama (CAPTCHA) istiyor (HTTP ${page!.status}); doğrulama atlanmadı. ` +
+						"Bir kez `npm run scidb:clearance` çalıştırıp açılan tarayıcıda kontrolü elle tamamlayın, sonra yeniden deneyin.",
+					{ challengeDetected: true, manualCheckRequired: true },
+				);
+			}
 			if (isChallenge) {
 				readyHost = undefined;
 				throw new ScidbBrowserError(
@@ -768,11 +780,10 @@ export async function fetchScidbViaBrowser(
 		timeout.reject(new ScidbBrowserError("Tarayıcı isteği zaman aşımına uğradı."));
 	}, CALL_TIMEOUT_MS);
 	timer.unref?.();
-	const task = queue.then(() => {
+	const task = enqueueBrowserTask(() => {
 		if (callAbort.signal.aborted) throw abortError();
 		return readPage(url, callAbort.signal);
 	});
-	queue = task.catch(() => undefined);
 	try {
 		return await Promise.race([task, timeout.promise, abortGate.promise]);
 	} finally {

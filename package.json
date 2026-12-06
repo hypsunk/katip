@@ -1,6 +1,6 @@
 {
   "name": "@hypsunk/katip",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "private": false,
   "publishConfig": {
     "access": "public"
@@ -31,6 +31,7 @@
     "scripts/check-node-version.mjs",
     "scripts/check-pi-rpc.mjs",
     "scripts/scidb-cookie.mjs",
+    "scripts/scidb-clearance.mjs",
     "scripts/lib/research/",
     "scripts/install/",
     "skills/",
@@ -62,6 +63,7 @@
     "start": "node ./bin/katip.js",
     "start:dist": "node ./bin/katip.js",
     "scidb:cookie": "node ./scripts/scidb-cookie.mjs",
+    "scidb:clearance": "node ./scripts/scidb-clearance.mjs",
     "test": "node --import tsx --import ./tests/isolate-tmpdir.ts --test --test-concurrency=1 tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "architecture:check": "node ./scripts/check-architecture.mjs"

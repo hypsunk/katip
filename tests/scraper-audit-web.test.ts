@@ -18,7 +18,7 @@ import { registerPubMedFetchFallback } from "../extensions/research-tools/databa
 import { resetNcbiRateLimitForTests, withNcbiRateLimit } from "../extensions/research-tools/databases/ncbi-rate-limit.js";
 import { createRequestPacer } from "../extensions/research-tools/databases/request-pacer.js";
 import {
-	closeScidbBrowser, fetchScidbViaBrowser, waitForChallenge, type CdpSocket,
+	closeScidbBrowser, fetchScidbViaBrowser, ScidbBrowserError, waitForChallenge, type CdpSocket,
 } from "../extensions/research-tools/databases/scidb-browser.js";
 import {
 	isAuthenticSciDbProbeResponse, probeSciDbMirrors,
@@ -595,9 +595,40 @@ test("Peer-review #91: scidb-cookie BlockList (fdroid/fec ok, hex ::/96 & Teredo
 });
 
 test("Peer-review #91: scidb-browser rejects send() after silent WHATWG close & waitForChallenge stops on disconnect", async () => {
-	// 1. waitForChallenge must abort on the 1st fatal disconnect instead of spinning 120 ticks / 60s.
+	// 1. A manual-check page fails fast after 1 eval with manualCheckRequired (never solved).
 	let now = 0;
 	let evalCalls = 0;
+	const manualCheckSocket: CdpSocket = {
+		close: () => {},
+		send: async (method) => {
+			if (method === "Page.navigate") return {};
+			evalCalls += 1;
+			return {
+				result: {
+					value: {
+						title: "DDoS-Guard",
+						href: "https://annas-archive.gl/scidb/10.1/a/",
+						readyState: "complete",
+						size: 1_800,
+						sample: "<div class=\"ddg-captcha-page\">Complete the manual check</div>",
+					},
+				},
+			};
+		},
+	};
+	await assert.rejects(
+		() => waitForChallenge(manualCheckSocket, "annas-archive.gl", "https://annas-archive.gl/scidb/10.1/a/", {
+			now: () => now,
+			sleepMs: async (ms) => { now += ms; },
+			pollMs: 400,
+		}),
+		(err: unknown) => err instanceof ScidbBrowserError && err.challengeDetected === true && err.manualCheckRequired === true,
+	);
+	assert.equal(evalCalls, 1, `expected 1 Runtime.evaluate for the manual check, got ${evalCalls}`);
+
+	// 2. waitForChallenge must abort on the 1st fatal disconnect instead of spinning 120 ticks / 60s.
+	now = 0;
+	evalCalls = 0;
 	const closedSocket: CdpSocket = {
 		close: () => {},
 		send: async (method) => {
@@ -616,7 +647,7 @@ test("Peer-review #91: scidb-browser rejects send() after silent WHATWG close & 
 	);
 	assert.equal(evalCalls, 1, `expected 1 Runtime.evaluate before fail-fast, got ${evalCalls}`);
 
-	// 2. Drop socket between Page.enable and Runtime.enable where ws.send() silently returns undefined (readyState === 3).
+	// 3. Drop socket between Page.enable and Runtime.enable where ws.send() silently returns undefined (readyState === 3).
 	const home = makeTempDir("katip-pr91-");
 	process.env.KATIP_HOME = home;
 	process.env.KATIP_CHROME_PATH = process.execPath;

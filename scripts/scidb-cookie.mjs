@@ -3,7 +3,9 @@
 // ANNAS_ARCHIVE_COOKIE değerinin çalışıp çalışmadığını tek komutla sınar.
 // Not: SciDB isteğe bağlı bir kapalı erişim PDF yedeğidir (ön baskı kanalı
 // değildir). KATIP anti-bot/CAPTCHA/DDoS-Guard doğrulamalarını otomatik
-// atlamaz ve KATIP_SCIDB_BROWSER varsayılan olarak kapalıdır (opt-in: 1/true).
+// atlamaz. Tarayıcı yedeği varsayılan olarak AÇIKTIR; KATIP_SCIDB_BROWSER=0
+// ile kapatılır. DDoS-Guard manuel doğrulaması için bir kez
+// `npm run scidb:clearance` çalıştırın (görünür Chrome, aynı profil).
 // Bağımlılık yok, Node 22 (global fetch) yeterli.
 //
 // Gizlilik: çerez DEĞERİ hiçbir koşulda yazdırılmaz; yalnızca çerez adları ve

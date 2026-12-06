@@ -146,7 +146,15 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 `katip_science_database_search` (`source: "scidb"`), açık erişim bağlantısı (`unpaywall`, `pmc`, `europepmc`, `arxiv`, `iascholar`, `core`) bulunmayan DOI kayıtları için **isteğe bağlı bir kapalı erişim PDF yedeğidir** (ön baskı veya konu keşif kanalı değildir):
 
 1. KATIP SciDB kullanılmadan önce resmî aynaları (`annas-archive.gl`, `.pk`, `.gd` + varsa `ANNAS_ARCHIVE_MIRRORS`) 5 sn bütçeli paralel sağlık yoklamasıyla test eder; ISS engel sayfalarını (HTTP 451 / BTK engeli), DNS/TLS sıfırlamalarını (`ECONNRESET`) ve zaman aşımına düşen aynaları eleyip erişilebilir aynayı `~/.katip/.state/scidb-mirror.json` içinde 30 dk önbellekler. Tüm resmî aynalar ağ/altyapı hatasıyla başarısız olursa `10 dk` soğuma (`infraBlockedUntil`) kaydedilir ve kalan DOI'ler devre kesiciyle hızla atlanır (`ANNAS_ARCHIVE_MIRROR` ile tek ayna sabitlenebilir, `KATIP_SCIDB_PROBE=0` ile yoklama kapatılabilir).
-2. **DDoS-Guard / Cloudflare Turnstile / CAPTCHA doğrulamaları ve bölgesel ağ/TLS sıfırlamaları (`ECONNRESET`) otomatik atlanmaz, tıklanmaz veya beklenmez.** `KATIP_SCIDB_BROWSER` varsayılan olarak **kapalıdır** (yalnızca `1` veya `true` ile isteğe bağlı açılır ve doğrulama sayfası gördüğünde hızlıca durur).
+2. **Tarayıcı yedeği varsayılan olarak açıktır** (`KATIP_SCIDB_BROWSER=0` kapatır). Gezinme yeniden denemeleri (~30 sn'ye kadar) bölgesel ağ/TLS sıfırlamalarını (`ECONNRESET`) ve kendiliğinden geçen DDoS-Guard JS challenge'ını ele alır; **elle CAPTCHA doğrulaması asla çözülmez veya tıklanmaz** — gerektiğinde aynı profille bir kez `npm run scidb:clearance` çalıştırın, ardından yeniden deneyin.
+
+**Otomatik DDoS-Guard clearance akışı (varsayılan açık):**
+
+- Bir ayna elle doğrulama sayfası döndürürse (DDoS-Guard / "could not verify your browser automatically") KATIP kalıcı profille (`~/.katip/.state/scidb-browser/profile`) **görünür bir Chrome penceresi** açar.
+- Doğrulamayı pencerede siz tamamlarsınız; araç CAPTCHA'yı asla çözmez, tıklamaz veya token enjekte etmez.
+- Gerçek sayfa yüklendiğinde araç bunu otomatik algılar (Enter beklenmez), çerezleri profile yazar ve aynı çalışma kaldığı yerden devam eder.
+- Pencere en fazla `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` (varsayılan `180000` ms) bekler; `KATIP_SCIDB_INTERACTIVE=0` bu akışı kapatır.
+- Akış atlanır veya zaman aşımına uğrarsa bir kez `npm run scidb:clearance` ile aynı profile elle clearance yapıp yeniden deneyin.
 
 Erişilebilir bir ağda kendi tarayıcı oturumunuzdan geçerli çerez vermek için:
 
@@ -158,11 +166,13 @@ Erişilebilir bir ağda kendi tarayıcı oturumunuzdan geçerli çerez vermek i�
 | Değişken | Etki |
 | --- | --- |
 | `KATIP_SKIP_SCIDB=1` | Toplu uzlaştırma (`katip_kimlik_uzlastir`) ve `/scrape` sırasında SciDB adımını tamamen atlar (`n/a`) |
-| `KATIP_SCIDB_BROWSER=1` | İsteğe bağlı CDP tarayıcı desteğini açar (varsayılan kapalıdır; doğrulama sayfalarını atlamaz) |
+| `KATIP_SCIDB_BROWSER=0` | Tarayıcı yedeğini kapatır (varsayılan açıktır; `ECONNRESET` ve kendiliğinden geçen JS challenge yeniden denenir, CAPTCHA asla çözülmez) |
+| `KATIP_SCIDB_INTERACTIVE=0` | Elle DDoS-Guard doğrulamasında görünür Chrome penceresi akışını kapatır (varsayılan açık) |
+| `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` | Görünür pencere bekleme süresi (ms, varsayılan `180000`) |
 | `ANNAS_ARCHIVE_MIRROR` | Tek bir resmî `https://` SciDB aynasını sabitler (ör. `https://annas-archive.pk`) |
 | `ANNAS_ARCHIVE_MIRRORS` | Resmî havuzun önüne eklenecek özel `https://` ayna listesi (virgül veya boşlukla ayrılmış) |
 | `KATIP_CHROME_PATH` | Chrome/Edge çalıştırılabilir dosyasının tam yolu (SciDB ve Web Getir ortak) |
-| `KATIP_SCIDB_BROWSER_HEADLESS=0` | `KATIP_SCIDB_BROWSER=1` iken sessiz `--headless=new` yerine simge durumuna küçültülmüş pencere kullanır (`KATIP_SCIDB_BROWSER_IDLE_MS` varsayılan `15000` ms) |
+| `KATIP_SCIDB_BROWSER_HEADLESS=0` | Tarayıcı yedeği açıkken sessiz `--headless=new` yerine simge durumuna küçültülmüş pencere kullanır (`KATIP_SCIDB_BROWSER_IDLE_MS` varsayılan `15000` ms) |
 
 ---
 

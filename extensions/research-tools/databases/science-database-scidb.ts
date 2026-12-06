@@ -2,18 +2,28 @@ import { combineAdapterSignal, runWithAdapterSignal } from "./adapter-signal.js"
 import { readDatabaseEnv } from "./database-env.js";
 import {
 	readBoundedUtf8Text,
-	safeDecodeURIComponent,
-	safeFromCodePoint,
 	validateFallbackUrl,
 	validateUrlHostnameSync,
 } from "./fetch-content-helpers.js";
 import { createRequestPacer } from "./request-pacer.js";
 import {
+	ScidbBrowserError,
+	clearSciDbCapturedCookie,
 	fetchScidbViaBrowser,
+	getSciDbCapturedCookieHeader,
 	isScidbBrowserNetworkError,
+	isScidbManualCheckPage,
+	openSciDbInteractiveClearance,
+	resetSciDbInteractiveClearanceForTests,
 	scidbBrowserEnabled,
+	scidbInteractiveClearanceEnabled,
+	scidbInteractiveClearanceTimeoutMs,
+	type SciDbInteractiveClearanceResult,
 	type ScidbBrowserPage,
 } from "./scidb-browser.js";
+import {
+	pageOrigin, parseSciDbRecordHtml, parseSciDbSearchHtml, SCIDB_DEFAULT_BASE, scidbBase, scidbDoi, scidbDoiPath,
+} from "./science-database-scidb-page.js";
 import {
 	clearPersistedSciDbInfraBlock, extractConciseSciDbReason, formatSciDbBlockCategoryLabel, formatSciDbBlockReason,
 	getCachedSciDbMirrorInfo, getPersistedSciDbInfraBlock, getSciDbMirrorPool, getSciDbNegativeProbeDetails,
@@ -26,10 +36,14 @@ import {
 
 // SciDB (annas-archive.gl/scidb) is Sci-Hub's continuation: a DOI resolves to a
 // record page with the paper's PDF viewer. It has no JSON API, and every page is
-// behind a DDoS-Guard browser check, so a session cookie is required.
+// behind a DDoS-Guard browser check: plain HTTP is often reset or challenged, so
+// the headless-browser fallback is on by default and waits out the automatic JS
+// check. A manual CAPTCHA is never solved automatically: the tool opens a
+// visible Chrome window and waits for the human (`npm run scidb:clearance`
+// remains the headless/offline fallback).
 export type SciDbSearchParams = { limit?: number; query: string; signal?: AbortSignal; allowInteractiveBrowser?: boolean };
 
-export const SCIDB_DEFAULT_BASE = "https://annas-archive.gl";
+export { parseSciDbRecordHtml, parseSciDbSearchHtml, SCIDB_DEFAULT_BASE, scidbDoi } from "./science-database-scidb-page.js";
 export {
 	SCIDB_BASE_ENV, SCIDB_MIRRORS_ENV, SCIDB_OFFICIAL_MIRRORS, probeSciDbMirrors,
 	extractConciseSciDbReason, formatSciDbBlockCategoryLabel, formatSciDbBlockReason,
@@ -40,6 +54,9 @@ export const SCIDB_UA_ENV = "ANNAS_ARCHIVE_USER_AGENT";
 export const SCIDB_MIN_GAP_MS = 1500;
 export const SCIDB_INFRA_BLOCK_TTL_MS = 10 * 60 * 1000;
 export const SCIDB_HTTP_BYPASS_TTL_MS = 5 * 60 * 1000;
+// The batch orchestrator must widen its stage budget to leave room for the
+// human check, so the interactive-clearance knobs are re-exported here.
+export { scidbInteractiveClearanceEnabled, scidbInteractiveClearanceTimeoutMs };
 
 export const SCIDB_REQUEST_TIMEOUT_MS = 8_000;
 const REQUEST_TIMEOUT_MS = SCIDB_REQUEST_TIMEOUT_MS;
@@ -50,7 +67,6 @@ const USER_AGENT =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 20;
-const ABSTRACT_CHARS = 600;
 
 // Pacing is scoped per mirror host: repeated calls to a working mirror stay
 // polite (`SCIDB_MIN_GAP_MS`), while failing over across dead mirrors or moving
@@ -87,6 +103,9 @@ function currentMirrorScopeKey(): string {
 }
 
 export function isScidbInfraBlocked(now = Date.now()): boolean {
+	// The browser fallback (on by default) can get through a DDoS-Guard block, so
+	// a persisted HTTP cooldown must not suppress it.
+	if (browserFallbackEnabled()) return false;
 	const scopeKey = currentMirrorScopeKey();
 	if (scidbInfraBlockedUntil > 0) {
 		if (scidbInfraBlockedScopeKey !== scopeKey) {
@@ -112,6 +131,7 @@ export function isScidbInfraBlocked(now = Date.now()): boolean {
 }
 
 export function getScidbInfraBlockInfo(now = Date.now()): { until: number; reason: string; category: SciDbBlockCategory; label: string; shortReason: string } | null {
+	if (browserFallbackEnabled()) return null;
 	if (!isScidbInfraBlocked(now)) return null;
 	const reason = scidbInfraBlockedReason ?? "SciDB altyapı/ağ engeli";
 	return { until: scidbInfraBlockedUntil, reason, ...formatSciDbBlockReason(reason) };
@@ -141,6 +161,9 @@ export function resetScidbInfraBlockForTests(): void {
 
 let testBrowserEnabled: (() => boolean) | undefined;
 let testBrowserFetch: ((url: string, options?: { signal?: AbortSignal }) => Promise<ScidbBrowserPage>) | undefined;
+let testInteractiveClearance:
+	| ((url: string, options?: { signal?: AbortSignal; timeoutMs?: number }) => Promise<SciDbInteractiveClearanceResult>)
+	| undefined;
 let testDnsValidator: ((rawUrl: string) => Promise<{ ok: true; url: URL } | { ok: false; reason: string }>) | undefined;
 let testRequestTimeoutMs: number | undefined;
 let testRetryDelayMs: number | undefined;
@@ -148,9 +171,11 @@ let testRetryDelayMs: number | undefined;
 export function setSciDbBrowserHooksForTests(hooks?: {
 	enabled?: () => boolean;
 	fetchViaBrowser?: (url: string, options?: { signal?: AbortSignal }) => Promise<ScidbBrowserPage>;
+	openInteractiveClearance?: (url: string, options?: { signal?: AbortSignal; timeoutMs?: number }) => Promise<SciDbInteractiveClearanceResult>;
 }): void {
 	testBrowserEnabled = hooks?.enabled;
 	testBrowserFetch = hooks?.fetchViaBrowser;
+	testInteractiveClearance = hooks?.openInteractiveClearance;
 }
 
 export function setSciDbTransportHooksForTests(hooks?: {
@@ -173,6 +198,20 @@ function fetchViaBrowser(url: string, signal?: AbortSignal): Promise<ScidbBrowse
 		: fetchScidbViaBrowser(url, signal ? { signal } : undefined);
 }
 
+function requestInteractiveClearance(
+	url: string,
+	options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<SciDbInteractiveClearanceResult> {
+	if (testInteractiveClearance) return testInteractiveClearance(url, options);
+	// Unit tests never launch a real Chrome window: they inject the hook above or
+	// exercise the manual-check fallback path.
+	if (process.env.NODE_TEST_CONTEXT) {
+		const skipped: SciDbInteractiveClearanceResult = { cleared: false, reason: "test ortamında etkileşimli doğrulama atlandı" };
+		return Promise.resolve(skipped);
+	}
+	return openSciDbInteractiveClearance(url, options);
+}
+
 export interface SciDbBlockedErrorOptions {
 	allMirrorsExhausted?: boolean;
 	infraBlocked?: boolean;
@@ -180,6 +219,7 @@ export interface SciDbBlockedErrorOptions {
 	attemptedMirrors?: string[];
 	blockCategory?: SciDbBlockCategory;
 	shortReason?: string;
+	manualCheckRequired?: boolean;
 }
 
 export class SciDbBlockedError extends Error {
@@ -189,6 +229,7 @@ export class SciDbBlockedError extends Error {
 	readonly attemptedMirrors: string[];
 	readonly blockCategory: SciDbBlockCategory;
 	readonly shortReason: string;
+	readonly manualCheckRequired: boolean;
 	constructor(message: string, options?: SciDbBlockedErrorOptions) {
 		super(message);
 		this.name = "SciDbBlockedError";
@@ -196,6 +237,7 @@ export class SciDbBlockedError extends Error {
 		this.infraBlocked = options?.infraBlocked === true;
 		this.browserAttempted = options?.browserAttempted === true;
 		this.attemptedMirrors = options?.attemptedMirrors ? [...options.attemptedMirrors] : [];
+		this.manualCheckRequired = options?.manualCheckRequired === true;
 		const concise = extractConciseSciDbReason(options?.shortReason ?? message);
 		this.blockCategory = options?.blockCategory ?? inferSciDbBlockCategory(concise || message);
 		this.shortReason = truncateCleanText(concise || formatSciDbBlockCategoryLabel(this.blockCategory, message), 180);
@@ -218,16 +260,6 @@ export function isSciDbScienceDatabaseSource(source: string): boolean {
 	return source === "scidb";
 }
 
-function scidbBase(): string {
-	const raw = readDatabaseEnv(SCIDB_BASE_ENV) || SCIDB_DEFAULT_BASE;
-	const base = raw.replace(/\/+$/, "");
-	const check = validateUrlHostnameSync(base, { requireHttps: true });
-	if (!check.ok) {
-		throw new Error(`${SCIDB_BASE_ENV} geçerli ve herkese açık bir https adresi olmalı (örneğin ${SCIDB_DEFAULT_BASE}).`);
-	}
-	return check.url.toString().replace(/\/+$/, "");
-}
-
 // The mirror that last answered is tried first, so a working host is not paid for
 // with a dead one on every request. Working mirrors are also persisted via
 // scidb-mirrors so subsequent DOIs reuse a verified mirror without re-probing.
@@ -247,6 +279,8 @@ export function resetSciDbTransportForTests(): void {
 	resetSciDbMirrorProbeForTests();
 	setSciDbBrowserHooksForTests(undefined);
 	setSciDbTransportHooksForTests(undefined);
+	resetSciDbInteractiveClearanceForTests();
+	clearSciDbCapturedCookie();
 }
 
 // A changed ANNAS_ARCHIVE_MIRROR invalidates the remembered host: the setting is
@@ -376,6 +410,10 @@ function scidbUserAgent(): string {
 }
 
 function scidbCookie(): string | undefined {
+	// A header captured from the interactive clearance window is fresher than the
+	// .env value and is bound to the same Chrome fingerprint, so it wins.
+	const captured = getSciDbCapturedCookieHeader();
+	if (captured) return captured;
 	const raw = readDatabaseEnv(SCIDB_COOKIE_ENV);
 	if (!raw) return undefined;
 	const cleaned = raw
@@ -413,41 +451,9 @@ function cookieDiagnosis(): string {
 
 function cookieHint(): string {
 	return [
-		"SciDB doğrulama (DDoS-Guard/Turnstile) sayfaları otomatik atlanmaz ve `KATIP_SCIDB_BROWSER` varsayılan olarak kapalıdır (isteğe bağlı `KATIP_SCIDB_BROWSER=1`). Kendi oturumunuzdan geçerli bir `ANNAS_ARCHIVE_COOKIE` verebilir veya açık erişim kaynaklarını (Unpaywall/PMC/arXiv) kullanabilirsiniz.",
+		"SciDB doğrulama (DDoS-Guard/Turnstile) sayfaları otomatik atlanmaz ve CAPTCHA otomatik çözülmez. Otomatik tarayıcı yedeği varsayılan olarak açıktır (`KATIP_SCIDB_BROWSER=0` ile kapatılır). Manuel doğrulama için bir kez `npm run scidb:clearance` çalıştırın veya kendi oturumunuzdan geçerli bir `ANNAS_ARCHIVE_COOKIE` verin; açık erişim kaynaklarını (Unpaywall/PMC/arXiv) da kullanabilirsiniz.",
 		"El ile çerez gerekiyorsa adım adım anlatım: REHBER-TR.md → \"SciDB çerezi nasıl alınır?\".",
 	].join("\n") + `\n${cookieDiagnosis()}`;
-}
-
-const NAMED_ENTITIES: Record<string, string> = { nbsp: " ", quot: "\"", apos: "'", lt: "<", gt: ">", amp: "&" };
-
-function decodeEntities(text: string): string {
-	return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity: string) => {
-		const lower = entity.toLowerCase();
-		if (Object.hasOwn(NAMED_ENTITIES, lower)) return NAMED_ENTITIES[lower]!;
-		if (lower.startsWith("#x")) return safeFromCodePoint(Number.parseInt(lower.slice(2), 16), match);
-		if (lower.startsWith("#")) return safeFromCodePoint(Number.parseInt(lower.slice(1), 10), match);
-		return match;
-	});
-}
-
-function textOf(html: string | undefined): string | undefined {
-	if (html === undefined) return undefined;
-	const text = decodeEntities(html.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
-	return text || undefined;
-}
-
-// Page text carries search-link glyphs ("Deep learning 🔍") and content-type
-// emoji ("📄 Journal article") that are interface chrome, not metadata.
-function stripLeadingSymbols(text: string): string {
-	return text.replace(/^[^\p{L}\p{N}]+/u, "").replace(/\s*[🔍]+\s*$/u, "").trim();
-}
-
-function truncate(text: string | undefined, max: number): string | undefined {
-	if (!text) return text;
-	if (text.length <= max) return text;
-	const cut = text.slice(0, max);
-	const space = cut.lastIndexOf(" ");
-	return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
 function safeLimit(value: number | undefined): number {
@@ -640,14 +646,6 @@ const HTTP_BYPASS_ELIGIBLE_CODES = new Set([
 
 type SciDbPage = { html: string; url: string; viaBrowser: boolean; origin: string; endpoints: string[] };
 
-function pageOrigin(pageUrl: string): string {
-	try {
-		return new URL(pageUrl).origin;
-	} catch {
-		return scidbBase();
-	}
-}
-
 // A redirect can leave the requested URL behind, so the final URL is appended
 // unless the last attempt already was it.
 function pageEndpoints(attempts: string[], finalUrl: string): string[] {
@@ -659,7 +657,7 @@ async function tryBrowserOnMirror(
 	url: string,
 	attempts: string[],
 	signal?: AbortSignal,
-): Promise<{ ok: true; page: SciDbPage } | { ok: false; code: string; reason: string; networkBlocked: boolean }> {
+): Promise<{ ok: true; page: SciDbPage } | { ok: false; code: string; reason: string; networkBlocked: boolean; manualCheck?: boolean }> {
 	try {
 		const page = await fetchViaBrowser(url, signal);
 		if (signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
@@ -668,11 +666,23 @@ async function tryBrowserOnMirror(
 			rememberMirror(origin, "browser");
 			return { ok: true, page: { html: page.body, url: page.url, viaBrowser: true, origin, endpoints: pageEndpoints(attempts, page.url) } };
 		}
-		clearPreferredMirror(mirror);
 		const safeUrl = validateUrlHostnameSync(page.url, { requireHttps: true });
 		if (!safeUrl.ok) {
+			clearPreferredMirror(mirror);
 			return { ok: false, code: "BROWSER_UNSAFE_URL", reason: `tarayıcı güvenli olmayan adres döndürdü (${safeUrl.reason})`, networkBlocked: false };
 		}
+		// A manual CAPTCHA is not a dead mirror: keep it preferred so a retry after
+		// `npm run scidb:clearance` (same browser profile) reuses it.
+		if (isScidbManualCheckPage(page.status, page.body)) {
+			return {
+				ok: false,
+				code: "BROWSER_MANUAL_CHECK",
+				reason: `DDoS-Guard manuel doğrulaması (CAPTCHA) gerekiyor (HTTP ${page.status})`,
+				networkBlocked: false,
+				manualCheck: true,
+			};
+		}
+		clearPreferredMirror(mirror);
 		const ispBlocked = isIspBlockPage(page.status, page.body);
 		return {
 			ok: false,
@@ -682,6 +692,15 @@ async function tryBrowserOnMirror(
 		};
 	} catch (error) {
 		if (signal?.aborted) throw error;
+		if (error instanceof ScidbBrowserError && error.manualCheckRequired) {
+			return {
+				ok: false,
+				code: "BROWSER_MANUAL_CHECK",
+				reason: error.message || "DDoS-Guard manuel doğrulaması (CAPTCHA) gerekiyor",
+				networkBlocked: false,
+				manualCheck: true,
+			};
+		}
 		clearPreferredMirror(mirror);
 		const msg = error instanceof Error ? error.message : String(error);
 		const networkBlocked = isScidbBrowserNetworkError(error);
@@ -754,6 +773,7 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 		const failures: Array<{ host: string; code: string; label: string }> = [];
 		const browserTriedMirrors = new Set<string>();
 		const browserNetworkBlockedMirrors = new Set<string>();
+		const browserManualCheckMirrors = new Set<string>();
 		const browserErrors: string[] = [];
 		let lastHttp5xx: { status: number; url: string } | undefined;
 		const candidates = mirrorCandidates();
@@ -845,10 +865,11 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 				return { html: result.body, url: result.url, viaBrowser: false, origin, endpoints: pageEndpoints(attempts, result.url) };
 			}
 
-			throw new SciDbBlockedError(
-				`SciDB, DDoS-Guard/Turnstile tarayıcı doğrulaması istedi (HTTP ${result.status}); doğrulama atlanmadı. ${cookieHint()}`,
-				{ allMirrorsExhausted: false, infraBlocked: false, browserAttempted: false, attemptedMirrors: [mirror], blockCategory: "bot_challenge", shortReason: `DDoS-Guard/Turnstile doğrulaması (HTTP ${result.status})` },
-			);
+			// Plain HTTP cannot pass DDoS-Guard; record the challenge and let the
+			// browser fallback (on by default) try the same mirror instead of aborting.
+			clearPreferredMirror(mirror);
+			failures.push({ host: mirrorHost, code: `HTTP_${result.status}`, label: "DDoS-Guard/Turnstile doğrulaması" });
+			continue;
 		}
 
 		// Preserve standard HTTP 5xx error if every mirror failed solely with 5xx.
@@ -871,9 +892,10 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 				}
 				browserErrors.push(`${mirrorHost}: ${browserRes.reason}`);
 				if (browserRes.networkBlocked) browserNetworkBlockedMirrors.add(mirror);
+				if (browserRes.manualCheck) browserManualCheckMirrors.add(mirror);
 			}
 		} else {
-			browserErrors.push("kapalı (KATIP_SCIDB_BROWSER ile açılabilir)");
+			browserErrors.push("kapalı (KATIP_SCIDB_BROWSER=0 ile devre dışı bırakıldı)");
 		}
 
 		const isPreHttpInfraFailure = (f: { code: string; label: string }): boolean =>
@@ -885,10 +907,80 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 			candidates.length > 0 && attempts.length >= candidates.length && (!browserAllowed || browserTriedMirrors.size >= candidates.length);
 		const allBrowserNetworkBlocked =
 			browserAllowed && candidates.length > 0 && browserTriedMirrors.size >= candidates.length && browserNetworkBlockedMirrors.size >= candidates.length;
+		const anyBrowserManualChecked = browserAllowed && browserManualCheckMirrors.size > 0;
+		const botChallengeOnly = failures.length > 0 && failures.every((failure) => failure.label === "DDoS-Guard/Turnstile doğrulaması");
 		const infraBlocked = allBrowserNetworkBlocked || (allHttpInfraBlocked && !browserOptedIn && (explicitProbeOff || !process.env.NODE_TEST_CONTEXT));
 		const browserSummary = browserErrors.join("; ");
-		const blockCategory = probeInfraFailure ? categoryFromProbeClassifications(probeInfraFailure.classifications, detail) : inferSciDbBlockCategory(detail);
+		const blockCategory = probeInfraFailure
+			? categoryFromProbeClassifications(probeInfraFailure.classifications, detail)
+			: botChallengeOnly ? "bot_challenge" : inferSciDbBlockCategory(detail);
 		const conciseReason = allBrowserNetworkBlocked && browserSummary ? `${browserSummary} (${detail})` : detail;
+
+		// A manual CAPTCHA needs a human once; one manual-checked mirror is enough
+		// to require clearance, and it is not an infra block, so never persist it.
+		if (anyBrowserManualChecked) {
+			const manualMirrors = [...browserManualCheckMirrors];
+			const manualHosts = manualMirrors.map((mirrorUrl) => new URL(mirrorUrl).host);
+			const manualHostSet = new Set(manualHosts);
+			const otherFailures: string[] = [];
+			const seenOtherHosts = new Set<string>();
+			for (const failure of failures) {
+				if (manualHostSet.has(failure.host) || seenOtherHosts.has(failure.host)) continue;
+				seenOtherHosts.add(failure.host);
+				const category = failure.label === "DDoS-Guard/Turnstile doğrulaması"
+					? "challenge"
+					: inferSciDbBlockCategory(`${failure.code} ${failure.label}`);
+				otherFailures.push(`${failure.host} (${category === "bot_challenge" ? "challenge" : category})`);
+			}
+			for (const mirrorUrl of browserTriedMirrors) {
+				const host = new URL(mirrorUrl).host;
+				if (manualHostSet.has(host) || seenOtherHosts.has(host)) continue;
+				seenOtherHosts.add(host);
+				otherFailures.push(`${host} (${browserNetworkBlockedMirrors.has(mirrorUrl) ? "network_reset" : "browser_error"})`);
+			}
+			const interactiveWanted = scidbInteractiveClearanceEnabled() && options.allowInteractiveBrowser !== false;
+			let interactiveFailure: string | undefined;
+			if (interactiveWanted) {
+				if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
+				// One human check is enough: drive it on the first manual-check mirror,
+				// then replay the exact URL in the same (now cleared) browser session.
+				const manualMirror = manualMirrors[0];
+				const manualUrl = `${manualMirror}${path}`;
+				const clearance = await requestInteractiveClearance(manualUrl, { signal: options.signal });
+				// A closed window is not a failed check: the clearance cookie is already
+				// in the persistent profile, and the retry relaunches Chrome on it.
+				const retryAfterClearance = clearance.cleared || (clearance.cleared === false && clearance.disconnected === true);
+				if (retryAfterClearance) {
+					const retried = await tryBrowserOnMirror(manualMirror, manualUrl, attempts, options.signal);
+					if (retried.ok) return retried.page;
+					const prefix = clearance.cleared ? "doğrulama sonrası" : "pencere kapandıktan sonra";
+					interactiveFailure = `${prefix} sayfa alınamadı: ${retried.reason}`;
+				} else {
+					interactiveFailure = clearance.reason;
+				}
+			}
+			const interactiveNote = interactiveFailure ? `; etkileşimli doğrulama: ${interactiveFailure}` : "";
+			const manualReason = truncateCleanText(
+				`DDoS-Guard manuel doğrulaması (CAPTCHA) gerekiyor: ${manualHosts.join(", ")}; npm run scidb:clearance${interactiveNote}${otherFailures.length > 0 ? `; diğer aynalar: ${otherFailures.join(", ")}` : ""}`,
+				180,
+			);
+			const manualMessage = interactiveWanted
+				? `SciDB için DDoS-Guard manuel doğrulaması (CAPTCHA) gerekiyor; araç görünür bir Chrome penceresi açarak kontrolü bekledi ama tamamlanamadı${interactiveFailure ? ` (${interactiveFailure})` : ""}. Pencere açıldıysa kontrolü tamamlayıp komutu yeniden çalıştırın; pencere açılmadıysa \`npm run scidb:clearance\` ile bir kez tamamlayın. Doğrulama otomatik çözülmez.`
+				: `SciDB için DDoS-Guard manuel doğrulaması (CAPTCHA) gerekiyor; \`npm run scidb:clearance\` ile bir kez tamamlayın, sonra tekrar deneyin. Etkileşimli doğrulama \`KATIP_SCIDB_INTERACTIVE=0\` ile kapatılmış veya \`allowInteractiveBrowser=false\` ile devre dışı bırakılmış olabilir. Doğrulama otomatik çözülmez; açılan Chrome penceresinde manuel kontrolü tamamlayın.`;
+			throw new SciDbBlockedError(
+				`${manualMessage}${browserSummary ? ` Tarayıcı: ${browserSummary}.` : ""}`,
+				{
+					allMirrorsExhausted: false,
+					infraBlocked: false,
+					browserAttempted: true,
+					attemptedMirrors: [...candidates],
+					blockCategory: "bot_challenge",
+					shortReason: manualReason,
+					manualCheckRequired: true,
+				},
+			);
+		}
+
 		const blockedMeta: SciDbBlockedErrorOptions = {
 			allMirrorsExhausted, infraBlocked, browserAttempted: browserTriedMirrors.size > 0, attemptedMirrors: [...candidates], blockCategory, shortReason: conciseReason,
 		};
@@ -896,205 +988,14 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 		if (infraBlocked && (probeInfraFailure || failures.length > 0)) {
 			markScidbInfraBlocked(conciseReason);
 		}
+		// A pure bot-challenge failure is not a dead mirror: pinning another mirror
+		// will not help, so name the cookie/clearance path instead.
+		const challengeHint = botChallengeOnly ? `\n${cookieHint()}` : "";
 		throw new SciDbBlockedError(
-			`${browserSummary ? `Otomatik tarayıcı yedeği de başarısız: ${browserSummary}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).`,
+			`${browserSummary ? `Otomatik tarayıcı yedeği de başarısız: ${browserSummary}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).${challengeHint}`,
 			blockedMeta,
 		);
 	});
-}
-
-// "https://doi.org/10.1038/nature14539", "/scidb/10.1038/nature14539/", and
-// "10.1038/nature14539" all name the same DOI.
-export function scidbDoi(input: string): string | undefined {
-	let clean = input.trim();
-	clean = clean.replace(/^https?:\/\/[^/]+/i, "");
-	clean = clean.replace(/^\/+/, "");
-	clean = clean.replace(/^scidb\//i, "");
-	clean = clean.replace(/^doi:\s*/i, "");
-	clean = clean.replace(/[?#].*$/, "").replace(/\/+$/, "");
-	clean = safeDecodeURIComponent(clean).replace(/\/+$/, "").trim();
-	if (!/^10\.\d{4,9}\/\S+$/.test(clean)) return undefined;
-	return clean;
-}
-
-function scidbDoiPath(doi: string): string {
-	return doi.split("/").map((segment) => encodeURIComponent(segment)).join("/");
-}
-
-type ParsedRecord = Record<string, unknown>;
-
-function recordSection(html: string): string {
-	const startMatch = /id=["']left-side-menu["']/i.exec(html);
-	if (!startMatch || startMatch.index === undefined) return html;
-	const rest = html.slice(startMatch.index);
-	const endMatch = /id=["']toggled-menu["']/i.exec(rest);
-	return endMatch && endMatch.index !== undefined ? rest.slice(0, endMatch.index) : rest;
-}
-
-const META_LABELS: Array<[keyof ParsedRecord, RegExp]> = [
-	["recordUrl", /^Record in Anna['’]s Archive$/i],
-	["downloadUrl", /^Download$/i],
-	["sciHubUrl", /^Sci-Hub$/i],
-];
-
-function sciDbLinks(section: string): Record<string, string> {
-	const links: Record<string, string> = {};
-	for (const match of section.matchAll(/<a\b[^>]*href=(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi)) {
-		const href = decodeEntities(match[1] ?? match[2] ?? "");
-		const label = textOf(match[3]);
-		if (!href || !label) continue;
-		for (const [key, pattern] of META_LABELS) {
-			if (pattern.test(label) && !links[key]) links[key] = href;
-		}
-	}
-	return links;
-}
-
-// "English [en], .pdf, 🧬/🚀/lgli/scihub, 0.4MB, 📄 Journal article, lgli/z:\..."
-function parseRecordMetaLine(line: string | undefined): ParsedRecord {
-	if (!line) return {};
-	const parts = line.split(/\s*,\s*/);
-	const [languagePart, format, collections, size, contentType] = parts;
-	const language = languagePart?.match(/^(.*?)\s*\[([a-z-]+)\]$/i);
-	const path = parts.length > 5 ? parts.slice(5).join(", ") : undefined;
-	return {
-		...(language?.[1] ? { language: language[1].trim() } : {}),
-		...(language?.[2] ? { languageCode: language[2] } : {}),
-		...(format ? { format: format.replace(/^\./, "") } : {}),
-		...(collections && /\//.test(collections) ? { collections: collections.split("/").filter(Boolean) } : {}),
-		...(size ? { size } : {}),
-		...(contentType ? { contentType: stripLeadingSymbols(contentType) } : {}),
-		...(path ? { path } : {}),
-	};
-}
-
-// "Nature Publishing Group, Nature, #7553, 521, pages 436-444, 2015 may 27"
-function parseBibliographicLine(line: string | undefined): ParsedRecord {
-	if (!line) return {};
-	const parts = line.split(/\s*,\s*/);
-	const datePart = parts.find((part) => /^(?:[a-z]+ )?\d{4}(?: [a-z]+ ?\d{1,2})?$/i.test(part));
-	const year = datePart?.match(/\d{4}/)?.[0];
-	const venueParts = parts.filter((part) => part !== datePart);
-	return {
-		...(venueParts[0] ? { publisher: venueParts[0] } : {}),
-		...(venueParts.length > 1 ? { venue: venueParts.slice(1).join(", ") } : {}),
-		...(datePart ? { date: datePart } : {}),
-		...(year ? { year: Number(year) } : {}),
-	};
-}
-
-// "Yann Lecun , Yoshua Bengio , Geoffrey Hinton ;1 FAIR - Facebook AI Research ..."
-function parseAuthorLine(line: string | undefined): string[] {
-	if (!line) return [];
-	const names = line.split(";")[0] ?? "";
-	return names
-		.split(",")
-		.map((name) => name.trim())
-		.filter((name) => name.length > 1)
-		.slice(0, 10);
-}
-
-function pdfFileUrl(html: string): string | undefined {
-	const match = html.match(/<iframe\b[^>]*\bsrc=(?:"([^"]*)"|'([^']*)')/i);
-	const src = match?.[1] ?? match?.[2];
-	if (!src) return undefined;
-	const file = decodeEntities(src).match(/[?&]file=([^&]+)/)?.[1];
-	return file ? safeDecodeURIComponent(file) : undefined;
-}
-
-export function parseSciDbRecordHtml(html: string, pageUrl: string): ParsedRecord {
-	const origin = pageOrigin(pageUrl);
-	const section = recordSection(html);
-	const doi = textOf(section.match(/DOI:\s*([^<\s]+)/)?.[1]);
-	const metaLine = textOf(
-		section.match(/class=["'][^"']*(?:\btext-xs\b[^"']*\btext-gray-500\b|\btext-gray-500\b[^"']*\btext-xs\b)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1],
-	);
-	const titleMatch = section.match(/<div\b[^>]*class=["'][^"']*\bfont-bold\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
-	const titleRaw = titleMatch?.[1] ?? section.match(/class=["'][^"']*\bfont-bold\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1];
-	const title = stripLeadingSymbols(textOf(titleRaw) ?? "");
-	const afterTitle = titleMatch && titleMatch.index !== undefined ? section.slice(titleMatch.index + titleMatch[0].length) : "";
-	const bibliographic = textOf(
-		afterTitle.match(/^\s*<div\b(?![^>]*class=["'][^"']*\bitalic\b[^"']*["'])[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
-			section.match(/<\/div>\s*<div>([\s\S]*?)<\/div>/i)?.[1],
-	);
-	const authorLine = textOf(section.match(/class=["'][^"']*\bitalic\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1]);
-	const links = sciDbLinks(section);
-	// Relative links belong to the mirror that served this page, not to the
-	// configured default: the page may have come from a failover mirror.
-	const absolute = (href: string | undefined): string | undefined =>
-		href === undefined ? undefined : href.startsWith("//") ? `https:${href}` : href.startsWith("/") ? `${origin}${href}` : href;
-	const meta = parseRecordMetaLine(metaLine);
-	const pdfUrl = pdfFileUrl(html);
-	return {
-		...(doi ? { doi } : {}),
-		...(title ? { title } : {}),
-		...meta,
-		...parseBibliographicLine(bibliographic),
-		...(authorLine ? { authors: parseAuthorLine(authorLine) } : {}),
-		...Object.fromEntries(Object.entries(links).map(([key, href]) => [key, absolute(href)])),
-		...(pdfUrl ? { pdfUrl } : {}),
-		recordUrl: absolute(links.recordUrl) ?? (doi ? `${origin}/scidb/${scidbDoiPath(doi)}/` : pageUrl),
-		sciDbUrl: pageUrl,
-	};
-}
-
-const SEARCH_ROW_SPLIT = /<div class="flex\s+pt-3 pb-3 border-b[^"]*">/i;
-
-function searchResultRows(html: string): string[] {
-	const listStart = html.indexOf("js-aarecord-list-outer");
-	const list = listStart < 0 ? html : html.slice(listStart);
-	return list.split(SEARCH_ROW_SPLIT).slice(1);
-}
-
-function parseSearchRow(row: string, baseUrl: string): ParsedRecord | undefined {
-	const md5 = row.match(/\/md5\/([a-f0-9]{32})/i)?.[1];
-	const title = textOf(row.match(/js-vim-focus[^"]*"[^>]*>([\s\S]*?)<\/a>/i)?.[1]);
-	if (!md5 || !title) return undefined;
-	// Anna's Archive files without metadata are titled by their own hash.
-	if (/^[a-z0-9]{16,}\.(?:pdf|epub|djvu|zip)$/i.test(title)) return undefined;
-	const authors = textOf(row.match(/mdi--user-edit[^>]*><\/span>\s*([\s\S]*?)<\/a>/i)?.[1]);
-	const venue = textOf(row.match(/mdi--company[^>]*><\/span>\s*([\s\S]*?)<\/a>/i)?.[1]);
-	const description = textOf(row.match(/text-gray-600[^>]*>([\s\S]*?)<\/div>/i)?.[1]);
-	const metaLine = textOf(row.match(/font-semibold text-sm leading-\[1\.2\][^>]*>([\s\S]*?)<a\b/i)?.[1]);
-	const meta = metaLine?.split(/\s*·\s*/) ?? [];
-	const format = meta[1];
-	const size = meta[2];
-	const year = meta[3]?.match(/^\d{4}$/)?.[0];
-	const contentType = meta[4];
-	const collections = meta[5];
-	return {
-		md5,
-		title,
-		...(authors ? { authors: authors.split(";").map((name) => name.trim()).filter(Boolean) } : {}),
-		...(venue ? { publisher: venue.split(/\s*,\s*/)[0], venue: venue.split(/\s*,\s*/).slice(1, -1).join(", ") || undefined } : {}),
-		...(year ? { year: Number(year) } : {}),
-		...(meta[0]?.includes("[") ? { language: meta[0].replace(/\s*\[[a-z-]+\]$/i, "").trim() } : {}),
-		...(format && !format.includes("·") ? { format: format.toLowerCase() } : {}),
-		...(size ? { size } : {}),
-		...(contentType ? { contentType: stripLeadingSymbols(contentType) } : {}),
-		...(collections ? { collections: collections.replace(/^·\s*/, "").split("/").filter(Boolean) } : {}),
-		...(description ? { abstract: truncate(description, ABSTRACT_CHARS) } : {}),
-		recordUrl: `${baseUrl}/md5/${md5}`,
-	};
-}
-
-export function parseSciDbSearchHtml(html: string, baseUrl = scidbBase()): {
-	notFound: boolean;
-	records: ParsedRecord[];
-	total?: number;
-} {
-	const noFiles = /No files found|Hiçbir dosya bulunamadı/i.test(html);
-	const span = html.match(/Results\s+\d+\s*-\s*\d+\s*\(([\d,]+)\+?\s*total\)/i);
-	const total = noFiles ? 0 : span?.[1] ? Number(span[1].replace(/,/g, "")) : undefined;
-	// A page without the "Results 1-N (M total)" header lists no hits; rows found
-	// after the container belong to other sections of the page.
-	const records = noFiles || !span
-		? []
-		: searchResultRows(html)
-			.map((row) => parseSearchRow(row, baseUrl))
-			.filter((record): record is ParsedRecord => record !== undefined);
-	const notFound = noFiles || (!records.length && total === 0);
-	return { notFound, records, ...(total === undefined ? {} : { total }) };
 }
 
 // The path is mirror-relative: the request is built per mirror, so a failover
@@ -1117,7 +1018,9 @@ export async function searchSciDb(params: SciDbSearchParams): Promise<Record<str
 	if (!query) throw new Error("SciDB araması için boş olmayan bir sorgu veya DOI gerekir.");
 	const limit = safeLimit(params.limit);
 	const doi = scidbDoi(query);
-	const activeBlock = getScidbInfraBlockInfo();
+	// A persisted HTTP cooldown must not suppress the browser path (on by
+	// default); only consult it when the browser fallback is disabled.
+	const activeBlock = browserFallbackEnabled() ? null : getScidbInfraBlockInfo();
 	if (activeBlock) {
 		const remainingMinutes = Math.max(1, Math.ceil((activeBlock.until - Date.now()) / 60_000));
 		return {

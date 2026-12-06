@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.3"><img src="https://img.shields.io/badge/version-1.0.3-f59e0b?style=flat-square" alt="Version 1.0.3" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/version-1.0.4-f59e0b?style=flat-square" alt="Version 1.0.4" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v103">What's New</a> ·
+  <a href="#whats-new-in-v104">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,21 +48,21 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.3 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.4 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v1.0.3
+## What's New in v1.0.4
 
-Patch release **v1.0.3** resolves the **arXiv OpenAlex 3-way fallback**, **SciDB infra-block cache &amp; circuit breaker**, **URL-less open-access routing**, **inventory merge attribution**, and **prompt channel-role clarity** findings identified in session audit `01a24ba9` (`3` new regression test suites):
+Patch release **v1.0.4** fixes the SciDB `ECONNRESET`/DDoS-Guard block without breaking the user flow: the browser fallback is now on by default, navigation retries up to 10 times, and when a manual check is required a **visible Chrome window** opens; once the user completes it, cookies are captured and the same run continues automatically (CAPTCHA is never auto-solved):
 
-- **3-Way OpenAlex Fallback &amp; S2 Cooldown (`science-database-arxiv-doi.ts`, `science-database-http.ts`):** When Semantic Scholar hits `429`/`403`/`5xx`, timeouts, or transient socket errors, the OpenAlex batch fallback now distinguishes arXiv hits (`found`, `openalex-batch`), HTTP 200 works with no arXiv link or already verified via `enrichRecordsByDoiBatch` (`openAlexCheckedDois` → `not_found`, `openalex-batch`, `fallbackFrom: "semanticscholar-batch"`), and OpenAlex-absent / failed DOIs (honestly kept as `error`, `semanticscholar-batch`). `resolveArxivDoisBatch` short-circuits via `isSemanticScholarCoolingDown()` before locking/sleeping, and keyed HTTP `429` responses containing `"apply for a key"` emit a non-leaky diagnostic hint.
-- **SciDB Infra-Block Cache, Breaker &amp; Truncation (`scidb-mirrors.ts`, `science-database-scidb.ts`, `batch-scrape.ts`, `scripts/scidb-cookie.mjs`):** Deduplicates redundant `scidb-mirror.json` writes with concise non-wrapped reasons, scopes in-memory `scidbInfraBlockedUntil` by mirror pool / pinned `ANNAS_ARCHIVE_MIRROR`, and rejects persisted entries with forward clock skew (`>60s`) or oversized TTL (`>10m`). Adds `KATIP_SKIP_SCIDB`, active `isScidbInfraBlocked()`, and immediate circuit-breaker parity to `batch-scrape.ts`. Replaces hardcoded `"çerez engeli"` with dynamic block-category labels (e.g., `ECONNRESET` network/TLS reset, DDoS-Guard/Turnstile, timeout) and clean word-boundary truncation (`truncateCleanText`). **Note:** Optional SciDB mirrors remain subject to external regional TLS/network resets and anti-bot gates; KATIP never bypasses them.
-- **Reconciler Reuse, Merge Attribution &amp; URL-less OA Rescue (`batch-reconcile*.ts`, `inventory-biblio.mjs`, `inventory.d.mts`):** `enrichRecordsByDoiBatch` returns normalized `returnedDois` and forwards them into Wave A and delta arXiv lookups to skip duplicate OpenAlex GETs. Records with `oaStatus: "open"` lacking any actual URL (`openAccessPdf`/`oaLandingUrl`/`pmcid`/`arxivId`) now route through OpenAlex enrichment and Unpaywall before SciDB. `mergeRecordInto` propagates `arxivDoiErrorSource`, `arxivDoiFallbackSource`, `scidbSkipReason`, `scidbBlockCategory`, and `scidbBlockReason` and clears stale error/block metadata on recovery (fixing duplicate-merge error count mismatches). Partial circuit-breaker runs (`not_found >= 1` + `blocked >= 1`) and single blocked DOIs now report `"blocked"` (preserving `"error"` for generic transport errors); `not_found` logs group by `semanticscholar-batch` vs `openalex-batch`, and `summaryText` aligns with `channelStats.detail` via `formatArxivErrorAttribution`.
-- **Prompt &amp; Docs Clarity (`prompts/derinarastir.md`, `prompts/arastir.md`, `science-database-dispatch.ts`, `REHBER-TR.md`, `src/setup/research-fields.ts`):** Fixes the contradictory `derinarastir.md` line that labeled errors as `blocked`, distinguishes `error` vs `blocked` in both workflows, and clarifies that `arxiv` is a DOI→arXiv identifier resolver (separate from `biorxiv`/`medrxiv` preprint discovery) and `scidb` is an optional closed-access PDF fallback (not a preprint channel). Removes stale auto-browser claims and adds `~/.katip/.env` fallback + error cause codes to `scidb-cookie.mjs`.
-- **Verification Snapshot (`session-01a24ba9-{arxiv,scidb,reconcile}.test.ts`):** **`1,790` passed / `0` failed / `3` skipped** (`1,793` total, `97` suites), `npm run build` (`96` extension files / `1,836.7 KB`), `npm run typecheck` (`0` errors), `npm run architecture:check` (`533` files, `0` violations), and `node scripts/check-pi-rpc.mjs` (`79` Pi RPC commands, empty `stderr`).
+- **Retry, classification, and default browser (`scidb-browser.ts`, `science-database-scidb.ts`):** 10 attempts / 30 s network budget / 45 s call timeout for `ERR_CONNECTION_RESET` and the auto-passing DDoS-Guard JS challenge; the browser fallback is on by default (`KATIP_SCIDB_BROWSER=0` disables); manual CAPTCHA is reported with a distinct `manualCheckRequired` signal, never mixed with `ECONNRESET`; HTTP challenges no longer abort before the browser loop.
+- **Automatic interactive clearance (`scidb-browser-interactive.ts`, `science-database-scidb.ts`, `batch-reconcile-access.ts`):** On a manual check, a visible Chrome window opens on the persistent profile, the user solves it, the tool detects the real page automatically (no Enter), captures annas-archive cookies via `Network.getAllCookies`, and retries the same request. If the window is closed after solving, it retries once using the profile cookie. `KATIP_SCIDB_INTERACTIVE=0` disables; `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` sets the wait (default `180000`, 30–600 s).
+- **Breaker, mirror aggregation, and budget (`batch-scrape.ts`, `batch-reconcile-access.ts`):** A manual check on one mirror is reported as `bot_challenge` even when other mirrors return `network_reset`/challenge, and no persistent infra-block is written; the DOI matrix uses the browser path and trips the breaker immediately on a manual check; the SciDB stage budget is extended for the human wait.
+- **Docs and flow (`README.md`, `README.en.md`, `REHBER-TR.md`, `.env.example`, `scripts/scidb-clearance.mjs`, `science-database-dispatch.ts`, `src/setup/research-fields.ts`):** Documents the user flow, `KATIP_SCIDB_INTERACTIVE`/`KATIP_SCIDB_BROWSER` settings, and the one-time `npm run scidb:clearance` fallback; the script opens a visible browser on the same profile.
+- **Verification:** `npm run typecheck` (0 errors), `npm run build` (96 extension files / 1,846.6 KB), `npm run architecture:check` (538 source files, 0 violations), `node scripts/check-pi-rpc.mjs` (79 commands, empty stderr), and **248/248** dependent/targeted tests passed; live verification covered the visible Chrome window, automatic page detection, and cookie capture.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -253,7 +253,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
   | `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `NCBI_API_KEY`, `CROSSREF_MAILTO`, `DATACITE_MAILTO` | Higher rate limits &amp; polite pools on major scholarly indexes |
   | `LENS_API_KEY`, `DIMENSIONS_API_KEY`, `HF_TOKEN` | Optional keys for Lens patent search, Dimensions DSL v2 topic search, and gated Hugging Face datasets |
   | `OPENAIRE_API_TOKEN`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN` | Optional bearer tokens for higher page caps / rate limits |
-  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0` | Optional closed-access PDF fallback (`scidb`) controls: skip stage, pin mirror, supply user cookie (`node scripts/scidb-cookie.mjs`), and opt-in browser mode (default off; DDoS-Guard/Turnstile gates are never bypassed) |
+  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0` | Optional closed-access PDF fallback (`scidb`) controls: skip stage, pin mirror, supply user cookie (`node scripts/scidb-cookie.mjs`), and browser fallback ON by default (`KATIP_SCIDB_BROWSER=0` disables; retries `ECONNRESET` and auto-passing JS-challenge navigations; on a manual DDoS-Guard check opens a visible Chrome window on the persistent profile and continues the same run once verified — `KATIP_SCIDB_INTERACTIVE=0` disables; fallback `npm run scidb:clearance`; CAPTCHA is never auto-solved) |
   | `KATIP_RETRACTION_WATCH=1` | Opt-in local download/caching (~67 MB CSV, 7-day TTL) of Retraction Watch inside `~/.katip/cache/` |
   | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE` | Override default DOCX export settings from `~/.katip/agent/settings.json` |
   | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM` | Data directory and terminal UI behavior overrides |
@@ -470,4 +470,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.3`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.4`

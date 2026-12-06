@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.3"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.3-f59e0b?style=flat-square" alt="Sürüm 1.0.3" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.4-f59e0b?style=flat-square" alt="Sürüm 1.0.4" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v103-yenilikleri">Yenilikler</a> ·
+  <a href="#v104-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,21 +45,21 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.3 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.4 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v1.0.3 Yenilikleri
+## v1.0.4 Yenilikleri
 
-Kararlı bakım sürümü **v1.0.3**, canlı `/arastir` oturum denetiminde (`01a24ba9`) tespit edilen **arXiv OpenAlex 3 yönlü yedek sınıflandırma**, **SciDB altyapı engel önbelleği / devre kesici**, **URL'siz açık erişim yönlendirmesi**, **envanter birleştirme atfı** ve **istem rol/durum netliği** bulgularını kapatır (`3` yeni regresyon test paketi):
+Kararlı bakım sürümü **v1.0.4**, SciDB kanalındaki `ECONNRESET`/DDoS-Guard engelini kullanıcı akışını kesmeden çözer: tarayıcı yedeği artık varsayılan açıktır, gezinme 10 denemeye kadar yeniden denenir ve manuel doğrulama gerektiğinde **görünür bir Chrome penceresi** açılıp kullanıcı kontrolü tamamlayınca çerezler alınarak aynı koşu otomatik sürdürülür (CAPTCHA asla otomatik çözülmez):
 
-- **arXiv DOI→arXiv 3 Yönlü OpenAlex Yedeği &amp; S2 Soğuma (`science-database-arxiv-doi.ts`, `science-database-http.ts`):** Semantic Scholar hız sınırı/geçici hata (`429`/`403`/`5xx`, zaman aşımı, soket/ağ hatası) durumunda OpenAlex toplu yedeği artık 3 yönlü çalışır: arXiv eşleşmesi `found` (`openalex-batch`), HTTP 200 dönüp arXiv bağı taşımayan veya önceden `enrichRecordsByDoiBatch` ile çekilmiş (`openAlexCheckedDois`) kayıtlar `not_found` (`openalex-batch`, `fallbackFrom: "semanticscholar-batch"`), OpenAlex'te bulunmayan veya parça hatası alan DOI'ler dürüstçe `error` (`semanticscholar-batch`). `resolveArxivDoisBatch` kilit öncesi `isSemanticScholarCoolingDown()` kısa devresiyle soğuma sırasında bekleme yapmaz; anahtarlı S2 `429` yanıtında `"apply for a key"` gövdesi gizli bilgi sızdırmadan teşhis ipucuyla raporlanır.
-- **SciDB Altyapı Engel Önbelleği, Devre Kesici &amp; Kısaltma (`scidb-mirrors.ts`, `science-database-scidb.ts`, `batch-scrape.ts`, `scripts/scidb-cookie.mjs`):** `scidb-mirror.json` tek yazımlı ve sadeleştirilmiş nedenlerle kaydedilir; bellek içi `scidbInfraBlockedUntil` ayna havuzu / sabit `ANNAS_ARCHIVE_MIRROR` anahtarına göre izole edilir; kalıcı önbellekte ileri saat sapması (`>60 sn`) ve aşırı TTL (`>10 dk`) koruması bulunur. `batch-scrape.ts` artık `KATIP_SKIP_SCIDB`, etkin `isScidbInfraBlocked()` ve anında devre kesici kurallarını uygular. Devre kesici iletileri saf `ECONNRESET` sıfırlamalarında yanlış `"çerez engeli"` yerine gerçek engel kategorisini (`ağ/TLS sıfırlaması (ECONNRESET)`, `DDoS-Guard/Turnstile doğrulaması`, `zaman aşımı`, vb.) taşır ve kelime sınırında (`truncateCleanText`) kısaltılır. **Not:** İsteğe bağlı SciDB aynaları bölgesel TLS/ağ sıfırlamalarına ve DDoS-Guard/Turnstile doğrulamalarına tabi olmaya devam eder; KATIP bu dış kapıları asla atlatmaz.
-- **Uzlaştırma, Envanter Birleştirme &amp; URL'siz OA Kurtarma (`batch-reconcile*.ts`, `inventory-biblio.mjs`, `inventory.d.mts`):** `enrichRecordsByDoiBatch` HTTP 200 dönen normalize `returnedDois` kümesini Wave A ve delta arXiv yedeklerine aktararak gereksiz OpenAlex tekrar sorgularını önler. `oaStatus: "open"` olup gerçek URL'si (`openAccessPdf`/`oaLandingUrl`/`pmcid`/`arxivId`) bulunmayan kayıtlar artık OpenAlex ve Unpaywall'a yönlendirilerek SciDB'ye düşmeden kurtarılır. `mergeRecordInto` `arxivDoiErrorSource`, `arxivDoiFallbackSource`, `scidbSkipReason`, `scidbBlockCategory` ve `scidbBlockReason` alanlarını taşır ve kurtarmada (`found`/`not_found`) temizler (`143` vs `144` tekrar atıf sapması giderildi). Kısmi devre kesici (`not_found >= 1` + `blocked >= 1`) ve tekil `SciDbBlockedError` koşulları `"blocked"` olarak sınıflandırılır (genel aktarım hataları `"error"` kalır); `not_found` günlükleri `semanticscholar-batch` ve `openalex-batch` olarak gruplanır ve `summaryText` ile `channelStats.detail` aynı `formatArxivErrorAttribution` işlevini kullanır.
-- **İstem &amp; Belge Netliği (`prompts/derinarastir.md`, `prompts/arastir.md`, `science-database-dispatch.ts`, `REHBER-TR.md`, `src/setup/research-fields.ts`):** `derinarastir.md` içindeki çelişkili *"hatayı `blocked` olarak tabloya yaz"* ifadesi düzeltildi; hem `derinarastir.md` hem `arastir.md` içinde `error` (API/`429`/zaman aşımı) ile `blocked` (eksik yapılandırma, ağ/altyapı engeli, devre kesici) ayrımı, `arxiv`'in DOI→arXiv kimlik çözümleyici rolü (`biorxiv`/`medrxiv` ön baskı taramasından ayrı) ve `scidb`'nin ön baskı kanalı değil isteğe bağlı kapalı erişim PDF yedeği olduğu açıklandı. Eski otomatik tarayıcı iddiaları kaldırıldı ve `scidb-cookie.mjs` `~/.katip/.env` yedeği ile hata neden kodu (`ECONNRESET` vb.) desteği kazandı.
-- **Doğrulama Özeti (`session-01a24ba9-{arxiv,scidb,reconcile}.test.ts`):** **`1.790` geçti / `0` hata / `3` atlandı** (`1.793` test, `97` suite), `npm run build` (`96` uzantı dosyası / `1.836,7 KB`), `npm run typecheck` (`0` hata), `npm run architecture:check` (`533` dosya, `0` ihlal) ve `node scripts/check-pi-rpc.mjs` (`79` Pi RPC komutu, `stderr` boş).
+- **Yeniden deneme, sınıflandırma ve varsayılan tarayıcı (`scidb-browser.ts`, `science-database-scidb.ts`):** `ERR_CONNECTION_RESET` ve otomatik geçen DDoS-Guard JS challenge'ı için 10 deneme / 30 sn ağ bütçesi / 45 sn çağrı zaman aşımı; tarayıcı yedeği varsayılan açık (`KATIP_SCIDB_BROWSER=0` kapatır); manuel CAPTCHA ayrı `manualCheckRequired` sinyaliyle raporlanır ve `ECONNRESET` ile karıştırılmaz; HTTP challenge artık tarayıcı döngüsünden önce fırlatılmaz.
+- **Otomatik etkileşimli clearance (`scidb-browser-interactive.ts`, `science-database-scidb.ts`, `batch-reconcile-access.ts`):** Manuel kontrol algılanınca kalıcı profilde görünür Chrome açılır, kullanıcı kontrolü çözer, araç gerçek sayfayı otomatik algılar (Enter yok), `Network.getAllCookies` ile annas-archive çerezlerini alır ve aynı isteği yeniden dener. Pencere çözümden sonra kapatılsa bile profildeki çerezle bir kez yeniden denenir. `KATIP_SCIDB_INTERACTIVE=0` kapatır; `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` bekleme süresini belirler (varsayılan `180000`, 30–600 sn).
+- **Devre kesici, ayna birleştirme ve bütçe (`batch-scrape.ts`, `batch-reconcile-access.ts`):** Tek aynadaki manuel doğrulama, diğer aynalar `network_reset`/challenge olsa bile `bot_challenge` olarak raporlanır ve kalıcı infra-block yazılmaz; batch DOI matrisi tarayıcı yolunu kullanır, manuel kontrol devre kesiciyi hemen açar; SciDB aşama bütçesi insan beklemesi için uzatılır.
+- **Belge ve akış (`README.md`, `README.en.md`, `REHBER-TR.md`, `.env.example`, `scripts/scidb-clearance.mjs`, `science-database-dispatch.ts`, `src/setup/research-fields.ts`):** Kullanıcı akışı, `KATIP_SCIDB_INTERACTIVE`/`KATIP_SCIDB_BROWSER` ayarları ve bir kerelik `npm run scidb:clearance` yedeği belgelendi; `scidb:clearance` görünür tarayıcı açar ve aynı profili kullanır.
+- **Doğrulama:** `npm run typecheck` (`0` hata), `npm run build` (`96` uzantı dosyası / `1.846,6 KB`), `npm run architecture:check` (`538` kaynak dosyası, `0` ihlal), `node scripts/check-pi-rpc.mjs` (`79` komut, `stderr` boş) ve bağımlı/hedefli **`248/248` test** geçti; canlı olarak görünür Chrome, otomatik sayfa algılama ve çerez yakalama doğrulandı.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -250,7 +250,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
   | `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `NCBI_API_KEY`, `CROSSREF_MAILTO`, `DATACITE_MAILTO` | Ana akademik dizinlerde daha yüksek hız sınırı ve polite pool erişimi |
   | `LENS_API_KEY`, `DIMENSIONS_API_KEY`, `HF_TOKEN` | Lens patent araması, Dimensions DSL v2 konu araması ve kapalı Hugging Face veri kümeleri için isteğe bağlı anahtarlar |
   | `OPENAIRE_API_TOKEN`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN` | Daha yüksek sayfa tavanı ve hız sınırı için isteğe bağlı taşıyıcı belirteçler |
-  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0` | İsteğe bağlı kapalı erişim PDF yedeği (`scidb`) kontrolleri: aşamayı atlama, ayna sabitleme, kullanıcı çerezi (`node scripts/scidb-cookie.mjs`) ve varsayılan kapalı tarayıcı modu (DDoS-Guard/Turnstile kapıları asla atlatılmaz) |
+  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0` | İsteğe bağlı kapalı erişim PDF yedeği (`scidb`) kontrolleri: aşamayı atlama, ayna sabitleme, kullanıcı çerezi (`node scripts/scidb-cookie.mjs`) ve varsayılan açık tarayıcı yedeği (`KATIP_SCIDB_BROWSER=0` kapatır; `ECONNRESET` ve kendiliğinden geçen JS challenge gezinmelerini yeniden dener, elle DDoS-Guard doğrulamasında kalıcı profilde görünür Chrome penceresi açıp doğrulama bitince aynı çalışmaya devam eder — `KATIP_SCIDB_INTERACTIVE=0` kapatır; yedek olarak bir kez `npm run scidb:clearance`, CAPTCHA asla otomatik çözülmez) |
   | `KATIP_RETRACTION_WATCH=1` | İsteğe bağlı yerel Retraction Watch CSV indirme/önbellekleme (~67 MB, 7 gün TTL, `~/.katip/cache/`) |
   | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE` | `~/.katip/agent/settings.json` içindeki varsayılan DOCX ayarlarını geçersiz kılar |
   | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM` | Veri dizini ve terminal arayüz davranışı geçersiz kılmaları |
@@ -467,4 +467,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.3`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.4`

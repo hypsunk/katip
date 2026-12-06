@@ -52,6 +52,12 @@ import {
 } from "../scripts/lib/research/index.mjs";
 
 process.env.KATIP_NO_REQUEST_PACING = "1";
+// Breaker/infra-block assertions here model the HTTP transport; the browser
+// fallback is on by default and intentionally ignores persisted HTTP cooldowns.
+process.env.KATIP_SCIDB_BROWSER = "0";
+// Interactive clearance adds a 195s human-wait headroom to SciDB budgets; these
+// abort/breaker assertions exercise the non-interactive path.
+process.env.KATIP_SCIDB_INTERACTIVE = "0";
 
 const originalFetch = globalThis.fetch;
 const envKeys = ["CROSSREF_MAILTO", "NCBI_EMAIL", "UNPAYWALL_EMAIL", "OPENALEX_MAILTO", "KATIP_RETRACTION_WATCH", "KATIP_HOME"] as const;

@@ -96,9 +96,14 @@ const isSciDbBlocked = (error: unknown): boolean =>
 const isImmediateSciDbTrip = (value: unknown): boolean => {
 	if (value && typeof value === "object") {
 		const rec = value as Record<string, unknown>;
-		if (rec.infraBlocked === true || rec.allMirrorsExhausted === true) return true;
+		if (rec.infraBlocked === true || rec.allMirrorsExhausted === true || rec.manualCheckRequired === true) return true;
 	}
 	return value instanceof Error && /hiçbir resmî ayna|all\s+official\s+mirrors|allMirrorsExhausted|infra[-_\s]?block/iu.test(value.message);
+};
+const formatSciDbTripReason = (value: unknown): string => {
+	const formatted = formatSciDbBlockReason(value);
+	const manual = Boolean(value) && typeof value === "object" && (value as Record<string, unknown>).manualCheckRequired === true;
+	return manual ? formatted.shortReason : formatted.label;
 };
 
 function isTurkishLanguage(lang: string | null | undefined): boolean {
@@ -413,7 +418,6 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 								query,
 								limit,
 								signal: deps.signal,
-								...(source === "scidb" ? { allowInteractiveBrowser: false } : {}),
 							});
 							const effectiveSource = typeof res.source === "string" && res.source ? res.source : source;
 							if (res.blocked === true || res.status === "blocked") {
@@ -422,7 +426,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 									scidbInfraFailures = tripNow ? SCIDB_BREAKER_THRESHOLD : scidbInfraFailures + 1;
 									if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) {
 										scidbCircuitOpen = true;
-										scidbCircuitReason = formatSciDbBlockReason(res.shortReason ?? res.blockedReason ?? res.note ?? res.error).label;
+										scidbCircuitReason = formatSciDbTripReason(res.manualCheckRequired === true ? res : res.shortReason ?? res.blockedReason ?? res.note ?? res.error);
 									}
 								}
 								const reason = cleanStr(res.note ?? res.message ?? res.error) ?? "kaynak anti-bot/erişim engeli döndürdü";
@@ -449,7 +453,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 								scidbInfraFailures = tripNow ? SCIDB_BREAKER_THRESHOLD : isSciDbBlocked(error) ? scidbInfraFailures + 1 : 0;
 								if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) {
 									scidbCircuitOpen = true;
-									scidbCircuitReason = formatSciDbBlockReason(error).label;
+									scidbCircuitReason = formatSciDbTripReason(error);
 								}
 							}
 							const msg = error instanceof Error ? error.message : String(error);
