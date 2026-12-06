@@ -29,6 +29,7 @@ Bu komut `/derinarastir` iş akışının tek turlu, okuma ve sentez odaklı hı
 3. **Kimlik, erişim ve bütünlüğü uzlaştır (`katip_kimlik_uzlastir`):**
    - `katip_kimlik_uzlastir` aracını `{ slug, extraRecords? }` ile çağır (`web_search` veya `alpha_search` sonuçlarından akademik çalışma çıktıysa `extraRecords` içinde ekle).
    - Araç alaka sırasıyla düzenlenmiş tekil kayıtlar için Crossref/OpenAlex künye çözümünü, DOI için arXiv/SciDB/Unpaywall sorgusunu ve toplu `integrity` denetimini tamamlayıp sana `R1..Rn` kayıtlarını (varsa `studyDesign`, `isPreprint`, `oaStatus`, `oaLandingUrl`) ve `fullTextUrl`, `pmcid`, `openAccessPdf`, `scidbPdf` erişim bağlantılarını döndürür.
+   - Kanal durum ve rollerini son yanıtta karıştırma: API/hız sınırı (`429`) hataları `error`, eksik yapılandırma (ör. `UNPAYWALL_EMAIL` yok), ağ/altyapı engeli veya devre kesici atlamaları `blocked` olarak raporlanır; `arxiv` yalnızca DOI→arXiv kimlik eşlemesidir (`biorxiv`/`medrxiv` ön baskı taramasından ayrıdır), `scidb` ise bir ön baskı kanalı değil, açık erişim bağlantısı bulunmayan kayıtlar için isteğe bağlı kapalı erişim PDF yedek kanalıdır.
 
 4. **En alakalı makaleleri gerçekten oku:**
    - İlk elemenin ardından konuya en doğrudan yanıt veren, `integrity !== "retracted"` (`retracted` olmayan) ve `fullTextUrl` / `pmcid` / `openAccessPdf` / `scidbPdf` üzerinden erişilebilen **en iyi 3–6 çalışmayı** seç.

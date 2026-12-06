@@ -36,6 +36,16 @@ export type CanonicalStudyDesign =
 	| "thesis"
 	| "article";
 
+export type CanonicalSciDbBlockCategory =
+	| "network_reset"
+	| "dns_blocked"
+	| "isp_blocked"
+	| "tls_error"
+	| "timeout"
+	| "bot_challenge"
+	| "http_error"
+	| "unknown";
+
 export interface IntegrityNoticeRecord {
 	type: string;
 	date?: string;
@@ -62,7 +72,12 @@ export interface CanonicalRecord {
 	scidbPdf: string | null;
 	scidbUrl?: string | null;
 	scidbStatus: "found" | "not_found" | "blocked" | "error" | "n/a";
+	scidbSkipReason?: "circuit_breaker" | "budget_timeout" | null;
+	scidbBlockCategory?: CanonicalSciDbBlockCategory | null;
+	scidbBlockReason?: string | null;
 	arxivDoiStatus: "found" | "not_found" | "error" | "n/a";
+	arxivDoiErrorSource?: string | null;
+	arxivDoiFallbackSource?: string | null;
 	unpaywallStatus: "oa" | "closed" | "blocked" | "error" | "n/a";
 	doiResolution: "existing" | "arxiv" | "crossref" | "openalex" | "unresolved";
 	integrity: RecordIntegrity;

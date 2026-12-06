@@ -7,11 +7,14 @@ import {
 	normalizeArxivId, normalizeDoi, normalizePmcid, normalizePmid,
 	type readChannelReceipts, type CanonicalRecord, type ChannelStat, type QueryLogEntry,
 } from "../../../scripts/lib/research/index.mjs";
+import { preferOaStatus } from "../../../scripts/lib/research/inventory-biblio.mjs";
 import { readDatabaseEnv } from "../databases/database-env.js";
 import { reconstructInvertedAbstract } from "../databases/database-utils.js";
-import { extractArxivIdFromOpenAlexWork } from "../databases/science-database-arxiv-doi.js";
+import { extractArxivIdFromOpenAlexWork, formatArxivChannelDetail } from "../databases/science-database-arxiv-doi.js";
 import { dbFetch, parseRetryAfterMs } from "../databases/science-database-http.js";
+import type { SciDbBlockCategory } from "../databases/science-database-scidb.js";
 import type { ScienceDatabaseSearchParams } from "../databases/science-databases.js";
+import { classifySciDbChannelStatus, formatSciDbChannelDetail, hasSufficientOaInfoForSkip, pickSciDbBlockLabel, setArxivFallbackMarker } from "./batch-reconcile-helpers.js";
 
 const PUBMED_ABSTRACT_BATCH_SIZE = 100;
 export const OPENALEX_DOI_BATCH_SIZE = 50;
@@ -43,7 +46,10 @@ export type ReconcileRecord = CanonicalRecord & {
 	oaLandingUrl?: string | null;
 	scidbUrl?: string | null;
 	scidbSkipReason?: "circuit_breaker" | "budget_timeout" | null;
+	scidbBlockCategory?: SciDbBlockCategory | null;
+	scidbBlockReason?: string | null;
 	arxivDoiErrorSource?: string | null;
+	arxivDoiFallbackSource?: string | null;
 	referencedWorksCount?: number | null;
 	citationAttempted?: boolean;
 	abstractEnriched?: boolean;
@@ -62,7 +68,7 @@ const DESIGN_PRIORITY: Record<StudyDesign, number> = {
 const pendingPubmedAbstractCheck = new WeakSet<CanonicalRecord>();
 
 export type OpenAlexBatchLookupFn = (dois: string[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
-export interface OpenAlexBatchResult { requested: number; enriched: number; errors: number; chunks: number; lastError?: string; }
+export interface OpenAlexBatchResult { requested: number; enriched: number; errors: number; chunks: number; returnedDois: Set<string>; lastError?: string; }
 
 function asObj(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -155,7 +161,7 @@ function applyStudyMetadata(
 			touched = true;
 		}
 	}
-	if (meta.oaStatus && !target.oaStatus) { target.oaStatus = meta.oaStatus; touched = true; }
+	if (meta.oaStatus) { const nextOa = preferOaStatus(target.oaStatus ?? null, meta.oaStatus); if (nextOa && nextOa !== target.oaStatus) { target.oaStatus = nextOa; touched = true; } }
 	if (meta.oaLandingUrl && !target.oaLandingUrl) { target.oaLandingUrl = meta.oaLandingUrl; touched = true; }
 	if (meta.referencedWorksCount !== undefined && (target.referencedWorksCount == null || meta.referencedWorksCount > target.referencedWorksCount)) { target.referencedWorksCount = meta.referencedWorksCount; touched = true; }
 	if (meta.volume && !target.volume) { target.volume = meta.volume; touched = true; }
@@ -249,6 +255,7 @@ export async function enrichRecordsByDoiBatch(input: {
 	queryLog: QueryLogEntry[];
 	signal?: AbortSignal;
 }): Promise<OpenAlexBatchResult> {
+	const returnedDois = new Set<string>();
 	const byDoi = new Map<string, ReconcileRecord[]>();
 	for (const record of input.records) {
 		if (!record.doi) continue;
@@ -256,7 +263,7 @@ export async function enrichRecordsByDoiBatch(input: {
 		if (r.abstractEnriched === true && !input.newlyAddedRecords?.has(record)) continue;
 		const biomed = isBiomedicalRecord(r);
 		const hasVenue = Boolean(r.venue && !isGenericVenue(r.venue));
-		const hasOaInfo = Boolean(r.oaStatus || r.openAccessPdf);
+		const hasOaInfo = hasSufficientOaInfoForSkip(r);
 		const hasCitations = r.citationCount !== null && r.citationCount !== undefined;
 		const needsWork = biomed
 			? !r.abstract || !hasVenue || !r.pmid || r.authors.length === 0 || !r.openAccessPdf || !r.studyDesign || !r.oaStatus || r.referencedWorksCount == null
@@ -265,13 +272,13 @@ export async function enrichRecordsByDoiBatch(input: {
 			r.abstractEnriched = true;
 			continue;
 		}
-		const key = record.doi.toLowerCase();
+		const key = normalizeDoi(record.doi) ?? record.doi.toLowerCase();
 		const bucket = byDoi.get(key) ?? [];
 		bucket.push(r);
 		byDoi.set(key, bucket);
 	}
 	const dois = [...byDoi.keys()];
-	if (dois.length === 0) return { requested: 0, enriched: 0, errors: 0, chunks: 0 };
+	if (dois.length === 0) return { requested: 0, enriched: 0, errors: 0, chunks: 0, returnedDois };
 
 	const lookupFn = input.batchOpenAlexLookupFn ?? fetchOpenAlexWorksByDois;
 	const chunks: string[][] = [];
@@ -294,6 +301,7 @@ export async function enrichRecordsByDoiBatch(input: {
 				if (!doi) continue;
 				const targets = byDoi.get(doi.toLowerCase()) ?? [];
 				if (targets.length === 0) continue;
+				returnedDois.add(doi);
 
 				const abstract = cleanStr(work.abstract) ?? reconstructAbstractInvertedIndex(work.abstract_inverted_index);
 				const primaryLoc = asObj(work.primary_location);
@@ -341,7 +349,7 @@ export async function enrichRecordsByDoiBatch(input: {
 					if (venue && !isGenericVenue(venue) && (!target.venue || isGenericVenue(target.venue))) { target.venue = venue; touched = true; }
 					if (pmid && !target.pmid) { target.pmid = pmid; touched = true; }
 					if (pmcid && !target.pmcid) { target.pmcid = pmcid; touched = true; }
-					if (arxivId && !target.arxivId) { target.arxivId = arxivId; target.arxivDoiStatus = "found"; target.arxivDoiErrorSource = null; touched = true; }
+					if (arxivId && !target.arxivId) { target.arxivId = arxivId; target.arxivDoiStatus = "found"; target.arxivDoiErrorSource = null; setArxivFallbackMarker(target, false); touched = true; }
 					if (authors.length > 0 && target.authors.length === 0) { target.authors = authors; touched = true; }
 					if (oaPdf && !target.openAccessPdf) { target.openAccessPdf = oaPdf; touched = true; }
 					if (citedBy !== null && (target.citationCount === null || citedBy > target.citationCount)) target.citationCount = citedBy;
@@ -387,7 +395,7 @@ export async function enrichRecordsByDoiBatch(input: {
 		}),
 	);
 
-	return { requested: dois.length, enriched, errors, chunks: chunks.length, ...(lastError ? { lastError } : {}) };
+	return { requested: dois.length, enriched, errors, chunks: chunks.length, returnedDois, ...(lastError ? { lastError } : {}) };
 }
 
 export type AbstractSearchFn = (params: ScienceDatabaseSearchParams) => Promise<Record<string, unknown>>;
@@ -549,31 +557,44 @@ export function summarizeAccessChannelStats(
 	unpaywall: { status: "ok" | "empty" | "blocked" | "error" | "n/a"; returned: number | null; detail: string; oa: number; closed: number };
 	integrity: { status: "ok" | "empty" | "blocked" | "error" | "n/a"; returned: number | null; detail: string; checked: number; retracted: number };
 	totalUniqueDois: number;
+	arxivS2BatchErrors: number;
 } {
 	const doiRecords = new Map<string, CanonicalRecord>();
 	for (const rec of records) { if (rec.doi && !doiRecords.has(rec.doi)) doiRecords.set(rec.doi, rec); }
 	const uniqueList = [...doiRecords.values()];
 	const totalUniqueDois = uniqueList.length;
 
-	let arxivFound = 0, arxivNotFound = 0, arxivErrors = 0, arxivS2BatchErrors = 0;
-	let scidbFound = 0, scidbNotFound = 0, scidbCircuitBlocked = 0, scidbBudgetSkipped = 0, scidbErrors = 0;
+	let arxivFound = 0, arxivNotFound = 0, arxivErrors = 0, arxivS2BatchErrors = 0, arxivOaFallbackFound = 0, arxivOaFallbackNotFound = 0;
+	let scidbFound = 0, scidbNotFound = 0, scidbCircuitBlocked = 0, scidbBudgetSkipped = 0, scidbErrors = 0, scidbBlockErrors = 0;
+	let scidbCauseLabel: string | undefined;
 	let uwOa = 0, uwClosed = 0, uwErrors = 0, uwBlocked = 0;
 	let intChecked = 0, intUnknownChecked = 0, intRetracted = 0;
 
 	for (const rec of uniqueList) {
-		if (rec.arxivDoiStatus === "found") arxivFound += 1;
-		else if (rec.arxivDoiStatus === "not_found") arxivNotFound += 1;
-		else if (rec.arxivDoiStatus === "error") {
+		const rr = rec as ReconcileRecord;
+		if (rec.arxivDoiStatus === "found") {
+			arxivFound += 1;
+			if (rr.arxivDoiFallbackSource === "openalex-batch") arxivOaFallbackFound += 1;
+		} else if (rec.arxivDoiStatus === "not_found") {
+			arxivNotFound += 1;
+			if (rr.arxivDoiFallbackSource === "openalex-batch") arxivOaFallbackNotFound += 1;
+		} else if (rec.arxivDoiStatus === "error") {
 			arxivErrors += 1;
-			if ((rec as ReconcileRecord).arxivDoiErrorSource === "semanticscholar-batch") arxivS2BatchErrors += 1;
+			if (rr.arxivDoiErrorSource === "semanticscholar-batch") arxivS2BatchErrors += 1;
 		}
 
 		if (rec.scidbStatus === "found") scidbFound += 1;
 		else if (rec.scidbStatus === "not_found") scidbNotFound += 1;
 		else if (rec.scidbStatus === "blocked") {
-			if ((rec as ReconcileRecord).scidbSkipReason === "budget_timeout") scidbBudgetSkipped += 1;
-			else scidbCircuitBlocked += 1;
-		} else if (rec.scidbStatus === "error") scidbErrors += 1;
+			if (rr.scidbSkipReason === "budget_timeout") scidbBudgetSkipped += 1;
+			else { scidbCircuitBlocked += 1; scidbCauseLabel = pickSciDbBlockLabel(scidbCauseLabel, rr.scidbBlockReason, rr.scidbBlockCategory); }
+		} else if (rec.scidbStatus === "error") {
+			scidbErrors += 1;
+			if (rr.scidbBlockCategory || rr.scidbBlockReason) {
+				scidbBlockErrors += 1;
+				scidbCauseLabel = pickSciDbBlockLabel(scidbCauseLabel, rr.scidbBlockReason, rr.scidbBlockCategory);
+			}
+		}
 
 		if (rec.unpaywallStatus === "oa") uwOa += 1;
 		else if (rec.unpaywallStatus === "closed") uwClosed += 1;
@@ -605,16 +626,7 @@ export function summarizeAccessChannelStats(
 
 	const scidbBlocked = scidbCircuitBlocked + scidbBudgetSkipped;
 	const scidbChecked = scidbFound + scidbNotFound + scidbBlocked + scidbErrors;
-	const scidbStatus: "ok" | "empty" | "blocked" | "error" | "n/a" =
-		scidbChecked === 0
-			? "n/a"
-			: scidbFound > 0
-				? "ok"
-				: scidbBlocked > 0 && scidbNotFound === 0
-					? "blocked"
-					: scidbErrors === scidbChecked
-						? "error"
-						: "empty";
+	const scidbStatus = classifySciDbChannelStatus({ checked: scidbChecked, found: scidbFound, blocked: scidbBlocked, errors: scidbErrors, blockErrors: scidbBlockErrors });
 
 	const uwChecked = uwOa + uwClosed + uwErrors;
 	const uwStatus: "ok" | "empty" | "blocked" | "error" | "n/a" =
@@ -636,33 +648,22 @@ export function summarizeAccessChannelStats(
 	const intStatus: "ok" | "error" | "n/a" =
 		totalUniqueDois === 0 ? "n/a" : options.integrityErrors > 0 && intTotalQueried === 0 ? "error" : "ok";
 
-	const arxivErrAttr =
-		arxivErrors === 0 ? "" :
-		arxivS2BatchErrors === arxivErrors || (arxivS2BatchErrors === 0 && options.arxivBatchErrorSource === "semanticscholar-batch") ? " (semanticscholar-batch)" :
-		arxivS2BatchErrors > 0 ? ` (${arxivS2BatchErrors} semanticscholar-batch)` : "";
-
 	return {
 		totalUniqueDois,
+		arxivS2BatchErrors,
 		arxiv: {
 			status: arxivStatus,
 			returned: arxivStatus === "n/a" ? null : arxivFound + arxivDirectCount,
 			detail:
 				arxivStatus === "n/a"
 					? "DOI veya arXiv kimliği yok"
-					: `${arxivFound + arxivNotFound + arxivErrors} DOI sorgulandı (${arxivFound} eşleşti, ${arxivNotFound} not_found${arxivErrors > 0 ? `, ${arxivErrors} hata${arxivErrAttr}` : ""}${arxivMajorityError && (arxivFound > 0 || arxivDirectCount > 0) ? " — kısmi hata" : ""})`,
+					: formatArxivChannelDetail({ found: arxivFound, notFound: arxivNotFound, errors: arxivErrors, directCount: arxivDirectCount, s2BatchErrors: arxivS2BatchErrors, openAlexFallbackFound: arxivOaFallbackFound, openAlexFallbackNotFound: arxivOaFallbackNotFound, batchErrorSource: options.arxivBatchErrorSource, majorityError: arxivMajorityError }),
 			found: arxivFound, notFound: arxivNotFound, errors: arxivErrors,
 		},
 		scidb: {
 			status: scidbStatus,
 			returned: scidbStatus === "n/a" ? null : scidbFound,
-			detail:
-				scidbChecked === 0
-					? options.skipSciDb
-						? "SciDB taraması atlandı"
-						: totalUniqueDois === 0
-							? "DOI yok"
-							: "açık erişim/PMC/arXiv mevcut; SciDB gerekmedi"
-					: `${scidbChecked} DOI (${scidbFound} çözüldü, ${scidbNotFound} bulunamadı${scidbErrors > 0 ? `, ${scidbErrors} hata` : ""}${scidbCircuitBlocked > 0 ? `, ${scidbCircuitBlocked} devre kesiciyle atlandı` : ""}${scidbBudgetSkipped > 0 ? `, ${scidbBudgetSkipped} süre bütçesiyle atlandı` : ""})`,
+			detail: formatSciDbChannelDetail({ checked: scidbChecked, found: scidbFound, notFound: scidbNotFound, errors: scidbErrors, circuitBlocked: scidbCircuitBlocked, budgetSkipped: scidbBudgetSkipped, blockErrors: scidbBlockErrors, causeLabel: scidbCauseLabel, skipSciDb: options.skipSciDb, totalUniqueDois }),
 			found: scidbFound,
 			blocked: scidbBlocked,
 		},

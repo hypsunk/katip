@@ -200,6 +200,71 @@ export function mergePreprintIntoPublishedRecord(published, preprint) {
 	if (published.studyDesign === "preprint") published.studyDesign = "article";
 }
 
+function mergeScidbStatusInto(target, incoming) {
+	const inc = incoming.scidbStatus;
+	if (!inc || inc === "n/a") return;
+	const cur = target.scidbStatus;
+	const isResolved = inc === "found" || inc === "not_found";
+	const curUnresolved = cur === "n/a" || cur === "blocked" || cur === "error";
+	if (cur === "n/a" || (curUnresolved && isResolved) || (cur === "not_found" && inc === "found")) {
+		target.scidbStatus = inc;
+		if (isResolved) {
+			if (target.scidbSkipReason != null || incoming.scidbSkipReason === null) target.scidbSkipReason = null;
+			if (target.scidbBlockCategory != null || incoming.scidbBlockCategory === null) target.scidbBlockCategory = null;
+			if (target.scidbBlockReason != null || incoming.scidbBlockReason === null) target.scidbBlockReason = null;
+		} else if (inc === "blocked") {
+			if (incoming.scidbSkipReason !== undefined) target.scidbSkipReason = incoming.scidbSkipReason;
+			if (incoming.scidbBlockCategory !== undefined) target.scidbBlockCategory = incoming.scidbBlockCategory;
+			if (incoming.scidbBlockReason !== undefined) target.scidbBlockReason = incoming.scidbBlockReason;
+		} else {
+			if (target.scidbSkipReason != null || incoming.scidbSkipReason !== undefined) {
+				target.scidbSkipReason = incoming.scidbSkipReason ?? null;
+			}
+			if (incoming.scidbBlockCategory !== undefined) target.scidbBlockCategory = incoming.scidbBlockCategory;
+			if (incoming.scidbBlockReason !== undefined) target.scidbBlockReason = incoming.scidbBlockReason;
+		}
+		return;
+	}
+	if (cur === inc && (cur === "blocked" || cur === "error")) {
+		if (cur === "blocked" && !target.scidbSkipReason && incoming.scidbSkipReason) {
+			target.scidbSkipReason = incoming.scidbSkipReason;
+		}
+		if (!target.scidbBlockCategory && incoming.scidbBlockCategory) target.scidbBlockCategory = incoming.scidbBlockCategory;
+		if (!target.scidbBlockReason && incoming.scidbBlockReason) target.scidbBlockReason = incoming.scidbBlockReason;
+	}
+}
+
+function mergeArxivStatusInto(target, incoming) {
+	const inc = incoming.arxivDoiStatus;
+	if (!inc || inc === "n/a") return;
+	const cur = target.arxivDoiStatus;
+	const isResolved = inc === "found" || inc === "not_found";
+	if (cur === "n/a" || (cur === "error" && isResolved) || (cur === "not_found" && inc === "found")) {
+		target.arxivDoiStatus = inc;
+		if (inc === "error") {
+			if (incoming.arxivDoiErrorSource !== undefined) target.arxivDoiErrorSource = incoming.arxivDoiErrorSource;
+			if (target.arxivDoiFallbackSource != null) target.arxivDoiFallbackSource = null;
+		} else {
+			if (cur === "error" || target.arxivDoiErrorSource != null || incoming.arxivDoiErrorSource === null) {
+				target.arxivDoiErrorSource = null;
+			}
+			if (incoming.arxivDoiFallbackSource) target.arxivDoiFallbackSource = incoming.arxivDoiFallbackSource;
+			else if (target.arxivDoiFallbackSource != null || incoming.arxivDoiFallbackSource === null) {
+				target.arxivDoiFallbackSource = null;
+			}
+		}
+		return;
+	}
+	if (cur === "error" && inc === "error" && !target.arxivDoiErrorSource && incoming.arxivDoiErrorSource) {
+		target.arxivDoiErrorSource = incoming.arxivDoiErrorSource;
+	} else if (cur === inc && isResolved) {
+		if (target.arxivDoiErrorSource != null) target.arxivDoiErrorSource = null;
+		if (!target.arxivDoiFallbackSource && incoming.arxivDoiFallbackSource) {
+			target.arxivDoiFallbackSource = incoming.arxivDoiFallbackSource;
+		}
+	}
+}
+
 export function mergeRecordInto(target, incoming) {
 	for (const source of incoming.sources) if (!target.sources.includes(source)) target.sources.push(source);
 	for (const indexName of incoming.effectiveIndexes) {
@@ -231,8 +296,8 @@ export function mergeRecordInto(target, incoming) {
 	if (!target.openAccessPdf && incoming.openAccessPdf) target.openAccessPdf = incoming.openAccessPdf;
 	if (!target.scidbPdf && incoming.scidbPdf) target.scidbPdf = incoming.scidbPdf;
 	if (!target.scidbUrl && incoming.scidbUrl) target.scidbUrl = incoming.scidbUrl;
-	if (target.scidbStatus === "n/a" && incoming.scidbStatus !== "n/a") target.scidbStatus = incoming.scidbStatus;
-	if (target.arxivDoiStatus === "n/a" && incoming.arxivDoiStatus !== "n/a") target.arxivDoiStatus = incoming.arxivDoiStatus;
+	mergeScidbStatusInto(target, incoming);
+	mergeArxivStatusInto(target, incoming);
 	if (target.unpaywallStatus === "n/a" && incoming.unpaywallStatus !== "n/a") {
 		target.unpaywallStatus = incoming.unpaywallStatus;
 	}

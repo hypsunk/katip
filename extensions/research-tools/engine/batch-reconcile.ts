@@ -17,11 +17,10 @@ import {
 } from "../../../scripts/lib/research/index.mjs";
 import { rankDiscoveryRecords } from "./batch-discovery-ranker.js";
 import type { PmcFullTextLinks } from "./batch-doi-enrich.js";
-import type { DoiAccessProgressInfo, IntegrityCheckFn } from "./batch-reconcile-access.js";
+import type { ArxivBatchLookupFn, DoiAccessProgressInfo, IntegrityCheckFn } from "./batch-reconcile-access.js";
 import type { OpenAlexBatchLookupFn } from "./batch-reconcile-abstracts.js";
 import { isCitationLookupCandidate, resolveArxivIdsFromRecords, resolveMissingDoisByCitation } from "./batch-reconcile-citation.js";
 import { hydratePreprintAndAuthorMetadata, reconcilePreprintsAndAuthors } from "./batch-reconcile-preprints.js";
-import type { ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
 import { scienceDatabaseSearch, type ScienceDatabaseSearchParams } from "../databases/science-databases.js";
 import { getSessionResearchBinding, setSessionResearchBinding } from "./research-session-state.js";
 import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
@@ -153,7 +152,7 @@ export async function runBatchReconcile(
 	input: BatchReconcileInput,
 	deps: {
 		searchFn?: ReconcileSearchFn;
-		batchArxivLookupFn?: (dois: string[]) => Promise<Map<string, ArxivBatchLookupEntry>>;
+		batchArxivLookupFn?: ArxivBatchLookupFn;
 		batchOpenAlexLookupFn?: OpenAlexBatchLookupFn;
 		integrityCheckFn?: IntegrityCheckFn;
 		unpaywallEmail?: string | null;
@@ -172,7 +171,7 @@ export async function runBatchReconcile(
 		{ resolvePmcFullTextLinks },
 		{ isSciDbSkippedByEnv, reconcileWaveA, reconcileWaveB },
 		{ enrichRecordsByDoiBatch, fillMissingPubmedAbstracts, updateReconcileChannelStats },
-		{ resolveArxivDoisBatch },
+		{ formatArxivErrorAttribution, resolveArxivDoisBatch },
 		{ checkIntegrity },
 	] = await Promise.all([
 		import("./batch-doi-enrich.js"),
@@ -344,8 +343,8 @@ export async function runBatchReconcile(
 	const missingDoiRecords = sequentialTargets.filter(isCitationLookupCandidate);
 	const knownDoisBeforeWaveA = new Set(batchTargets.map((r) => r.doi?.toLowerCase()).filter((d): d is string => Boolean(d)));
 	const useOpenAlexBatch = Boolean(deps.batchOpenAlexLookupFn || !deps.searchFn);
-	const batchArxivLookupFn =
-		deps.batchArxivLookupFn ?? (deps.searchFn ? undefined : (dois: string[]) => resolveArxivDoisBatch(dois, { signal: deps.signal }));
+	const batchArxivLookupFn: ArxivBatchLookupFn | undefined =
+		deps.batchArxivLookupFn ?? (deps.searchFn ? undefined : (dois, opts) => resolveArxivDoisBatch(dois, { signal: deps.signal, ...(opts?.openAlexCheckedDois ? { openAlexCheckedDois: opts.openAlexCheckedDois } : {}) }));
 	const integrityCheckFn = deps.integrityCheckFn ?? (deps.searchFn ? undefined : checkIntegrity);
 	const seqScope = requestedIdSet.size > 0 ? undefined : sequentialTargets;
 
@@ -380,7 +379,7 @@ export async function runBatchReconcile(
 	};
 
 	// Faz 1 (Wave A): Künye→DOI, OpenAlex ve Integrity paralel; arXiv toplu sorgusu OpenAlex sonrası çalışır (bilinen arXiv kimlikleri S2'yi atlar).
-	const emptyOa = { requested: 0, enriched: 0, errors: 0, chunks: 0 as number, lastError: undefined as string | undefined };
+	const emptyOa = { requested: 0, enriched: 0, errors: 0, chunks: 0 as number, returnedDois: new Set<string>(), lastError: undefined as string | undefined };
 	const [citationRes, waveARes, openAlexWaveARes] = await measureStage("waveAMs", () => {
 		const oaPromise = useOpenAlexBatch
 			? measureStage("openAlexBatchMs", () => enrichRecordsByDoiBatch({ records: batchTargets, newlyAddedRecords, batchOpenAlexLookupFn: deps.batchOpenAlexLookupFn, logReceipt, queryLog, signal: deps.signal }))
@@ -417,7 +416,7 @@ export async function runBatchReconcile(
 			return Promise.all([
 				reconcileWaveA({
 					records: deltaRecords, sequentialRecords: deltaRecords, attemptedArxivIds, queryLog, searchFn,
-					batchArxivLookupFn, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick, beforeArxiv: oaDeltaPromise,
+					batchArxivLookupFn, openAlexCheckedDois: openAlexWaveARes.returnedDois, integrityCheckFn, logReceipt, signal: deps.signal, onProgressTick: onAccessProgressTick, beforeArxiv: oaDeltaPromise,
 				}),
 				oaDeltaPromise,
 			]);
@@ -585,12 +584,13 @@ export async function runBatchReconcile(
 	const toInlineNdjsonLine = (record: (typeof compactRecords)[number], includeAbstract = true) => serializeCompact(record, true, includeAbstract);
 
 	const fullTextReadyCount = compactRecords.filter((r) => r.fullTextUrl !== null).length;
-	const scidbLine = aggStats.scidb.blocked > 0
+	const scidbLine = aggStats.scidb.blocked > 0 || aggStats.scidb.status === "blocked"
 		? `SciDB: ${aggStats.scidb.found} çözüm (${aggStats.scidb.detail})`
 		: `SciDB: ${aggStats.scidb.found} çözüm`;
 
+	const hasS2ErrReceipt = receipts.some((r) => r.status === "error" && r.source === "semanticscholar-batch");
 	const arxivErrPart = aggStats.arxiv.errors > 0
-		? ` / ${aggStats.arxiv.errors} hata${aggStats.arxiv.detail.includes("semanticscholar-batch") ? " (semanticscholar-batch)" : ""}`
+		? ` / ${aggStats.arxiv.errors} hata${formatArxivErrorAttribution(aggStats.arxiv.errors, aggStats.arxivS2BatchErrors, hasS2ErrReceipt ? "semanticscholar-batch" : undefined)}`
 		: "";
 	const openAlexErrPart = openAlexBatch.errors > 0 ? ` · OpenAlex toplu: ${openAlexBatch.errors} hata` : "";
 

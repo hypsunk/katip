@@ -97,7 +97,7 @@ Kurallar:
 - Her kanal için `kanal | sorgu | durum | dönen kayıt | kullanılan kayıt` satırı yazılır.
 - `merge` ile aynı makale tek kayda indirilir; `integrity` ile geri çekme denetlenir; `citations` olmadan kritik atıf iddiası kurulmaz.
 - Model belleği, önceki eğitim bilgisi veya yalnız başlık/özet tahmini kanıt sayılmaz. Her olgusal iddia bir araç çıktısına veya tam metin pasajına bağlanır.
-- Bir kanal hata verirse durma; hatayı `blocked` olarak tabloya yaz ve kalan kanallarla devam et.
+- Bir kanal hata verirse durma ve kalan kanallarla devam et; durumları karıştırma: HTTP/API hatası, hız sınırı (`429`) veya zaman aşımı `error`; erişim/altyapı engeli, eksik yapılandırma (ör. `UNPAYWALL_EMAIL` yok) veya devre kesici atlaması `blocked` olarak gerekçesiyle tabloya yazılır. Kanal rollerini de ayır: `arxiv` bir DOI→arXiv kimlik çözümleyicisidir (`biorxiv`/`medrxiv` ön baskı konu taramasından ayrıdır); `scidb` ise ön baskı kanalı değil, açık erişim bağlantısı olmayan kayıtlar için isteğe bağlı kapalı erişim PDF yedek kanalıdır.
 
 Görev dağıtmadan önce ana ajan geniş turun `queryLog` kayıtlarından ön tarama sayılarını alıp plana yazar ve `web_search` ile resmî kılavuzları tarar. Hangi kanal ve kavramların tamamlanacağına bu sonuçlarla karar verir.
 
