@@ -18,19 +18,68 @@ export const SCIDB_PROBE_ENV = "KATIP_SCIDB_PROBE";
 export const SCIDB_MIRROR_PROBE_TIMEOUT_MS = 5_000;
 export const SCIDB_MIRROR_CACHE_TTL_MS = 30 * 60 * 1000;
 export const SCIDB_MIRROR_INFRA_BLOCK_TTL_MS = 10 * 60 * 1000;
+export const SCIDB_INFRA_BLOCK_CLOCK_SKEW_MS = 60_000;
 export const SCIDB_NEGATIVE_PROBE_TTL_MS = 45_000;
 const INFRA_FAILURE_CLASSIFICATIONS = new Set<MirrorProbeClassification>(["network_reset", "timeout", "dns_blocked", "isp_blocked"]);
 export const SCIDB_MIRROR_PROBE_ATTEMPTS = 2;
 export const SCIDB_MIRROR_PROBE_RETRY_DELAY_MS = 150;
 
-export type MirrorProbeClassification =
-	| "ok"
-	| "challenge"
-	| "isp_blocked"
-	| "dns_blocked"
-	| "network_reset"
-	| "timeout"
-	| "http_error";
+export type MirrorProbeClassification = "ok" | "challenge" | "isp_blocked" | "dns_blocked" | "network_reset" | "timeout" | "http_error";
+export type SciDbBlockCategory = "network_reset" | "dns_blocked" | "isp_blocked" | "tls_error" | "timeout" | "bot_challenge" | "http_error" | "unknown";
+const SCIDB_BLOCK_CATEGORIES = new Set<string>(["network_reset", "dns_blocked", "isp_blocked", "tls_error", "timeout", "bot_challenge", "http_error", "unknown"]);
+
+export function truncateCleanText(text: string, maxChars: number): string {
+	const clean = text.replace(/\s+/gu, " ").trim();
+	if (maxChars <= 1 || clean.length <= maxChars) return clean;
+	const cut = clean.slice(0, maxChars - 1);
+	const boundary = Math.max(cut.lastIndexOf(" "), cut.lastIndexOf(";"), cut.lastIndexOf(","));
+	return `${(boundary > maxChars * 0.6 ? cut.slice(0, boundary) : cut).replace(/[\s,;:.(\-]+$/u, "").trimEnd()}…`;
+}
+
+export function extractConciseSciDbReason(raw: string): string {
+	let text = raw.replace(/\r\n?/gu, "\n").trim();
+	for (let i = 0; i < 2 && text; i += 1) {
+		text = text
+			.replace(/^SciDB altyapı\/ağ engeli soğuma süresinde olduğu için atlandı\s*\([^)]*\):\s*/iu, "")
+			.replace(/^Otomatik tarayıcı yedeği de başarısız:\s*kapalı\s*\([^)]*\)\.\s*/iu, "")
+			.replace(/^SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı(?:\s*\(ön yoklama başarısız\))?:\s*/iu, "")
+			.replace(/\.\s*Ağ (?:hatası|engeli) bir kaydın yokluğu değildir[\s\S]*$/iu, "")
+			.replace(/\s*Erişilebilen resmî bir ayna varsa[\s\S]*$/iu, "")
+			.replace(/;\s*doğrulama atlanmadı\.[\s\S]*$/iu, "")
+			.replace(/\s*SciDB doğrulama \(DDoS-Guard\/Turnstile\)[\s\S]*$/iu, "")
+			.split("\n")[0]?.trim() ?? "";
+	}
+	return text.replace(/\.+$/u, "").trim();
+}
+
+export function inferSciDbBlockCategory(input: unknown): SciDbBlockCategory {
+	if (input && typeof input === "object" && "blockCategory" in input && typeof input.blockCategory === "string" && SCIDB_BLOCK_CATEGORIES.has(input.blockCategory)) return input.blockCategory as SciDbBlockCategory;
+	const msg = input instanceof Error ? input.message : typeof input === "string" ? input : String(input ?? "");
+	if (/DDoS-Guard|Turnstile|\baltcha\b|cf-mitigated|cf-turnstile|doğrulama|challenge|çerez|cookie|yönlendirme döngüsü/iu.test(msg)) return "bot_challenge";
+	if (/isp_blocked|ISS\/erişim engeli|HTTP_451|\b451\b|btk\.gov\.tr/iu.test(msg)) return "isp_blocked";
+	if (/dns_blocked|ENOTFOUND|EAI_AGAIN|ERR_NAME_NOT_RESOLVED|DNS_SINKHOLE|\bDNS\b/iu.test(msg)) return "dns_blocked";
+	if (/ERR_TLS|ERR_SSL|CERT_|UNABLE_TO_GET_ISSUER_CERT|TLS\/sertifika|\bEPROTO\b/iu.test(msg)) return "tls_error";
+	if (/\btimeout\b|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|zaman aşımı/iu.test(msg)) return "timeout";
+	if (/network_reset|ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|FETCH_FAILED|ERR_CONNECTION_(?:RESET|REFUSED|CLOSED|ABORTED)|bağlantı (?:sıfırlandı|reddedildi|koptu|iptal)/iu.test(msg)) return "network_reset";
+	if (/http_error|HTTP[_\s]5\d\d|sunucu hatası|EMPTY_BODY/iu.test(msg)) return "http_error";
+	return "unknown";
+}
+
+export function formatSciDbBlockCategoryLabel(category: SciDbBlockCategory, rawReason = ""): string {
+	if (category === "network_reset") return /ECONNREFUSED|ERR_CONNECTION_REFUSED/i.test(rawReason) ? "ağ bağlantı reddi (ECONNREFUSED)" : /ECONNRESET|ERR_CONNECTION_RESET/i.test(rawReason) ? "ağ/TLS sıfırlaması (ECONNRESET)" : "ağ bağlantı sıfırlaması";
+	const labels: Record<Exclude<SciDbBlockCategory, "network_reset">, string> = { dns_blocked: "DNS engeli/çözümleme hatası", isp_blocked: "ISS/erişim engeli", tls_error: "TLS/sertifika hatası", timeout: "zaman aşımı", bot_challenge: "DDoS-Guard/Turnstile doğrulaması", http_error: "sunucu hatası", unknown: "altyapı/ağ engeli" };
+	return labels[category];
+}
+
+export function formatSciDbBlockReason(errorOrReason: unknown, options: { maxChars?: number } = {}): { category: SciDbBlockCategory; label: string; shortReason: string } {
+	const raw = errorOrReason && typeof errorOrReason === "object" && "shortReason" in errorOrReason && typeof errorOrReason.shortReason === "string" && errorOrReason.shortReason.trim()
+		? errorOrReason.shortReason
+		: errorOrReason instanceof Error ? errorOrReason.message : typeof errorOrReason === "string" ? errorOrReason : String(errorOrReason ?? "");
+	const concise = extractConciseSciDbReason(raw);
+	const category = inferSciDbBlockCategory(errorOrReason && typeof errorOrReason === "object" && "blockCategory" in errorOrReason ? errorOrReason : concise || raw);
+	const label = formatSciDbBlockCategoryLabel(category, concise || raw);
+	return { category, label, shortReason: truncateCleanText(concise || label, options.maxChars ?? 160) };
+}
 
 const CHALLENGE_STATUSES = new Set([403, 503, 429, 202]);
 const CHALLENGE_MARKERS = [
@@ -81,8 +130,8 @@ export interface MirrorProbeResult {
 
 interface MirrorCacheRecord { mirror: string; checkedAt: number; poolKey: string; verifiedVia?: "http" | "browser"; }
 interface DiskMirrorCacheRecord extends Partial<MirrorCacheRecord> { infraBlockedUntil?: number; infraBlockedReason?: string; }
-interface NegativeProbeRecord { poolKey: string; checkedAt: number; allResetBlocked: boolean; allInfraFailed: boolean; reason: string; mirrors: string[]; }
-interface InfraBlockRecord { poolKey: string; until: number; reason: string; }
+interface NegativeProbeRecord { poolKey: string; checkedAt: number; allResetBlocked: boolean; allInfraFailed: boolean; reason: string; mirrors: string[]; classifications: MirrorProbeClassification[]; }
+interface InfraBlockRecord { poolKey: string; checkedAt: number; until: number; reason: string; }
 
 let memoryCache: MirrorCacheRecord | null = null;
 let negativeProbeCache: NegativeProbeRecord | null = null;
@@ -238,29 +287,41 @@ function writeDiskMirrorCache(record: DiskMirrorCacheRecord): void {
 	} catch {}
 }
 
-export function savePersistedSciDbInfraBlock(reason: string, until: number, pool?: readonly string[]): void {
-	if (!Number.isFinite(until) || until <= 0) return;
+function isValidInfraBlockWindow(until: number, checkedAt: unknown, now: number): boolean {
+	if (!Number.isFinite(until) || now >= until) return false;
+	if (until - now > SCIDB_MIRROR_INFRA_BLOCK_TTL_MS) return false;
+	if (checkedAt !== undefined && (typeof checkedAt !== "number" || !Number.isFinite(checkedAt) || checkedAt > now + SCIDB_INFRA_BLOCK_CLOCK_SKEW_MS)) return false;
+	return true;
+}
+
+export function savePersistedSciDbInfraBlock(reason: string, until: number, pool?: readonly string[], now = Date.now()): boolean {
+	if (!Number.isFinite(until) || until <= 0) return false;
 	const poolKey = (pool ?? getSciDbMirrorPool()).join("|");
 	const cleanReason = reason.trim() || "SciDB altyapı/ağ engeli";
-	infraBlockCache = { poolKey, until, reason: cleanReason };
+	const active = getPersistedSciDbInfraBlock(now, pool);
+	if (active && active.reason === cleanReason && until <= active.until + 5_000) return false;
+	infraBlockCache = { poolKey, checkedAt: now, until, reason: cleanReason };
 	memoryCache = null;
-	writeDiskMirrorCache({ poolKey, checkedAt: Date.now(), infraBlockedUntil: until, infraBlockedReason: cleanReason });
+	writeDiskMirrorCache({ poolKey, checkedAt: now, infraBlockedUntil: until, infraBlockedReason: cleanReason });
+	return true;
 }
 
 export function getPersistedSciDbInfraBlock(now = Date.now(), pool?: readonly string[]): { until: number; reason: string } | null {
 	const poolKey = (pool ?? getSciDbMirrorPool()).join("|");
 	if (infraBlockCache && infraBlockCache.poolKey === poolKey) {
-		if (now < infraBlockCache.until) return { until: infraBlockCache.until, reason: infraBlockCache.reason };
+		if (isValidInfraBlockWindow(infraBlockCache.until, infraBlockCache.checkedAt, now)) {
+			return { until: infraBlockCache.until, reason: infraBlockCache.reason };
+		}
 		infraBlockCache = null;
 	}
 	try {
 		const path = mirrorCachePath();
 		if (!existsSync(path)) return null;
 		const parsed = JSON.parse(readFileSync(path, "utf8")) as DiskMirrorCacheRecord;
-		if (typeof parsed.infraBlockedUntil === "number" && Number.isFinite(parsed.infraBlockedUntil) && (!parsed.poolKey || parsed.poolKey === poolKey)) {
-			if (now < parsed.infraBlockedUntil) {
+		if (typeof parsed.infraBlockedUntil === "number" && (!parsed.poolKey || parsed.poolKey === poolKey)) {
+			if (isValidInfraBlockWindow(parsed.infraBlockedUntil, parsed.checkedAt, now)) {
 				const reason = typeof parsed.infraBlockedReason === "string" && parsed.infraBlockedReason.trim() ? parsed.infraBlockedReason.trim() : "SciDB altyapı/ağ engeli";
-				infraBlockCache = { poolKey, until: parsed.infraBlockedUntil, reason };
+				infraBlockCache = { poolKey, checkedAt: typeof parsed.checkedAt === "number" ? parsed.checkedAt : now, until: parsed.infraBlockedUntil, reason };
 				return { until: parsed.infraBlockedUntil, reason };
 			}
 			clearPersistedSciDbInfraBlock();
@@ -351,9 +412,9 @@ export function isSciDbNegativeProbeCached(pool?: readonly string[], now = Date.
 	return true;
 }
 
-export function getSciDbNegativeProbeDetails(pool?: readonly string[], now = Date.now()): { allInfraFailed: boolean; reason: string; mirrors: string[] } | null {
+export function getSciDbNegativeProbeDetails(pool?: readonly string[], now = Date.now()): { allInfraFailed: boolean; reason: string; mirrors: string[]; classifications: MirrorProbeClassification[] } | null {
 	if (!isSciDbNegativeProbeCached(pool, now) || !negativeProbeCache) return null;
-	return { allInfraFailed: negativeProbeCache.allInfraFailed, reason: negativeProbeCache.reason, mirrors: [...negativeProbeCache.mirrors] };
+	return { allInfraFailed: negativeProbeCache.allInfraFailed, reason: negativeProbeCache.reason, mirrors: [...negativeProbeCache.mirrors], classifications: [...negativeProbeCache.classifications] };
 }
 
 export function invalidateSciDbMirrorCache(mirror?: string): void {
@@ -457,6 +518,7 @@ export async function probeSciDbMirrors(options: {
 	userAgent?: string;
 	fetchFn?: typeof fetch;
 	persist?: boolean;
+	persistInfraBlock?: boolean;
 	scanAll?: boolean;
 	maxAttempts?: number;
 	retryDelayMs?: number;
@@ -477,17 +539,7 @@ export async function probeSciDbMirrors(options: {
 		for (const c of controllers) c.abort();
 	};
 	if (options.signal?.aborted) {
-		return {
-			winner: null,
-			results: mirrors.map((mirror) => ({
-				mirror,
-				ok: false,
-				classification: "timeout",
-				latencyMs: 0,
-				attempts: 0,
-				reason: "iptal edildi",
-			})),
-		};
+		return { winner: null, results: mirrors.map((mirror) => ({ mirror, ok: false, classification: "timeout", latencyMs: 0, attempts: 0, reason: "iptal edildi" })) };
 	}
 	options.signal?.addEventListener("abort", onParentAbort, { once: true });
 
@@ -560,36 +612,13 @@ export async function probeSciDbMirrors(options: {
 				if (!transientHttp || attempt >= maxAttempts) return lastResult;
 			} catch (error) {
 				if (options.signal?.aborted) {
-					return {
-						mirror,
-						ok: false,
-						classification: "timeout",
-						latencyMs: Date.now() - startedAt,
-						attempts: attempt,
-						reason: "iptal edildi",
-					};
+					return { mirror, ok: false, classification: "timeout", latencyMs: Date.now() - startedAt, attempts: attempt, reason: "iptal edildi" };
 				}
 				if (mirrorCtrl.signal.aborted && !attemptTimedOut) {
-					return (
-						lastResult ?? {
-							mirror,
-							ok: false,
-							classification: "timeout",
-							latencyMs: Date.now() - startedAt,
-							attempts: attempt,
-							reason: "iptal edildi",
-						}
-					);
+					return lastResult ?? { mirror, ok: false, classification: "timeout", latencyMs: Date.now() - startedAt, attempts: attempt, reason: "iptal edildi" };
 				}
 				const errInfo = classifyProbeError(error, attemptTimedOut, timeoutMs);
-				lastResult = {
-					mirror,
-					ok: false,
-					classification: errInfo.classification,
-					latencyMs: Date.now() - startedAt,
-					attempts: attempt,
-					reason: errInfo.reason,
-				};
+				lastResult = { mirror, ok: false, classification: errInfo.classification, latencyMs: Date.now() - startedAt, attempts: attempt, reason: errInfo.reason };
 				if (!errInfo.retryable || attempt >= maxAttempts) return lastResult;
 			} finally {
 				clearTimeout(timer);
@@ -684,9 +713,10 @@ export async function probeSciDbMirrors(options: {
 				allInfraFailed,
 				reason,
 				mirrors: [...mirrors],
+				classifications: finalResults.map((r) => r.classification),
 			};
-			if (allInfraFailed) {
-				savePersistedSciDbInfraBlock(reason, nowTs + SCIDB_MIRROR_INFRA_BLOCK_TTL_MS, mirrors);
+			if (allInfraFailed && options.persistInfraBlock !== false) {
+				savePersistedSciDbInfraBlock(reason, nowTs + SCIDB_MIRROR_INFRA_BLOCK_TTL_MS, mirrors, nowTs);
 			}
 		}
 	}
@@ -698,6 +728,7 @@ export async function resolvePreferredSciDbMirror(options: {
 	signal?: AbortSignal;
 	userAgent?: string;
 	forceProbe?: boolean;
+	persistInfraBlock?: boolean;
 } = {}): Promise<string | null> {
 	if (readDatabaseEnv(SCIDB_BASE_ENV)) return null;
 	if (!options.forceProbe && !scidbMirrorProbeEnabled()) return null;
@@ -717,17 +748,19 @@ export async function resolvePreferredSciDbMirror(options: {
 		}
 	}
 
-	let shared = options.forceProbe ? undefined : inflightProbes.get(poolKey);
+	const inflightKey = options.persistInfraBlock === false ? `${poolKey}|nopersist` : poolKey;
+	let shared = options.forceProbe ? undefined : inflightProbes.get(inflightKey);
 	if (!shared) {
 		shared = probeSciDbMirrors({
 			mirrors: pool,
 			userAgent: options.userAgent,
+			persistInfraBlock: options.persistInfraBlock,
 		})
 			.then((res) => res.winner)
 			.finally(() => {
-				if (inflightProbes.get(poolKey) === shared) inflightProbes.delete(poolKey);
+				if (inflightProbes.get(inflightKey) === shared) inflightProbes.delete(inflightKey);
 			});
-		inflightProbes.set(poolKey, shared);
+		inflightProbes.set(inflightKey, shared);
 	}
 	if (!options.signal) return await shared;
 	return await new Promise<string | null>((resolvePromise) => {

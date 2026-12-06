@@ -16,7 +16,9 @@ import {
 } from "../../../scripts/lib/research/index.mjs";
 import { asObj, cleanStr as rawCleanStr, linkPreprintRelation } from "../../../scripts/lib/research/inventory-biblio.mjs";
 import { scienceDatabaseSearch, type ScienceDatabaseSearchParams, type ScienceDatabaseSource } from "../databases/science-databases.js";
+import { formatSciDbBlockReason, getScidbInfraBlockInfo, isScidbInfraBlocked } from "../databases/science-database-scidb.js";
 import { createToolProgressReporter, type ToolProgressReporter } from "../ui/tool-progress.js";
+import { isSciDbSkippedByEnv } from "./batch-reconcile-access.js";
 import { relaxLongQuery } from "./batch-discovery-relax.js";
 import { resolveDiscoveryChannelPlan, type DiscoveryDomainHint } from "./batch-discovery-routing.js";
 import type { ScrapeChannelBucket } from "./batch-scrape-discovery.js";
@@ -91,6 +93,13 @@ const CHANNEL_LABELS: Record<string, string> = {
 const cleanStr = (value: unknown): string | null => rawCleanStr(value) ?? null;
 const isSciDbBlocked = (error: unknown): boolean =>
 	(error instanceof Error && error.name === "SciDbBlockedError") || /DDoS-Guard|çerez|cookie|erişilemedi|ulaşılamadı|blocked/iu.test(error instanceof Error ? error.message : String(error));
+const isImmediateSciDbTrip = (value: unknown): boolean => {
+	if (value && typeof value === "object") {
+		const rec = value as Record<string, unknown>;
+		if (rec.infraBlocked === true || rec.allMirrorsExhausted === true) return true;
+	}
+	return value instanceof Error && /hiçbir resmî ayna|all\s+official\s+mirrors|allMirrorsExhausted|infra[-_\s]?block/iu.test(value.message);
+};
 
 function isTurkishLanguage(lang: string | null | undefined): boolean {
 	if (!lang) return false;
@@ -314,8 +323,10 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		indexRecordByDoi(rec);
 	};
 	const lookupDoiTargets = (doiLower: string): ScrapeRecord[] => recordsByDoiIndex.get(doiLower)?.slice() ?? [];
+	const skipSciDb = Boolean(input.skipSciDb) || isSciDbSkippedByEnv();
 	let scidbInfraFailures = 0;
 	let scidbCircuitOpen = false;
+	let scidbCircuitReason: string | undefined;
 	let unpaywallMissingLogged = false;
 	let coreRateLimitCount = 0;
 	let coreCircuitOpen = false;
@@ -373,8 +384,12 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 				});
 				const outcomes = await Promise.all(
 					perDoiChannels.map(async (source): Promise<{ kind: "skip" } | { kind: "row"; row: ScrapeProvenanceRow } | { kind: "ok"; source: string; row: ScrapeProvenanceRow; validHits: Record<string, unknown>[] }> => {
-						if (source === "scidb" && input.skipSciDb) return { kind: "skip" };
-						if (source === "scidb" && scidbCircuitOpen) return { kind: "row", row: { stage: "DOI takibi", source: "scidb", language: "—", query: doi, status: "blocked", returned: null, reason: `devre kesici: üst üste ${SCIDB_BREAKER_THRESHOLD} altyapı/çerez engeli sonrası atlandı` } };
+						if (source === "scidb" && skipSciDb) return { kind: "skip" };
+						if (source === "scidb" && (scidbCircuitOpen || isScidbInfraBlocked())) {
+							scidbCircuitOpen = true;
+							const cause = scidbCircuitReason ?? getScidbInfraBlockInfo()?.label ?? "altyapı/ağ engeli";
+							return { kind: "row", row: { stage: "DOI takibi", source: "scidb", language: "—", query: doi, status: "blocked", returned: null, reason: `devre kesici: ${cause} sonrası atlandı` } };
+						}
 						const pairKey = `${source}::${doi.toLowerCase()}`;
 						if (seenPair.has(pairKey)) return { kind: "skip" };
 						if (source === "arxiv" && targets.some((t) => t.arxivId && attemptedArxivIds.has(t.arxivId))) { seenPair.add(pairKey); return { kind: "row", row: { stage: "DOI takibi", source: "arxiv", language: "—", query: doi, status: "n/a", returned: null, reason: "bilinen arXiv kimliği zaten getirildi" } }; }
@@ -403,8 +418,12 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 							const effectiveSource = typeof res.source === "string" && res.source ? res.source : source;
 							if (res.blocked === true || res.status === "blocked") {
 								if (source === "scidb") {
-									scidbInfraFailures += 1;
-									if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) scidbCircuitOpen = true;
+									const tripNow = isImmediateSciDbTrip(res) || isScidbInfraBlocked();
+									scidbInfraFailures = tripNow ? SCIDB_BREAKER_THRESHOLD : scidbInfraFailures + 1;
+									if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) {
+										scidbCircuitOpen = true;
+										scidbCircuitReason = formatSciDbBlockReason(res.shortReason ?? res.blockedReason ?? res.note ?? res.error).label;
+									}
 								}
 								const reason = cleanStr(res.note ?? res.message ?? res.error) ?? "kaynak anti-bot/erişim engeli döndürdü";
 								return { kind: "row", row: { stage: "DOI takibi", source, effectiveSource, language: "—", query, status: "blocked", returned: null, reason: reason.slice(0, 140) } };
@@ -426,8 +445,12 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 							};
 						} catch (error) {
 							if (source === "scidb") {
-								scidbInfraFailures = isSciDbBlocked(error) ? scidbInfraFailures + 1 : 0;
-								if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) scidbCircuitOpen = true;
+								const tripNow = isImmediateSciDbTrip(error) || isScidbInfraBlocked();
+								scidbInfraFailures = tripNow ? SCIDB_BREAKER_THRESHOLD : isSciDbBlocked(error) ? scidbInfraFailures + 1 : 0;
+								if (scidbInfraFailures >= SCIDB_BREAKER_THRESHOLD) {
+									scidbCircuitOpen = true;
+									scidbCircuitReason = formatSciDbBlockReason(error).label;
+								}
 							}
 							const msg = error instanceof Error ? error.message : String(error);
 							if (source === "core" && /429|hız sınır|rate limit/iu.test(msg)) {
