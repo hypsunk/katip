@@ -10,7 +10,7 @@
   <line x1="1" y1="38" x2="899" y2="38" stroke="#D4D4D8" stroke-width="1"/>
   <circle class="dot" cx="24" cy="19" r="4" fill="#16A34A"/>
   <text x="38" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#52525B">38 AKADEMİK KAYNAK // BİRLEŞİK ARAMA VE KANIT KATMANI</text>
-  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#52525B">v1.0.2 · /arama [kaynak]</text>
+  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#52525B">v1.0.3 · /arama [kaynak]</text>
 
   <!-- Card 1: Küresel İndeksler (9) -->
   <g transform="translate(24, 54)">

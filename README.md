@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.2"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.2-f59e0b?style=flat-square" alt="Sürüm 1.0.2" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.3"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.3-f59e0b?style=flat-square" alt="Sürüm 1.0.3" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v102-yenilikleri">Yenilikler</a> ·
+  <a href="#v103-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,20 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.2 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.3 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v1.0.2 Yenilikleri
+## v1.0.3 Yenilikleri
 
-Kararlı bakım sürümü **v1.0.2**, gerçek uçtan uca `/arastir` oturum denetiminde (`01a24723`) tespit edilen **17 araştırma boru hattı bulgusunu (`ISS-01..17`)** ve `BUG-E2E-3` sürüm test korumasını kapatır; bunun yanında **API dayanıklılığı**, **2 sütunlu PDF Markdown ayrıştırma (`LiteParse`)**, **PMC/PubMed resmî API ön-yönlendirmesi** ve **WAF/CAPTCHA/Turnstile fail-fast uyumluluk sertleştirmeleri** getirir (`8` yeni regresyon test paketi):
+Kararlı bakım sürümü **v1.0.3**, canlı `/arastir` oturum denetiminde (`01a24ba9`) tespit edilen **arXiv OpenAlex 3 yönlü yedek sınıflandırma**, **SciDB altyapı engel önbelleği / devre kesici**, **URL'siz açık erişim yönlendirmesi**, **envanter birleştirme atfı** ve **istem rol/durum netliği** bulgularını kapatır (`3` yeni regresyon test paketi):
 
-- **Kimlik, Erişim Uzlaştırma &amp; S2/SciDB Dayanıklılığı (`ISS-01..03`, `05`, `06`, `10`, `14`, `15`):** Semantic Scholar uç HTTP 429 için soğuma penceresi (`30 sn` anahtarlı / `60 sn` anonim), jitter, `AbortSignal`-duyarlı kilit ve `S2_BATCH_SIZE = 100` ile 429/403'te anında OpenAlex/Crossref `has-preprint` yedeği eklendi. OpenAlex toplu DOI zenginleştirme `select=` (`locations` dâhil), gizli bilgi maskeleme (`api_key` + `mailto`), eşzamanlılık `2`, `20 sn` zaman aşımı ve Wave A/delta hata raporlamasıyla sertleştirildi. SciDB öncesinde Unpaywall beklenir; **`KATIP_SKIP_SCIDB=1`** desteği, `coldAttemptUsed`, `30/10/8 sn` bütçeler, 1 soğuk / 2 ardışık sıcak zaman aşımı devre kesicisi, `10 dk` kalıcı disk `infraBlockedUntil` ve ölü ayna kısa devresi eklendi. `firstAuthorForLookup`, `pmc > open_access_pdf > arxiv_html > scidb` önceliği, kırpılmış TUI `details.records`, delta süreölçerleri ve oturum durumuna bağlı `alpha_*` ipuçları hizalandı.
-- **PMC/PubMed Ön-Yönlendirme, WAF/Turnstile Uyumluluğu &amp; PDF Koruması (`ISS-04`, `07..09`):** PMC (`/pdf/` dâhil) ve PubMed URL'leri `readable` kipinde HTML kazıma / reCAPTCHA tetiklemeden doğrudan resmî Europe PMC JATS XML / NCBI BioC OA / NCBI E-utilities API'lerine ön-yönlendirilir (`web-search.json` `domainPolicy` katı fail-closed doğrulamalı). **WAF/CAPTCHA/Turnstile doğrulamaları asla atlatılmaz veya otomatik tıklanmaz** (`clickWidget`/`passChallenge` kaldırıldı; hızlı başarısızlıkla raporlanır); **`KATIP_FETCH_BROWSER`** ve **`KATIP_SCIDB_BROWSER`** varsayılan kapalıdır (`1`/`true` isteğe bağlı). `fetch-content-fallback.ts` `< 800` satıra bölündü (`741L` + `fetch-content-academic-api.ts` + `fetch-content-format.ts`). Onarılan çıktılar `30.000` karakter / `40.000` bayt bütçesiyle (`tmpdir()/katip-fetch-cache/`) sınırlanır; JATS `<label>`/`<title>` yinelemeleri ve OUP PDF çözümlemesi düzeltildi; genel adlı PDF `.md` dosyaları (`powerpoint-presentation.md` vb.) `> Source:` doğrulamasıyla `<stem>-<hash>.md` konumuna atomik kopyalanır.
-- **2 Sütunlu PDF Düzen Ayrıştırma (`pi-docparser` + `LiteParse`):** Yeni `pdf-layout-fallback.ts` (`node_modules` yaması veya yeni bağımlılık olmadan) `document_parse` varsayılan/`"text"` PDF çağrılarını tek geçişte `"json"` moduna alıp `@llamaindex/liteparse` `parsePages()` ile sütunları ayrıştırılmış, okuma sırası korunmuş Markdown (`parsed.md`, `<!-- Page N -->`, `64 MiB` + symlink/junction güvenlik kapısı, `parsed.txt` fail-soft yedeği) üretir.
-- **Keşif, bioRxiv/Europe PMC, Raporlama &amp; Test Hijyeni (`ISS-11..13`, `15..17`, `BUG-E2E-3`):** Europe PMC eşzamanlılığı `6`'ya çıkarıldı, çağrı başına zaman aşımı eklendi; bioRxiv/medRxiv `createStartPacer` + `dbFetch` + `9/10 sn` zaman aşımları ve Europe PMC `SRC:PPR` yedeğiyle güçlendirildi (`biorxiv: 2013`, `medrxiv: 2019`). `dedupeCanonicalRecords` `R<n>` kimlik kararlılığı, `render-quick-scan.mjs` temiz noktalama / köken / sayısal satır sırası / `## Sınırlamalar`, `hizli_yayinla` `verificationNotes`, dinamik keşif önizleme başlığı, istem güncellemeleri ve `BUG-E2E-3` SemVer kontrolü eklendi.
+- **arXiv DOI→arXiv 3 Yönlü OpenAlex Yedeği &amp; S2 Soğuma (`science-database-arxiv-doi.ts`, `science-database-http.ts`):** Semantic Scholar hız sınırı/geçici hata (`429`/`403`/`5xx`, zaman aşımı, soket/ağ hatası) durumunda OpenAlex toplu yedeği artık 3 yönlü çalışır: arXiv eşleşmesi `found` (`openalex-batch`), HTTP 200 dönüp arXiv bağı taşımayan veya önceden `enrichRecordsByDoiBatch` ile çekilmiş (`openAlexCheckedDois`) kayıtlar `not_found` (`openalex-batch`, `fallbackFrom: "semanticscholar-batch"`), OpenAlex'te bulunmayan veya parça hatası alan DOI'ler dürüstçe `error` (`semanticscholar-batch`). `resolveArxivDoisBatch` kilit öncesi `isSemanticScholarCoolingDown()` kısa devresiyle soğuma sırasında bekleme yapmaz; anahtarlı S2 `429` yanıtında `"apply for a key"` gövdesi gizli bilgi sızdırmadan teşhis ipucuyla raporlanır.
+- **SciDB Altyapı Engel Önbelleği, Devre Kesici &amp; Kısaltma (`scidb-mirrors.ts`, `science-database-scidb.ts`, `batch-scrape.ts`, `scripts/scidb-cookie.mjs`):** `scidb-mirror.json` tek yazımlı ve sadeleştirilmiş nedenlerle kaydedilir; bellek içi `scidbInfraBlockedUntil` ayna havuzu / sabit `ANNAS_ARCHIVE_MIRROR` anahtarına göre izole edilir; kalıcı önbellekte ileri saat sapması (`>60 sn`) ve aşırı TTL (`>10 dk`) koruması bulunur. `batch-scrape.ts` artık `KATIP_SKIP_SCIDB`, etkin `isScidbInfraBlocked()` ve anında devre kesici kurallarını uygular. Devre kesici iletileri saf `ECONNRESET` sıfırlamalarında yanlış `"çerez engeli"` yerine gerçek engel kategorisini (`ağ/TLS sıfırlaması (ECONNRESET)`, `DDoS-Guard/Turnstile doğrulaması`, `zaman aşımı`, vb.) taşır ve kelime sınırında (`truncateCleanText`) kısaltılır. **Not:** İsteğe bağlı SciDB aynaları bölgesel TLS/ağ sıfırlamalarına ve DDoS-Guard/Turnstile doğrulamalarına tabi olmaya devam eder; KATIP bu dış kapıları asla atlatmaz.
+- **Uzlaştırma, Envanter Birleştirme &amp; URL'siz OA Kurtarma (`batch-reconcile*.ts`, `inventory-biblio.mjs`, `inventory.d.mts`):** `enrichRecordsByDoiBatch` HTTP 200 dönen normalize `returnedDois` kümesini Wave A ve delta arXiv yedeklerine aktararak gereksiz OpenAlex tekrar sorgularını önler. `oaStatus: "open"` olup gerçek URL'si (`openAccessPdf`/`oaLandingUrl`/`pmcid`/`arxivId`) bulunmayan kayıtlar artık OpenAlex ve Unpaywall'a yönlendirilerek SciDB'ye düşmeden kurtarılır. `mergeRecordInto` `arxivDoiErrorSource`, `arxivDoiFallbackSource`, `scidbSkipReason`, `scidbBlockCategory` ve `scidbBlockReason` alanlarını taşır ve kurtarmada (`found`/`not_found`) temizler (`143` vs `144` tekrar atıf sapması giderildi). Kısmi devre kesici (`not_found >= 1` + `blocked >= 1`) ve tekil `SciDbBlockedError` koşulları `"blocked"` olarak sınıflandırılır (genel aktarım hataları `"error"` kalır); `not_found` günlükleri `semanticscholar-batch` ve `openalex-batch` olarak gruplanır ve `summaryText` ile `channelStats.detail` aynı `formatArxivErrorAttribution` işlevini kullanır.
+- **İstem &amp; Belge Netliği (`prompts/derinarastir.md`, `prompts/arastir.md`, `science-database-dispatch.ts`, `REHBER-TR.md`, `src/setup/research-fields.ts`):** `derinarastir.md` içindeki çelişkili *"hatayı `blocked` olarak tabloya yaz"* ifadesi düzeltildi; hem `derinarastir.md` hem `arastir.md` içinde `error` (API/`429`/zaman aşımı) ile `blocked` (eksik yapılandırma, ağ/altyapı engeli, devre kesici) ayrımı, `arxiv`'in DOI→arXiv kimlik çözümleyici rolü (`biorxiv`/`medrxiv` ön baskı taramasından ayrı) ve `scidb`'nin ön baskı kanalı değil isteğe bağlı kapalı erişim PDF yedeği olduğu açıklandı. Eski otomatik tarayıcı iddiaları kaldırıldı ve `scidb-cookie.mjs` `~/.katip/.env` yedeği ile hata neden kodu (`ECONNRESET` vb.) desteği kazandı.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -465,4 +465,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.2`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.3`

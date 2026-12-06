@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.2"><img src="https://img.shields.io/badge/version-1.0.2-f59e0b?style=flat-square" alt="Version 1.0.2" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.3"><img src="https://img.shields.io/badge/version-1.0.3-f59e0b?style=flat-square" alt="Version 1.0.3" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v102">What's New</a> ·
+  <a href="#whats-new-in-v103">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,20 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.2 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.3 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v1.0.2
+## What's New in v1.0.3
 
-Patch release **v1.0.2** resolves **17 research-pipeline defects (`ISS-01..17`)** from an end-to-end `/arastir` session audit (`01a24723`) plus `BUG-E2E-3`, and adds **external API resilience**, **2-column PDF Markdown layout via LiteParse**, **official PMC/PubMed API pre-routing**, and **WAF/CAPTCHA/Turnstile fail-fast compliance hardening** (`8` new regression test suites):
+Patch release **v1.0.3** resolves the **arXiv OpenAlex 3-way fallback**, **SciDB infra-block cache &amp; circuit breaker**, **URL-less open-access routing**, **inventory merge attribution**, and **prompt channel-role clarity** findings identified in session audit `01a24ba9` (`3` new regression test suites):
 
-- **Reconcile Engine &amp; S2/SciDB Resilience (`ISS-01..03`, `05`, `06`, `10`, `14`, `15`):** Adds Semantic Scholar terminal HTTP 429 cooldowns (`30s` keyed / `60s` anonymous), jitter, `AbortSignal`-aware quota locking, `S2_BATCH_SIZE = 100`, and immediate fail-over on 429/403 to OpenAlex batch + Crossref `has-preprint`. Hardens OpenAlex batch DOI enrichment (`select=` incl. `locations`, `api_key`/`mailto` redaction, concurrency `2`, `20s` timeout, Wave A/delta error reporting). Awaits Unpaywall before SciDB, adds **`KATIP_SKIP_SCIDB=1`**, `coldAttemptUsed`, `30s/10s/8s` budgets, 1-cold / 2-consecutive-warm circuit breaker, `10m` persisted `infraBlockedUntil`, and dead-mirror short-circuiting. Fixes `firstAuthorForLookup` surnames, `pmc > open_access_pdf > arxiv_html > scidb` precedence, slim TUI `details.records`, delta timings, quick-mode `arastir`, and `alpha_*` sign-in gating.
-- **PMC/PubMed Pre-Routing, WAF/Turnstile Compliance &amp; PDF Guard (`ISS-04`, `07..09`):** Pre-routes `readable` unauthenticated PMC (incl. `/pdf/`) and PubMed URLs straight to official Europe PMC JATS XML / NCBI BioC OA / NCBI E-utilities APIs with strict fail-closed `web-search.json` `domainPolicy` checks (RFC-1123/`isIP`, rejecting wildcards, corrupt JSON, arrays, symlinks). **WAF/CAPTCHA/Turnstile challenges are fail-fast reported and never bypassed or clicked** (`clickWidget`/`passChallenge` removed); **`KATIP_FETCH_BROWSER`** and **`KATIP_SCIDB_BROWSER`** default **off** (`1`/`true` opt-in). Splits `fetch-content-fallback.ts` below `800L` (`741L` + `fetch-content-academic-api.ts` + `fetch-content-format.ts`). Bounds repaired inline outputs to `30,000` chars / `40,000` bytes (`tmpdir()/katip-fetch-cache/`), cleans JATS duplicate headings, resolves non-DOI OUP PDFs, and atomically copies generic-stem PDF `.md` files (`powerpoint-presentation.md`, etc.) to `<stem>-<hash>.md` after `> Source:` verification.
-- **2-Column PDF De-Interleaving (`pi-docparser` + `LiteParse`):** New `pdf-layout-fallback.ts` (zero `node_modules` patches or new dependencies) flips default/`"text"` `document_parse` PDF calls to single-pass `"json"` and runs `@llamaindex/liteparse` `parsePages()` to emit column-ordered Markdown (`parsed.md`, `<!-- Page N -->`, `64 MiB` cap + symlink/junction containment, fail-soft `parsed.txt` fallback).
-- **Discovery, bioRxiv/Europe PMC, Renderer &amp; Test Hygiene (`ISS-11..13`, `15..17`, `BUG-E2E-3`):** Raises Europe PMC concurrency to `6` with per-call timeouts, switches bioRxiv/medRxiv to `createStartPacer` + `dbFetch` + `9s/10s` timeouts + Europe PMC `SRC:PPR` fallbacks (`biorxiv: 2013`, `medrxiv: 2019`). Stabilizes `R<n>` IDs, cleans quick-scan punctuation/provenance/sorting/`## Sınırlamalar`, adds `verificationNotes` in `hizli_yayinla`, fixes discovery preview row counts, updates prompts, and validates SemVer in `BUG-E2E-3`.
+- **3-Way OpenAlex Fallback &amp; S2 Cooldown (`science-database-arxiv-doi.ts`, `science-database-http.ts`):** When Semantic Scholar hits `429`/`403`/`5xx`, timeouts, or transient socket errors, the OpenAlex batch fallback now distinguishes arXiv hits (`found`, `openalex-batch`), HTTP 200 works with no arXiv link or already verified via `enrichRecordsByDoiBatch` (`openAlexCheckedDois` → `not_found`, `openalex-batch`, `fallbackFrom: "semanticscholar-batch"`), and OpenAlex-absent / failed DOIs (honestly kept as `error`, `semanticscholar-batch`). `resolveArxivDoisBatch` short-circuits via `isSemanticScholarCoolingDown()` before locking/sleeping, and keyed HTTP `429` responses containing `"apply for a key"` emit a non-leaky diagnostic hint.
+- **SciDB Infra-Block Cache, Breaker &amp; Truncation (`scidb-mirrors.ts`, `science-database-scidb.ts`, `batch-scrape.ts`, `scripts/scidb-cookie.mjs`):** Deduplicates redundant `scidb-mirror.json` writes with concise non-wrapped reasons, scopes in-memory `scidbInfraBlockedUntil` by mirror pool / pinned `ANNAS_ARCHIVE_MIRROR`, and rejects persisted entries with forward clock skew (`>60s`) or oversized TTL (`>10m`). Adds `KATIP_SKIP_SCIDB`, active `isScidbInfraBlocked()`, and immediate circuit-breaker parity to `batch-scrape.ts`. Replaces hardcoded `"çerez engeli"` with dynamic block-category labels (e.g., `ECONNRESET` network/TLS reset, DDoS-Guard/Turnstile, timeout) and clean word-boundary truncation (`truncateCleanText`). **Note:** Optional SciDB mirrors remain subject to external regional TLS/network resets and anti-bot gates; KATIP never bypasses them.
+- **Reconciler Reuse, Merge Attribution &amp; URL-less OA Rescue (`batch-reconcile*.ts`, `inventory-biblio.mjs`, `inventory.d.mts`):** `enrichRecordsByDoiBatch` returns normalized `returnedDois` and forwards them into Wave A and delta arXiv lookups to skip duplicate OpenAlex GETs. Records with `oaStatus: "open"` lacking any actual URL (`openAccessPdf`/`oaLandingUrl`/`pmcid`/`arxivId`) now route through OpenAlex enrichment and Unpaywall before SciDB. `mergeRecordInto` propagates `arxivDoiErrorSource`, `arxivDoiFallbackSource`, `scidbSkipReason`, `scidbBlockCategory`, and `scidbBlockReason` and clears stale error/block metadata on recovery (fixing duplicate-merge error count mismatches). Partial circuit-breaker runs (`not_found >= 1` + `blocked >= 1`) and single blocked DOIs now report `"blocked"` (preserving `"error"` for generic transport errors); `not_found` logs group by `semanticscholar-batch` vs `openalex-batch`, and `summaryText` aligns with `channelStats.detail` via `formatArxivErrorAttribution`.
+- **Prompt &amp; Docs Clarity (`prompts/derinarastir.md`, `prompts/arastir.md`, `science-database-dispatch.ts`, `REHBER-TR.md`, `src/setup/research-fields.ts`):** Fixes the contradictory `derinarastir.md` line that labeled errors as `blocked`, distinguishes `error` vs `blocked` in both workflows, and clarifies that `arxiv` is a DOI→arXiv identifier resolver (separate from `biorxiv`/`medrxiv` preprint discovery) and `scidb` is an optional closed-access PDF fallback (not a preprint channel). Removes stale auto-browser claims and adds `~/.katip/.env` fallback + error cause codes to `scidb-cookie.mjs`.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -468,4 +468,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.2`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.3`

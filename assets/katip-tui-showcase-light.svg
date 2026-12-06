@@ -18,7 +18,7 @@
   <rect x="1" y="1" width="898" height="354" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.2"/>
   <line x1="1" y1="38" x2="899" y2="38" stroke="#D4D4D8" stroke-width="1"/>
   <text x="24" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#52525B">TUI &amp; AJANLAR // 29 /KOMUT REHBERİ VE 3 ALT-AJAN</text>
-  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#16A34A">v1.0.2 · 15+14 /komut</text>
+  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#16A34A">v1.0.3 · 15+14 /komut</text>
 
   <!-- Left: Interactive TUI Popup -->
   <g transform="translate(24, 56)">
