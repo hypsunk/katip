@@ -2,11 +2,12 @@
 // Wave B: Unpaywall+SciDB) erişim sorguları ve 40'lık eşzamanlı `integrity` denetimi.
 import { normalizeArxivId, normalizeDoi, type CanonicalRecord, type QueryLogEntry, type RecordIntegrity } from "../../../scripts/lib/research/index.mjs";
 import type { ScienceDatabaseSearchParams } from "../databases/science-databases.js";
-import { extractArxivIdFromRecord, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
+import { buildArxivNotFoundLogEntries, extractArxivIdFromRecord, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
 import type { IntegrityParams } from "../databases/science-database-integrity.js";
-import { isScidbInfraBlocked, markScidbInfraBlocked, SciDbBlockedError } from "../databases/science-database-scidb.js";
+import { formatSciDbBlockReason, getScidbInfraBlockInfo, isScidbInfraBlocked, markScidbInfraBlocked, SciDbBlockedError, truncateCleanText } from "../databases/science-database-scidb.js";
 import { readEnvFallbackValue } from "../../../dist/config/env-file.js";
 import { isBiomedicalRecord, isLikelyPdfUrl, type ReconcileRecord } from "./batch-reconcile-abstracts.js";
+import { clearSciDbBlockMeta, isAllMirrorsExhaustedInfraBlock, isSciDbInfraBlock, mergeCheckedDoiSets, readReturnedDoisFromResult, readSciDbErrorFlags, resolveSciDbResponseBlockMeta, setArxivFallbackMarker, type SciDbBlockMeta } from "./batch-reconcile-helpers.js";
 
 export const INTEGRITY_BATCH_SIZE = 40;
 const INTEGRITY_CONCURRENCY = 2;
@@ -44,33 +45,6 @@ function resolvedOaStatusValue(record: CanonicalRecord): string | null {
 	if (typeof status !== "string") return null;
 	const clean = status.trim().toLowerCase();
 	return clean.length > 0 && clean !== "unknown" ? clean : null;
-}
-
-function isSciDbInfraBlock(error: unknown): boolean {
-	if (error instanceof SciDbBlockedError) return true;
-	const msg = error instanceof Error ? error.message : String(error);
-	return /DDoS-Guard|çerez|cookie|erişilemedi|ulaşılamadı|blocked|ERR_CONNECTION_RESET|ECONNRESET|ERR_CONNECTION_REFUSED|ECONNREFUSED|ERR_NAME_NOT_RESOLVED|ENOTFOUND|ERR_TIMED_OUT|ETIMEDOUT|ERR_TUNNEL_CONNECTION_FAILED|ERR_SSL|ERR_CERT|ağ engeli|zaman aşımı|timeout/iu.test(
-		msg,
-	);
-}
-
-function readSciDbErrorFlags(error: unknown): {
-	allMirrorsExhausted?: boolean;
-	infraBlocked?: boolean;
-} {
-	if (!error || typeof error !== "object") return {};
-	const rec = error as Record<string, unknown>;
-	return {
-		...(typeof rec.allMirrorsExhausted === "boolean" ? { allMirrorsExhausted: rec.allMirrorsExhausted } : {}),
-		...(typeof rec.infraBlocked === "boolean" ? { infraBlocked: rec.infraBlocked } : {}),
-	};
-}
-
-function isAllMirrorsExhaustedInfraBlock(error: unknown): boolean {
-	const flags = readSciDbErrorFlags(error);
-	if (flags.allMirrorsExhausted === true || flags.infraBlocked === true) return true;
-	const msg = error instanceof Error ? error.message : String(error);
-	return /hiçbir resmî ayna|all\s+official\s+mirrors|allMirrorsExhausted|infra[-_\s]?block|altyapı engeli/iu.test(msg);
 }
 
 async function raceWithBudget<T>(
@@ -143,6 +117,7 @@ const INTEGRITY_RANK: Record<RecordIntegrity, number> = {
 };
 
 export type AccessSearchFn = (params: ScienceDatabaseSearchParams) => Promise<Record<string, unknown>>;
+export type ArxivBatchLookupFn = (dois: string[], options?: { openAlexCheckedDois?: ReadonlySet<string> }) => Promise<Map<string, ArxivBatchLookupEntry>>;
 export type IntegrityCheckFn = (params: IntegrityParams) => Promise<Record<string, unknown>>;
 export type ReceiptLogger = (entry: {
 	source: string; query: string; status: "ok" | "empty" | "blocked" | "error"; results: number; channels?: string[]; error?: string;
@@ -201,7 +176,8 @@ export async function reconcileWaveA(input: {
 	attemptedArxivIds: Set<string>;
 	queryLog: QueryLogEntry[];
 	searchFn: AccessSearchFn;
-	batchArxivLookupFn?: (dois: string[]) => Promise<Map<string, ArxivBatchLookupEntry>>;
+	batchArxivLookupFn?: ArxivBatchLookupFn;
+	openAlexCheckedDois?: ReadonlySet<string>;
 	integrityCheckFn?: IntegrityCheckFn;
 	logReceipt: ReceiptLogger;
 	signal?: AbortSignal;
@@ -235,7 +211,8 @@ export async function reconcileWaveA(input: {
 	const integrityLogs: QueryLogEntry[] = [];
 
 	const runArxivPipeline = async () => {
-		if (input.beforeArxiv) await input.beforeArxiv.catch(() => undefined);
+		const beforeResult = input.beforeArxiv ? await input.beforeArxiv.catch(() => undefined) : undefined;
+		const openAlexCheckedDois = mergeCheckedDoiSets(input.openAlexCheckedDois, readReturnedDoisFromResult(beforeResult));
 		if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 		const start = Date.now();
 		arxivDois = arxivScopeDois.filter((doi) => {
@@ -244,7 +221,7 @@ export async function reconcileWaveA(input: {
 			if (targets.some((item) => Boolean(item.arxivId))) return false;
 			const harvested = normalizeArxivId(targets.map(extractArxivIdFromRecord).find(Boolean));
 			if (harvested) {
-				for (const item of targets) { item.arxivId = harvested; item.arxivDoiStatus = "found"; item.arxivDoiErrorSource = null; }
+				for (const item of targets) { item.arxivId = harvested; item.arxivDoiStatus = "found"; item.arxivDoiErrorSource = null; setArxivFallbackMarker(item, false); }
 				arxivDoiFound += 1;
 				return false;
 			}
@@ -254,7 +231,9 @@ export async function reconcileWaveA(input: {
 			if (arxivDois.length > 0 && input.batchArxivLookupFn) {
 				let batchResults: Map<string, ArxivBatchLookupEntry>;
 				try {
-					batchResults = await input.batchArxivLookupFn(arxivDois);
+					batchResults = openAlexCheckedDois
+						? await input.batchArxivLookupFn(arxivDois, { openAlexCheckedDois })
+						: await input.batchArxivLookupFn(arxivDois);
 				} catch (error) {
 					if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 					const msg = error instanceof Error ? error.message : String(error);
@@ -262,6 +241,7 @@ export async function reconcileWaveA(input: {
 				}
 				let firstBatchError: string | undefined;
 				let batchErrorSource = "semanticscholar-batch";
+				let arxivNotFoundS2 = 0, arxivNotFoundOa = 0;
 				const batchErrorGroups = new Map<string, { source: string; reason: string; dois: string[] }>();
 				for (const doi of arxivDois) {
 					if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
@@ -270,9 +250,11 @@ export async function reconcileWaveA(input: {
 					if (entry?.status === "found" && entry.arxivId) {
 						arxivDoiFound += 1;
 						const resolvedArxivId = normalizeArxivId(entry.arxivId);
+						const isOaFallback = entry.method === "openalex-batch" || entry.fallbackFrom === "semanticscholar-batch";
 						for (const item of targets) {
 							item.arxivDoiStatus = "found";
 							item.arxivDoiErrorSource = null;
+							setArxivFallbackMarker(item, isOaFallback);
 							if (!item.arxivId && resolvedArxivId) item.arxivId = resolvedArxivId;
 						}
 						arxivLogs.push({ stage: "kimlik", source: "arxiv", query: doi, status: "ok", returned: 1, used: 1, reason: `DOI→arXiv toplu eşleşti (${resolvedArxivId ?? entry.arxivId})`, effectiveSource: entry.method });
@@ -285,6 +267,7 @@ export async function reconcileWaveA(input: {
 						for (const item of targets) {
 							item.arxivDoiStatus = "error";
 							item.arxivDoiErrorSource = errSource;
+							setArxivFallbackMarker(item, false);
 						}
 						const groupKey = `${errSource}\0${reason}`;
 						const existing = batchErrorGroups.get(groupKey);
@@ -292,9 +275,13 @@ export async function reconcileWaveA(input: {
 						else batchErrorGroups.set(groupKey, { source: errSource, reason, dois: [doi] });
 					} else {
 						arxivDoiNotFound += 1;
+						const isOaFallback = entry?.method === "openalex-batch" || entry?.fallbackFrom === "semanticscholar-batch";
+						if (isOaFallback) arxivNotFoundOa += 1;
+						else arxivNotFoundS2 += 1;
 						for (const item of targets) {
 							item.arxivDoiStatus = "not_found";
 							item.arxivDoiErrorSource = null;
+							setArxivFallbackMarker(item, isOaFallback);
 						}
 					}
 					arxivDone += 1;
@@ -304,9 +291,7 @@ export async function reconcileWaveA(input: {
 					const label = group.source === "semanticscholar-batch" ? "Semantic Scholar" : group.source;
 					arxivLogs.push({ stage: "kimlik", source: group.source, query: count === 1 ? group.dois[0]! : `${count} DOI (toplu ${label})`, status: "error", returned: 0, used: 0, reason: count === 1 ? group.reason : `${count}× ${group.reason}`.slice(0, 180), effectiveSource: group.source });
 				}
-				if (arxivDoiNotFound > 0) {
-					arxivLogs.push({ stage: "kimlik", source: "arxiv", query: `${arxivDoiNotFound} DOI (toplu Semantic Scholar)`, status: "not_found", returned: 0, used: 0, reason: "DOI→arXiv toplu eşlemesinde arXiv sürümü bulunamadı", effectiveSource: "semanticscholar-batch" });
-				}
+				arxivLogs.push(...buildArxivNotFoundLogEntries({ s2: arxivNotFoundS2, openAlex: arxivNotFoundOa }));
 				const allBatchErrors = arxivDoiErrors > 0 && arxivDoiErrors === arxivDois.length;
 				const majorityBatchErrors = arxivDoiErrors > 0 && arxivDoiErrors > (arxivDoiFound + arxivDoiNotFound);
 				const reportBatchError = allBatchErrors || majorityBatchErrors;
@@ -335,12 +320,14 @@ export async function reconcileWaveA(input: {
 						const resolvedArxivId = normalizeArxivId(hit.arxiv_id ?? hit.arxivId ?? hit.id_versioned);
 						for (const item of targets) {
 							item.arxivDoiStatus = "found";
+							item.arxivDoiErrorSource = null;
+							setArxivFallbackMarker(item, false);
 							if (!item.arxivId && resolvedArxivId) item.arxivId = resolvedArxivId;
 						}
 						arxivLogs.push({ stage: "kimlik", source: "arxiv", query: doi, status: "ok", returned: hits.length, used: 1, reason: resolvedArxivId ? `DOI→arXiv eşleşti (${resolvedArxivId})` : "arXiv kaydı bulundu", ...(effectiveSource !== "arxiv" ? { effectiveSource } : {}) });
 					} else {
 						arxivDoiNotFound += 1;
-						for (const item of targets) item.arxivDoiStatus = "not_found";
+						for (const item of targets) { item.arxivDoiStatus = "not_found"; item.arxivDoiErrorSource = null; setArxivFallbackMarker(item, false); }
 						arxivLogs.push({ stage: "kimlik", source: "arxiv", query: doi, status: "not_found", returned: 0, used: 0, reason: "DOI→arXiv eşlemesi bulunamadı", ...(effectiveSource !== "arxiv" ? { effectiveSource } : {}) });
 					}
 				} catch (error) {
@@ -492,9 +479,9 @@ export async function reconcileWaveB(input: {
 			}
 			const hasDirectOa = targets.some((item) => Boolean(item.openAccessPdf || item.pmcid));
 			const resolvedStatuses = targets.map(resolvedOaStatusValue).filter((s): s is string => s !== null);
-			if (hasDirectOa || resolvedStatuses.length > 0) {
-				const isOa = hasDirectOa || resolvedStatuses.some((s) => s !== "closed");
-				preResolvedUnpaywall.push({ status: isOa ? "oa" : "closed", targets });
+			const isOpenStatus = resolvedStatuses.some((s) => s !== "closed");
+			if (hasDirectOa || (resolvedStatuses.length > 0 && (!isOpenStatus || targets.some(hasAlternativeAccess)))) {
+				preResolvedUnpaywall.push({ status: hasDirectOa || isOpenStatus ? "oa" : "closed", targets });
 				continue;
 			}
 			unpaywallDois.push(doi);
@@ -516,6 +503,7 @@ export async function reconcileWaveB(input: {
 		reason: string,
 		tickLabel: string,
 		skipReason: "circuit_breaker" | "budget_timeout" = "circuit_breaker",
+		blockInfo?: SciDbBlockMeta | null,
 	) => {
 		const remaining = scidbDois.length - startIdx;
 		if (remaining <= 0) return;
@@ -526,6 +514,8 @@ export async function reconcileWaveB(input: {
 			for (const item of recordsByDoi.get(scidbDois[restIdx]!) ?? []) {
 				item.scidbStatus = "blocked";
 				item.scidbSkipReason = skipReason;
+				if (skipReason === "circuit_breaker" && blockInfo) { item.scidbBlockCategory = blockInfo.category; item.scidbBlockReason = blockInfo.label; }
+				else if (skipReason === "budget_timeout") { if (item.scidbBlockCategory != null) item.scidbBlockCategory = null; if (item.scidbBlockReason != null) item.scidbBlockReason = null; }
 			}
 		}
 		input.logReceipt({ source: "scidb", query: `${remaining} kalan DOI`, status: "blocked", results: 0, error: reason });
@@ -542,8 +532,16 @@ export async function reconcileWaveB(input: {
 				return targets.some((item) => !isTerminalScidbStatus(item)) && !targets.some(hasAlternativeAccess);
 			});
 			if (scidbDois.length === 0) return;
+			let lastBlockInfo: SciDbBlockMeta | null = null;
+			const resolveBlockMeta = (): SciDbBlockMeta => {
+				const active = input.isScidbInfraBlockedFn ? null : getScidbInfraBlockInfo();
+				return active && active.category !== "unknown"
+					? { category: active.category, label: active.label }
+					: (lastBlockInfo ?? (active ? { category: active.category, label: active.label } : { category: "unknown", label: "altyapı/ağ engeli" }));
+			};
 			if (isInfraBlocked()) {
-				markRemainingScidbBlocked(0, `devre kesici: SciDB altyapı/ağ engeli etkin olduğundan ${scidbDois.length} DOI atlandı`, `SciDB devre kesici (${scidbDois.length} DOI atlandı)`);
+				const info = resolveBlockMeta();
+				markRemainingScidbBlocked(0, `devre kesici: ${info.label} etkin olduğundan ${scidbDois.length} DOI atlandı`, `SciDB devre kesici (${scidbDois.length} DOI atlandı)`, "circuit_breaker", info);
 				return;
 			}
 			const deadline = start + scidbBudgetMs;
@@ -555,7 +553,8 @@ export async function reconcileWaveB(input: {
 				if (targets.some(hasAlternativeAccess)) { scidbDone += 1; continue; }
 				if (isInfraBlocked() || consecutiveInfraBlocks >= SCIDB_CIRCUIT_BREAKER_THRESHOLD) {
 					const remaining = scidbDois.length - idx;
-					markRemainingScidbBlocked(idx, `devre kesici: altyapı/çerez engeli sonrası kalan ${remaining} DOI atlandı`, `SciDB devre kesici (${remaining} DOI atlandı)`);
+					const info = resolveBlockMeta();
+					markRemainingScidbBlocked(idx, `devre kesici: ${info.label} sonrası kalan ${remaining} DOI atlandı`, `SciDB devre kesici (${remaining} DOI atlandı)`, "circuit_breaker", info);
 					break;
 				}
 				const remainingBudget = deadline - Date.now();
@@ -587,15 +586,22 @@ export async function reconcileWaveB(input: {
 						consecutiveTimeouts += 1;
 						consecutiveInfraBlocks += 1;
 						const timeoutMsg = `SciDB tekil DOI zaman aşımı (${callBudget} ms)`;
-						for (const item of targets) { item.scidbStatus = "error"; item.scidbSkipReason = null; }
+						const tripsBreaker = consecutiveTimeouts >= timeoutLimit || consecutiveInfraBlocks >= SCIDB_CIRCUIT_BREAKER_THRESHOLD;
+						const timeoutMeta: SciDbBlockMeta = { category: "timeout", label: "zaman aşımı" };
+						for (const item of targets) {
+							item.scidbStatus = "error";
+							clearSciDbBlockMeta(item);
+							if (tripsBreaker) { item.scidbBlockCategory = timeoutMeta.category; item.scidbBlockReason = timeoutMeta.label; }
+						}
 						input.logReceipt({ source: "scidb", query: doi, status: "error", results: 0, error: timeoutMsg });
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "error", returned: 0, used: 0, reason: timeoutMsg });
 						scidbDone += 1;
 						emitTick(`SciDB · ${doi}`);
-						if (consecutiveTimeouts >= timeoutLimit || consecutiveInfraBlocks >= SCIDB_CIRCUIT_BREAKER_THRESHOLD) {
-							markScidbInfraBlocked(`devre kesici: ${scidbHadSuccess ? `art arda ${consecutiveTimeouts}` : "ilk soğuk"} SciDB zaman aşımı (${timeoutMsg})`);
+						if (tripsBreaker) {
+							lastBlockInfo = timeoutMeta;
+							if (!isInfraBlocked()) markScidbInfraBlocked(`devre kesici: ${scidbHadSuccess ? `art arda ${consecutiveTimeouts}` : "ilk soğuk"} SciDB zaman aşımı (${timeoutMsg})`);
 							const remaining = scidbDois.length - (idx + 1);
-							if (remaining > 0) markRemainingScidbBlocked(idx + 1, `devre kesici: SciDB zaman aşımı sonrası kalan ${remaining} DOI atlandı`, `SciDB devre kesici (${remaining} DOI atlandı)`);
+							if (remaining > 0) markRemainingScidbBlocked(idx + 1, `devre kesici: zaman aşımı sonrası kalan ${remaining} DOI atlandı`, `SciDB devre kesici (${remaining} DOI atlandı)`, "circuit_breaker", timeoutMeta);
 							break;
 						}
 						if (stageBudgetExhausted) {
@@ -607,7 +613,9 @@ export async function reconcileWaveB(input: {
 					}
 					const res = outcome.value;
 					if (res.infraBlocked === true || res.status === "blocked") {
-						markRemainingScidbBlocked(idx, `devre kesici: SciDB altyapı engeli nedeniyle kalan ${scidbDois.length - idx} DOI atlandı`, `SciDB devre kesici (${scidbDois.length - idx} DOI atlandı)`);
+						const info = resolveSciDbResponseBlockMeta(res, resolveBlockMeta());
+						lastBlockInfo = info;
+						markRemainingScidbBlocked(idx, `devre kesici: ${info.label} nedeniyle kalan ${scidbDois.length - idx} DOI atlandı`, `SciDB devre kesici (${scidbDois.length - idx} DOI atlandı)`, "circuit_breaker", info);
 						break;
 					}
 					consecutiveInfraBlocks = 0;
@@ -628,7 +636,7 @@ export async function reconcileWaveB(input: {
 						const landingUrl = cleanStr(hit.sciDbUrl) ?? cleanStr(hit.scidbUrl) ?? recordUrl ?? rawUrl ?? downloadUrl ?? null;
 						for (const item of targets) {
 							item.scidbStatus = "found";
-							item.scidbSkipReason = null;
+							clearSciDbBlockMeta(item);
 							if (!item.scidbPdf && verifiedPdf) item.scidbPdf = verifiedPdf;
 							if (landingUrl && landingUrl !== verifiedPdf) {
 								if (!item.scidbUrl) item.scidbUrl = landingUrl;
@@ -638,10 +646,7 @@ export async function reconcileWaveB(input: {
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "ok", returned: hits.length, used: 1, reason: verifiedPdf ? "PDF konumu çözüldü" : "SciDB iniş sayfası kaydedildi (doğrulanmış PDF yok)" });
 					} else {
 						scidbNotFound += 1;
-						for (const item of targets) {
-							item.scidbStatus = "not_found";
-							item.scidbSkipReason = null;
-						}
+						for (const item of targets) { item.scidbStatus = "not_found"; clearSciDbBlockMeta(item); }
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "not_found", returned: 0, used: 0, reason: res.doiNotInSciDb === true ? "doiNotInSciDb (SciDB arşivinde yok)" : "arşivde bulunamadı" });
 					}
 				} catch (error) {
@@ -649,10 +654,13 @@ export async function reconcileWaveB(input: {
 					scidbErrors += 1;
 					const message = error instanceof Error ? error.message : String(error);
 					const flags = readSciDbErrorFlags(error);
+					const isExhausted = isAllMirrorsExhaustedInfraBlock(error);
+					const isExplicitBlock = error instanceof SciDbBlockedError || isExhausted || isInfraBlocked();
+					const formatted = isExplicitBlock || isSciDbInfraBlock(error) ? formatSciDbBlockReason(error) : null;
 					consecutiveTimeouts = 0;
-					if (isAllMirrorsExhaustedInfraBlock(error)) {
-						if (!(flags.allMirrorsExhausted === true && flags.infraBlocked === false)) {
-							markScidbInfraBlocked(message);
+					if (isExhausted) {
+						if (!(flags.allMirrorsExhausted === true && flags.infraBlocked === false) && !isInfraBlocked()) {
+							markScidbInfraBlocked(formatted?.shortReason || message);
 						}
 						consecutiveInfraBlocks = SCIDB_CIRCUIT_BREAKER_THRESHOLD;
 					} else if (isInfraBlocked()) {
@@ -662,12 +670,15 @@ export async function reconcileWaveB(input: {
 					} else {
 						consecutiveInfraBlocks = 0;
 					}
+					if (formatted) lastBlockInfo = { category: formatted.category, label: formatted.label };
+					const recordAsBlock = Boolean(formatted && (isExplicitBlock || consecutiveInfraBlocks >= SCIDB_CIRCUIT_BREAKER_THRESHOLD));
 					for (const item of targets) {
 						item.scidbStatus = "error";
-						item.scidbSkipReason = null;
+						clearSciDbBlockMeta(item);
+						if (recordAsBlock && formatted) { item.scidbBlockCategory = formatted.category; item.scidbBlockReason = formatted.label; }
 					}
 					input.logReceipt({ source: "scidb", query: doi, status: "error", results: 0, error: message });
-					scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "error", returned: 0, used: 0, reason: message.slice(0, 280) });
+					scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "error", returned: 0, used: 0, reason: truncateCleanText(message, 280) });
 				}
 				scidbDone += 1;
 				emitTick(`SciDB · ${doi}`);
@@ -768,7 +779,8 @@ export async function reconcileDoiAccessAndIntegrity(input: {
 	isScidbInfraBlockedFn?: () => boolean;
 	queryLog: QueryLogEntry[];
 	searchFn: AccessSearchFn;
-	batchArxivLookupFn?: (dois: string[]) => Promise<Map<string, ArxivBatchLookupEntry>>;
+	batchArxivLookupFn?: ArxivBatchLookupFn;
+	openAlexCheckedDois?: ReadonlySet<string>;
 	integrityCheckFn?: IntegrityCheckFn;
 	logReceipt: ReceiptLogger;
 	signal?: AbortSignal;
