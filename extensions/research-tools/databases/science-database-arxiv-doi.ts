@@ -224,18 +224,58 @@ async function resolveSingleDoiFallback(
 	return undefined;
 }
 
+const TRANSIENT_NETWORK_CODE_RE = /^(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_)/i;
+
+function isTransientS2BatchError(error: unknown): boolean {
+	if (error instanceof ScienceDatabaseRequestError) {
+		return error.status === 429 || error.status === 403 || error.status >= 500;
+	}
+	if (!(error instanceof Error)) return false;
+	if (error.name === "TimeoutError" || error.name === "AbortError") return true;
+	if (/istek zaman aşımı/iu.test(error.message)) return true;
+	if (error instanceof TypeError && /fetch failed|network/i.test(error.message)) return true;
+	const cause = (error as { cause?: unknown }).cause;
+	if (cause && typeof cause === "object" && "code" in cause) {
+		const code = (cause as { code?: unknown }).code;
+		if (typeof code === "string" && TRANSIENT_NETWORK_CODE_RE.test(code)) return true;
+	}
+	return false;
+}
+
+function normalizeCheckedDoiSet(checked?: ReadonlySet<string>): Set<string> | undefined {
+	if (!checked || checked.size === 0) return undefined;
+	const out = new Set<string>();
+	for (const raw of checked) {
+		const norm = normalizeDoi(raw) ?? raw.trim().toLowerCase();
+		if (norm) out.add(norm);
+	}
+	return out.size > 0 ? out : undefined;
+}
+
 async function resolveDoisViaOpenAlexBatch(
 	dois: string[],
 	s2ErrorMessage: string,
 	results: Map<string, ArxivBatchLookupEntry>,
 	signal?: AbortSignal,
+	openAlexCheckedDois?: ReadonlySet<string>,
 ): Promise<void> {
+	const checkedSet = normalizeCheckedDoiSet(openAlexCheckedDois);
+	const toFetch: string[] = [];
+	for (const doi of dois) {
+		if (checkedSet?.has(doi)) {
+			results.set(doi, { status: "not_found", method: "openalex-batch", fallbackFrom: "semanticscholar-batch" });
+		} else {
+			toFetch.push(doi);
+		}
+	}
+	if (toFetch.length === 0) return;
+
 	const { apiKey, mailto, userAgent, scrub } = politeAuthConfig();
-	for (let offset = 0; offset < dois.length; offset += OPENALEX_ARXIV_BATCH_SIZE) {
-		const chunk = dois.slice(offset, offset + OPENALEX_ARXIV_BATCH_SIZE);
+	for (let offset = 0; offset < toFetch.length; offset += OPENALEX_ARXIV_BATCH_SIZE) {
+		const chunk = toFetch.slice(offset, offset + OPENALEX_ARXIV_BATCH_SIZE);
 		if (signal?.aborted) {
 			const msg = signal.reason instanceof Error ? signal.reason.message : "İşlem iptal edildi.";
-			for (const doi of dois.slice(offset)) {
+			for (const doi of toFetch.slice(offset)) {
 				results.set(doi, { status: "error", method: "semanticscholar-batch", error: msg });
 			}
 			return;
@@ -247,6 +287,7 @@ async function resolveDoisViaOpenAlexBatch(
 		if (apiKey) oaUrl.searchParams.set("api_key", apiKey);
 		if (mailto) oaUrl.searchParams.set("mailto", mailto);
 		const chunkSet = new Set(chunk);
+		const returnedDois = new Set<string>();
 		let oaErrNote: string | undefined;
 		try {
 			const res = await dbFetch(oaUrl, {
@@ -258,20 +299,25 @@ async function resolveDoisViaOpenAlexBatch(
 				oaErrNote = `OpenAlex HTTP ${res.status}`;
 			} else {
 				const payload = recordValue(await res.json());
-				for (const rawWork of arrayValue(payload.results)) {
-					const work = recordValue(rawWork);
-					const workDoi = normalizeDoi(work.doi ?? recordValue(work.ids).doi);
-					if (!workDoi || !chunkSet.has(workDoi)) continue;
-					const arxivId = extractArxivIdFromOpenAlexWork(work);
-					if (arxivId) {
-						results.set(workDoi, { status: "found", arxivId, method: "openalex-batch" });
+				if (!Array.isArray(payload.results)) {
+					oaErrNote = "OpenAlex geçersiz yanıt biçimi";
+				} else {
+					for (const rawWork of payload.results) {
+						const work = recordValue(rawWork);
+						const workDoi = normalizeDoi(work.doi ?? recordValue(work.ids).doi);
+						if (!workDoi || !chunkSet.has(workDoi)) continue;
+						returnedDois.add(workDoi);
+						const arxivId = extractArxivIdFromOpenAlexWork(work);
+						if (arxivId) {
+							results.set(workDoi, { status: "found", arxivId, method: "openalex-batch" });
+						}
 					}
 				}
 			}
 		} catch (error) {
 			if (signal?.aborted) {
 				const msg = signal.reason instanceof Error ? signal.reason.message : "İşlem iptal edildi.";
-				for (const doi of dois.slice(offset)) {
+				for (const doi of toFetch.slice(offset)) {
 					results.set(doi, { status: "error", method: "semanticscholar-batch", error: msg });
 				}
 				return;
@@ -280,9 +326,12 @@ async function resolveDoisViaOpenAlexBatch(
 		}
 		const unresolvedError = oaErrNote
 			? `${s2ErrorMessage} (OpenAlex yedek hatası: ${oaErrNote})`
-			: `${s2ErrorMessage} (OpenAlex yedek sorgusunda arXiv eşlemesi bulunamadı)`;
+			: `${s2ErrorMessage} (OpenAlex yedek sorgusunda kayıt bulunamadı)`;
 		for (const doi of chunk) {
-			if (!results.has(doi)) {
+			if (results.has(doi)) continue;
+			if (!oaErrNote && returnedDois.has(doi)) {
+				results.set(doi, { status: "not_found", method: "openalex-batch", fallbackFrom: "semanticscholar-batch" });
+			} else {
 				results.set(doi, { status: "error", method: "semanticscholar-batch", error: unresolvedError });
 			}
 		}
@@ -427,19 +476,102 @@ export interface ArxivBatchLookupEntry {
 	status: "found" | "not_found" | "error";
 	arxivId?: string;
 	method: "arxiv-doi" | "semanticscholar-batch" | "openalex-batch";
+	fallbackFrom?: "semanticscholar-batch";
 	error?: string;
 }
 
 export interface ArxivBatchLookupOptions extends SemanticScholarRetryOptions {
 	signal?: AbortSignal;
+	/** Önceki OpenAlex toplu DOI sorgusundan HTTP 200 ile dönmüş (arXiv kimliği olmayan) DOI kümesi. */
+	openAlexCheckedDois?: ReadonlySet<string>;
 }
 
 export const S2_BATCH_SIZE = 100;
 
+export interface ArxivChannelDetailInput {
+	found: number;
+	notFound: number;
+	errors: number;
+	directCount?: number;
+	s2BatchErrors: number;
+	openAlexFallbackFound?: number;
+	openAlexFallbackNotFound?: number;
+	batchErrorSource?: string;
+	majorityError: boolean;
+}
+
+export interface ArxivNotFoundLogEntry {
+	stage: "kimlik";
+	source: "arxiv";
+	query: string;
+	status: "not_found";
+	returned: 0;
+	used: 0;
+	reason: string;
+	effectiveSource: "semanticscholar-batch" | "openalex-batch";
+}
+
+/** `arxiv` hata sayacı için tutarlı kaynak atfı (`summarizeAccessChannelStats` ve `summaryText` ortak). */
+export function formatArxivErrorAttribution(
+	errors: number,
+	s2BatchErrors: number,
+	batchErrorSource?: string,
+): string {
+	if (errors <= 0) return "";
+	if (s2BatchErrors === errors || (s2BatchErrors === 0 && batchErrorSource === "semanticscholar-batch")) {
+		return " (semanticscholar-batch)";
+	}
+	return s2BatchErrors > 0 ? ` (${s2BatchErrors} semanticscholar-batch)` : "";
+}
+
+/** `arxiv` kanal özeti detay metnini OpenAlex yedek atfı ve mevcut sözleşmeleri koruyarak biçimlendirir. */
+export function formatArxivChannelDetail(input: ArxivChannelDetailInput): string {
+	const oaFound = Math.min(input.found, Math.max(0, input.openAlexFallbackFound ?? 0));
+	const oaNotFound = Math.min(input.notFound, Math.max(0, input.openAlexFallbackNotFound ?? 0));
+	const foundTag = oaFound > 0 ? (oaFound === input.found ? " [OpenAlex yedeği]" : ` [${oaFound} OpenAlex yedeği]`) : "";
+	const notFoundTag = oaNotFound > 0 ? (oaNotFound === input.notFound ? " [OpenAlex yedeği]" : ` [${oaNotFound} OpenAlex yedeği]`) : "";
+	const errAttr = formatArxivErrorAttribution(input.errors, input.s2BatchErrors, input.batchErrorSource);
+	const errPart = input.errors > 0 ? `, ${input.errors} hata${errAttr}` : "";
+	const partialNote = input.majorityError && (input.found > 0 || (input.directCount ?? 0) > 0) ? " — kısmi hata" : "";
+	return `${input.found + input.notFound + input.errors} DOI sorgulandı (${input.found} eşleşti${foundTag}, ${input.notFound} not_found${notFoundTag}${errPart}${partialNote})`;
+}
+
+/** Toplu `not_found` kayıtlarını gerçek çözümleyici kaynağına göre `queryLog` satırlarına ayırır. */
+export function buildArxivNotFoundLogEntries(counts: { s2: number; openAlex: number }): ArxivNotFoundLogEntry[] {
+	const entries: ArxivNotFoundLogEntry[] = [];
+	if (counts.s2 > 0) {
+		entries.push({
+			stage: "kimlik",
+			source: "arxiv",
+			query: `${counts.s2} DOI (toplu Semantic Scholar)`,
+			status: "not_found",
+			returned: 0,
+			used: 0,
+			reason: "DOI→arXiv toplu eşlemesinde arXiv sürümü bulunamadı",
+			effectiveSource: "semanticscholar-batch",
+		});
+	}
+	if (counts.openAlex > 0) {
+		entries.push({
+			stage: "kimlik",
+			source: "arxiv",
+			query: `${counts.openAlex} DOI (toplu OpenAlex yedeği)`,
+			status: "not_found",
+			returned: 0,
+			used: 0,
+			reason: "DOI→arXiv OpenAlex yedeğinde arXiv sürümü bulunamadı (Semantic Scholar kullanılamadı)",
+			effectiveSource: "openalex-batch",
+		});
+	}
+	return entries;
+}
+
 /**
  * Birden fazla DOI için `POST /paper/batch` ile tek seferde arXiv kimliği çözer.
- * `10.48550/arXiv.*` DOI'leri ağ çağrısı olmadan yerel çözülür; HTTP hataları
- * yalancı `not_found` yerine dürüstçe `error` olarak döner.
+ * `10.48550/arXiv.*` DOI'leri ağ çağrısı olmadan yerel çözülür; S2 erişim/hız
+ * sınırı durumunda OpenAlex yedeği kullanılır (dönen ve arXiv bağı olmayan
+ * çalışmalar `not_found`, OpenAlex'te bulunmayan veya yedek hatası alan DOI'ler
+ * dürüstçe `error` olarak döner).
  */
 export async function resolveArxivDoisBatch(
 	dois: string[],
@@ -469,65 +601,90 @@ export async function resolveArxivDoisBatch(
 	};
 	let fallbackDois: string[] = [];
 	let fallbackErrorMessage = "";
-	for (let offset = 0; offset < remoteDois.length; offset += S2_BATCH_SIZE) {
-		const chunk = remoteDois.slice(offset, offset + S2_BATCH_SIZE);
-		if (options.signal?.aborted) {
-			const message = options.signal.reason instanceof Error ? options.signal.reason.message : "İşlem iptal edildi.";
-			for (const doi of remoteDois.slice(offset)) {
-				results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
-			}
-			break;
+	if (remoteDois.length > 0 && options.signal?.aborted) {
+		const message = options.signal.reason instanceof Error ? options.signal.reason.message : "İşlem iptal edildi.";
+		for (const doi of remoteDois) {
+			results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
 		}
-		try {
-			const payload = await postSemanticScholar(
-				url,
-				{ ids: chunk.map((doi) => `DOI:${doi}`) },
-				options.signal,
-				retryOptions,
-			);
-			if (!Array.isArray(payload) || payload.length !== chunk.length) {
-				throw new Error(
-					`Semantic Scholar /paper/batch beklenmeyen yanıt biçimi döndürdü (beklenen ${chunk.length} öğeli dizi).`,
-				);
-			}
-			for (let idx = 0; idx < chunk.length; idx += 1) {
-				const doi = chunk[idx]!;
-				const item = recordValue(payload[idx]);
-				const externalIds = recordValue(item.externalIds);
-				const resolvedDoi = normalizeDoi(stringValue(externalIds.DOI));
-				if (resolvedDoi && resolvedDoi !== doi) {
-					results.set(doi, {
-						status: "error",
-						method: "semanticscholar-batch",
-						error: `Semantic Scholar DOI eşlemesi istenen DOI ile çelişiyor (istenen ${doi}, dönen ${resolvedDoi}).`,
-					});
-					continue;
+		return results;
+	}
+	if (remoteDois.length > 0 && isSemanticScholarCoolingDown()) {
+		fallbackDois = remoteDois;
+		fallbackErrorMessage = "Semantic Scholar hız sınırı soğuma süresinde (HTTP 429).";
+	} else {
+		for (let offset = 0; offset < remoteDois.length; offset += S2_BATCH_SIZE) {
+			const chunk = remoteDois.slice(offset, offset + S2_BATCH_SIZE);
+			if (options.signal?.aborted) {
+				const message = options.signal.reason instanceof Error ? options.signal.reason.message : "İşlem iptal edildi.";
+				for (const doi of remoteDois.slice(offset)) {
+					results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
 				}
-				const arxivId = stringValue(externalIds.ArXiv);
-				if (arxivId && ARXIV_ID_PATTERN.test(arxivId)) {
-					results.set(doi, { status: "found", arxivId, method: "semanticscholar-batch" });
-				} else {
-					results.set(doi, { status: "not_found", method: "semanticscholar-batch" });
-				}
-			}
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (
-				error instanceof ScienceDatabaseRequestError &&
-				(error.status === 429 || error.status === 403) &&
-				!options.signal?.aborted
-			) {
-				fallbackDois = remoteDois.slice(offset);
-				fallbackErrorMessage = message;
 				break;
 			}
-			for (const doi of chunk) {
-				results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
+			if (offset > 0 && isSemanticScholarCoolingDown()) {
+				fallbackDois = remoteDois.slice(offset);
+				fallbackErrorMessage = "Semantic Scholar hız sınırı soğuma süresinde (HTTP 429).";
+				break;
+			}
+			try {
+				const payload = await postSemanticScholar(
+					url,
+					{ ids: chunk.map((doi) => `DOI:${doi}`) },
+					options.signal,
+					retryOptions,
+				);
+				if (!Array.isArray(payload) || payload.length !== chunk.length) {
+					throw new Error(
+						`Semantic Scholar /paper/batch beklenmeyen yanıt biçimi döndürdü (beklenen ${chunk.length} öğeli dizi).`,
+					);
+				}
+				for (let idx = 0; idx < chunk.length; idx += 1) {
+					const doi = chunk[idx]!;
+					const item = recordValue(payload[idx]);
+					const externalIds = recordValue(item.externalIds);
+					const resolvedDoi = normalizeDoi(stringValue(externalIds.DOI));
+					if (resolvedDoi && resolvedDoi !== doi) {
+						results.set(doi, {
+							status: "error",
+							method: "semanticscholar-batch",
+							error: `Semantic Scholar DOI eşlemesi istenen DOI ile çelişiyor (istenen ${doi}, dönen ${resolvedDoi}).`,
+						});
+						continue;
+					}
+					const arxivId = stringValue(externalIds.ArXiv);
+					if (arxivId && ARXIV_ID_PATTERN.test(arxivId)) {
+						results.set(doi, { status: "found", arxivId, method: "semanticscholar-batch" });
+					} else {
+						results.set(doi, { status: "not_found", method: "semanticscholar-batch" });
+					}
+				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				if (options.signal?.aborted) {
+					for (const doi of remoteDois.slice(offset)) {
+						results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
+					}
+					break;
+				}
+				if (isTransientS2BatchError(error)) {
+					fallbackDois = remoteDois.slice(offset);
+					fallbackErrorMessage = message;
+					break;
+				}
+				for (const doi of chunk) {
+					results.set(doi, { status: "error", method: "semanticscholar-batch", error: message });
+				}
 			}
 		}
 	}
 	if (fallbackDois.length > 0) {
-		await resolveDoisViaOpenAlexBatch(fallbackDois, fallbackErrorMessage, results, options.signal);
+		await resolveDoisViaOpenAlexBatch(
+			fallbackDois,
+			fallbackErrorMessage,
+			results,
+			options.signal,
+			options.openAlexCheckedDois,
+		);
 	}
 	return results;
 }
