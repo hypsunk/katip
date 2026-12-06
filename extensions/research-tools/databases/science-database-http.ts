@@ -68,10 +68,12 @@ export function setSemanticScholarRetryForTests(options: SemanticScholarRetryOpt
 
 const semanticScholarPacer = createRequestPacer();
 
+const S2_APPLY_FOR_KEY_RE = /\bapply\s+for\s+a\s+key\b/i;
+
 // Durum kodu taşıyan istek hatası: 404 (kayıt yok) ile 429/5xx (servis sorunu)
 // ayrımı çağıranın kararıdır.
 export class ScienceDatabaseRequestError extends Error {
-	constructor(message: string, readonly status: number, readonly retryAfterMs?: number) {
+	constructor(message: string, readonly status: number, readonly retryAfterMs?: number, readonly sharedPoolHint?: boolean) {
 		super(message);
 	}
 }
@@ -463,19 +465,57 @@ export function isSemanticScholarCoolingDown(
 	}
 }
 
-function cooldownMessage(waitMs: number, apiKey: string | undefined): string {
+async function requestS2Json(
+	url: URL,
+	method: "GET" | "POST",
+	headers: Record<string, string>,
+	body: unknown,
+	checkSharedPoolHint: boolean,
+	signal?: AbortSignal,
+): Promise<unknown> {
+	const init: RequestInit =
+		method === "POST"
+			? { method: "POST", headers: { accept: "application/json", "content-type": "application/json", ...headers }, body: JSON.stringify(body), signal: requestSignal(signal) }
+			: { headers: { accept: "application/json", ...headers }, signal: requestSignal(signal) };
+	const response = await dbFetch(url, init);
+	if (!response.ok) {
+		let sharedPoolHint = false;
+		if (checkSharedPoolHint && response.status === 429 && typeof response.text === "function") {
+			const sample = (await response.text().catch(() => "")).slice(0, 512);
+			sharedPoolHint = S2_APPLY_FOR_KEY_RE.test(sample);
+		} else {
+			await response.body?.cancel().catch(() => {});
+		}
+		throw new ScienceDatabaseRequestError(
+			`${url.hostname} isteği başarısız: ${response.status} ${response.statusText}`,
+			response.status,
+			parseRetryAfterMs(response.headers.get("retry-after")),
+			sharedPoolHint || undefined,
+		);
+	}
+	return await response.json();
+}
+
+function cooldownMessage(waitMs: number, apiKey: string | undefined, sharedPoolHint = false): string {
 	const seconds = Math.ceil(waitMs / 1000);
+	const keyNote = apiKey && sharedPoolHint
+		? ' (sunucu "apply for a key" yanıtı verdi — SEMANTIC_SCHOLAR_API_KEY biçimini/etkinliğini doğrulayın)'
+		: "";
 	const hint = apiKey
 		? "Bekleyip yeniden deneyin veya openalex kaynağında arayın."
 		: `SEMANTIC_SCHOLAR_API_KEY ayarlayın (ücretsiz anahtar: ${SEMANTIC_SCHOLAR_KEY_URL}) veya openalex kaynağında arayın.`;
-	return `Semantic Scholar hız sınırı uyguladı (HTTP 429); sunucunun istediği bekleme dolmadı. Yaklaşık ${seconds} saniye sonra yeniden deneyin. ${hint}`;
+	return `Semantic Scholar hız sınırı uyguladı (HTTP 429)${keyNote}; sunucunun istediği bekleme dolmadı. Yaklaşık ${seconds} saniye sonra yeniden deneyin. ${hint}`;
 }
 
-function terminalRateLimitMessage(apiKey: string | undefined, attempts: number): string {
+function terminalRateLimitMessage(apiKey: string | undefined, attempts: number, sharedPoolHint = false): string {
 	const retries = Math.max(1, attempts - 1);
-	return apiKey
-		? `Semantic Scholar, ${retries} yeniden denemeden sonra bu API anahtarına hız sınırı uyguladı (HTTP 429). Bekleyip yeniden deneyin veya openalex kaynağında arayın.`
-		: `Semantic Scholar ortak anonim havuzuna ${retries} yeniden denemeden sonra hız sınırı uyguladı (HTTP 429). SEMANTIC_SCHOLAR_API_KEY ayarlayın (ücretsiz anahtar: ${SEMANTIC_SCHOLAR_KEY_URL}) veya openalex kaynağında arayın.`;
+	if (!apiKey) {
+		return `Semantic Scholar ortak anonim havuzuna ${retries} yeniden denemeden sonra hız sınırı uyguladı (HTTP 429). SEMANTIC_SCHOLAR_API_KEY ayarlayın (ücretsiz anahtar: ${SEMANTIC_SCHOLAR_KEY_URL}) veya openalex kaynağında arayın.`;
+	}
+	const keyNote = sharedPoolHint
+		? ' (sunucu "apply for a key" yanıtı verdi — SEMANTIC_SCHOLAR_API_KEY biçimini/etkinliğini doğrulayın)'
+		: "";
+	return `Semantic Scholar, ${retries} yeniden denemeden sonra bu API anahtarına hız sınırı uyguladı (HTTP 429)${keyNote}. Bekleyip yeniden deneyin veya openalex kaynağında arayın.`;
 }
 
 function resolveRetryConfig(options?: SemanticScholarRetryOptions): { maxAttempts: number; baseRetryDelayMs: number; maxRetryWaitMs: number } {
@@ -563,6 +603,7 @@ async function semanticScholarAttempts(
 	options?: SemanticScholarRetryOptions,
 ): Promise<unknown> {
 	const { maxAttempts, baseRetryDelayMs, maxRetryWaitMs } = resolveRetryConfig(options);
+	let sawSharedPoolHint = false;
 	for (let attempt = 0; ; attempt += 1) {
 		if (signal?.aborted) throw abortError(signal);
 		if (gate) {
@@ -602,6 +643,7 @@ async function semanticScholarAttempts(
 				throw new ScienceDatabaseRequestError("Semantic Scholar, SEMANTIC_SCHOLAR_API_KEY anahtarını reddetti (HTTP 403). Anahtarı kontrol edin veya ortak havuzu kullanmak için kaldırın; bu sırada openalex kaynağında arayın.", 403);
 			}
 			if (!(error instanceof ScienceDatabaseRequestError) || error.status !== 429) throw error;
+			if (error.sharedPoolHint) sawSharedPoolHint = true;
 			const jitterMs = baseRetryDelayMs > 0 ? Math.floor(Math.random() * (SEMANTIC_SCHOLAR_BACKOFF_JITTER_MS + 1)) : 0;
 			const backoffMs = Math.min(baseRetryDelayMs * (2 ** attempt) + jitterMs, maxRetryWaitMs);
 			const isTerminal = attempt >= maxAttempts - 1;
@@ -612,8 +654,8 @@ async function semanticScholarAttempts(
 			// Her 429, terminal olsa bile cooldown yayımlar: Retry-After yoksa terminal
 			// 429 uzun soğuma (30s anahtarlı / 60s anonim) yayımlayarak takip çağrılarını hızla durdurur.
 			if (gate && !gate.compromised()) publishCooldown(gate, retryAfterMs);
-			if (isTerminal) throw new ScienceDatabaseRequestError(terminalRateLimitMessage(apiKey, maxAttempts), 429, retryAfterMs);
-			if (retryAfterMs > maxRetryWaitMs) throw new ScienceDatabaseRequestError(cooldownMessage(retryAfterMs, apiKey), 429, retryAfterMs);
+			if (isTerminal) throw new ScienceDatabaseRequestError(terminalRateLimitMessage(apiKey, maxAttempts, sawSharedPoolHint), 429, retryAfterMs, sawSharedPoolHint || undefined);
+			if (retryAfterMs > maxRetryWaitMs) throw new ScienceDatabaseRequestError(cooldownMessage(retryAfterMs, apiKey, sawSharedPoolHint), 429, retryAfterMs, sawSharedPoolHint || undefined);
 			if (gate) continue;
 			await sleep(retryAfterMs, signal);
 		}
@@ -627,12 +669,13 @@ export async function fetchSemanticScholar(url: URL, signal?: AbortSignal, optio
 	if (signal?.aborted) throw abortError(signal);
 	const apiKey = readDatabaseEnv("SEMANTIC_SCHOLAR_API_KEY");
 	const headers: Record<string, string> = apiKey ? { "x-api-key": apiKey } : {};
+	const run = () => requestS2Json(url, "GET", headers, undefined, Boolean(apiKey), signal);
 	// KATIP_NO_REQUEST_PACING=1 ise tek env okumasıyla kuyruk ve dosya kilidi atlanır.
-	if (pacingDisabled()) return semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, undefined, signal, options);
+	if (pacingDisabled()) return semanticScholarAttempts(run, apiKey, undefined, signal, options);
 	return semanticScholarPacer(0, () => {
 		if (signal?.aborted) throw abortError(signal);
-		if (pacingDisabled()) return semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, undefined, signal, options);
-		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => fetchJson(url, headers, signal), apiKey, gate, signal, options), signal);
+		if (pacingDisabled()) return semanticScholarAttempts(run, apiKey, undefined, signal, options);
+		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(run, apiKey, gate, signal, options), signal);
 	});
 }
 
@@ -640,10 +683,11 @@ export async function postSemanticScholar(url: URL, body: unknown, signal?: Abor
 	if (signal?.aborted) throw abortError(signal);
 	const apiKey = readDatabaseEnv("SEMANTIC_SCHOLAR_API_KEY");
 	const headers: Record<string, string> = apiKey ? { "x-api-key": apiKey } : {};
-	if (pacingDisabled()) return semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, undefined, signal, options);
+	const run = () => requestS2Json(url, "POST", headers, body, Boolean(apiKey), signal);
+	if (pacingDisabled()) return semanticScholarAttempts(run, apiKey, undefined, signal, options);
 	return semanticScholarPacer(0, () => {
 		if (signal?.aborted) throw abortError(signal);
-		if (pacingDisabled()) return semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, undefined, signal, options);
-		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(() => postJson(url, body, headers, signal), apiKey, gate, signal, options), signal);
+		if (pacingDisabled()) return semanticScholarAttempts(run, apiKey, undefined, signal, options);
+		return withQuotaLock(quotaStatePath(apiKey), (gate) => semanticScholarAttempts(run, apiKey, gate, signal, options), signal);
 	});
 }
