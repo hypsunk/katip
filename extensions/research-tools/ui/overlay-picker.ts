@@ -232,8 +232,10 @@ function createPickerCore<T, R>(
 			return focusedValue;
 		},
 		set focused(value: boolean) {
+			if (focusedValue === value && searchInput.focused === value) return;
 			focusedValue = value;
 			searchInput.focused = value;
+			this.invalidate();
 		},
 		invalidate,
 		render(width: number): string[] {
@@ -521,8 +523,10 @@ export function createOverlayInputComponent(
 			return focusedValue;
 		},
 		set focused(value: boolean) {
+			if (focusedValue === value && input.focused === value) return;
 			focusedValue = value;
 			input.focused = value;
+			this.invalidate();
 		},
 		invalidate,
 		render(width: number): string[] {

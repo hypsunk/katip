@@ -14,14 +14,23 @@ type ModelRecord = {
 
 const PRO_CLASS_MODEL_PATTERN = /(?:^|[-_.:/])pro(?:$|[-_.:/])/i;
 
-// Pi catalogs these exact DeepSeek V4 Pro model IDs as ordinary open-weight
-// models, not premium service tiers. Keep this exception list exact: a broad
-// "Pro" bypass would also admit Gemini Pro, o1-pro, and future premium models.
-const NON_PREMIUM_PRO_MODEL_IDS = new Set([
-	"accounts/fireworks/models/deepseek-v4-pro",
-	"deepseek-ai/deepseek-v4-pro",
-	"deepseek/deepseek-v4-pro",
+// Pi catalogs these exact open-weight model leaf IDs with "pro" in their names
+// as ordinary models, not premium service tiers. Keep this exception list exact:
+// a broad "Pro" bypass would also admit Gemini Pro, o1-pro, and future premium models.
+const NON_PREMIUM_PRO_MODEL_LEAVES = new Set([
 	"deepseek-v4-pro",
+	"deepseek-v4-pro-0813",
+	"k3.1-pro",
+	"k3.1-pro-highspeed",
+	"kimi-k3.1-pro",
+	"kimi-k3.1-pro-highspeed",
+	"kimi-k3.1-pro:batch",
+	"kimi-k3p1-pro",
+	"kimi-k3p1-pro-us",
+	"kimi-k3p1-pro-ultrafast",
+	"mimo-v2.6-pro",
+	"mimo-v2.6-pro-rl",
+	"mimo-v2.6-pro-ultraspeed",
 ]);
 
 export type ProviderStatus = {
@@ -52,8 +61,10 @@ const PROVIDER_LABELS: Record<string, string> = {
 	"openai-codex": "OpenAI Codex",
 	openrouter: "OpenRouter",
 	google: "Google",
+	"google-vertex": "Google Vertex AI",
 	"google-gemini-cli": "Google Gemini CLI",
 	zai: "Z.AI / GLM",
+	"zai-coding-cn": "Z.AI / GLM Coding (Çin)",
 	minimax: "MiniMax",
 	"minimax-cn": "MiniMax (Çin)",
 	"github-copilot": "GitHub Copilot",
@@ -61,13 +72,33 @@ const PROVIDER_LABELS: Record<string, string> = {
 	opencode: "OpenCode",
 	"opencode-go": "OpenCode Go",
 	"kimi-coding": "Kimi / Moonshot",
+	moonshotai: "Moonshot AI",
+	"moonshotai-cn": "Moonshot AI (Çin)",
+	deepseek: "DeepSeek",
 	xai: "xAI",
 	groq: "Groq",
 	mistral: "Mistral",
 	cerebras: "Cerebras",
+	together: "Together AI",
+	fireworks: "Fireworks AI",
+	nvidia: "NVIDIA",
+	baseten: "Baseten",
 	huggingface: "Hugging Face",
 	"amazon-bedrock": "Amazon Bedrock",
 	azure: "Azure OpenAI",
+	"cloudflare-ai-gateway": "Cloudflare AI Gateway",
+	"cloudflare-workers-ai": "Cloudflare Workers AI",
+	meta: "Meta",
+	"ant-ling": "Ant Ling",
+	radius: "Radius",
+	xiaomi: "Xiaomi MiMo",
+	"xiaomi-token-plan-ams": "Xiaomi Token Plan (AMS)",
+	"xiaomi-token-plan-cn": "Xiaomi Token Plan (Çin)",
+	"xiaomi-token-plan-sgp": "Xiaomi Token Plan (SGP)",
+	"qwen-token-plan": "Qwen Token Plan",
+	"qwen-token-plan-cn": "Qwen Token Plan (Çin)",
+	"qwen-token-plan-individual": "Qwen Token Plan (Bireysel)",
+	"qwen-token-plan-individual-cn": "Qwen Token Plan (Bireysel, Çin)",
 	litellm: "LiteLLM Proxy",
 	magpie: "Magpie",
 };
@@ -126,30 +157,57 @@ const RESEARCH_MODEL_FAMILY_PREFERENCES: ResearchModelPreference[] = [
 		matches: (model) => model.provider === "github-copilot" && /^gpt-\d+(?:\.\d+)*(?:-.+)?$/i.test(model.id),
 		reason: "GitHub Copilot üzerinden kullanılabilen en yeni GPT modeli",
 	},
+	{
+		matches: (model) => model.provider === "google" && /^gemini-\d+(?:\.\d+)*(?:-.+)?$/i.test(model.id),
+		reason: "geniş kapsamlı araştırmalar için kimliği doğrulanmış en yeni Pro dışı Gemini modeli",
+	},
+	{
+		matches: (model) => model.provider === "google-vertex" && /^gemini-\d+(?:\.\d+)*(?:-.+)?$/i.test(model.id),
+		reason: "Google Vertex AI üzerinden kimliği doğrulanmış en yeni Pro dışı Gemini modeli",
+	},
 ];
 
 const RESEARCH_MODEL_FALLBACK_PREFERENCES: ResearchModelPreference[] = [
+	exactResearchModel("google/gemini-flash-latest", "geniş kapsamlı araştırmalar için kimliği doğrulanmış en yeni Pro dışı Gemini modeli"),
 	exactResearchModel("opencode/kimi-k3", "kodlama ve araştırma için iyi bir OpenCode Zen alternatifi"),
-	exactResearchModel("opencode/kimi-k2.7-code", "kodlama ve araştırma için iyi bir OpenCode Zen alternatifi"),
+	exactResearchModel("opencode/kimi-k3.1-pro", "kodlama ve araştırma için iyi bir OpenCode Zen alternatifi"),
 	exactResearchModel("opencode/minimax-m3", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Zen alternatifi"),
 	exactResearchModel("opencode/minimax-m2.7", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Zen alternatifi"),
 	exactResearchModel("opencode-go/kimi-k3", "kodlama ve araştırma için önerilen OpenCode Go modeli"),
-	exactResearchModel("opencode-go/kimi-k2.7-code", "kodlama ve araştırma için önerilen OpenCode Go modeli"),
+	exactResearchModel("opencode-go/kimi-k3.1-pro", "kodlama ve araştırma için önerilen OpenCode Go modeli"),
 	exactResearchModel("opencode-go/minimax-m3", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Go alternatifi"),
 	exactResearchModel("opencode-go/qwen4-max", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Go alternatifi"),
 	exactResearchModel("opencode-go/qwen3.8-max", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Go alternatifi"),
-	exactResearchModel("opencode-go/qwen3.7-max", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Go alternatifi"),
 	exactResearchModel("opencode-go/glm-5.4", "GLM destekli araştırmalar için iyi bir OpenCode Go alternatifi"),
+	exactResearchModel("opencode-go/glm-5.3", "GLM destekli araştırmalar için iyi bir OpenCode Go alternatifi"),
+	// Legacy OpenCode Go fallbacks kept strictly below Pi 1.8.0 IDs.
+	exactResearchModel("opencode-go/kimi-k2.7-code", "kodlama ve araştırma için önerilen OpenCode Go modeli"),
 	exactResearchModel("opencode-go/glm-5.1", "GLM destekli araştırmalar için iyi bir OpenCode Go alternatifi"),
 	exactResearchModel("opencode-go/minimax-m2.7", "MiniMax destekli araştırmalar için iyi bir OpenCode Go alternatifi"),
 	{
 		matches: (model) => model.provider === "openrouter" && /^openai\/gpt-\d+(?:\.\d+)*(?:-.+)?$/i.test(model.id),
 		reason: "doğrudan OpenAI erişimi olmadığında en yeni OpenRouter OpenAI GPT alternatifi",
 	},
+	exactResearchModel("zai/glm-5.4", "GLM destekli araştırmalar için önerilen en yeni Z.AI modeli"),
+	exactResearchModel("zai/glm-5.3", "GLM destekli araştırmalar için iyi bir Z.AI alternatifi"),
+	exactResearchModel("zai-coding-cn/glm-5.4", "GLM destekli araştırmalar için önerilen en yeni Z.AI Coding modeli"),
+	exactResearchModel("zai-coding-cn/glm-5.3", "GLM destekli araştırmalar için iyi bir Z.AI Coding alternatifi"),
+	exactResearchModel("xai/grok-4.7", "araştırma sentezi için önerilen en yeni xAI Grok modeli"),
+	exactResearchModel("xai/grok-4.6", "araştırma sentezi için iyi bir xAI Grok alternatifi"),
+	exactResearchModel("xai/grok-4.5", "araştırma sentezi için iyi bir xAI Grok alternatifi"),
+	exactResearchModel("moonshotai/kimi-k3", "kodlama ve araştırma için önerilen en yeni Moonshot AI modeli"),
+	exactResearchModel("moonshotai/kimi-k3.1-pro", "kodlama ve araştırma için iyi bir Moonshot AI alternatifi"),
+	exactResearchModel("moonshotai-cn/kimi-k3", "kodlama ve araştırma için önerilen en yeni Moonshot AI (Çin) modeli"),
+	exactResearchModel("moonshotai-cn/kimi-k3.1-pro", "kodlama ve araştırma için iyi bir Moonshot AI (Çin) alternatifi"),
 	exactResearchModel("minimax/MiniMax-M3", "kullanılabilir araştırma modeli MiniMax olduğunda iyi bir alternatif"),
 	exactResearchModel("minimax/MiniMax-M2.7", "kullanılabilir araştırma modeli MiniMax olduğunda iyi bir alternatif"),
 	exactResearchModel("minimax/MiniMax-M2.7-highspeed", "kullanılabilir araştırma modeli MiniMax olduğunda iyi bir alternatif"),
+	exactResearchModel("minimax-cn/MiniMax-M3", "kullanılabilir araştırma modeli MiniMax (Çin) olduğunda iyi bir alternatif"),
+	exactResearchModel("minimax-cn/MiniMax-M2.7", "kullanılabilir araştırma modeli MiniMax (Çin) olduğunda iyi bir alternatif"),
+	exactResearchModel("minimax-cn/MiniMax-M2.7-highspeed", "kullanılabilir araştırma modeli MiniMax (Çin) olduğunda iyi bir alternatif"),
 	exactResearchModel("kimi-coding/kimi-for-coding", "Kimi Coding Plan sabit kimliği; otomatik olarak arka uçtaki en yeni modele yönlendirilir"),
+	exactResearchModel("kimi-coding/k3", "kodlama ve araştırma için Kimi Coding Plan K3 modeli"),
+	exactResearchModel("kimi-coding/k3.1-pro", "kodlama ve araştırma için Kimi Coding Plan K3.1 Pro modeli"),
 	{
 		matches: (model) => model.provider === "magpie" && /^mistral\/deepseek-v4[.-]1-flash(?:$|[-_])/i.test(model.id),
 		reason: "Magpie yerel ağ geçidi üzerinden varsayılan DeepSeek V4.1 Flash modeli",
@@ -178,6 +236,7 @@ const PROVIDER_SORT_INDEX = new Map<string, number>(
 );
 
 const CLAUDE_FABLE_RE = /^claude-fable-/i;
+const OPENAI_GPT_CYBER_RE = /^(?:openai\/)?gpt-\d+(?:\.\d+)*-cyber(?:$|[-:])/i;
 const CLAUDE_FAMILY_RE = /^claude-(opus|sonnet)-(\d+(?:[.-]\d+)*)$/i;
 const OPENAI_GPT_RE = /^gpt-(\d+(?:\.\d+)*)(?:-(.+))?$/i;
 const OPENROUTER_OPENAI_GPT_RE = /^openai\/gpt-(\d+(?:\.\d+)*)(?:-(.+))?$/i;
@@ -246,10 +305,14 @@ function modelSpec(model: ModelRecord): string {
 	return `${model.provider}/${model.id}`;
 }
 
+function isExcludedFromAutoSelection(model: ModelRecord): boolean {
+	return CLAUDE_FABLE_RE.test(model.id) || OPENAI_GPT_CYBER_RE.test(model.id);
+}
+
 // Premium tiers stay selectable with --model or /model but are never picked
-// automatically: Pro-class models and Claude Fable (priced above Opus).
+// automatically: Pro-class models, Claude Fable, and GPT Cyber (priced well above standard tiers).
 function isPremiumModel(model: ModelRecord): boolean {
-	return isProClassModel(model) || CLAUDE_FABLE_RE.test(model.id);
+	return isProClassModel(model) || isExcludedFromAutoSelection(model);
 }
 
 export function choosePreferredModelRecord<T extends ModelRecord>(available: T[]): T | undefined {
@@ -281,10 +344,12 @@ export function isProClassModelSpec(spec: string | undefined): boolean {
 	const normalized = spec?.trim().replace(/^([^/:]+):(.+)$/, "$1/$2");
 	if (!normalized) return false;
 	const separatorIndex = normalized.indexOf("/");
+	const provider = separatorIndex === -1 ? "" : normalized.slice(0, separatorIndex);
 	const modelId = (separatorIndex === -1 ? normalized : normalized.slice(separatorIndex + 1)).toLowerCase();
-	// Evren's MiMo identifier names an open-weight model, not a premium tier.
-	if (normalized.toLowerCase() === "evren/mimo-v2.6-pro") return false;
-	if (NON_PREMIUM_PRO_MODEL_IDS.has(modelId)) {
+	const leafIndex = modelId.lastIndexOf("/");
+	const prefix = leafIndex === -1 ? "" : modelId.slice(0, leafIndex);
+	const leaf = leafIndex === -1 ? modelId : modelId.slice(leafIndex + 1);
+	if (!PRO_CLASS_MODEL_PATTERN.test(provider) && !PRO_CLASS_MODEL_PATTERN.test(prefix) && NON_PREMIUM_PRO_MODEL_LEAVES.has(leaf)) {
 		return false;
 	}
 	return PRO_CLASS_MODEL_PATTERN.test(normalized);
@@ -344,7 +409,7 @@ function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | 
 		}
 	}
 
-	if (model.provider === "google" || model.provider === "opencode") {
+	if (model.provider === "google" || model.provider === "google-vertex" || model.provider === "opencode") {
 		const google = GOOGLE_GEMINI_RE.exec(model.id);
 		if (google) {
 			const suffix = google[2]?.toLowerCase();
@@ -374,17 +439,21 @@ function parseClaudeVersion(rawVersion: string): { version: number[]; qualityRan
 
 function openAiGptQualityRank(suffix: string | undefined): number {
 	// Terra is OpenAI's standard tier (pi-web-access auto-selects the newest
-	// terra model too); Sol/Astra cost more and Luna is the small tier.
+	// terra model too); Sol is mid-tier, Astra costs more, Luna is the small tier,
+	// and Cyber is an expensive specialist tier excluded from auto-selection.
 	if (suffix === "terra") return 0;
 	if (!suffix) return 1;
-	if (suffix === "luna") return 9;
 	if (suffix === "chat-latest") return 2;
 	if (suffix === "codex-max") return 3;
 	if (suffix === "codex") return 4;
-	if (suffix === "codex-mini") return 8;
-	if (suffix === "mini") return 9;
-	if (suffix === "nano") return 10;
-	return 5;
+	if (suffix === "sol") return 5;
+	if (suffix === "astra") return 7;
+	if (suffix?.startsWith("astra-")) return 8;
+	if (suffix === "codex-mini") return 9;
+	if (suffix === "luna" || suffix === "mini") return 10;
+	if (suffix === "nano") return 11;
+	if (suffix === "cyber" || suffix?.startsWith("cyber-")) return 12;
+	return 6;
 }
 
 function geminiQualityRank(suffix: string | undefined): number {
@@ -536,7 +605,7 @@ export function buildModelStatusSnapshotFromRecords(
 	const proClassAvailableCount = available.length - nonProEntries.length;
 	nonProEntries.sort(compareSortEntries);
 	const availableSpecs = nonProEntries.map((entry) => entry.spec);
-	const preferred = nonProEntries.find((entry) => !CLAUDE_FABLE_RE.test(entry.model.id))?.model;
+	const preferred = nonProEntries.find((entry) => !isExcludedFromAutoSelection(entry.model))?.model;
 	const nonProAvailable = nonProEntries.map((entry) => entry.model);
 	const recommended = preferred
 		? (() => {
