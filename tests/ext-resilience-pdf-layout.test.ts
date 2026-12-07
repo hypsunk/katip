@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -344,9 +344,11 @@ describe("pdf-layout-fallback", () => {
 					warnings: ["existing warning"],
 				},
 			});
+			const canonicalDir = realpathSync.native(dir);
+			const expectedOutputPath = join(canonicalDir, "parsed.md");
 			const firstDetails = first.details as Record<string, unknown>;
 			assert.equal(firstDetails.outputFormat, "markdown");
-			assert.equal(firstDetails.outputPath, join(dir, "parsed.md"));
+			assert.equal(firstDetails.outputPath, expectedOutputPath);
 			assert.equal(firstDetails.screenshotCount, 1);
 			assert.deepEqual(firstDetails.warnings, ["existing warning"]);
 			assert.equal(typeof firstDetails.totalChars, "number");
@@ -370,7 +372,8 @@ describe("pdf-layout-fallback", () => {
 				details: {},
 			});
 			const secondPath = (second.details as { outputPath: string }).outputPath;
-			assert.notEqual(secondPath, join(dir, "parsed.md"));
+			assert.equal(dirname(secondPath), canonicalDir);
+			assert.notEqual(secondPath, expectedOutputPath);
 			assert.match(basename(secondPath), /^parsed-layout-[0-9a-f]{8}\.md$/u);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
@@ -394,18 +397,28 @@ describe("pdf-layout-fallback", () => {
 			writeFileSync(f, "{}", "utf8");
 		}
 
+		const aliasHolder = mkdtempSync(join(tmpdir(), "katip-pdf-alias-"));
+		const tmpAlias = join(aliasHolder, "tmp-link");
 		const junctionDir = join(customTmp, "pi-document-parse-link");
 		const linkSubdir = join(validDir, "escape-sub");
 		const fileLink = join(validDir, "linked.json");
+		let hasTmpAlias = false;
 		let hasJunction = false;
 		let hasSubLink = false;
 		let hasFileLink = false;
+		try { symlinkSync(customTmp, tmpAlias, process.platform === "win32" ? "junction" : "dir"); hasTmpAlias = true; } catch {}
 		try { symlinkSync(outsideDir, junctionDir, process.platform === "win32" ? "junction" : "dir"); hasJunction = true; } catch {}
 		try { symlinkSync(outsideDir, linkSubdir, process.platform === "win32" ? "junction" : "dir"); hasSubLink = true; } catch {}
 		try { symlinkSync(outsideJson, fileLink, "file"); hasFileLink = true; } catch {}
 
 		try {
-			assert.ok(resolveSafeDocparserJsonPath(validJson, customTmp));
+			const canonicalValidJson = realpathSync.native(validJson);
+			assert.equal(resolveSafeDocparserJsonPath(validJson, customTmp), canonicalValidJson);
+			if (hasTmpAlias) {
+				const aliasedJson = join(tmpAlias, basename(validDir), "parsed.json");
+				assert.notEqual(aliasedJson, canonicalValidJson);
+				assert.equal(resolveSafeDocparserJsonPath(aliasedJson, tmpAlias), canonicalValidJson);
+			}
 			for (const bad of [
 				"relative/parsed.json",
 				`${validDir}/../${basename(validDir)}/parsed.json`,
@@ -446,6 +459,7 @@ describe("pdf-layout-fallback", () => {
 			assert.equal((res.details as { outputPath: string }).outputPath, bigJson);
 			assert.equal((res.details as { outputFormat: string }).outputFormat, "json");
 		} finally {
+			rmSync(aliasHolder, { recursive: true, force: true });
 			rmSync(customTmp, { recursive: true, force: true });
 			rmSync(outsideDir, { recursive: true, force: true });
 		}
