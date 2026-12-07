@@ -525,7 +525,7 @@ export function renderScrapeOutputs({
 		// alfabetik sıralı stillerde bile her kaydı özgün sırasıyla eşleştiririz.
 		const textById = new Map();
 		try {
-			const tagged = records.map((rec, idx) => ({ ...rec, citekey: `scrape-${idx}` }));
+			const tagged = records.map((rec, idx) => ({ ...rec, id: `scrape-${idx}`, citekey: `scrape-${idx}` }));
 			const batch = formatBibliography(tagged, { style: activeStyle, locale: activeLocale });
 			for (const entry of Array.isArray(batch?.entries) ? batch.entries : []) {
 				if (entry?.id && entry?.text) textById.set(entry.id, entry.text);

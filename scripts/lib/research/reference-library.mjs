@@ -944,15 +944,16 @@ function formatResolvedBracket(items, resolveKey, formatOpts) {
 	let anyResolved = false, allResolved = true, hasAffix = false;
 	for (const item of items) {
 		const hit = resolveKey(item.match[1]);
+		const suppressAuthor = item.match[0].trimStart().startsWith("-");
 		const { prefix, suffix } = extractCitationAffixes(item);
-		if (prefix || suffix) hasAffix = true;
+		if (prefix || suffix || (suppressAuthor && (style === "apa" || style === "isnad"))) hasAffix = true;
 		if (hit !== null) {
 			anyResolved = true;
-			const dedupeKey = `${hit.index}|${prefix}|${suffix}`;
+			const dedupeKey = `${hit.index}|${suppressAuthor ? 1 : 0}|${prefix}|${suffix}`;
 			if (!seenKeys.has(dedupeKey)) {
 				seenKeys.add(dedupeKey);
 				parts.push(attachAffixes(String(hit.index), prefix, suffix));
-				resolvedItems.push({ index: hit.index, entry: hit.entry, prefix, suffix });
+				resolvedItems.push({ index: hit.index, entry: hit.entry, prefix, suffix, suppressAuthor });
 			}
 		} else {
 			allResolved = false;
@@ -984,8 +985,8 @@ function formatResolvedBracket(items, resolveKey, formatOpts) {
 		const core = `(${rendered.join("; ")})`;
 		return allResolved ? core : `${core}; [${unresolvedSegs.join("; ")}]`;
 	}
-	const innerParts = resolvedItems.map(({ entry, prefix, suffix }) => {
-		const single = formatCitationCluster([entry], { style, locale });
+	const innerParts = resolvedItems.map(({ entry, prefix, suffix, suppressAuthor }) => {
+		const single = formatCitationCluster([entry], { style, locale, suppressAuthor });
 		const unwrapped = single.startsWith("(") && single.endsWith(")") ? single.slice(1, -1) : single;
 		return attachAffixes(unwrapped, prefix, suffix);
 	});
@@ -1033,7 +1034,10 @@ function replaceCitekeysInLine(line, resolveKey, formatOpts) {
 		const nextChar = closeIdx === -1 ? "" : line[closeIdx + 1];
 		const inner = closeIdx !== -1 && nextChar !== "(" && nextChar !== ":" ? line.slice(i + 1, closeIdx) : "";
 		if (inner && !inner.includes("[") && inner.includes("@")) {
-			const items = inner.split(";").map((seg) => ({ seg: seg.trim(), match: CITEKEY_SEG_RE.exec(seg) }));
+			const items = inner.split(";").map((seg) => {
+				const trimmed = seg.trim();
+				return { seg: trimmed, match: CITEKEY_SEG_RE.exec(trimmed) };
+			});
 			if (items.every((item) => item.match)) {
 				if (probeOnly) {
 					for (let k = 0; k < items.length; k += 1) resolveKey(items[k].match[1]);

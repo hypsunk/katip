@@ -9,10 +9,26 @@ export interface CslAuthorName {
 	family?: string;
 	given?: string;
 	literal?: string;
+	suffix?: string;
+	"non-dropping-particle"?: string;
+	"dropping-particle"?: string;
 }
+
+export type CslAuthorInput =
+	| string
+	| {
+		family?: string;
+		given?: string;
+		literal?: string;
+		name?: string;
+		suffix?: string;
+		"non-dropping-particle"?: string;
+		"dropping-particle"?: string;
+	};
 
 export interface CslDate {
 	"date-parts"?: (number | string)[][];
+	season?: number | string;
 	raw?: string;
 	literal?: string;
 }
@@ -22,8 +38,11 @@ export interface CslJsonItem {
 	type: string;
 	title: string;
 	author?: CslAuthorName[];
+	editor?: CslAuthorName[];
+	translator?: CslAuthorName[];
 	issued?: CslDate;
 	accessed?: CslDate;
+	status?: string;
 	"container-title"?: string;
 	publisher?: string;
 	"publisher-place"?: string;
@@ -31,6 +50,7 @@ export interface CslJsonItem {
 	genre?: string;
 	volume?: string;
 	issue?: string;
+	number?: string;
 	page?: string;
 	DOI?: string;
 	URL?: string;
@@ -44,11 +64,18 @@ export interface CslRecordInput {
 	citekey?: string | null;
 	"citation-key"?: string | null;
 	title?: string | null;
-	authors?: readonly (string | { family?: string; given?: string; literal?: string; name?: string })[] | null;
-	author?: readonly (string | { family?: string; given?: string; literal?: string; name?: string })[] | null;
+	authors?: readonly CslAuthorInput[] | null;
+	author?: readonly CslAuthorInput[] | null;
+	editors?: readonly CslAuthorInput[] | null;
+	editor?: readonly CslAuthorInput[] | null;
+	translators?: readonly CslAuthorInput[] | null;
+	translator?: readonly CslAuthorInput[] | null;
 	year?: number | string | null;
 	issued?: CslDate | null;
 	accessed?: CslDate | string | null;
+	status?: string | null;
+	isPreprint?: boolean | null;
+	"reviewed-title"?: string | null;
 	venue?: string | null;
 	journal?: string | null;
 	"container-title"?: string | null;
@@ -83,6 +110,7 @@ export interface FormatCitationClusterOptions {
 	style?: string | null;
 	locale?: string | null;
 	indexMap?: CitationIndexMap | null;
+	suppressAuthor?: boolean;
 }
 
 export interface FormatBibliographyOptions {
@@ -110,7 +138,7 @@ export declare function normalizeCitationStyle(raw?: string | null, fallback?: C
 export declare function normalizeCslLocale(raw?: string | null): CslLocale;
 
 export declare function parseCslAuthorName(
-	raw: string | { family?: string; given?: string; literal?: string; name?: string } | null | undefined,
+	raw: CslAuthorInput | null | undefined,
 ): CslAuthorName | null;
 
 export declare function recordToCslItem(record: CslRecordInput, id?: string): CslJsonItem;
