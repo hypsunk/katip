@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import JSZip from "jszip";
+import { loadZip, TestZip } from "./helpers/zip-test.js";
 
 import {
 	createBlindReviewIr,
@@ -81,7 +81,7 @@ function createSampleIr(overrides: Partial<DocxIr> = {}): DocxIr {
 }
 
 async function createTempDocxWithMetadata(dir: string): Promise<string> {
-	const zip = new JSZip();
+	const zip = new TestZip();
 	zip.file(
 		"[Content_Types].xml",
 		'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>',
@@ -294,7 +294,7 @@ test("stripDocxCoreMetadata: strips core.xml and app.xml identity tags atomicall
 		["Company", "Manager", "cp:keywords", "cp:lastModifiedBy", "dc:creator", "dc:description"].sort(),
 	);
 
-	const zip = await JSZip.loadAsync(readFileSync(docxPath));
+	const zip = loadZip(readFileSync(docxPath));
 	const coreXml = await zip.file("docProps/core.xml")!.async("string");
 	const appXml = await zip.file("docProps/app.xml")!.async("string");
 

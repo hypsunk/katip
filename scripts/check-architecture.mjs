@@ -284,8 +284,12 @@ for (const file of files) {
 			failures.push(`${rel}: yok-tez/kaeu eklentisi saf Node.js kalmalıdır (child_process yasak)`);
 		}
 
+		if (specifier === "jszip" || specifier.startsWith("jszip/")) {
+			failures.push(`${rel}: jszip yasak; src/docx/zip-fast veya fflate kullanın`);
+		}
+
 		if ((rel === "extensions/docx-export.ts" || rel.startsWith("extensions/docx-export/")) &&
-			(specifier === "docx" || specifier === "jszip" || specifier.startsWith("docx/") || specifier.startsWith("jszip/"))) {
+			(specifier === "docx" || specifier === "fflate" || specifier.startsWith("docx/") || specifier.startsWith("fflate/"))) {
 			failures.push(`${rel}: DOCX mantığı src/docx/ altındadır; uzantıda doğrudan "${specifier}" içe aktarmayın`);
 		}
 

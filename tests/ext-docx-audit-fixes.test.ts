@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import { registerHelpCommand } from "../extensions/research-tools/commands/help.js";
 import { registerInitCommand, registerOutputsCommand } from "../extensions/research-tools/commands/project.js";
@@ -47,7 +47,7 @@ function makeTempDir(prefix: string): string {
 }
 
 async function readDocxPlainText(docxPath: string): Promise<string> {
-	const zip = await JSZip.loadAsync(readFileSync(docxPath));
+	const zip = loadZip(readFileSync(docxPath));
 	const xml = await zip.file("word/document.xml")!.async("string");
 	return xml
 		.replace(/<[^>]+>/gu, " ")

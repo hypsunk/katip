@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { crc32, deflateRawSync } from "node:zlib";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import { isFigureOrCaptionStart } from "../src/docx/figures.js";
 import { postProcessDocxBuffer, validateDocxBuffer } from "../src/docx/ooxml.js";
@@ -262,7 +262,7 @@ describe("v1 bugfix regressions: DOCX pipeline (BUG-DOCX-1..12)", () => {
 			const freshBytes = readFileSync(prismaPath);
 			assert.ok(freshBytes.length > stalePng.length, "dergipark should regenerate fresh PRISMA PNG");
 
-			const yokZip = await JSZip.loadAsync(readFileSync(join(dir, "outputs", "prisma-race-yok-tez.docx")));
+			const yokZip = loadZip(readFileSync(join(dir, "outputs", "prisma-race-yok-tez.docx")));
 			const mediaEntry = Object.keys(yokZip.files).find((k) => k.startsWith("word/media/"));
 			assert.ok(mediaEntry, "yok-tez DOCX should embed PRISMA media");
 			const embedded = await yokZip.file(mediaEntry)!.async("nodebuffer");
@@ -429,13 +429,13 @@ describe("v1 bugfix regressions: DOCX pipeline (BUG-DOCX-1..12)", () => {
 		}
 	});
 
-	it("BUG-DOCX-8: zip-fast handles trailing bytes via JSZip fallback, filters DOS 0x10 dirs, and guards 32-bit offsets", async () => {
+	it("BUG-DOCX-8: zip-fast handles trailing bytes via fflate fallback, filters DOS 0x10 dirs, and guards 32-bit offsets", async () => {
 		const withTrailing = buildRawZip([{ name: "a.xml", data: "<ok/>" }], { suffix: Buffer.from("TRAILING") });
 		const readTrail = await readZipEntriesFast(withTrailing, ["a.xml"]);
 		assert.equal(readTrail.entries.get("a.xml"), "<ok/>");
 		const patchedTrail = await patchZipEntriesFast(withTrailing, new Map([["a.xml", () => "<ok2/>"]]));
 		assert.equal(patchedTrail.changed, true);
-		const jz = await JSZip.loadAsync(patchedTrail.buffer);
+		const jz = loadZip(patchedTrail.buffer);
 		assert.equal(await jz.file("a.xml")!.async("string"), "<ok2/>");
 
 		const withDosDir = buildRawZip([
@@ -503,5 +503,256 @@ describe("v1 bugfix regressions: DOCX pipeline (BUG-DOCX-1..12)", () => {
 		assert.equal(validation.hasUpdateFields, true);
 		const settings = (await readZipEntriesFast(patched.buffer, ["word/settings.xml"])).entries.get("word/settings.xml") ?? "";
 		assert.equal(settings.includes("</w:updateFields>"), false);
+	});
+
+	it("BUG-DOCX-13: zip-fast fflate fallback handles data descriptors, ZIP64, legacy non-UTF8 names, STORE/DEFLATE, and deterministic mtime", async () => {
+		// 1. Data descriptor (bit 3 = 0x0008, zeroed LFH crc/sizes, 16-byte DD after compressed payload) + STORE entry
+		const xmlPlain = Buffer.from("<doc>eski</doc>", "utf8");
+		const xmlComp = deflateRawSync(xmlPlain, { level: 6 });
+		const xmlCrc = crc32(xmlPlain) >>> 0;
+		const xmlName = Buffer.from("word/document.xml", "utf8");
+		const lfh1 = Buffer.alloc(30 + xmlName.length);
+		lfh1.writeUInt32LE(0x04034b50, 0);
+		lfh1.writeUInt16LE(20, 4);
+		lfh1.writeUInt16LE(0x0808, 6); // UTF-8 + data descriptor
+		lfh1.writeUInt16LE(8, 8);
+		lfh1.writeUInt16LE(xmlName.length, 26);
+		xmlName.copy(lfh1, 30);
+		const dd1 = Buffer.alloc(16);
+		dd1.writeUInt32LE(0x08074b50, 0);
+		dd1.writeUInt32LE(xmlCrc, 4);
+		dd1.writeUInt32LE(xmlComp.length, 8);
+		dd1.writeUInt32LE(xmlPlain.length, 12);
+
+		const binPlain = Buffer.from([1, 2, 3, 4, 5]);
+		const binCrc = crc32(binPlain) >>> 0;
+		const binName = Buffer.from("word/media/bin.dat", "utf8");
+		const lfh2Off = lfh1.length + xmlComp.length + dd1.length;
+		const lfh2 = Buffer.alloc(30 + binName.length);
+		lfh2.writeUInt32LE(0x04034b50, 0);
+		lfh2.writeUInt16LE(10, 4);
+		lfh2.writeUInt16LE(0x0800, 6);
+		lfh2.writeUInt16LE(0, 8); // STORE
+		lfh2.writeUInt32LE(binCrc, 14);
+		lfh2.writeUInt32LE(binPlain.length, 18);
+		lfh2.writeUInt32LE(binPlain.length, 22);
+		lfh2.writeUInt16LE(binName.length, 26);
+		binName.copy(lfh2, 30);
+
+		const cdOff = lfh2Off + lfh2.length + binPlain.length;
+		const cd1 = Buffer.alloc(46 + xmlName.length);
+		cd1.writeUInt32LE(0x02014b50, 0);
+		cd1.writeUInt16LE(20, 4);
+		cd1.writeUInt16LE(20, 6);
+		cd1.writeUInt16LE(0x0808, 8);
+		cd1.writeUInt16LE(8, 10);
+		cd1.writeUInt32LE(xmlCrc, 16);
+		cd1.writeUInt32LE(xmlComp.length, 20);
+		cd1.writeUInt32LE(xmlPlain.length, 24);
+		cd1.writeUInt16LE(xmlName.length, 28);
+		cd1.writeUInt32LE(0, 42);
+		xmlName.copy(cd1, 46);
+
+		const cd2 = Buffer.alloc(46 + binName.length);
+		cd2.writeUInt32LE(0x02014b50, 0);
+		cd2.writeUInt16LE(20, 4);
+		cd2.writeUInt16LE(10, 6);
+		cd2.writeUInt16LE(0x0800, 8);
+		cd2.writeUInt16LE(0, 10);
+		cd2.writeUInt32LE(binCrc, 16);
+		cd2.writeUInt32LE(binPlain.length, 20);
+		cd2.writeUInt32LE(binPlain.length, 24);
+		cd2.writeUInt16LE(binName.length, 28);
+		cd2.writeUInt32LE(lfh2Off, 42);
+		binName.copy(cd2, 46);
+
+		const eocd = Buffer.alloc(22);
+		eocd.writeUInt32LE(0x06054b50, 0);
+		eocd.writeUInt16LE(2, 8);
+		eocd.writeUInt16LE(2, 10);
+		eocd.writeUInt32LE(cd1.length + cd2.length, 12);
+		eocd.writeUInt32LE(cdOff, 16);
+		const ddZip = Buffer.concat([lfh1, xmlComp, dd1, lfh2, binPlain, cd1, cd2, eocd]);
+
+		const ddNoop = await patchZipEntriesFast(ddZip, new Map([["word/document.xml", (raw) => raw]]));
+		assert.equal(ddNoop.changed, false);
+		assert.equal(ddNoop.buffer, ddZip);
+
+		const ddPatchedA = await patchZipEntriesFast(
+			ddZip,
+			new Map([
+				["word/document.xml", () => "<doc>yeni</doc>"],
+				["word/settings.xml", () => "<settings/>"],
+			]),
+		);
+		const ddPatchedB = await patchZipEntriesFast(
+			ddZip,
+			new Map([
+				["word/document.xml", () => "<doc>yeni</doc>"],
+				["word/settings.xml", () => "<settings/>"],
+			]),
+		);
+		assert.equal(ddPatchedA.changed, true);
+		assert.equal(ddPatchedA.buffer.equals(ddPatchedB.buffer), true, "fflate fallback output must be byte-deterministic");
+		assert.equal(ddPatchedA.buffer.readUInt16LE(12), 0x0021, "DOS date must be 1980-01-01 (0x0021)");
+		const ddZipLoaded = loadZip(ddPatchedA.buffer);
+		assert.equal(ddZipLoaded.file("word/document.xml")?.text(), "<doc>yeni</doc>");
+		assert.equal(ddZipLoaded.file("word/settings.xml")?.text(), "<settings/>");
+		assert.equal(ddZipLoaded.file("word/media/bin.dat")?.buffer().equals(binPlain), true);
+
+		// 2. ZIP64 archive (ZIP64 EOCD + Locator + 0x0001 extra field)
+		const z64Plain = Buffer.from("<z64/>", "utf8");
+		const z64Comp = deflateRawSync(z64Plain, { level: 6 });
+		const z64Crc = crc32(z64Plain) >>> 0;
+		const z64Name = Buffer.from("a.xml", "utf8");
+		const z64Lfh = Buffer.alloc(30 + z64Name.length);
+		z64Lfh.writeUInt32LE(0x04034b50, 0);
+		z64Lfh.writeUInt16LE(45, 4);
+		z64Lfh.writeUInt16LE(0x0800, 6);
+		z64Lfh.writeUInt16LE(8, 8);
+		z64Lfh.writeUInt32LE(z64Crc, 14);
+		z64Lfh.writeUInt32LE(z64Comp.length, 18);
+		z64Lfh.writeUInt32LE(z64Plain.length, 22);
+		z64Lfh.writeUInt16LE(z64Name.length, 26);
+		z64Name.copy(z64Lfh, 30);
+
+		const z64Extra = Buffer.alloc(28);
+		z64Extra.writeUInt16LE(0x0001, 0);
+		z64Extra.writeUInt16LE(24, 2);
+		z64Extra.writeBigUInt64LE(BigInt(z64Plain.length), 4);
+		z64Extra.writeBigUInt64LE(BigInt(z64Comp.length), 12);
+		z64Extra.writeBigUInt64LE(0n, 20);
+
+		const z64CdOff = z64Lfh.length + z64Comp.length;
+		const z64Cd = Buffer.alloc(46 + z64Name.length + z64Extra.length);
+		z64Cd.writeUInt32LE(0x02014b50, 0);
+		z64Cd.writeUInt16LE(45, 4);
+		z64Cd.writeUInt16LE(45, 6);
+		z64Cd.writeUInt16LE(0x0800, 8);
+		z64Cd.writeUInt16LE(8, 10);
+		z64Cd.writeUInt32LE(z64Crc, 16);
+		z64Cd.writeUInt32LE(0xffffffff, 20);
+		z64Cd.writeUInt32LE(0xffffffff, 24);
+		z64Cd.writeUInt16LE(z64Name.length, 28);
+		z64Cd.writeUInt16LE(z64Extra.length, 30);
+		z64Cd.writeUInt32LE(0xffffffff, 42);
+		z64Name.copy(z64Cd, 46);
+		z64Extra.copy(z64Cd, 46 + z64Name.length);
+
+		const z64EocdOff = z64CdOff + z64Cd.length;
+		const z64Eocd = Buffer.alloc(56);
+		z64Eocd.writeUInt32LE(0x06064b50, 0);
+		z64Eocd.writeBigUInt64LE(44n, 4);
+		z64Eocd.writeUInt16LE(45, 12);
+		z64Eocd.writeUInt16LE(45, 14);
+		z64Eocd.writeBigUInt64LE(1n, 24);
+		z64Eocd.writeBigUInt64LE(1n, 32);
+		z64Eocd.writeBigUInt64LE(BigInt(z64Cd.length), 40);
+		z64Eocd.writeBigUInt64LE(BigInt(z64CdOff), 48);
+
+		const z64Loc = Buffer.alloc(20);
+		z64Loc.writeUInt32LE(0x07064b50, 0);
+		z64Loc.writeBigUInt64LE(BigInt(z64EocdOff), 8);
+		z64Loc.writeUInt32LE(1, 16);
+
+		const stdEocd = Buffer.alloc(22);
+		stdEocd.writeUInt32LE(0x06054b50, 0);
+		stdEocd.writeUInt16LE(0xffff, 8);
+		stdEocd.writeUInt16LE(0xffff, 10);
+		stdEocd.writeUInt32LE(0xffffffff, 12);
+		stdEocd.writeUInt32LE(0xffffffff, 16);
+		const zip64Buf = Buffer.concat([z64Lfh, z64Comp, z64Cd, z64Eocd, z64Loc, stdEocd]);
+
+		const z64Read = await readZipEntriesFast(zip64Buf, ["a.xml"]);
+		assert.equal(z64Read.entries.get("a.xml"), "<z64/>");
+		const z64Patched = await patchZipEntriesFast(zip64Buf, new Map([["a.xml", () => "<z64-ok/>"]]));
+		assert.equal(z64Patched.changed, true);
+		assert.equal((await readZipEntriesFast(z64Patched.buffer, ["a.xml"])).entries.get("a.xml"), "<z64-ok/>");
+
+		// 3. Legacy non-UTF8 (CP437/Latin-1, UTF-8 bit clear) filename + ASCII XML part
+		const legacyName = Buffer.from([0x66, 0x84, 0x2e, 0x74, 0x78, 0x74]);
+		const legPlain = Buffer.from("legacy", "utf8");
+		const legComp = deflateRawSync(legPlain, { level: 6 });
+		const legCrc = crc32(legPlain) >>> 0;
+		const legLfh = Buffer.alloc(30 + legacyName.length);
+		legLfh.writeUInt32LE(0x04034b50, 0);
+		legLfh.writeUInt16LE(20, 4);
+		legLfh.writeUInt16LE(0, 6); // UTF-8 bit clear
+		legLfh.writeUInt16LE(8, 8);
+		legLfh.writeUInt32LE(legCrc, 14);
+		legLfh.writeUInt32LE(legComp.length, 18);
+		legLfh.writeUInt32LE(legPlain.length, 22);
+		legLfh.writeUInt16LE(legacyName.length, 26);
+		legacyName.copy(legLfh, 30);
+		const legCd = Buffer.alloc(46 + legacyName.length);
+		legCd.writeUInt32LE(0x02014b50, 0);
+		legCd.writeUInt16LE(20, 4);
+		legCd.writeUInt16LE(20, 6);
+		legCd.writeUInt16LE(0, 8);
+		legCd.writeUInt16LE(8, 10);
+		legCd.writeUInt32LE(legCrc, 16);
+		legCd.writeUInt32LE(legComp.length, 20);
+		legCd.writeUInt32LE(legPlain.length, 24);
+		legCd.writeUInt16LE(legacyName.length, 28);
+		legCd.writeUInt32LE(0, 42);
+		legacyName.copy(legCd, 46);
+		const legEocd = Buffer.alloc(22);
+		legEocd.writeUInt32LE(0x06054b50, 0);
+		legEocd.writeUInt16LE(1, 8);
+		legEocd.writeUInt16LE(1, 10);
+		legEocd.writeUInt32LE(legCd.length, 12);
+		legEocd.writeUInt32LE(legLfh.length + legComp.length, 16);
+		const legacyZip = Buffer.concat([legLfh, legComp, legCd, legEocd]);
+
+		const legRead = await readZipEntriesFast(legacyZip, ["f\u0084.txt"]);
+		assert.equal(legRead.entries.get("f\u0084.txt"), "legacy");
+		const legPatched = await patchZipEntriesFast(legacyZip, new Map([["a.xml", () => "<added/>"]]));
+		assert.equal(legPatched.changed, true);
+		const legAfter = await readZipEntriesFast(legPatched.buffer, ["a.xml", "f\u0084.txt"]);
+		assert.equal(legAfter.entries.get("a.xml"), "<added/>");
+		assert.equal(legAfter.entries.get("f\u0084.txt"), "legacy");
+	});
+
+	it("BUG-DOCX-14: zip-fast enforces zip-slip traversal, zip-bomb size caps, CRC32, and encrypted guards on fast & fallback paths", async () => {
+		for (const badName of ["../evil.xml", "word/../../evil.xml", "/etc/passwd", "C:\\evil.xml", "__proto__"]) {
+			const stdBad = buildRawZip([{ name: badName, data: "<x/>" }]);
+			await assert.rejects(() => readZipEntriesFast(stdBad, [badName]), /Güvensiz ZIP girdi yolu/u);
+			const trailBad = buildRawZip([{ name: badName, data: "<x/>" }], { suffix: Buffer.from("TRAIL") });
+			await assert.rejects(() => readZipEntriesFast(trailBad, [badName]), /Güvensiz ZIP girdi yolu/u);
+		}
+		const cleanZip = buildRawZip([{ name: "a.xml", data: "<ok/>" }]);
+		await assert.rejects(
+			() => patchZipEntriesFast(cleanZip, new Map([["../escape.xml", () => "<x/>"]])),
+			/Güvensiz ZIP girdi yolu/u,
+		);
+
+		// Oversized uncompressed header (zip-bomb claim > 64 MiB) rejected on both fast & fallback paths
+		const bombStd = buildRawZip([{ name: "bomb.xml", data: "<ok/>" }]);
+		const cdIdx = bombStd.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+		bombStd.writeUInt32LE(70 * 1024 * 1024, cdIdx + 24);
+		await assert.rejects(() => readZipEntriesFast(bombStd, ["bomb.xml"]), /boyut sınırını aşıyor/u);
+		const bombFallback = Buffer.concat([bombStd, Buffer.from("TRAIL")]);
+		await assert.rejects(() => readZipEntriesFast(bombFallback, ["bomb.xml"]), /boyut sınırını aşıyor/u);
+
+		// Dishonest zip-bomb (header claims 5 bytes, deflate payload inflates to 4096 bytes) rejected on fast & fallback paths
+		const dishonestPlain = Buffer.alloc(4096, 0x41);
+		const dishonestZip = buildRawZip([{ name: "lie.xml", data: dishonestPlain }]);
+		const lieCdIdx = dishonestZip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+		dishonestZip.writeUInt32LE(5, lieCdIdx + 24);
+		await assert.rejects(() => readZipEntriesFast(dishonestZip, ["lie.xml"]));
+		const dishonestFallback = Buffer.concat([dishonestZip, Buffer.from("TRAIL")]);
+		await assert.rejects(() => readZipEntriesFast(dishonestFallback, ["lie.xml"]), /Corrupted ZIP entry CRC32|Corrupted ZIP entry size/u);
+
+		// Corrupted CRC32 rejected on fallback path
+		const badCrc = buildRawZip([{ name: "a.xml", data: "<ok/>" }], { suffix: Buffer.from("TRAIL") });
+		const badCdIdx = badCrc.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+		badCrc.writeUInt32LE((badCrc.readUInt32LE(badCdIdx + 16) ^ 0xffffffff) >>> 0, badCdIdx + 16);
+		await assert.rejects(() => readZipEntriesFast(badCrc, ["a.xml"]), /Corrupted ZIP entry CRC32/u);
+
+		// Encrypted ZIP flag rejected
+		const encZip = buildRawZip([{ name: "a.xml", data: "<ok/>" }]);
+		const encCdIdx = encZip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+		encZip.writeUInt16LE(encZip.readUInt16LE(encCdIdx + 8) | 0x0001, encCdIdx + 8);
+		await assert.rejects(() => readZipEntriesFast(encZip, ["a.xml"]), /Şifreli ZIP/u);
 	});
 });

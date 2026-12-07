@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { convertMillimetersToTwip } from "docx";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import { checkDergiparkRuntime } from "../src/docx/plugins/dergipark/index.js";
 import { detectDocxEngines, exportLiteraturDocx } from "../src/docx/registry.js";
@@ -16,7 +16,7 @@ const TINY_PNG_B64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 async function readZipEntry(docxPath: string, entryName: string): Promise<string> {
-	const zip = await JSZip.loadAsync(readFileSync(docxPath));
+	const zip = loadZip(readFileSync(docxPath));
 	const file = zip.file(entryName);
 	assert.ok(file, `${entryName} bulunamadı: ${docxPath}`);
 	return file.async("string");

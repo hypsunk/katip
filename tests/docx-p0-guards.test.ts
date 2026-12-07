@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Document, Packer, Paragraph } from "docx";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import { validateDocx } from "../src/docx/ooxml.js";
 import { parseKatipWorkspace, readValidatedMarkdown } from "../src/docx/parser.js";
@@ -14,7 +14,7 @@ import { exportYokTezDocx } from "../src/docx/plugins/yok-tez/index.js";
 const APP_ROOT = process.cwd();
 
 async function readDocxDocumentXml(docxPath: string): Promise<string> {
-	const zip = await JSZip.loadAsync(readFileSync(docxPath));
+	const zip = loadZip(readFileSync(docxPath));
 	const docFile = zip.file("word/document.xml");
 	assert.ok(docFile, `word/document.xml bulunamadı: ${docxPath}`);
 	return docFile.async("string");

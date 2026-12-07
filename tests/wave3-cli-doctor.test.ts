@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import { cliCommandSections, extensionCommandSpecs } from "../metadata/commands.mjs";
 import {
@@ -173,7 +173,7 @@ test("katip arastirma teslim: --docx --profil --stil ile derinarastir autoOnDeli
 			runResearchCommand({ subcommand: "teslim", args: [slug1], cwd: workspace, settingsPath, appRoot: APP_ROOT }),
 		);
 		assert.equal(autoRes.code, 0, autoRes.stderr);
-		const autoDocx = await JSZip.loadAsync(readFileSync(join(workspace, "outputs", `${slug1}-yok-tez.docx`)));
+		const autoDocx = loadZip(readFileSync(join(workspace, "outputs", `${slug1}-yok-tez.docx`)));
 		const xml = await autoDocx.file("word/document.xml")!.async("string");
 		assert.ok(!/TEKNIKKAPSAM|Kapsam Tablosu/u.test(xml));
 		assert.ok(/Klinik Çalışma/u.test(xml));
