@@ -1,9 +1,28 @@
-// Gerçek CSL işlemcisi (@citation-js/core + @citation-js/plugin-csl) tabanlı
-// çevrimdışı atıf ve kaynakça biçimlendiricisi (APA 7, İSNAD 2, IEEE, numeric, Vancouver).
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { join } from "node:path";
-
+// Sıfır bağımlılıklı saf JavaScript (MIT) çevrimdışı atıf ve kaynakça biçimlendiricisi
+// (APA 7, İSNAD 2, IEEE, numeric, Vancouver — tr-TR ve en-US).
+import {
+	appendPunct,
+	capitalizeFirst,
+	cleanCslOutput,
+	formatMonthShortYear,
+	formatOrdinal,
+	formatPageRange,
+	formatTextDate,
+	formatYearOnly,
+	getLocale,
+	initializeGiven,
+	joinWithPunct,
+	NAME_PARTICLES,
+	NUMERIC_ONLY_RE,
+	pageLabel,
+	quoteText,
+	renderApaBibliography,
+	renderApaCitationCluster,
+	renderIsnadBibliography,
+	renderIsnadCitationCluster,
+	sanitizeItem,
+	titleCaseEn,
+} from "./csl-renderers.mjs";
 import { foldTurkish, normalizeDoi } from "./identity.mjs";
 import { ResearchError } from "./workspace.mjs";
 
@@ -20,18 +39,6 @@ const STYLE_ALIASES = new Map([
 	["vancouver", "vancouver"], ["vancover", "vancouver"], ["kaeu", "vancouver"],
 ]);
 
-const BUNDLED_STYLE_TEMPLATES = Object.freeze({
-	apa: { name: "katip-apa", file: "apa.csl" },
-	isnad: { name: "katip-isnad", file: "isnad.csl" },
-	ieee: { name: "katip-ieee", file: "ieee.csl" },
-	vancouver: { name: "katip-vancouver", file: "vancouver.csl" },
-});
-
-const BUNDLED_LOCALE_FILES = Object.freeze({
-	"tr-TR": "locales-tr-TR.xml",
-	"en-US": "locales-en-US.xml",
-});
-
 const VALID_CSL_TYPES = new Set([
 	"article", "article-journal", "article-magazine", "article-newspaper", "bill", "book",
 	"broadcast", "chapter", "classic", "collection", "dataset", "document", "entry",
@@ -45,18 +52,6 @@ const VALID_CSL_TYPES = new Set([
 const CORPORATE_AUTHOR_RE =
 	/(?<![\p{L}\p{N}_])(organization|organisation|consortium|collaboration|group|institute|university|ministry|association|committee|society|council|department|center|centre|agency|foundation|network|project|team|board|commission|authority|bank|bureau|academy|kurumu|bakanlığı|üniversitesi|derneği|grubu|enstitüsü|komisyonu|merkezi|vakfı|başkanlığı|müdürlüğü|teşkilatı|örgütü|birliği|meclisi|kurulu|tübitak|yök|tüik|who|unesco|oecd|unicef|ieee|acm)(?![\p{L}\p{N}_])/iu;
 
-const NAME_PARTICLES = new Set([
-	"van", "von", "de", "del", "della", "der", "den", "la", "le", "les",
-	"da", "das", "do", "dos", "di", "du", "ter", "ten", "te", "al", "el", "bin", "ibn",
-]);
-
-const HTML_ENTITY_MAP = {
-	"&amp;": "&", "&#38;": "&", "&lt;": "<", "&#60;": "<", "&gt;": ">", "&#62;": ">",
-	"&quot;": '"', "&#34;": '"', "&#39;": "'", "&#x27;": "'", "&apos;": "'",
-	"&nbsp;": " ", "&#160;": " ", "&#8211;": "\u2013", "&ndash;": "\u2013",
-	"&#8212;": "\u2014", "&mdash;": "\u2014",
-};
-
 const PUBLISHER_PRIMARY_TYPES = new Set(["thesis", "book", "report"]);
 const NEED_COLLAPSE_WS_RE = /[^\S ]| {2}/u;
 const WS_MULTI_RE = /\s+/gu;
@@ -67,8 +62,6 @@ const STYLE_SEP_RE = /[\s_]+/gu;
 const ISO_DATE_RE = /^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?/u;
 const PAGE_DASH_RE = /--+/gu;
 const PAGE_DUP_RE = /^([^\s\u2013-]+)[\u2013-]\1$/u;
-const HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*(?:\s+[^<>]*)?\/?>/giu;
-const HTML_ENTITY_RE = /&(?:amp|lt|gt|quot|apos|nbsp|ndash|mdash);|&#(?:38|60|62|34|39|160|8211|8212|x27);/giu;
 const TYPE_CONF_RE = /(inproceedings|proceedings|conference|symposium|workshop|meeting\s*paper|speech)/u;
 const TYPE_THESIS_RE = /(?:(?<![\p{L}\p{N}_])(?:thesis|tezi?)(?![\p{L}\p{N}_])|phdthesis|mastersthesis|dissertation|yuksek lisans|tipta uzmanlik|doktora)/u;
 const TYPE_CASE_REVIEW_RE = /(case[\s-]*report|book[\s-]*review|review[\s-]*book)/u;
@@ -85,7 +78,6 @@ const VENUE_ZENODO_RE = /(zenodo|datacite)/u;
 const CSL_LRU_LIMIT = 2048;
 const clusterLru = new Map();
 const singleRefLru = new Map();
-let cslRuntime = null;
 
 function lruGet(cache, key) {
 	const hit = cache.get(key);
@@ -102,42 +94,6 @@ function lruSet(cache, key, value) {
 		cache.delete(cache.keys().next().value);
 	}
 	cache.set(key, value);
-}
-
-function ensureCslAssetsRegistered(style, locale) {
-	if (!cslRuntime) {
-		const requireFromHere = createRequire(import.meta.url);
-		const { plugins } = requireFromHere("@citation-js/core");
-		requireFromHere("@citation-js/plugin-csl");
-		const config = plugins.config.get("@csl");
-		if (!config?.styles || !config?.locales) {
-			throw new ResearchError("E_CSL_INIT", "@citation-js/plugin-csl yapılandırması yüklenemedi.");
-		}
-		cslRuntime = {
-			outputFormat: plugins.output.format.bind(plugins.output),
-			config,
-			cslDir: join(import.meta.dirname, "csl"),
-			loadedStyles: new Set(),
-			loadedLocales: new Set(),
-		};
-	}
-	const styleKey = style === "numeric" ? "apa" : style;
-	const styleSpec = BUNDLED_STYLE_TEMPLATES[styleKey];
-	if (styleSpec && !cslRuntime.loadedStyles.has(styleKey)) {
-		if (!cslRuntime.config.styles.has(styleSpec.name)) {
-			cslRuntime.config.styles.add(styleSpec.name, readFileSync(join(cslRuntime.cslDir, styleSpec.file), "utf8"));
-		}
-		cslRuntime.loadedStyles.add(styleKey);
-	}
-	const localeFile = BUNDLED_LOCALE_FILES[locale];
-	if (localeFile && !cslRuntime.loadedLocales.has(locale)) {
-		const xml = readFileSync(join(cslRuntime.cslDir, localeFile), "utf8");
-		cslRuntime.config.locales.add(locale, xml);
-		const shortLang = locale.split("-")[0];
-		if (shortLang && !cslRuntime.config.locales.has(shortLang)) cslRuntime.config.locales.add(shortLang, xml);
-		cslRuntime.loadedLocales.add(locale);
-	}
-	return cslRuntime;
 }
 
 function cleanString(value) {
@@ -378,15 +334,6 @@ export function recordToCslItem(record, id) {
 	return item;
 }
 
-function cleanCslOutput(text) {
-	if (typeof text !== "string") return "";
-	let out = text;
-	if (out.includes("<")) out = out.replace(HTML_TAG_RE, "");
-	if (out.includes("&")) out = out.replace(HTML_ENTITY_RE, (e) => HTML_ENTITY_MAP[e.toLowerCase()] ?? e);
-	const trimmed = out.trim();
-	return NEED_COLLAPSE_WS_RE.test(trimmed) ? trimmed.replace(WS_MULTI_RE, " ") : trimmed;
-}
-
 function lookupIndex(indexMap, item, record) {
 	if (!indexMap || typeof indexMap !== "object") return null;
 	const isMap = indexMap instanceof Map;
@@ -541,6 +488,152 @@ function formatNumberedCslCluster(style, prepared, indexMap) {
 		: sortedNums.map((n) => `[${n}]`).join(", ");
 }
 
+const IEEE_ITALIC_TYPES = new Set(["bill", "book", "graphic", "legal_case", "legislation", "motion_picture", "song", "standard", "software"]);
+const IEEE_EDITION_TYPES = new Set(["bill", "book", "chapter", "graphic", "legal_case", "legislation", "motion_picture", "paper-conference", "report", "song"]);
+const IEEE_YEAR_ONLY_TYPES = new Set(["bill", "book", "chapter", "graphic", "legal_case", "legislation", "song", "thesis"]);
+const IEEE_BOOK_GROUP_TYPES = new Set(["bill", "book", "graphic", "legal_case", "legislation", "song"]);
+const IEEE_MAG_GROUP_TYPES = new Set(["article-magazine", "article-newspaper", "broadcast", "interview", "manuscript", "map", "patent", "personal_communication"]);
+
+function formatIeeeAuthorList(authors, loc) {
+	const formatted = authors.map((a) => (a.literal ? a.literal : a.family && a.given ? `${initializeGiven(a.given, true)} ${a.family}` : a.family || "")).filter(Boolean);
+	if (formatted.length <= 1) return formatted[0] ?? "";
+	if (formatted.length === 2) return `${formatted[0]} ${loc.and} ${formatted[1]}`;
+	if (formatted.length <= 6) return `${formatted.slice(0, -1).join(", ")}, ${loc.and} ${formatted[formatted.length - 1]}`;
+	return `${formatted[0]} ${loc.etAl}`;
+}
+
+function formatIeeeLocators(item, loc) {
+	const parts = [];
+	if (item.edition && IEEE_EDITION_TYPES.has(item.type)) {
+		parts.push(NUMERIC_ONLY_RE.test(item.edition)
+			? `${formatOrdinal(item.edition, loc)} ${loc.editionShort}`
+			: appendPunct(capitalizeFirst(item.edition, loc.code), ".", false));
+	}
+	if (item.volume) parts.push(`${loc.volumeShort} ${item.volume}`);
+	if (item.issue) parts.push(`${loc.issueShort} ${item.issue}`);
+	return parts.join(", ");
+}
+
+function formatIeeeIssued(item, loc) {
+	if (!item.issued) return "";
+	if (item.type === "article-journal" || item.type === "report" || item.type === "paper-conference") return formatMonthShortYear(item.issued, loc);
+	if (IEEE_YEAR_ONLY_TYPES.has(item.type)) return formatYearOnly(item.issued);
+	if (item.type === "motion_picture") return `(${formatTextDate(item.issued, loc, true)})`;
+	return formatTextDate(item.issued, loc, true);
+}
+
+function formatIeeeAccess(item, loc) {
+	const accLabel = capitalizeFirst(loc.accessed, loc.code);
+	const onlLabel = capitalizeFirst(loc.online, loc.code);
+	const availLabel = capitalizeFirst(loc.availableAt, loc.code);
+	if (item.type === "webpage" || item.type === "post" || item.type === "post-weblog") {
+		if (!item.URL) return "";
+		const bits = [item.accessed ? `${accLabel}: ${formatTextDate(item.accessed, loc, true)}` : "", `[${onlLabel}]`, `${availLabel}: ${item.URL}`].filter(Boolean);
+		return ` ${bits.join(". ")}`;
+	}
+	if (item.DOI) return ` doi: ${item.DOI}.`;
+	if (item.URL) {
+		const bits = [item.accessed ? `${accLabel}: ${formatTextDate(item.accessed, loc, true)}` : "", `[${onlLabel}]`].filter(Boolean);
+		return ` ${bits.join(". ")}. ${availLabel}: ${item.URL}`;
+	}
+	return "";
+}
+
+function formatIeeeEntry(item, loc, index) {
+	const piq = loc.punctuationInQuote;
+	const authStr = formatIeeeAuthorList(item.author.length > 0 ? item.author : item.editor, loc);
+	const prefix = authStr ? `[${index}] ${authStr}, ` : `[${index}] `;
+	const titlePart = IEEE_ITALIC_TYPES.has(item.type) ? item.title : quoteText(item.title, loc);
+	const locators = formatIeeeLocators(item, loc);
+	const pagePart = item.page ? `${pageLabel(item.page, loc)} ${formatPageRange(item.page, loc)}` : "";
+	const issued = formatIeeeIssued(item, loc);
+	const publisher = item.type !== "report" && IEEE_EDITION_TYPES.has(item.type)
+		? [item.publisherPlace, item.publisher].filter(Boolean).join(": ")
+		: [item.publisher, item.publisherPlace].filter(Boolean).join(", ");
+
+	let body;
+	if (item.type === "article-journal") {
+		body = appendPunct(joinWithPunct([titlePart, item.containerTitle, locators, pagePart, issued], ",", piq), item.DOI || item.URL ? "," : ".", piq);
+	} else if (item.type === "paper-conference" || item.type === "speech") {
+		body = appendPunct(joinWithPunct([titlePart, item.containerTitle ? `${loc.inTerm} ${item.containerTitle}` : "", publisher, issued, pagePart], ",", piq), ".", piq);
+	} else if (item.type === "chapter") {
+		body = appendPunct(joinWithPunct([titlePart, item.containerTitle ? `${loc.inTerm} ${item.containerTitle}` : "", locators, publisher, issued, pagePart], ",", piq), ".", piq);
+	} else if (item.type === "report") {
+		body = appendPunct(joinWithPunct([titlePart, publisher, item.genre, issued], ",", piq), ".", piq);
+	} else if (item.type === "thesis") {
+		body = appendPunct(joinWithPunct([titlePart, item.genre, publisher, issued], ",", piq), ".", piq);
+	} else if (item.type === "software") {
+		body = appendPunct(joinWithPunct([titlePart, issued ? `(${issued})` : "", item.genre, publisher], ".", piq), ".", piq);
+	} else if (item.type === "article") {
+		body = appendPunct(joinWithPunct([titlePart, issued, publisher], ",", piq), ".", piq);
+	} else if (item.type === "webpage" || item.type === "post" || item.type === "post-weblog") {
+		body = appendPunct(joinWithPunct([titlePart, item.containerTitle], ",", piq), ".", piq);
+	} else if (item.type === "standard") {
+		const geo = item.publisherPlace ? appendPunct(titleCaseEn(item.publisherPlace, loc.code), ".", false) : "";
+		body = appendPunct(joinWithPunct([titlePart, item.genre, geo, issued], ",", piq), ".", piq);
+	} else if (IEEE_BOOK_GROUP_TYPES.has(item.type)) {
+		body = appendPunct(joinWithPunct([joinWithPunct([titlePart, locators], ",", piq), joinWithPunct([publisher, issued, pagePart], ",", piq)], ".", piq), ".", piq);
+	} else if (IEEE_MAG_GROUP_TYPES.has(item.type)) {
+		body = appendPunct(joinWithPunct([titlePart, item.containerTitle, locators, publisher, pagePart, issued], ",", piq), ".", piq);
+	} else {
+		body = appendPunct(joinWithPunct([joinWithPunct([titlePart, item.containerTitle, locators], ",", piq), joinWithPunct([publisher, pagePart, issued], ",", piq)], ".", piq), ".", piq);
+	}
+	return `${prefix}${body}${formatIeeeAccess(item, loc)}`;
+}
+
+function formatVancouverEntry(item, loc, index) {
+	const piq = loc.punctuationInQuote;
+	const authors = item.author.length > 0 ? item.author : item.editor;
+	const formattedAuthors = authors.map((a) => (a.literal ? a.literal : a.family && a.given ? `${a.family} ${initializeGiven(a.given, false)}` : a.family || "")).filter(Boolean);
+	const authorPart = formattedAuthors.length <= 6
+		? formattedAuthors.join(", ")
+		: `${formattedAuthors.slice(0, 6).join(", ")}, ${loc.etAlVancouver}`;
+	const edition = item.edition ? (NUMERIC_ONLY_RE.test(item.edition) ? `${formatOrdinal(item.edition, loc)} ${loc.editionShort}` : item.edition) : "";
+	const publisher = [[item.publisherPlace, item.publisher].filter(Boolean).join(": "), formatYearOnly(item.issued)].filter(Boolean).join("; ");
+	const pagePart = item.page ? `${pageLabel(item.page, loc, true)} ${formatPageRange(item.page, loc)}` : "";
+
+	let parts;
+	if (item.type === "webpage" || item.type === "post" || item.type === "post-weblog") {
+		const acc = item.accessed ? `[${loc.accessedVancouver}: ${formatTextDate(item.accessed, loc)}]` : "";
+		parts = [authorPart, `${item.title} [${loc.internet}]`, [formatYearOnly(item.issued), acc].filter(Boolean).join(" ")];
+	} else if (item.type === "article-journal" || item.type === "article-magazine" || item.type === "article-newspaper" || item.type === "article") {
+		const year = formatYearOnly(item.issued);
+		const volIssue = `${item.volume}${item.issue ? `(${item.issue})` : ""}`;
+		const head = year ? (volIssue ? `${year};${volIssue}` : year) : volIssue;
+		const locator = item.page ? `${head}:${formatPageRange(item.page, loc)}` : head;
+		parts = [authorPart, item.title, item.containerTitle, locator];
+	} else if (item.type === "chapter") {
+		parts = [authorPart, item.title, item.containerTitle ? `${loc.inVancouver}: ${item.containerTitle}` : "", edition, publisher, pagePart];
+	} else if (item.type === "thesis") {
+		parts = [authorPart, item.genre ? `${item.title} [${item.genre}]` : item.title, publisher];
+	} else if (item.type === "book" || item.type === "report" || item.type === "standard" || item.type === "pamphlet") {
+		parts = [authorPart, item.title, edition, publisher];
+	} else if (item.type === "paper-conference") {
+		parts = [authorPart, item.title, item.containerTitle, publisher, pagePart];
+	} else {
+		parts = [authorPart, item.title, item.containerTitle, publisher];
+	}
+
+	const core = appendPunct(joinWithPunct(parts, ".", piq), ".", piq);
+	const isWeb = item.type === "webpage" || item.type === "post" || item.type === "post-weblog";
+	const access = isWeb
+		? (item.URL ? ` ${loc.availableAtVancouver}: ${item.URL}` : "")
+		: item.DOI ? ` doi:${item.DOI}` : (item.URL ? ` ${loc.availableAtVancouver}: ${item.URL}` : "");
+	return `${index}. ${core}${access}`;
+}
+
+function renderBibliographyByStyle(style, cslItems, locale, nosort) {
+	if (style === "apa") return renderApaBibliography(cslItems, locale, nosort);
+	if (style === "numeric") return renderApaBibliography(cslItems, locale, true);
+	if (style === "isnad") return renderIsnadBibliography(cslItems, locale, nosort);
+	const loc = getLocale(locale);
+	return cslItems.map((raw, idx) => {
+		const item = sanitizeItem(raw);
+		const text = style === "ieee" ? formatIeeeEntry(item, loc, idx + 1) : formatVancouverEntry(item, loc, idx + 1);
+		return { id: String(item.id), index: idx + 1, text };
+	});
+}
+
 /**
  * Bir veya birden fazla kaynak için seçili CSL stilinde metin içi atıf kümesi üretir.
  * Desteklenen stiller: `apa`, `isnad`, `ieee`, `numeric`, `vancouver`.
@@ -563,15 +656,10 @@ export function formatCitationCluster(items, options = {}) {
 	const cached = lruGet(clusterLru, cacheKey);
 	if (cached !== undefined) return cached;
 
-	const { outputFormat } = ensureCslAssetsRegistered(style, locale);
-	const formatted = cleanCslOutput(
-		outputFormat("citation", cslItems, {
-			template: BUNDLED_STYLE_TEMPLATES[style].name,
-			lang: locale,
-			format: "text",
-			entry: cslItems.map((item) => item.id),
-		}),
-	);
+	const raw = style === "isnad"
+		? renderIsnadCitationCluster(cslItems, locale)
+		: renderApaCitationCluster(cslItems, locale);
+	const formatted = cleanCslOutput(raw);
 	lruSet(clusterLru, cacheKey, formatted);
 	return formatted;
 }
@@ -599,18 +687,16 @@ export function formatBibliography(items, options = {}) {
 	const prepared = prepareCslItems(items);
 	if (prepared.length === 0) return { style, locale, entries: [], text: "" };
 
-	const { outputFormat } = ensureCslAssetsRegistered(style, locale);
 	const isAppearanceOrdered = style === "ieee" || style === "numeric" || style === "vancouver";
 	const ordered = isAppearanceOrdered ? orderByIndexMap(prepared, options?.indexMap) : prepared;
 	const cslItems = ordered.map((p) => p.csl);
-	const template = style === "numeric" ? BUNDLED_STYLE_TEMPLATES.apa.name : BUNDLED_STYLE_TEMPLATES[style].name;
 	const nosort = isAppearanceOrdered ? true : options?.nosort === true;
 
-	const pairs = outputFormat("bibliography", cslItems, { template, lang: locale, format: "text", asEntryArray: true, nosort });
-	const entries = pairs.map(([entryId, rawText], idx) => ({
-		id: String(entryId),
+	const rawEntries = renderBibliographyByStyle(style, cslItems, locale, nosort);
+	const entries = rawEntries.map((entry, idx) => ({
+		id: String(entry.id),
 		index: idx + 1,
-		text: cleanCslOutput(rawText),
+		text: cleanCslOutput(entry.text),
 	}));
 	const text =
 		style === "numeric"
@@ -632,12 +718,8 @@ export function formatSingleReference(entry, options = {}) {
 	const cached = lruGet(singleRefLru, cacheKey);
 	if (cached !== undefined) return cached;
 
-	const { outputFormat } = ensureCslAssetsRegistered(style, locale);
-	const template = style === "numeric" ? BUNDLED_STYLE_TEMPLATES.apa.name : BUNDLED_STYLE_TEMPLATES[style].name;
-	const isAppearanceOrdered = style === "ieee" || style === "numeric" || style === "vancouver";
-	const nosort = isAppearanceOrdered ? true : options?.nosort === true;
-	const pairs = outputFormat("bibliography", [cslItem], { template, lang: locale, format: "text", asEntryArray: true, nosort });
-	const formatted = pairs[0] ? cleanCslOutput(pairs[0][1]) : "";
+	const entries = renderBibliographyByStyle(style, [cslItem], locale, true);
+	const formatted = entries[0] ? cleanCslOutput(entries[0].text) : "";
 	lruSet(singleRefLru, cacheKey, formatted);
 	return formatted;
 }

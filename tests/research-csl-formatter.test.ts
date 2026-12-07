@@ -376,3 +376,197 @@ describe("csl-formatter: Türkçe karakterler, HTML temizliği ve sınır duruml
 		assert.equal(formatSingleReference(null as unknown as Record<string, never>), "");
 	});
 });
+
+describe("csl-formatter: tür kapsamı, çoklu yazar eşikleri ve ayrıştırma (disambiguation)", () => {
+	it("book, chapter, paper-conference, thesis, report, webpage, dataset ve software türlerini 4 stilde doğru biçimlendirir", () => {
+		const book = {
+			citekey: "karasar2020",
+			title: "Bilimsel Araştırma Yöntemi",
+			authors: ["Niyazi Karasar"],
+			year: 2020,
+			type: "book",
+			publisher: "Nobel Akademik Yayıncılık",
+			publisherPlace: "Ankara",
+			edition: "35",
+			doi: "10.1234/book.2020",
+		};
+		const chapter = {
+			citekey: "chap2023",
+			title: "Neural Scaling Laws",
+			authors: ["Jane Doe", "John Roe"],
+			year: 2023,
+			type: "chapter",
+			"container-title": "Handbook of Artificial Intelligence",
+			publisher: "Springer",
+			publisherPlace: "Berlin",
+			edition: "2",
+			volume: "3",
+			pages: "110-145",
+			doi: "10.1007/978-3-000-1",
+		};
+		const conf = {
+			citekey: "conf2024",
+			title: "Efficient Transformers for Turkish NLP",
+			authors: ["Ali Kaya", "Veli Demir"],
+			issued: { "date-parts": [[2024, 11]] },
+			type: "paper-conference",
+			"container-title": "Proceedings of EMNLP 2024",
+			publisher: "ACL",
+			publisherPlace: "Miami, FL",
+			pages: "200-212",
+		};
+		const thesisUrl = {
+			citekey: "tezurl2024",
+			title: "Deep Learning for Medical Imaging",
+			authors: ["Zeynep Arslan"],
+			year: 2024,
+			type: "thesis",
+			publisher: "Middle East Technical University",
+			publisherPlace: "Ankara",
+			genre: "Doctoral dissertation",
+			url: "https://open.metu.edu.tr/handle/12345",
+		};
+		const webpage = {
+			citekey: "web2024",
+			title: "Open Science Policy",
+			accessed: "2025-02-05",
+			type: "webpage",
+			"container-title": "UNESCO",
+			url: "https://unesco.org/open-science",
+		};
+		const dataset = {
+			citekey: "data2024",
+			title: "Turkish Corpus v2",
+			authors: ["Hasan Çelik"],
+			year: 2024,
+			type: "dataset",
+			publisher: "Zenodo",
+			doi: "10.5281/zenodo.12345",
+		};
+
+		assert.equal(
+			formatSingleReference(book, { style: "apa", locale: "tr-TR" }),
+			"Karasar, N. (2020). Bilimsel Araştırma Yöntemi (35. bs.). Nobel Akademik Yayıncılık. https://doi.org/10.1234/book.2020",
+		);
+		assert.equal(
+			formatSingleReference(book, { style: "apa", locale: "en-US" }),
+			"Karasar, N. (2020). Bilimsel Araştırma Yöntemi (35th ed.). Nobel Akademik Yayıncılık. https://doi.org/10.1234/book.2020",
+		);
+		assert.equal(
+			formatSingleReference(book, { style: "isnad", locale: "tr-TR" }),
+			"Karasar, Niyazi. Bilimsel Araştırma Yöntemi. Ankara: Nobel Akademik Yayıncılık, 35. Basım, 2020. https://doi.org/10.1234/book.2020",
+		);
+		assert.equal(
+			formatSingleReference(book, { style: "ieee", locale: "en-US" }),
+			"[1] N. Karasar, Bilimsel Araştırma Yöntemi, 35th ed. Ankara: Nobel Akademik Yayıncılık, 2020. doi: 10.1234/book.2020.",
+		);
+		assert.equal(
+			formatSingleReference(book, { style: "vancouver", locale: "tr-TR" }),
+			"1. Karasar N. Bilimsel Araştırma Yöntemi. 35. bs. Ankara: Nobel Akademik Yayıncılık; 2020. doi:10.1234/book.2020",
+		);
+
+		assert.equal(
+			formatSingleReference(chapter, { style: "apa", locale: "en-US" }),
+			"Doe, J., & Roe, J. (2023). Neural Scaling Laws. In Handbook of Artificial Intelligence (2nd ed., Vol. 3, pp. 110\u2013145). Springer. https://doi.org/10.1007/978-3-000-1",
+		);
+		assert.equal(
+			formatSingleReference(chapter, { style: "isnad", locale: "tr-TR" }),
+			"Doe, Jane - Roe, John. \u201CNeural Scaling Laws\u201D. Handbook of Artificial Intelligence. 3/110-145. Berlin: Springer, 2. Basım, 2023. https://doi.org/10.1007/978-3-000-1",
+		);
+		assert.equal(
+			formatSingleReference(conf, { style: "ieee", locale: "en-US" }),
+			"[1] A. Kaya and V. Demir, \u201CEfficient Transformers for Turkish NLP,\u201D in Proceedings of EMNLP 2024, Miami, FL: ACL, Nov. 2024, pp. 200\u2013212.",
+		);
+		assert.equal(
+			formatSingleReference(thesisUrl, { style: "apa", locale: "en-US" }),
+			"Arslan, Z. (2024). Deep Learning for Medical Imaging [Doctoral dissertation, Middle East Technical University]. https://open.metu.edu.tr/handle/12345",
+		);
+		assert.equal(
+			formatSingleReference(webpage, { style: "apa", locale: "tr-TR" }),
+			"Open Science Policy. (t.y.). UNESCO. Erişim 05 Şubat 2025, adresinden https://unesco.org/open-science",
+		);
+		assert.equal(
+			formatSingleReference(webpage, { style: "vancouver", locale: "tr-TR" }),
+			"1. Open Science Policy [Internet]. [Erişim Tarihi: 05 Şubat 2025]. Erişim Adresi: https://unesco.org/open-science",
+		);
+		assert.equal(
+			formatSingleReference(dataset, { style: "apa", locale: "tr-TR" }),
+			"Çelik, H. (2024). Turkish Corpus v2 [Veri kümesi]. Zenodo. https://doi.org/10.5281/zenodo.12345",
+		);
+	});
+
+	it("APA 7 yıl eki (a/b), aynı yazar yıl birleştirme, ön ad ayrıştırması, 21+ yazar üç nokta ve Türkçe sıralamayı uygular", () => {
+		const yA = { citekey: "y2024a", title: "Alpha Study", authors: ["Ahmet Yılmaz"], year: 2024, venue: "J A", type: "article-journal" };
+		const yB = { citekey: "y2024b", title: "Beta Study", authors: ["Ahmet Yılmaz"], year: 2024, venue: "J B", type: "article-journal" };
+		const yOld = { citekey: "y2022", title: "Earlier Study", authors: ["Ahmet Yılmaz"], year: 2022, venue: "J C", type: "article-journal" };
+		const yOther = { citekey: "my2024", title: "Other Author", authors: ["Mehmet Yılmaz"], year: 2024, venue: "J D", type: "article-journal" };
+
+		assert.equal(formatCitationCluster([yB, yA], { style: "apa", locale: "tr-TR" }), "(Yılmaz, 2024a, 2024b)");
+		assert.equal(formatCitationCluster([yA, yOld], { style: "apa", locale: "tr-TR" }), "(Yılmaz, 2022, 2024)");
+		assert.equal(formatCitationCluster([yA, yOther], { style: "apa", locale: "tr-TR" }), "(A. Yılmaz, 2024; M. Yılmaz, 2024)");
+
+		const bib = formatBibliography([yB, yA, yOld, yOther], { style: "apa", locale: "tr-TR" });
+		assert.deepEqual(bib.entries.map((e) => e.id), ["y2022", "y2024a", "y2024b", "my2024"]);
+		assert.match(bib.entries[1]!.text, /^Yılmaz, A\. \(2024a\)\./u);
+		assert.match(bib.entries[2]!.text, /^Yılmaz, A\. \(2024b\)\./u);
+		assert.match(bib.entries[3]!.text, /^Yılmaz, M\. \(2024\)\./u);
+
+		const twentyTwo = {
+			citekey: "many22",
+			title: "Large Consortium Paper",
+			authors: Array.from({ length: 22 }, (_, i) => `First${i + 1} Last${i + 1}`),
+			year: 2024,
+			venue: "Consortium J",
+			type: "article-journal",
+		};
+		assert.match(formatSingleReference(twentyTwo, { style: "apa", locale: "en-US" }), /Last19, F\., \u2026 Last22, F\. \(2024\)/u);
+		assert.match(formatSingleReference(twentyTwo, { style: "ieee", locale: "tr-TR" }), /^\[1\] F\. Last1 vd\.,/u);
+		assert.match(formatSingleReference(twentyTwo, { style: "ieee", locale: "en-US" }), /^\[1\] F\. Last1 et al\.,/u);
+
+		const trSort = formatBibliography(
+			[
+				{ citekey: "s2", title: "T", authors: ["Şamil Şahin"], year: 2024, venue: "V" },
+				{ citekey: "s1", title: "T", authors: ["Sami Say"], year: 2024, venue: "V" },
+				{ citekey: "i2", title: "T", authors: ["İsmail İşler"], year: 2024, venue: "V" },
+				{ citekey: "i1", title: "T", authors: ["Ilker Işık"], year: 2024, venue: "V" },
+				{ citekey: "c2", title: "T", authors: ["Çetin Çelik"], year: 2024, venue: "V" },
+				{ citekey: "c1", title: "T", authors: ["Can Celik"], year: 2024, venue: "V" },
+			],
+			{ style: "apa", locale: "tr-TR" },
+		);
+		assert.deepEqual(trSort.entries.map((e) => e.id), ["c1", "c2", "i1", "i2", "s1", "s2"]);
+	});
+
+	it("tireli adlar, parçacıklı soyadlar, soru/ünlem sonlu başlıklar ve Vancouver aralık daraltmayı doğru işler", () => {
+		const qPaper = {
+			citekey: "picard2022",
+			title: "Single Page Study with Question?",
+			authors: ["Jean-Luc Picard", "Johannes van der Waals"],
+			year: 2022,
+			venue: "Nature",
+			volume: "600",
+			pages: "42",
+			type: "article-journal",
+		};
+		assert.equal(
+			formatSingleReference(qPaper, { style: "apa", locale: "tr-TR" }),
+			"Picard, J.-L., & van der Waals, J. (2022). Single Page Study with Question? Nature, 600, 42.",
+		);
+		assert.equal(
+			formatSingleReference(qPaper, { style: "isnad", locale: "tr-TR" }),
+			"Picard, Jean-Luc - Waals, Johannes van der. \u201CSingle Page Study with Question?\u201D Nature 600 (2022), 42.",
+		);
+		assert.equal(
+			formatSingleReference(qPaper, { style: "ieee", locale: "en-US" }),
+			"[1] J.-L. Picard and J. van der Waals, \u201CSingle Page Study with Question?,\u201D Nature, vol. 600, p. 42, 2022.",
+		);
+		assert.equal(
+			formatSingleReference(qPaper, { style: "vancouver", locale: "en-US" }),
+			"1. Picard J-L, van der Waals J. Single Page Study with Question? Nature. 2022;600:42.",
+		);
+		assert.equal(
+			formatCitationCluster([SAMPLE_SINGLE, SAMPLE_TWO_AUTHORS, SAMPLE_THREE_AUTHORS], { style: "vancouver", locale: "tr-TR" }),
+			"(1\u20133)",
+		);
+	});
+});
