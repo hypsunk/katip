@@ -1,0 +1,489 @@
+name: npm Yayınlama (OIDC / NPM_TOKEN)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "İsteğe bağlı sürüm etiketi (ör. v1.0.5; boş bırakılırsa main dalı kullanılır)"
+        type: string
+        required: false
+        default: ""
+      dist_tag:
+        description: "npm dist-tag"
+        type: choice
+        required: false
+        default: latest
+        options:
+          - latest
+          - next
+      dry_run:
+        description: "Yalnızca simülasyon (npm publish --dry-run, kimlik doğrulama gerektirmez)"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+env:
+  PI_OFFLINE: "1"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+concurrency:
+  group: publish-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: npm paketi yayınla
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Tetikleyici ve girdileri doğrula
+        id: validate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          dist_re='^(latest|next)$'
+
+          if [ "$EVENT_NAME" = "release" ]; then
+            if [[ ! "$RELEASE_TAG" =~ $tag_re ]]; then
+              echo "::error::Geçersiz release etiketi: '$RELEASE_TAG' (beklenen: vX.Y.Z veya vX.Y.Z-prerelease)"
+              exit 1
+            fi
+            checkout_ref="refs/tags/${RELEASE_TAG}"
+            expected_tag="$RELEASE_TAG"
+            dist_tag="latest"
+            dry_run="false"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_TAG" ]; then
+              if [[ ! "$INPUT_TAG" =~ $tag_re ]]; then
+                echo "::error::Geçersiz tag girdisi: '$INPUT_TAG' (beklenen: vX.Y.Z veya vX.Y.Z-prerelease)"
+                exit 1
+              fi
+              checkout_ref="refs/tags/${INPUT_TAG}"
+              expected_tag="$INPUT_TAG"
+            else
+              checkout_ref="refs/heads/main"
+              expected_tag=""
+            fi
+
+            dist_tag="${INPUT_DIST_TAG:-latest}"
+            if [[ ! "$dist_tag" =~ $dist_re ]]; then
+              echo "::error::Geçersiz dist_tag girdisi: '$dist_tag' (izin verilenler: latest, next)"
+              exit 1
+            fi
+
+            dry_run="${INPUT_DRY_RUN:-false}"
+            if [ "$dry_run" != "true" ] && [ "$dry_run" != "false" ]; then
+              echo "::error::Geçersiz dry_run girdisi: '$dry_run' (beklenen: true veya false)"
+              exit 1
+            fi
+          else
+            echo "::error::Desteklenmeyen olay türü: '$EVENT_NAME'"
+            exit 1
+          fi
+
+          {
+            echo "checkout_ref=${checkout_ref}"
+            echo "expected_tag=${expected_tag}"
+            echo "dist_tag=${dist_tag}"
+            echo "dry_run=${dry_run}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Validated: event=${EVENT_NAME} checkout_ref=${checkout_ref} expected_tag=${expected_tag:-<main>} dist_tag=${dist_tag} dry_run=${dry_run}"
+
+      - name: Kaynağı al
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.validate.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: KATIP_HOME ortamını ayarla
+        run: echo "KATIP_HOME=${RUNNER_TEMP}/katip-home" >> "$GITHUB_ENV"
+
+      # registry-url kasıtlı olarak atlanır: actions/setup-node'un enjekte ettiği
+      # //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN} satırı boş token ile
+      # npm 11.x OIDC Trusted Publishing değişimini engelleyebilir.
+      - name: Node.js kur (.nvmrc)
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: npm CLI sürümünü doğrula (>= 11.5.1, OIDC)
+        run: |
+          set -euo pipefail
+          node_ver="$(node --version)"
+          npm_ver="$(npm --version)"
+          echo "Node: ${node_ver} | npm: ${npm_ver}"
+          NPM_VER="$npm_ver" node --input-type=module - <<'NODE'
+          const raw = (process.env.NPM_VER ?? "").trim();
+          const match = /^(\d+)\.(\d+)\.(\d+)/.exec(raw);
+          if (!match) {
+            console.error(`npm sürümü ayrıştırılamadı: ${raw}`);
+            process.exit(1);
+          }
+          const cur = match.slice(1, 4).map(Number);
+          const min = [11, 5, 1];
+          for (let i = 0; i < 3; i += 1) {
+            if (cur[i] > min[i]) process.exit(0);
+            if (cur[i] < min[i]) {
+              console.error(`OIDC Trusted Publishing için npm >= 11.5.1 gerekir; bulunan: ${raw}`);
+              process.exit(1);
+            }
+          }
+          NODE
+
+      - name: Paket kimliği ve etiket uyumunu denetle
+        id: meta
+        env:
+          EXPECTED_TAG: ${{ steps.validate.outputs.expected_tag }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import assert from "node:assert/strict";
+          import { appendFileSync, readFileSync } from "node:fs";
+
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          assert.equal(pkg.name, "@hypsunk/katip", `Beklenmeyen paket adı: ${pkg.name}`);
+          assert.notEqual(pkg.private, true, "package.json private: true olamaz");
+          assert.equal(pkg.publishConfig?.access, "public", "publishConfig.access public olmalıdır");
+          assert.equal(pkg.bin?.katip, "bin/katip.js", "bin.katip bin/katip.js olmalıdır");
+          assert.equal(
+            pkg.repository?.url,
+            "git+https://github.com/hypsunk/katip.git",
+            "repository.url provenance için git+https://github.com/hypsunk/katip.git olmalıdır",
+          );
+          assert.match(
+            String(pkg.version ?? ""),
+            /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/,
+            `Geçersiz package.json sürümü: ${pkg.version}`,
+          );
+
+          const expectedTag = process.env.EXPECTED_TAG ?? "";
+          if (expectedTag && expectedTag !== `v${pkg.version}`) {
+            throw new Error(
+              `Etiket / sürüm uyuşmazlığı: beklenen etiket '${expectedTag}', ancak package.json sürümü '${pkg.version}' (v${pkg.version})`,
+            );
+          }
+
+          const out = process.env.GITHUB_OUTPUT;
+          appendFileSync(out, `pkg_name=${pkg.name}\npkg_version=${pkg.version}\n`, "utf8");
+          console.log(`Manifest OK: ${pkg.name}@${pkg.version} (tag=${expectedTag || "<main>"})`);
+          NODE
+
+      - name: npm sürüm tekrar kontrolü (idempotency)
+        id: registry
+        env:
+          PKG_NAME: ${{ steps.meta.outputs.pkg_name }}
+          PKG_VERSION: ${{ steps.meta.outputs.pkg_version }}
+          DRY_RUN: ${{ steps.validate.outputs.dry_run }}
+          DIST_TAG: ${{ steps.validate.outputs.dist_tag }}
+          EXPECTED_TAG: ${{ steps.validate.outputs.expected_tag }}
+        run: |
+          set -euo pipefail
+          unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_USERCONFIG npm_config_userconfig
+          empty_npmrc="$(mktemp "${RUNNER_TEMP}/katip-view-npmrc.XXXXXX")"
+          chmod 0600 "$empty_npmrc"
+          trap 'rm -f "$empty_npmrc"' EXIT
+
+          set +e
+          view_out="$(NPM_CONFIG_USERCONFIG="$empty_npmrc" npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org --json 2>&1)"
+          view_rc=$?
+          set -e
+
+          already_published="false"
+          if [ "$view_rc" -eq 0 ]; then
+            matched="$(VIEW_OUT="$view_out" PKG_VERSION="$PKG_VERSION" node --input-type=module - <<'NODE'
+            const raw = (process.env.VIEW_OUT ?? "").trim();
+            if (!raw) {
+              console.log("no");
+              process.exit(0);
+            }
+            try {
+              const parsed = JSON.parse(raw);
+              console.log(parsed === process.env.PKG_VERSION ? "yes" : "no");
+            } catch {
+              console.log(raw.replace(/^"|"$/g, "") === process.env.PKG_VERSION ? "yes" : "no");
+            }
+          NODE
+            )"
+            if [ "$matched" = "yes" ]; then
+              already_published="true"
+            fi
+          elif echo "$view_out" | grep -Eq '"code"[[:space:]]*:[[:space:]]*"E404"|npm error code E404|npm ERR! code E404|404 Not Found|No match found for version'; then
+            already_published="false"
+          else
+            echo "::error::npm registry sorgusu beklenmeyen hata döndürdü (exit ${view_rc}):"
+            echo "$view_out"
+            exit "$view_rc"
+          fi
+
+          skip_publish="false"
+          if [ "$already_published" = "true" ] && [ "$DRY_RUN" != "true" ]; then
+            skip_publish="true"
+            checked_sha="$(git rev-parse --short HEAD)"
+            echo "::notice::${PKG_NAME}@${PKG_VERSION} zaten npm üzerinde yayımlı; tekrar yayınlama atlandı."
+            {
+              echo "## npm Yayınlama Özeti — Atlandı (Zaten Yayımlı)"
+              echo ""
+              echo "| Alan | Değer |"
+              echo "| :--- | :--- |"
+              echo "| Paket | \`${PKG_NAME}@${PKG_VERSION}\` |"
+              echo "| Etiket / Kaynak | \`${EXPECTED_TAG:-main}\` (\`${checked_sha}\`) |"
+              echo "| dist-tag | \`${DIST_TAG}\` |"
+              echo "| Durum | **Atlandı** — sürüm npm kayıt defterinde zaten mevcut |"
+              echo "| npm URL | https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION} |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          {
+            echo "already_published=${already_published}"
+            echo "skip_publish=${skip_publish}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Registry check: already_published=${already_published} skip_publish=${skip_publish}"
+
+      - name: Bağımlılıkları kur
+        if: steps.registry.outputs.skip_publish != 'true'
+        run: npm ci --no-audit --no-fund
+
+      - name: Derle (npm run build)
+        if: steps.registry.outputs.skip_publish != 'true'
+        run: npm run build
+
+      - name: Türleri denetle
+        if: steps.registry.outputs.skip_publish != 'true'
+        run: npm run typecheck
+
+      - name: Mimari sınırları denetle
+        if: steps.registry.outputs.skip_publish != 'true'
+        run: npm run architecture:check
+
+      - name: Gerçek Pi RPC komut kaydını denetle
+        if: steps.registry.outputs.skip_publish != 'true'
+        run: node scripts/check-pi-rpc.mjs
+
+      - name: Paketle, bütçe ve SHA-256 doğrula
+        id: pack
+        if: steps.registry.outputs.skip_publish != 'true'
+        run: |
+          set -euo pipefail
+          pack_dir="${RUNNER_TEMP}/katip-publish"
+          rm -rf "$pack_dir"
+          mkdir -p "$pack_dir"
+
+          # prepack (clean-publish-artifacts.mjs && npm run build) burada da doğrulanır.
+          npm pack --json --pack-destination "$pack_dir" > "${pack_dir}/pack.json"
+
+          meta_file="${pack_dir}/pack.json"
+          PACK_JSON="$meta_file" PACK_DIR="$pack_dir" node --input-type=module - <<'NODE'
+          import { appendFileSync, readFileSync, statSync } from "node:fs";
+          import { basename, resolve } from "node:path";
+
+          const source = readFileSync(process.env.PACK_JSON, "utf8");
+          let parsed;
+          for (let i = source.length - 1; i >= 0; i -= 1) {
+            if (source[i] !== "[" && source[i] !== "{") continue;
+            try {
+              parsed = JSON.parse(source.slice(i).trim());
+              break;
+            } catch {
+              continue;
+            }
+          }
+          if (!parsed) {
+            throw new Error("npm pack çıktısı geçerli JSON ile bitmiyor");
+          }
+          const entry = Array.isArray(parsed)
+            ? parsed[0]
+            : Object.hasOwn(parsed, "filename")
+              ? parsed
+              : Object.values(parsed)[0];
+          const filename = basename(String(entry?.filename ?? ""));
+          if (!filename.endsWith(".tgz")) {
+            throw new Error(`Geçersiz paket dosya adı: ${filename}`);
+          }
+          const tarballPath = resolve(process.env.PACK_DIR, filename);
+          const diskSize = statSync(tarballPath).size;
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          const budget = pkg.katipReleaseBudget ?? {};
+          const sizePct = budget.maxTarballBytes
+            ? ((diskSize / budget.maxTarballBytes) * 100).toFixed(1)
+            : "?";
+          const unpackedPct = budget.maxUnpackedBytes
+            ? ((Number(entry.unpackedSize) / budget.maxUnpackedBytes) * 100).toFixed(1)
+            : "?";
+          const fileCount = Array.isArray(entry.files)
+            ? entry.files.length
+            : Number(entry.entryCount ?? 0);
+
+          const out = process.env.GITHUB_OUTPUT;
+          appendFileSync(
+            out,
+            [
+              `tarball_name=${filename}`,
+              `tarball_path=${tarballPath}`,
+              `tarball_bytes=${diskSize}`,
+              `tarball_pct=${sizePct}`,
+              `unpacked_bytes=${Number(entry.unpackedSize)}`,
+              `unpacked_pct=${unpackedPct}`,
+              `file_count=${fileCount}`,
+              `max_tarball_bytes=${Number(budget.maxTarballBytes ?? 0)}`,
+              `max_unpacked_bytes=${Number(budget.maxUnpackedBytes ?? 0)}`,
+              `max_file_count=${Number(budget.maxFileCount ?? 0)}`,
+            ].join("\n") + "\n",
+            "utf8",
+          );
+          NODE
+
+          tarball_path="$(grep -E '^tarball_path=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
+          node scripts/verify-package-budget.mjs "$meta_file" "$tarball_path"
+          sha="$(sha256sum "$tarball_path" | awk '{print $1}')"
+          echo "tarball_sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Packed: ${tarball_path} | SHA-256: ${sha}"
+
+      - name: npm üzerine yayınla (dry-run / NPM_TOKEN / OIDC)
+        if: steps.registry.outputs.skip_publish != 'true'
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ steps.validate.outputs.dry_run }}
+          DIST_TAG: ${{ steps.validate.outputs.dist_tag }}
+          EXPECTED_TAG: ${{ steps.validate.outputs.expected_tag }}
+          PKG_NAME: ${{ steps.meta.outputs.pkg_name }}
+          PKG_VERSION: ${{ steps.meta.outputs.pkg_version }}
+          ALREADY_PUBLISHED: ${{ steps.registry.outputs.already_published }}
+          TARBALL: ${{ steps.pack.outputs.tarball_path }}
+          TARBALL_NAME: ${{ steps.pack.outputs.tarball_name }}
+          TARBALL_BYTES: ${{ steps.pack.outputs.tarball_bytes }}
+          TARBALL_PCT: ${{ steps.pack.outputs.tarball_pct }}
+          UNPACKED_BYTES: ${{ steps.pack.outputs.unpacked_bytes }}
+          UNPACKED_PCT: ${{ steps.pack.outputs.unpacked_pct }}
+          FILE_COUNT: ${{ steps.pack.outputs.file_count }}
+          MAX_TARBALL_BYTES: ${{ steps.pack.outputs.max_tarball_bytes }}
+          MAX_UNPACKED_BYTES: ${{ steps.pack.outputs.max_unpacked_bytes }}
+          MAX_FILE_COUNT: ${{ steps.pack.outputs.max_file_count }}
+          TARBALL_SHA256: ${{ steps.pack.outputs.tarball_sha256 }}
+        run: |
+          set -euo pipefail
+          tmp_npmrc="$(mktemp "${RUNNER_TEMP}/katip-npmrc.XXXXXX")"
+          pub_log="$(mktemp "${RUNNER_TEMP}/katip-publish-log.XXXXXX")"
+          chmod 0600 "$tmp_npmrc" "$pub_log"
+          trap 'rm -f "$tmp_npmrc" "$pub_log"' EXIT
+
+          checked_sha="$(git rev-parse --short HEAD)"
+
+          write_summary() {
+            local status_text="$1"
+            local auth_mode="$2"
+            {
+              echo "## npm Yayınlama Özeti — ${status_text}"
+              echo ""
+              echo "| Alan | Değer |"
+              echo "| :--- | :--- |"
+              echo "| Paket | \`${PKG_NAME}@${PKG_VERSION}\` |"
+              echo "| Etiket / Kaynak | \`${EXPECTED_TAG:-main}\` (\`${checked_sha}\`) |"
+              echo "| dist-tag | \`${DIST_TAG}\` |"
+              echo "| dry_run | \`${DRY_RUN}\` |"
+              echo "| Kimlik doğrulama | ${auth_mode} |"
+              echo "| Önceden yayımlı mı? | \`${ALREADY_PUBLISHED}\` |"
+              echo "| Arşiv | \`${TARBALL_NAME}\` |"
+              echo "| Arşiv boyutu | \`${TARBALL_BYTES} B\` / \`${MAX_TARBALL_BYTES} B\` (${TARBALL_PCT}%) |"
+              echo "| Açılmış boyut | \`${UNPACKED_BYTES} B\` / \`${MAX_UNPACKED_BYTES} B\` (${UNPACKED_PCT}%) |"
+              echo "| Dosya sayısı | \`${FILE_COUNT}\` / \`${MAX_FILE_COUNT}\` |"
+              echo "| SHA-256 | \`${TARBALL_SHA256}\` |"
+              echo "| npm URL | https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION} |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [ "$DRY_RUN" = "true" ]; then
+            auth_mode="dry-run (kimlik doğrulama yok)"
+            unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_USERCONFIG npm_config_userconfig
+            echo "Running npm publish --dry-run for ${TARBALL_NAME} (dist-tag=${DIST_TAG})..."
+            NPM_CONFIG_USERCONFIG="$tmp_npmrc" npm publish "$TARBALL" \
+              --registry https://registry.npmjs.org \
+              --access public \
+              --tag "$DIST_TAG" \
+              --dry-run
+            write_summary "Dry-Run Başarılı" "$auth_mode"
+          elif [ -n "${NPM_TOKEN:-}" ]; then
+            auth_mode="NPM_TOKEN secret fallback (\`--provenance\`)"
+            token="$NPM_TOKEN"
+            unset NPM_TOKEN NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG npm_config_userconfig
+            printf 'registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$tmp_npmrc"
+            echo "Publishing ${TARBALL_NAME} via NPM_TOKEN fallback with provenance (dist-tag=${DIST_TAG})..."
+            set +e
+            NODE_AUTH_TOKEN="$token" NPM_CONFIG_USERCONFIG="$tmp_npmrc" npm publish "$TARBALL" \
+              --registry https://registry.npmjs.org \
+              --access public \
+              --provenance \
+              --tag "$DIST_TAG" >"$pub_log" 2>&1
+            rc=$?
+            set -e
+            unset token
+            cat "$pub_log"
+            if [ "$rc" -ne 0 ]; then
+              write_summary "Başarısız (exit ${rc})" "$auth_mode"
+              if grep -Eq 'E401|E403|ENEEDAUTH|401 Unauthorized|403 Forbidden|Unable to authenticate|need auth' "$pub_log"; then
+                cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+
+          > [!WARNING]
+          > **Kimlik doğrulama hatası (`NPM_TOKEN`):** Depodaki `NPM_TOKEN` gizli anahtarı geçersiz, süresi dolmuş veya `@hypsunk/katip` için yayınlama iznine sahip değil. `NPM_TOKEN` anahtarını yenileyin veya kaldırıp https://www.npmjs.com/package/@hypsunk/katip/access üzerinden OIDC Trusted Publisher tanımlayın.
+          >
+          > **Auth failure (`NPM_TOKEN`):** The repository `NPM_TOKEN` secret is invalid, expired, or lacks publish access for `@hypsunk/katip`. Rotate it, or remove it and configure OIDC Trusted Publishing at https://www.npmjs.com/package/@hypsunk/katip/access.
+          EOF
+              fi
+              exit "$rc"
+            fi
+            write_summary "Yayımlandı" "$auth_mode"
+          else
+            auth_mode="OIDC Trusted Publishing (sıfır secret, \`--provenance\`)"
+            unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_USERCONFIG npm_config_userconfig
+            echo "Publishing ${TARBALL_NAME} via OIDC Trusted Publishing with provenance (dist-tag=${DIST_TAG})..."
+            set +e
+            NPM_CONFIG_USERCONFIG="$tmp_npmrc" npm publish "$TARBALL" \
+              --registry https://registry.npmjs.org \
+              --access public \
+              --provenance \
+              --tag "$DIST_TAG" >"$pub_log" 2>&1
+            rc=$?
+            set -e
+            cat "$pub_log"
+            if [ "$rc" -ne 0 ]; then
+              write_summary "Başarısız (exit ${rc})" "$auth_mode"
+              if grep -Eq 'E401|E403|ENEEDAUTH|401 Unauthorized|403 Forbidden|Unable to authenticate|need auth|E404' "$pub_log"; then
+                cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+
+          > [!IMPORTANT]
+          > **npm kimlik doğrulaması gerekli (OIDC / `NPM_TOKEN`):**
+          > - **Seçenek A — OIDC Trusted Publishing (önerilen, sıfır secret):** https://www.npmjs.com/package/@hypsunk/katip/access sayfasından **Trusted Publisher → GitHub Actions** ekleyin:
+          >   - Organization / user: `hypsunk`
+          >   - Repository: `katip`
+          >   - Workflow filename: `publish-npm.yml`
+          >   - Environment: *(boş bırakın / leave blank)*
+          > - **Seçenek B — Yedek gizli anahtar (`NPM_TOKEN`):** GitHub depo ayarlarında (*Settings → Secrets and variables → Actions*) granular publish yetkili `NPM_TOKEN` ekleyin.
+          >
+          > **npm authentication required (OIDC / `NPM_TOKEN`):** Configure GitHub Actions Trusted Publishing at https://www.npmjs.com/package/@hypsunk/katip/access (owner `hypsunk`, repo `katip`, workflow `publish-npm.yml`, environment blank), or add an `NPM_TOKEN` repository secret.
+          EOF
+              fi
+              exit "$rc"
+            fi
+            write_summary "Yayımlandı" "$auth_mode"
+          fi
+
+      - name: Geçici paket dosyalarını temizle
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/katip-publish"
