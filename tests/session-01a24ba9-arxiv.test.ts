@@ -4,7 +4,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { lock as lockFile } from "proper-lockfile";
+import { acquireFileLock } from "../extensions/research-tools/databases/fs-lock.js";
 
 import {
 	buildArxivNotFoundLogEntries,
@@ -221,7 +221,7 @@ describe("session 01a24ba9 arXiv DOI batch fallback & S2 429 hint regressions", 
 		mkdirSync(dirname(statePath), { recursive: true });
 		// Short cooldown (4s <= maxRetryWaitMs 8s) + held lock: without pre-check this would block/sleep.
 		writeFileSync(statePath, JSON.stringify({ lastStartedAt: Date.now(), cooldownUntil: Date.now() + 4_000 }), "utf8");
-		const release = await lockFile(statePath, { realpath: false, stale: 30_000 });
+		const release = await acquireFileLock(statePath, { staleMs: 30_000 });
 		try {
 			let s2Calls = 0;
 			let oaCalls = 0;

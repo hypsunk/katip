@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it, type TestContext } from "node:test";
-import { lock as lockFile } from "proper-lockfile";
+import { acquireFileLock } from "../extensions/research-tools/databases/fs-lock.js";
 
 import { INVENTORY_SCHEMA_VERSION, extractCanonicalRow, type CanonicalRecord, type QueryLogEntry, type ResearchInventory } from "../scripts/lib/research/index.mjs";
 import { fetchSemanticScholar, isSemanticScholarCoolingDown, ScienceDatabaseRequestError, SEMANTIC_SCHOLAR_TERMINAL_COOLDOWN_ANON_MS, SEMANTIC_SCHOLAR_TERMINAL_COOLDOWN_KEYED_MS } from "../extensions/research-tools/databases/science-database-http.js";
@@ -196,7 +196,7 @@ describe("S2 HTTP 429 & OpenAlex/Crossref fallback resilience", () => {
 		const statePath = s2StatePath(apiKey);
 		mkdirSync(dirname(statePath), { recursive: true });
 		writeFileSync(statePath, JSON.stringify({ lastStartedAt: 0, cooldownUntil: 0 }), "utf8");
-		const release = await lockFile(statePath, { realpath: false, stale: 30_000 });
+		const release = await acquireFileLock(statePath, { staleMs: 30_000 });
 		try {
 			const ac = new AbortController();
 			setTimeout(() => ac.abort(Object.assign(new Error("cancelled while waiting for lock"), { name: "AbortError" })), 60);
