@@ -206,10 +206,12 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 				return;
 			}
 			const next = await touchMtime(lockPath);
+			if (!compromised) {
+				state.ino = next.ino;
+				state.mtimeNs = next.mtimeNs;
+				lastBeatMono = performance.now();
+			}
 			if (released || compromised) return;
-			state.ino = next.ino;
-			state.mtimeNs = next.mtimeNs;
-			lastBeatMono = performance.now();
 		} catch (error) {
 			if (released || compromised) return;
 			const code = errorCode(error);

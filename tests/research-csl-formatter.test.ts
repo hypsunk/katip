@@ -569,4 +569,23 @@ describe("csl-formatter: tür kapsamı, çoklu yazar eşikleri ve ayrıştırma 
 			"(1\u20133)",
 		);
 	});
+
+	it("HTML etiket temizleyici kapanmamış büyük girdilerde doğrusal O(n) sürede çalışır (ReDoS koruması)", () => {
+		const startedAt = performance.now();
+		const formatted = formatSingleReference(
+			{
+				citekey: "redos2026",
+				title: `<i>Başlık</i> <a${" ".repeat(50_000)} son`,
+				authors: ["Ali Yılmaz"],
+				year: 2026,
+				venue: "Test Dergisi",
+				type: "article-journal",
+			},
+			{ style: "apa", locale: "tr-TR" },
+		);
+		const elapsedMs = performance.now() - startedAt;
+		assert.ok(elapsedMs < 150, `expected linear HTML sanitization (<150ms), took ${elapsedMs.toFixed(1)}ms`);
+		assert.ok(formatted.includes("Başlık"), "valid HTML tag content preserved");
+		assert.ok(!formatted.includes("<i>"), "valid HTML tags stripped");
+	});
 });

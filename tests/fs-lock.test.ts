@@ -142,4 +142,17 @@ describe("fs-lock pure node:fs atomic directory lock", () => {
 		}
 		assert.equal(existsSync(lockDir), false);
 	});
+
+	it("cleans up lock directory cleanly when release() overlaps an in-flight heartbeat", async (t) => {
+		const { dir, file, lockDir } = makeTarget("katip-fslock-beat-race-");
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+		for (let i = 0; i < 15; i += 1) {
+			const release = await acquireFileLock(file, { staleMs: 120, updateMs: 20 });
+			// Release right across the 20ms heartbeat boundary to stress mid-flight touchMtime vs release().
+			await new Promise((r) => setTimeout(r, 18 + (i % 6)));
+			await release();
+			assert.equal(existsSync(lockDir), false, `lock dir leaked after concurrent heartbeat/release on iteration ${i}`);
+		}
+	});
 });

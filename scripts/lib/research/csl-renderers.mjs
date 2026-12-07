@@ -18,7 +18,7 @@ const HTML_ENTITY_MAP = Object.freeze({
 	"&#8212;": "\u2014", "&mdash;": "\u2014",
 });
 
-const HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*(?:\s+[^<>]*)?\/?>/giu;
+const HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*(?:\s[^<>]*)?\/?>/giu;
 const HTML_ENTITY_RE = /&(?:amp|lt|gt|quot|apos|nbsp|ndash|mdash);|&#(?:38|60|62|34|39|160|8211|8212|x27);/giu;
 const NEED_COLLAPSE_WS_RE = /[^\S ]| {2}/u;
 const WS_MULTI_RE = /\s+/gu;

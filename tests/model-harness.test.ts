@@ -108,8 +108,8 @@ test("chooseRecommendedModel prefers the newest OpenAI GPT exposed by Pi", async
 
 	const recommendation = await chooseRecommendedModel(authPath);
 
-	// Pi 0.87.1 catalogs GPT-5.6 and GPT-6 tiers; Terra is the standard one.
-	assert.equal(recommendation?.spec, "openai/gpt-5.6-terra");
+	// Pi 1.8.0 catalogs GPT-5.6 through GPT-6.2 tiers; Terra is the standard one.
+	assert.equal(recommendation?.spec, "openai/gpt-6.1-terra");
 });
 
 test("explicit model selection accepts DeepSeek V4 Pro but rejects premium Pro tiers", () => {
@@ -298,7 +298,7 @@ test("chooseRecommendedModel prefers OpenCode Go Kimi when OpenCode Go is the au
 
 		const recommendation = await chooseRecommendedModel(authPath);
 
-		assert.equal(recommendation?.spec, "opencode-go/kimi-k2.7-code");
+		assert.equal(recommendation?.spec, "opencode-go/kimi-k3");
 	});
 });
 

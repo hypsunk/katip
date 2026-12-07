@@ -129,11 +129,17 @@ const RESEARCH_MODEL_FAMILY_PREFERENCES: ResearchModelPreference[] = [
 ];
 
 const RESEARCH_MODEL_FALLBACK_PREFERENCES: ResearchModelPreference[] = [
+	exactResearchModel("opencode/kimi-k3", "kodlama ve araştırma için iyi bir OpenCode Zen alternatifi"),
 	exactResearchModel("opencode/kimi-k2.7-code", "kodlama ve araştırma için iyi bir OpenCode Zen alternatifi"),
+	exactResearchModel("opencode/minimax-m3", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Zen alternatifi"),
 	exactResearchModel("opencode/minimax-m2.7", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Zen alternatifi"),
+	exactResearchModel("opencode-go/kimi-k3", "kodlama ve araştırma için önerilen OpenCode Go modeli"),
 	exactResearchModel("opencode-go/kimi-k2.7-code", "kodlama ve araştırma için önerilen OpenCode Go modeli"),
 	exactResearchModel("opencode-go/minimax-m3", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Go alternatifi"),
+	exactResearchModel("opencode-go/qwen4-max", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Go alternatifi"),
+	exactResearchModel("opencode-go/qwen3.8-max", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Go alternatifi"),
 	exactResearchModel("opencode-go/qwen3.7-max", "yoğun kaynak kullanımlı araştırmalar için iyi bir OpenCode Go alternatifi"),
+	exactResearchModel("opencode-go/glm-5.4", "GLM destekli araştırmalar için iyi bir OpenCode Go alternatifi"),
 	exactResearchModel("opencode-go/glm-5.1", "GLM destekli araştırmalar için iyi bir OpenCode Go alternatifi"),
 	exactResearchModel("opencode-go/minimax-m2.7", "MiniMax destekli araştırmalar için iyi bir OpenCode Go alternatifi"),
 	{
