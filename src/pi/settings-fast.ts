@@ -564,20 +564,23 @@ export function readModelsJsonFast(authPath: string): Record<string, unknown> | 
 }
 
 const PRO_CLASS_MODEL_PATTERN = /(?:^|[-_.:/])pro(?:$|[-_.:/])/i;
-const NON_PREMIUM_PRO_MODEL_IDS = new Set([
-	"accounts/fireworks/models/deepseek-v4-pro",
-	"deepseek-ai/deepseek-v4-pro",
-	"deepseek/deepseek-v4-pro",
-	"deepseek-v4-pro",
+const NON_PREMIUM_PRO_MODEL_LEAVES = new Set([
+	"deepseek-v4-pro", "deepseek-v4-pro-0813",
+	"k3.1-pro", "k3.1-pro-highspeed", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3.1-pro:batch",
+	"kimi-k3p1-pro", "kimi-k3p1-pro-us", "kimi-k3p1-pro-ultrafast",
+	"mimo-v2.6-pro", "mimo-v2.6-pro-rl", "mimo-v2.6-pro-ultraspeed",
 ]);
 
-function isProClassModelSpecFast(spec: string | undefined): boolean {
+export function isProClassModelSpecFast(spec: string | undefined): boolean {
 	const normalized = spec?.trim().replace(/^([^/:]+):(.+)$/, "$1/$2");
 	if (!normalized) return false;
 	const separatorIndex = normalized.indexOf("/");
+	const provider = separatorIndex === -1 ? "" : normalized.slice(0, separatorIndex);
 	const modelId = (separatorIndex === -1 ? normalized : normalized.slice(separatorIndex + 1)).toLowerCase();
-	if (normalized.toLowerCase() === "evren/mimo-v2.6-pro") return false;
-	if (NON_PREMIUM_PRO_MODEL_IDS.has(modelId)) return false;
+	const leafIndex = modelId.lastIndexOf("/");
+	const prefix = leafIndex === -1 ? "" : modelId.slice(0, leafIndex);
+	const leaf = leafIndex === -1 ? modelId : modelId.slice(leafIndex + 1);
+	if (!PRO_CLASS_MODEL_PATTERN.test(provider) && !PRO_CLASS_MODEL_PATTERN.test(prefix) && NON_PREMIUM_PRO_MODEL_LEAVES.has(leaf)) return false;
 	return PRO_CLASS_MODEL_PATTERN.test(normalized);
 }
 
@@ -667,7 +670,7 @@ function hasValidAuthEntry(entry: unknown, env: NodeJS.ProcessEnv): boolean {
 	return false;
 }
 
-// Pi 1.4.0 built-in providers shipping >=1 model (plus KATIP-registered `magpie`).
+// Pi 1.8.0 built-in providers shipping >=1 model (plus KATIP-registered `magpie`).
 // Unknown/deleted custom providers without an explicit `models[]` entry in `models.json`
 // must fall back to full `ModelRuntime` validation instead of skipping fail-closed gates.
 const KNOWN_BUILTIN_MODEL_PROVIDERS = new Set<string>([
@@ -702,6 +705,7 @@ const KNOWN_BUILTIN_MODEL_PROVIDERS = new Set<string>([
 	"qwen-token-plan",
 	"qwen-token-plan-cn",
 	"qwen-token-plan-individual",
+	"qwen-token-plan-individual-cn",
 	"radius",
 	"together",
 	"vercel-ai-gateway",
