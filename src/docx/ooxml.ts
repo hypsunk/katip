@@ -620,9 +620,11 @@ export async function validateDocxBuffer(buffer: Buffer): Promise<DocxValidation
 		const settingsObj: unknown = SETTINGS_PARSER.parse(settingsXml);
 		if (isXmlRecord(settingsObj) && isXmlRecord(settingsObj["w:settings"])) {
 			const uf = settingsObj["w:settings"]["w:updateFields"];
-			if (isXmlRecord(uf)) {
+			if (typeof uf === "string") {
+				hasUpdateFields = uf.trim() === "";
+			} else if (isXmlRecord(uf)) {
 				const val = uf["@_w:val"];
-				hasUpdateFields = val === undefined || val === "true" || val === "1";
+				hasUpdateFields = val === undefined || val === "true" || val === "1" || val === "on";
 			}
 		}
 	}

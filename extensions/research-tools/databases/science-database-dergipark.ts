@@ -261,7 +261,7 @@ async function fetchJson(url: URL, options: FetchJsonOptions = {}): Promise<Reco
 
 // ---- OAI-PMH (official channel) -------------------------------------------
 
-const oaiXmlParser = new XMLParser({ attributeNamePrefix: "@_", ignoreAttributes: false, parseTagValue: false, removeNSPrefix: true });
+const oaiXmlParser = new XMLParser({ attributeNamePrefix: "@_", htmlEntities: true, ignoreAttributes: false, parseTagValue: false, removeNSPrefix: true });
 
 // MODS is XML with attributes carrying the meaning (`type="doi"`, `type="volume"`),
 // and a leaf is either a plain string, a number, or an object whose text sits in

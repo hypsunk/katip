@@ -26,14 +26,16 @@ function assertSafeZipEntryName(name: string): void {
 		name.includes("\0") ||
 		name.startsWith("/") ||
 		name.startsWith("\\") ||
-		/^[a-zA-Z]:/.test(name) ||
-		PROTOTYPE_POLLUTION_KEYS.has(name)
+		/^[a-zA-Z]:/.test(name)
 	) {
 		throw new Error(`Güvensiz ZIP girdi yolu: ${name}`);
 	}
 	for (const seg of name.replaceAll("\\", "/").split("/")) {
 		if (seg === "..") {
 			throw new Error(`Güvensiz ZIP girdi yolu (path traversal): ${name}`);
+		}
+		if (PROTOTYPE_POLLUTION_KEYS.has(seg)) {
+			throw new Error(`Güvensiz ZIP girdi yolu: ${name}`);
 		}
 	}
 }
@@ -59,15 +61,59 @@ function hasNonAsciiByte(slice: Buffer): boolean {
 	return false;
 }
 
+function hasValidZip64At(buf: Buffer, eocdOff: number): boolean {
+	if (eocdOff < 20 || buf.readUInt32LE(eocdOff - 20) !== ZIP64_LOCATOR_SIG) return false;
+	const z64Off = Number(buf.readBigUInt64LE(eocdOff - 12));
+	if (!Number.isSafeInteger(z64Off) || z64Off < 0 || z64Off + 56 > eocdOff - 20) return false;
+	if (buf.readUInt32LE(z64Off) !== ZIP64_EOCD_SIG) return false;
+	const z64CdSize = Number(buf.readBigUInt64LE(z64Off + 40));
+	const z64CdOffset = Number(buf.readBigUInt64LE(z64Off + 48));
+	return Number.isSafeInteger(z64CdSize) && Number.isSafeInteger(z64CdOffset) && z64CdOffset + z64CdSize <= z64Off;
+}
+
 function findEocdOffset(buf: Buffer): number {
 	const minOff = Math.max(0, buf.length - 65557);
+	let looseNonEmpty = -1;
+	let emptyFallback = -1;
+	let exoticFallback = -1;
 	for (let i = buf.length - 22; i >= minOff; i -= 1) {
-		if (buf.readUInt32LE(i) === EOCD_SIG) {
-			const commentLen = buf.readUInt16LE(i + 20);
-			if (i + 22 + commentLen === buf.length) return i;
+		if (buf.readUInt32LE(i) !== EOCD_SIG) continue;
+		const commentLen = buf.readUInt16LE(i + 20);
+		if (i + 22 + commentLen !== buf.length) continue;
+		if (hasValidZip64At(buf, i)) return i;
+
+		const diskNo = buf.readUInt16LE(i + 4);
+		const cdDisk = buf.readUInt16LE(i + 6);
+		const diskEntries = buf.readUInt16LE(i + 8);
+		const cdCount = buf.readUInt16LE(i + 10);
+		const cdSize = buf.readUInt32LE(i + 12);
+		const cdOffset = buf.readUInt32LE(i + 16);
+		if (
+			diskNo !== 0 ||
+			cdDisk !== 0 ||
+			diskEntries !== cdCount ||
+			cdCount === 0xffff ||
+			cdSize === 0xffffffff ||
+			cdOffset === 0xffffffff
+		) {
+			if (exoticFallback === -1) exoticFallback = i;
+			continue;
+		}
+		if (cdCount > 0) {
+			if (cdSize >= 46 && cdOffset + cdSize <= i && buf.readUInt32LE(cdOffset) === CD_SIG) {
+				if (cdOffset + cdSize === i) return i;
+				if (looseNonEmpty === -1) looseNonEmpty = i;
+			}
+			continue;
+		}
+		if (cdSize === 0 && cdOffset <= i) {
+			if (i === 0) return i;
+			if (emptyFallback === -1 && cdOffset === i) emptyFallback = i;
 		}
 	}
-	return -1;
+	if (looseNonEmpty !== -1) return looseNonEmpty;
+	if (emptyFallback !== -1) return emptyFallback;
+	return exoticFallback;
 }
 
 /**
@@ -129,6 +175,7 @@ function parseStandardZip(buf: Buffer): CdEntry[] | null {
 			return null;
 		}
 		if (localOff + 30 > cdOffset || buf.readUInt32LE(localOff) !== LFH_SIG) return null;
+		if ((buf.readUInt16LE(localOff + 6) & FLAG_ENCRYPTED) !== 0) return null;
 		const lNameLen = buf.readUInt16LE(localOff + 26);
 		const lExtraLen = buf.readUInt16LE(localOff + 28);
 		const dataStart = localOff + 30 + lNameLen + lExtraLen;
@@ -149,33 +196,52 @@ function parseStandardZip(buf: Buffer): CdEntry[] | null {
 	return entries;
 }
 
-function inflateEntryUtf8(buf: Buffer, entry: CdEntry, totalBytes: { value: number }): string {
-	if (entry.uncompSize > MAX_ENTRY_UNCOMPRESSED_BYTES) {
-		throw new Error(`ZIP girdisi boyut sınırını aşıyor (${entry.name}: ${entry.uncompSize} bayt).`);
-	}
-	if (totalBytes.value + entry.uncompSize > MAX_TOTAL_UNCOMPRESSED_BYTES) {
-		throw new Error(`ZIP toplam açılmış boyut sınırını aşıyor (${entry.name}).`);
-	}
-	const raw = buf.subarray(entry.dataStart, entry.dataStart + entry.compSize);
-	const plain =
-		entry.method === METHOD_STORE
-			? raw
-			: inflateRawSync(raw, { maxOutputLength: Math.max(1, entry.uncompSize) });
-	if (plain.length !== entry.uncompSize) {
-		throw new Error(`Corrupted ZIP entry size for ${entry.name}`);
-	}
-	if ((crc32(plain) >>> 0) !== entry.crc) {
-		throw new Error(`Corrupted ZIP entry CRC32 for ${entry.name}`);
-	}
-	totalBytes.value += plain.length;
-	return plain.toString("utf8");
-}
-
-interface FallbackEntryMeta {
-	isDir: boolean;
+interface InflateMeta {
 	method: number;
 	crc: number;
+	compSize: number;
 	uncompSize: number;
+	dataStart: number;
+}
+
+function inflateEntryBytes(
+	buf: Buffer,
+	name: string,
+	entry: InflateMeta,
+	totalBytes: { value: number },
+): Buffer {
+	if (entry.uncompSize > MAX_ENTRY_UNCOMPRESSED_BYTES) {
+		throw new Error(`ZIP girdisi boyut sınırını aşıyor (${name}: ${entry.uncompSize} bayt).`);
+	}
+	if (totalBytes.value + entry.uncompSize > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+		throw new Error(`ZIP toplam açılmış boyut sınırını aşıyor (${name}).`);
+	}
+	const raw = buf.subarray(entry.dataStart, entry.dataStart + entry.compSize);
+	let plain: Buffer;
+	if (entry.method === METHOD_STORE) {
+		plain = raw;
+	} else {
+		try {
+			plain = inflateRawSync(raw, { maxOutputLength: Math.max(1, entry.uncompSize) });
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE") {
+				throw new Error(`Corrupted ZIP entry size for ${name}`, { cause: err });
+			}
+			throw err;
+		}
+	}
+	if (plain.length !== entry.uncompSize) {
+		throw new Error(`Corrupted ZIP entry size for ${name}`);
+	}
+	if ((crc32(plain) >>> 0) !== entry.crc) {
+		throw new Error(`Corrupted ZIP entry CRC32 for ${name}`);
+	}
+	totalBytes.value += plain.length;
+	return plain;
+}
+
+interface FallbackEntryMeta extends InflateMeta {
+	isDir: boolean;
 	hostOs: number;
 	extAttr: number;
 }
@@ -186,33 +252,33 @@ interface FallbackDirectory {
 }
 
 function findFallbackEocdOffset(buf: Buffer): number {
-	const minOff = Math.max(0, buf.length - 65558);
+	const minOff = Math.max(0, buf.length - 65557);
+	let looseNonEmpty = -1;
+	let emptyFallback = -1;
 	for (let i = buf.length - 22; i >= minOff; i -= 1) {
 		if (buf.readUInt32LE(i) !== EOCD_SIG) continue;
-		if (i >= 20 && buf.readUInt32LE(i - 20) === ZIP64_LOCATOR_SIG) {
-			const z64Off = Number(buf.readBigUInt64LE(i - 12));
-			if (
-				Number.isSafeInteger(z64Off) &&
-				z64Off >= 0 &&
-				z64Off + 56 <= i - 20 &&
-				buf.readUInt32LE(z64Off) === ZIP64_EOCD_SIG
-			) {
-				return i;
-			}
-		}
+		const commentLen = buf.readUInt16LE(i + 20);
+		if (i + 22 + commentLen > buf.length) continue;
+		if (hasValidZip64At(buf, i)) return i;
+
 		const diskNo = buf.readUInt16LE(i + 4);
 		const cdDisk = buf.readUInt16LE(i + 6);
 		const diskEntries = buf.readUInt16LE(i + 8);
 		const cdCount = buf.readUInt16LE(i + 10);
 		const cdSize = buf.readUInt32LE(i + 12);
 		const cdOffset = buf.readUInt32LE(i + 16);
-		if (diskNo === 0 && cdDisk === 0 && diskEntries === cdCount) {
-			if ((cdCount === 0 && cdSize === 0) || (cdOffset + 4 <= i && buf.readUInt32LE(cdOffset) === CD_SIG)) {
-				return i;
+		if (diskNo !== 0 || cdDisk !== 0 || diskEntries !== cdCount) continue;
+		if (cdCount > 0) {
+			if (cdSize >= 46 && cdOffset + cdSize <= i && buf.readUInt32LE(cdOffset) === CD_SIG) {
+				if (cdOffset + cdSize === i) return i;
+				if (looseNonEmpty === -1) looseNonEmpty = i;
 			}
+		} else if (cdSize === 0 && cdOffset <= i) {
+			if (i === 0) return i;
+			if (emptyFallback === -1 && cdOffset === i) emptyFallback = i;
 		}
 	}
-	return -1;
+	return looseNonEmpty !== -1 ? looseNonEmpty : emptyFallback;
 }
 
 function readZip64Extra(
@@ -265,41 +331,39 @@ function readZip64Extra(
 	throw new Error("Eksik ZIP64 ekstra alanı.");
 }
 
-function parseFallbackDirectory(
-	buf: Buffer,
-	decodeName: (dat: Uint8Array, latin1?: boolean) => string,
-): FallbackDirectory {
+function parseFallbackDirectory(buf: Buffer): FallbackDirectory {
 	const eocdOff = findFallbackEocdOffset(buf);
 	if (eocdOff === -1) {
 		throw new Error("Geçersiz ZIP: merkezi dizin sonu (EOCD) bulunamadı.");
 	}
+	const eocdCommentLen = buf.readUInt16LE(eocdOff + 20);
+	const eocdEnd = eocdOff + 22 + eocdCommentLen;
+	if (eocdEnd > buf.length) {
+		throw new Error("Geçersiz ZIP: EOCD yorum uzunluğu tampon sınırını aşıyor.");
+	}
 	let cdCount = buf.readUInt16LE(eocdOff + 10);
+	let cdSize = buf.readUInt32LE(eocdOff + 12);
 	let cdOffset = buf.readUInt32LE(eocdOff + 16);
-	let isZip64 = false;
+	let cdLimit = eocdOff;
 
-	if (eocdOff >= 20 && buf.readUInt32LE(eocdOff - 20) === ZIP64_LOCATOR_SIG) {
+	if (hasValidZip64At(buf, eocdOff)) {
 		const z64Off = Number(buf.readBigUInt64LE(eocdOff - 12));
-		if (
-			Number.isSafeInteger(z64Off) &&
-			z64Off >= 0 &&
-			z64Off + 56 <= eocdOff - 20 &&
-			buf.readUInt32LE(z64Off) === ZIP64_EOCD_SIG
-		) {
-			const diskNo = buf.readUInt32LE(z64Off + 16);
-			const cdDisk = buf.readUInt32LE(z64Off + 20);
-			const diskEntries = Number(buf.readBigUInt64LE(z64Off + 24));
-			const totalEntries = Number(buf.readBigUInt64LE(z64Off + 32));
-			const z64CdOffset = Number(buf.readBigUInt64LE(z64Off + 48));
-			if (diskNo !== 0 || cdDisk !== 0 || diskEntries !== totalEntries) {
-				throw new Error("Çok diskli ZIP64 arşivi desteklenmiyor.");
-			}
-			if (!Number.isSafeInteger(totalEntries) || !Number.isSafeInteger(z64CdOffset)) {
-				throw new Error("ZIP64 dizin meta verisi güvenli sınırı aşıyor.");
-			}
-			cdCount = totalEntries;
-			cdOffset = z64CdOffset;
-			isZip64 = true;
+		const diskNo = buf.readUInt32LE(z64Off + 16);
+		const cdDisk = buf.readUInt32LE(z64Off + 20);
+		const diskEntries = Number(buf.readBigUInt64LE(z64Off + 24));
+		const totalEntries = Number(buf.readBigUInt64LE(z64Off + 32));
+		const z64CdSize = Number(buf.readBigUInt64LE(z64Off + 40));
+		const z64CdOffset = Number(buf.readBigUInt64LE(z64Off + 48));
+		if (diskNo !== 0 || cdDisk !== 0 || diskEntries !== totalEntries) {
+			throw new Error("Çok diskli ZIP64 arşivi desteklenmiyor.");
 		}
+		if (!Number.isSafeInteger(totalEntries) || !Number.isSafeInteger(z64CdSize) || !Number.isSafeInteger(z64CdOffset)) {
+			throw new Error("ZIP64 dizin meta verisi güvenli sınırı aşıyor.");
+		}
+		cdCount = totalEntries;
+		cdSize = z64CdSize;
+		cdOffset = z64CdOffset;
+		cdLimit = z64Off;
 	} else {
 		const diskNo = buf.readUInt16LE(eocdOff + 4);
 		const cdDisk = buf.readUInt16LE(eocdOff + 6);
@@ -309,6 +373,9 @@ function parseFallbackDirectory(
 		}
 	}
 
+	if (cdOffset + cdSize > cdLimit) {
+		throw new Error("Bozuk ZIP merkezi dizin aralığı.");
+	}
 	if (cdCount > MAX_ZIP_ENTRIES) {
 		throw new Error(`ZIP girdi sayısı üst sınırı aşıyor (${cdCount} > ${MAX_ZIP_ENTRIES}).`);
 	}
@@ -316,7 +383,7 @@ function parseFallbackDirectory(
 	const entries = new Map<string, FallbackEntryMeta>();
 	let pos = cdOffset;
 	for (let i = 0; i < cdCount; i += 1) {
-		if (pos + 46 > eocdOff || buf.readUInt32LE(pos) !== CD_SIG) {
+		if (pos + 46 > cdLimit || buf.readUInt32LE(pos) !== CD_SIG) {
 			throw new Error("Bozuk ZIP merkezi dizin girdisi.");
 		}
 		const hostOs = buf.readUInt16LE(pos + 4) >> 8;
@@ -331,7 +398,7 @@ function parseFallbackDirectory(
 		const extAttr = buf.readUInt32LE(pos + 38);
 		const rawLocalOff = buf.readUInt32LE(pos + 42);
 		const cdLen = 46 + nameLen + extraLen + commentLen;
-		if (pos + cdLen > eocdOff) {
+		if (pos + cdLen > cdLimit) {
 			throw new Error("Bozuk ZIP merkezi dizin uzunluğu.");
 		}
 		if ((flags & FLAG_ENCRYPTED) !== 0) {
@@ -343,15 +410,23 @@ function parseFallbackDirectory(
 
 		const extraStart = pos + 46 + nameLen;
 		const extraEnd = extraStart + extraLen;
-		const { compSize, uncompSize, localOff } = isZip64
-			? readZip64Extra(buf, extraStart, extraEnd, rawCompSize, rawUncompSize, rawLocalOff)
-			: { compSize: rawCompSize, uncompSize: rawUncompSize, localOff: rawLocalOff };
+		const { compSize, uncompSize, localOff } = readZip64Extra(
+			buf,
+			extraStart,
+			extraEnd,
+			rawCompSize,
+			rawUncompSize,
+			rawLocalOff,
+		);
 
 		if (uncompSize > MAX_TOTAL_UNCOMPRESSED_BYTES) {
 			throw new Error(`ZIP girdisi boyut sınırını aşıyor (${uncompSize} bayt).`);
 		}
 		if (localOff + 30 > cdOffset || buf.readUInt32LE(localOff) !== LFH_SIG) {
 			throw new Error("Bozuk ZIP yerel dosya başlığı.");
+		}
+		if ((buf.readUInt16LE(localOff + 6) & FLAG_ENCRYPTED) !== 0) {
+			throw new Error("Şifreli ZIP arşivi desteklenmiyor.");
 		}
 		const lNameLen = buf.readUInt16LE(localOff + 26);
 		const lExtraLen = buf.readUInt16LE(localOff + 28);
@@ -361,24 +436,15 @@ function parseFallbackDirectory(
 		}
 
 		const nameSlice = buf.subarray(pos + 46, extraStart);
-		const name = decodeName(nameSlice, (flags & FLAG_UTF8) === 0);
+		const name = nameSlice.toString((flags & FLAG_UTF8) === 0 ? "latin1" : "utf8");
 		assertSafeZipEntryName(name);
 		const isDosLike = hostOs === 0 || hostOs === 10 || hostOs === 11 || hostOs === 14;
 		const isDir = name.endsWith("/") || (isDosLike && (extAttr & 0x10) !== 0);
-		entries.set(name, { isDir, method, crc, uncompSize, hostOs, extAttr });
+		entries.set(name, { isDir, method, crc, compSize, uncompSize, dataStart, hostOs, extAttr });
 		pos += cdLen;
 	}
 
-	return { eocdEnd: eocdOff + 22, entries };
-}
-
-function verifyExtractedEntry(name: string, raw: Uint8Array, meta: FallbackEntryMeta): void {
-	if (raw.length !== meta.uncompSize) {
-		throw new Error(`Corrupted ZIP entry size for ${name}`);
-	}
-	if ((crc32(raw) >>> 0) !== meta.crc) {
-		throw new Error(`Corrupted ZIP entry CRC32 for ${name}`);
-	}
+	return { eocdEnd, entries };
 }
 
 function assertFallbackExtractionBudget(
@@ -450,7 +516,7 @@ function buildNewZipEntry(
 
 /**
  * Reads only the requested UTF-8 XML entries from a DOCX ZIP buffer using native C++ `node:zlib`
- * (`inflateRawSync`), inflating each part at most once. Falls back to fflate for ZIP64/exotic flags.
+ * (`inflateRawSync`), inflating each part at most once (including ZIP64/exotic fallback entries).
  */
 export async function readZipEntriesFast(
 	zipBuf: Buffer,
@@ -466,14 +532,13 @@ export async function readZipEntriesFast(
 			if (item.isDir) continue;
 			fileNames.add(item.name);
 			if (wanted.has(item.name)) {
-				entries.set(item.name, inflateEntryUtf8(zipBuf, item, totalBytes));
+				entries.set(item.name, inflateEntryBytes(zipBuf, item.name, item, totalBytes).toString("utf8"));
 			}
 		}
 		return { entries, fileNames };
 	}
 
-	const { strFromU8, unzipSync } = await import("fflate");
-	const dir = parseFallbackDirectory(zipBuf, strFromU8);
+	const dir = parseFallbackDirectory(zipBuf);
 	const fileNames = new Set<string>();
 	const wanted = new Set<string>();
 	for (const name of requestedNames) {
@@ -487,25 +552,10 @@ export async function readZipEntriesFast(
 	if (wanted.size === 0) return { entries, fileNames };
 
 	assertFallbackExtractionBudget(dir.entries, wanted);
-	let totalExtracted = 0;
-	const unzipped = unzipSync(zipBuf.subarray(0, dir.eocdEnd), {
-		filter(file) {
-			if (!wanted.has(file.name)) return false;
-			if (file.originalSize > MAX_ENTRY_UNCOMPRESSED_BYTES) {
-				throw new Error(`ZIP girdisi boyut sınırını aşıyor (${file.name}: ${file.originalSize} bayt).`);
-			}
-			totalExtracted += file.originalSize;
-			if (totalExtracted > MAX_TOTAL_UNCOMPRESSED_BYTES) {
-				throw new Error(`ZIP toplam açılmış boyut sınırını aşıyor (${file.name}).`);
-			}
-			return true;
-		},
-	});
+	const totalBytes = { value: 0 };
 	for (const name of wanted) {
-		if (!Object.hasOwn(unzipped, name)) continue;
-		const raw = unzipped[name];
-		verifyExtractedEntry(name, raw, dir.entries.get(name)!);
-		entries.set(name, Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8"));
+		const meta = dir.entries.get(name)!;
+		entries.set(name, inflateEntryBytes(zipBuf, name, meta, totalBytes).toString("utf8"));
 	}
 	return { entries, fileNames };
 }
@@ -514,7 +564,7 @@ export async function readZipEntriesFast(
  * Patches or inserts UTF-8 entries inside a DOCX ZIP buffer using native `node:zlib`,
  * copying untouched entries' already-compressed bytes verbatim (no inflate/deflate).
  * Returns `{ buffer: zipBuf, changed: false }` when no entry is modified or added.
- * Falls back to fflate when ZIP64, data descriptors, or exotic flags are present.
+ * Falls back to native `node:zlib` inflate + `fflate.zipSync` re-zip for ZIP64/data descriptors/exotic flags.
  */
 export async function patchZipEntriesFast(
 	zipBuf: Buffer,
@@ -533,11 +583,10 @@ export async function patchZipEntriesFast(
 		const seen = new Set<string>();
 		const totalBytes = { value: 0 };
 		for (const item of parsed) {
-			if (item.isDir) continue;
 			seen.add(item.name);
 			const fn = transforms.get(item.name);
 			if (!fn) continue;
-			const raw = inflateEntryUtf8(zipBuf, item, totalBytes);
+			const raw = item.isDir ? null : inflateEntryBytes(zipBuf, item.name, item, totalBytes).toString("utf8");
 			const next = fn(raw);
 			if (next !== null && next !== raw) {
 				replacements.set(item.name, next);
@@ -563,8 +612,19 @@ export async function patchZipEntriesFast(
 				overflow = true;
 				break;
 			}
-			const cdEntry = Buffer.from(zipBuf.subarray(item.cdStart, item.cdStart + item.cdLen));
 			const updated = replacements.get(item.name);
+			if (updated !== undefined && item.isDir) {
+				const built = buildNewZipEntry(item.name, updated, curOffset);
+				if (!built) {
+					overflow = true;
+					break;
+				}
+				outParts.push(built.lfh, built.comp);
+				curOffset += built.lfh.length + built.comp.length;
+				cdParts.push(built.cd);
+				continue;
+			}
+			const cdEntry = Buffer.from(zipBuf.subarray(item.cdStart, item.cdStart + item.cdLen));
 			if (updated !== undefined) {
 				const plain = Buffer.from(updated, "utf8");
 				const comp = deflateRawSync(plain, { level: 6 });
@@ -626,42 +686,27 @@ export async function patchZipEntriesFast(
 		}
 	}
 
-	// fflate fallback (ZIP64, data descriptor, trailing bytes, CP437, or non-standard entries)
-	const { strFromU8, strToU8, unzipSync, zipSync } = await import("fflate");
-	const dir = parseFallbackDirectory(zipBuf, strFromU8);
-	const zipSlice = zipBuf.subarray(0, dir.eocdEnd);
+	// Fallback (ZIP64, data descriptor, trailing bytes, CP437, or non-standard entries):
+	// Inflate via bounded native node:zlib, then re-zip via fflate.zipSync.
+	const dir = parseFallbackDirectory(zipBuf);
 
 	const targetNames = new Set<string>();
 	for (const name of transforms.keys()) {
 		const meta = dir.entries.get(name);
 		if (meta && !meta.isDir) targetNames.add(name);
 	}
-	let extractedTargets: Record<string, Uint8Array> = Object.create(null);
-	if (targetNames.size > 0) {
-		assertFallbackExtractionBudget(dir.entries, targetNames);
-		let targetBytes = 0;
-		extractedTargets = unzipSync(zipSlice, {
-			filter(file) {
-				if (!targetNames.has(file.name)) return false;
-				if (file.originalSize > MAX_ENTRY_UNCOMPRESSED_BYTES) {
-					throw new Error(`ZIP girdisi boyut sınırını aşıyor (${file.name}: ${file.originalSize} bayt).`);
-				}
-				targetBytes += file.originalSize;
-				if (targetBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
-					throw new Error(`ZIP toplam açılmış boyut sınırını aşıyor (${file.name}).`);
-				}
-				return true;
-			},
-		});
-	}
+	assertFallbackExtractionBudget(dir.entries, targetNames);
 
+	const extractedTargets = new Map<string, Buffer>();
+	const targetBytes = { value: 0 };
 	const updatedUtf8 = new Map<string, string>();
 	for (const [name, fn] of transforms) {
+		const meta = dir.entries.get(name);
 		let raw: string | null = null;
-		if (targetNames.has(name) && Object.hasOwn(extractedTargets, name)) {
-			const bytes = extractedTargets[name];
-			verifyExtractedEntry(name, bytes, dir.entries.get(name)!);
-			raw = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+		if (meta && !meta.isDir) {
+			const bytes = inflateEntryBytes(zipBuf, name, meta, targetBytes);
+			extractedTargets.set(name, bytes);
+			raw = bytes.toString("utf8");
 		}
 		const next = fn(raw);
 		if (next !== null && next !== raw) {
@@ -670,27 +715,12 @@ export async function patchZipEntriesFast(
 	}
 	if (updatedUtf8.size === 0) return { buffer: zipBuf, changed: false };
 
-	assertFallbackExtractionBudget(
-		dir.entries,
-		[...dir.entries.keys()].filter((name) => !updatedUtf8.has(name)),
-	);
-	let totalBytes = 0;
-	const unzippedAll = unzipSync(zipSlice, {
-		filter(file) {
-			const meta = dir.entries.get(file.name);
-			if (!meta || meta.isDir || updatedUtf8.has(file.name)) return false;
-			if (file.originalSize > MAX_ENTRY_UNCOMPRESSED_BYTES) {
-				throw new Error(`ZIP girdisi boyut sınırını aşıyor (${file.name}: ${file.originalSize} bayt).`);
-			}
-			totalBytes += file.originalSize;
-			if (totalBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
-				throw new Error(`ZIP toplam açılmış boyut sınırını aşıyor (${file.name}).`);
-			}
-			return true;
-		},
-	});
+	const preservedNames = [...dir.entries.keys()].filter((name) => !updatedUtf8.has(name));
+	assertFallbackExtractionBudget(dir.entries, preservedNames);
 
+	const { strToU8, zipSync } = await import("fflate");
 	const outArchive: Zippable = Object.create(null);
+	const preservedBytes = { value: 0 };
 	for (const [name, meta] of dir.entries) {
 		if (updatedUtf8.has(name)) {
 			outArchive[name] = [strToU8(updatedUtf8.get(name)!), { level: 6 }];
@@ -700,9 +730,12 @@ export async function patchZipEntriesFast(
 			outArchive[name] = [new Uint8Array(0), { level: 0, os: meta.hostOs, attrs: meta.extAttr }];
 			continue;
 		}
-		if (!Object.hasOwn(unzippedAll, name)) continue;
-		const bytes = unzippedAll[name];
-		verifyExtractedEntry(name, bytes, meta);
+		let bytes = extractedTargets.get(name);
+		if (bytes !== undefined) {
+			preservedBytes.value += bytes.length;
+		} else {
+			bytes = inflateEntryBytes(zipBuf, name, meta, preservedBytes);
+		}
 		outArchive[name] = [bytes, { level: meta.method === METHOD_STORE ? 0 : 6, os: meta.hostOs, attrs: meta.extAttr }];
 	}
 	for (const [name, content] of updatedUtf8) {
