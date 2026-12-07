@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { execSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -221,32 +222,85 @@ describe("v1 bugfix regressions: scripts/lib (BUG-SCR-1..7)", () => {
 			t.skip("Case-insensitive NTFS cache key check is Windows-only");
 			return;
 		}
-		const dir = mkdtempSync(join(tmpdir(), "katip-bug-scr6-"));
+		const parentDir = mkdtempSync(join(tmpdir(), "katip-bug-scr6-longname-"));
+		const dir = join(parentDir, "workspace");
+		const junctionParent = `${parentDir}-junc`;
 		try {
 			const absLower = join(dir, DEFAULT_REFERENCE_LIBRARY_RELATIVE);
 			mkdirSync(dirname(absLower), { recursive: true });
 			const makeDoc = (title: string) =>
 				JSON.stringify({ schemaVersion: 1, updatedAt: "2026-01-01T00:00:00Z", entries: [{ citekey: "k1", title, authors: ["A"] }] });
 			const past = new Date(Date.now() - 120_000);
+			const overwriteSameMtime = (title: string) => {
+				const raw = makeDoc(title);
+				writeFileSync(absLower, raw, "utf8");
+				utimesSync(absLower, past, past);
+				return raw;
+			};
 
-			writeFileSync(absLower, makeDoc("TitleAAA"), "utf8");
-			utimesSync(absLower, past, past);
+			overwriteSameMtime("TitleAAA");
 			const r1 = readReferenceLibrary(dir, "Outputs/.library/references.json");
 			assert.equal(r1.entries[0].title, "TitleAAA");
 
-			const updatedRaw = makeDoc("TitleBBB");
-			writeFileSync(absLower, updatedRaw, "utf8");
-			utimesSync(absLower, past, past);
+			const updatedRaw = overwriteSameMtime("TitleBBB");
 			updateReferenceLibraryCache(
 				absLower,
 				"2026-01-01T00:00:00Z",
 				[{ citekey: "k1", title: "TitleBBB", authors: ["A"] }],
 				updatedRaw,
 			);
-			const r2 = readReferenceLibrary(dir, "Outputs/.library/references.json");
+			const r2 = readReferenceLibrary(dir, "OUTPUTS/.LIBRARY/REFERENCES.JSON");
 			assert.equal(r2.entries[0].title, "TitleBBB");
+
+			// Simulate non-canonical Windows ancestor alias (junction + lowercase drive + forward slashes)
+			symlinkSync(parentDir, junctionParent, "junction");
+			const junctionWs = join(junctionParent, "workspace");
+			const junctionAbs = join(junctionWs, DEFAULT_REFERENCE_LIBRARY_RELATIVE)
+				.replace(/\\/gu, "/")
+				.replace(/^([A-Z]):/u, (_, d: string) => `${d.toLowerCase()}:`);
+			const juncRaw = overwriteSameMtime("TitleCCC");
+			updateReferenceLibraryCache(
+				junctionAbs,
+				"2026-01-01T00:00:00Z",
+				[{ citekey: "k1", title: "TitleCCC", authors: ["A"] }],
+				juncRaw,
+			);
+			assert.equal(readReferenceLibrary(dir, "Outputs/.library/references.json").entries[0].title, "TitleCCC");
+			assert.equal(readReferenceLibrary(junctionWs, "Outputs/.library/references.json").entries[0].title, "TitleCCC");
+
+			// Exercise real NTFS 8.3 short paths (e.g. GitHub Actions windows-latest RUNNER~1) when volume enables them
+			let shortParent = "";
+			try {
+				shortParent = execSync(`for %I in ("${parentDir}") do @echo %~sI`, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+			} catch {
+				shortParent = "";
+			}
+			if (shortParent && shortParent !== parentDir && shortParent.includes("~") && existsSync(shortParent)) {
+				const shortWs = join(shortParent, "workspace");
+				const shortAbs = join(shortWs, DEFAULT_REFERENCE_LIBRARY_RELATIVE);
+				const shortRaw = overwriteSameMtime("TitleDDD");
+				updateReferenceLibraryCache(
+					shortAbs,
+					"2026-01-01T00:00:00Z",
+					[{ citekey: "k1", title: "TitleDDD", authors: ["A"] }],
+					shortRaw,
+				);
+				assert.equal(readReferenceLibrary(shortWs, "Outputs/.library/references.json").entries[0].title, "TitleDDD");
+				assert.equal(readReferenceLibrary(dir, "Outputs/.library/references.json").entries[0].title, "TitleDDD");
+				assert.equal(readReferenceLibrary(dir, shortAbs).entries[0].title, "TitleDDD");
+			}
+
+			// Verify cache eviction works via alias after deletion
+			unlinkSync(absLower);
+			updateReferenceLibraryCache(junctionAbs, null, []);
+			assert.equal(readReferenceLibrary(dir, "Outputs/.library/references.json").entries.length, 0);
 		} finally {
-			rmSync(dir, { recursive: true, force: true });
+			try {
+				rmdirSync(junctionParent);
+			} catch {
+				// Junction was not created
+			}
+			rmSync(parentDir, { recursive: true, force: true });
 		}
 	});
 

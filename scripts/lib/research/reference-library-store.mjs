@@ -1,5 +1,6 @@
 // Hafif referans kütüphanesi okuyucusu (CSL/@citation-js bağımlılığı olmadan).
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 import { ResearchError, readTextFile, resolveWorkspacePath, resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -136,10 +137,34 @@ function parseLibraryDocument(rawText, resolved) {
 	return { updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : null, entries: data.entries };
 }
 
-const cacheKeyFor = (absolutePath) => (process.platform === "win32" ? absolutePath.toLowerCase() : absolutePath);
+function canonicalizeCachePath(absolutePath) {
+	const resolved = resolve(absolutePath);
+	try {
+		return realpathSync.native(resolved);
+	} catch {
+		let current = resolved;
+		const suffix = [];
+		while (true) {
+			const parent = dirname(current);
+			if (parent === current) return resolved;
+			suffix.push(basename(current));
+			current = parent;
+			try {
+				const realAncestor = realpathSync.native(current);
+				return join(realAncestor, ...suffix.reverse());
+			} catch {
+				// Var olan en yakın üst dizini bulana kadar yukarı çık.
+			}
+		}
+	}
+}
 
-function setCacheEntry(absolutePath, stat, updatedAt, entries, shape, rawText, cachedAtNs) {
-	const key = cacheKeyFor(absolutePath);
+function cacheKeyFor(absolutePath) {
+	const canonical = canonicalizeCachePath(absolutePath);
+	return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+function setCacheEntry(key, stat, updatedAt, entries, shape, rawText, cachedAtNs) {
 	if (libraryCache.size >= LIBRARY_CACHE_LIMIT && !libraryCache.has(key)) {
 		libraryCache.clear();
 	}
@@ -157,8 +182,8 @@ function setCacheEntry(absolutePath, stat, updatedAt, entries, shape, rawText, c
 
 /** Atomik yazım sonrası bellek içi referans kütüphanesi önbelleğini günceller. */
 export function updateReferenceLibraryCache(absolutePath, updatedAt, entries, rawText) {
-	const key = cacheKeyFor(absolutePath);
 	const stat = statSync(absolutePath, { bigint: true, throwIfNoEntry: false });
+	const key = cacheKeyFor(absolutePath);
 	if (!stat) {
 		libraryCache.delete(key);
 		return;
@@ -167,7 +192,7 @@ export function updateReferenceLibraryCache(absolutePath, updatedAt, entries, ra
 	const cachedAtNs = BigInt(Date.now()) * 1_000_000n;
 	const text = typeof rawText === "string" ? rawText : undefined;
 	setCacheEntry(
-		absolutePath,
+		key,
 		stat,
 		typeof updatedAt === "string" ? updatedAt : null,
 		cloneEntries(entries, shape),
@@ -187,8 +212,8 @@ export function readReferenceLibrary(workspace, libraryPath = DEFAULT_REFERENCE_
 		mustExist: false,
 		rootAlreadyResolved: true,
 	});
-	const key = cacheKeyFor(resolved.absolute);
 	const stat = statSync(resolved.absolute, { bigint: true, throwIfNoEntry: false });
+	const key = cacheKeyFor(resolved.absolute);
 	if (!stat) {
 		libraryCache.delete(key);
 		return { schemaVersion: 1, updatedAt: null, entries: [] };
@@ -221,7 +246,7 @@ export function readReferenceLibrary(workspace, libraryPath = DEFAULT_REFERENCE_
 	const { updatedAt, entries } = parseLibraryDocument(rawText, resolved);
 	const shape = inspectEntryShapes(entries);
 	setCacheEntry(
-		resolved.absolute,
+		key,
 		stat,
 		updatedAt,
 		entries,
