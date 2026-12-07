@@ -1012,7 +1012,7 @@ function wrapInnerComponent(
 	rightOnFirstRow?: string,
 ): Component {
 	let cachedSafeW = -1;
-	let cachedInnerRef: string[] | undefined;
+	let cachedInnerRef: readonly string[] | undefined;
 	let cachedInnerSnap: string[] | undefined;
 	let cachedLines: string[] | undefined;
 	return {

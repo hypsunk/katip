@@ -381,6 +381,24 @@ function verifyExtractedEntry(name: string, raw: Uint8Array, meta: FallbackEntry
 	}
 }
 
+function assertFallbackExtractionBudget(
+	entries: ReadonlyMap<string, FallbackEntryMeta>,
+	names: Iterable<string>,
+): void {
+	let total = 0;
+	for (const name of names) {
+		const meta = entries.get(name);
+		if (!meta || meta.isDir) continue;
+		if (meta.uncompSize > MAX_ENTRY_UNCOMPRESSED_BYTES) {
+			throw new Error(`ZIP girdisi boyut sınırını aşıyor (${name}: ${meta.uncompSize} bayt).`);
+		}
+		total += meta.uncompSize;
+		if (total > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+			throw new Error(`ZIP toplam açılmış boyut sınırını aşıyor (${name}).`);
+		}
+	}
+}
+
 function buildNewZipEntry(
 	name: string,
 	contentUtf8: string,
@@ -468,6 +486,7 @@ export async function readZipEntriesFast(
 	const entries = new Map<string, string>();
 	if (wanted.size === 0) return { entries, fileNames };
 
+	assertFallbackExtractionBudget(dir.entries, wanted);
 	let totalExtracted = 0;
 	const unzipped = unzipSync(zipBuf.subarray(0, dir.eocdEnd), {
 		filter(file) {
@@ -619,6 +638,7 @@ export async function patchZipEntriesFast(
 	}
 	let extractedTargets: Record<string, Uint8Array> = Object.create(null);
 	if (targetNames.size > 0) {
+		assertFallbackExtractionBudget(dir.entries, targetNames);
 		let targetBytes = 0;
 		extractedTargets = unzipSync(zipSlice, {
 			filter(file) {
@@ -650,6 +670,10 @@ export async function patchZipEntriesFast(
 	}
 	if (updatedUtf8.size === 0) return { buffer: zipBuf, changed: false };
 
+	assertFallbackExtractionBudget(
+		dir.entries,
+		[...dir.entries.keys()].filter((name) => !updatedUtf8.has(name)),
+	);
 	let totalBytes = 0;
 	const unzippedAll = unzipSync(zipSlice, {
 		filter(file) {

@@ -95,7 +95,7 @@ export function createFilledMarkdownCardComponent(
 ): Component {
 	let cachedSafeW = -1;
 	let cachedTheme: Theme | undefined;
-	let cachedMdRef: string[] | undefined;
+	let cachedMdRef: readonly string[] | undefined;
 	let cachedMdLen = -1;
 	let cachedStreaming: boolean | undefined;
 	let cachedOutput: string[] | undefined;

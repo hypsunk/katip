@@ -596,7 +596,7 @@ test("web/doc renderers and registerKatipToolRenderers wrap upstream tools and f
 });
 
 test("upgraded collapsed cards show rich previews, source feedback, and fit widths 40, 80, 120", () => {
-	const assertFitsWidths = (comp: { render(width: number): string[] }, label: string) => {
+	const assertFitsWidths = (comp: { render(width: number): readonly string[] }, label: string) => {
 		for (const width of [40, 80, 120]) {
 			const lines = comp.render(width);
 			assert.ok(lines.length >= 1, `${label} should render at least 1 line at width=${width}`);
@@ -967,7 +967,7 @@ test("resolveKatipToolRenderer('subagent') renders single, parallel, chain, stre
 	assert.ok(sub);
 	assert.equal(sub.renderShell, "self");
 
-	const assertFits = (comp: { render(w: number): string[] }, label: string) => {
+	const assertFits = (comp: { render(w: number): readonly string[] }, label: string) => {
 		for (const width of [36, 80, 120]) {
 			const lines = comp.render(width);
 			assert.ok(lines.length >= 1, `${label} should render lines at width=${width}`);

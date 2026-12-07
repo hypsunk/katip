@@ -38,7 +38,12 @@ test("Pi runtime validation omits null alpha_get_paper sections without losing o
 	assert.deepEqual(validate({ paper: "2401.00001", sections: null }), {
 		paper: "2401.00001",
 	});
-	assert.throws(() => validate({ paper: "2401.00001", sections: "methodology" }));
+	// Pi 1.5+ pi-schema coerces single scalars into 1-element arrays while still rejecting invalid element types.
+	assert.deepEqual(validate({ paper: "2401.00001", sections: "methodology" }), {
+		paper: "2401.00001",
+		sections: ["methodology"],
+	});
+	assert.throws(() => validate({ paper: "2401.00001", sections: { bad: true } }));
 });
 
 test("without an alphaXiv account only the local annotation tools are registered", () => {

@@ -5,18 +5,8 @@
 import { spawnSync } from "node:child_process";
 
 // Advisories that cannot be fixed here, with why and what removes each.
-// Pi 1.4.0 pins undici 8.10.2 exactly and installs it as its HTTP dispatcher.
-// Every other copy resolves to a patched undici. Remove once Pi releases
-// earendil-works/pi#11208.
-const PINNED_UNDICI = {
-	reason: "Pi 1.4.0 tarafından sabitlenen undici 8.10.2",
-	nodes: /(^|\/)node_modules\/@earendil-works\/pi-coding-agent\/node_modules\/undici$/,
-};
-const ALLOWED_ADVISORIES = {
-	"GHSA-4qv8-2p9j-2685": PINNED_UNDICI,
-	"GHSA-f72v-6w45-q472": PINNED_UNDICI,
-	"GHSA-xjj6-f33q-929c": PINNED_UNDICI,
-};
+// Keep empty unless an upstream pinned dependency has no patched release yet.
+const ALLOWED_ADVISORIES = {};
 
 const result = spawnSync("npm", ["audit", "--omit=dev", "--json", ...process.argv.slice(2)], {
 	encoding: "utf8",
