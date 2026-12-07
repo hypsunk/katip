@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import {
 	importReferencesToLibrary,
@@ -19,7 +19,7 @@ import { parseKatipWorkspace } from "../src/docx/parser.js";
 const APP_ROOT = process.cwd();
 
 async function readDocxXmlText(docxPath: string): Promise<string> {
-	const zip = await JSZip.loadAsync(readFileSync(docxPath));
+	const zip = loadZip(readFileSync(docxPath));
 	const docFile = zip.file("word/document.xml");
 	assert.ok(docFile, `word/document.xml bulunamadı: ${docxPath}`);
 	const xml = await docFile.async("string");

@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import { XMLValidator } from "fast-xml-parser";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import {
 	assignFigureAndTableNumbers,
@@ -58,7 +58,7 @@ test("araştırma DOCX çıktısı teknik tabloları atlar, kanıt ve kaynakçay
 		assert.equal(result.ok, true, JSON.stringify(result.errors));
 		assert.equal(result.results.length, formats.length);
 		for (const output of result.results) {
-			const zip = await JSZip.loadAsync(readFileSync(output.outputPath));
+			const zip = loadZip(readFileSync(output.outputPath));
 			const xml = await zip.file("word/document.xml")!.async("string");
 			assert.doesNotMatch(xml, /TEKNIKKAPSAM|TEKNIKSORGU|Kapsam Tablosu|Kimlik ve Erişim Günlüğü/u);
 			assert.match(xml, /BILIMSELBULGU/u);
@@ -335,7 +335,7 @@ test("Packer.toBuffer + validateDocx gerçek DOCX içinde SEQ, REF ve bookmarkSt
 		assert.equal(validation.bookmarkCount, 3); // katip_tablo_1, katip_sekil_1, katip_sekil_2
 
 		// Ham word/document.xml içeriğini doğrudan doğrula
-		const zip = await JSZip.loadAsync(readFileSync(docxPath));
+		const zip = loadZip(readFileSync(docxPath));
 		const docXml = await zip.file("word/document.xml")?.async("string");
 		assert.ok(docXml);
 		assert.equal(XMLValidator.validate(docXml), true);

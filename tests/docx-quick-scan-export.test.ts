@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import { allocateCitationKey } from "../scripts/lib/research/export-scrape.mjs";
 import {
@@ -31,7 +31,7 @@ function makeTempWorkspace(prefix = "katip-quick-docx-"): string {
 }
 
 async function readDocxText(docxPath: string): Promise<string> {
-	const zip = await JSZip.loadAsync(readFileSync(docxPath));
+	const zip = loadZip(readFileSync(docxPath));
 	const doc = zip.file("word/document.xml");
 	assert.ok(doc, `word/document.xml eksik: ${docxPath}`);
 	const xml = await doc.async("string");

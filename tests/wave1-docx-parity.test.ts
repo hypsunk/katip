@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import JSZip from "jszip";
+import { loadZip } from "./helpers/zip-test.js";
 
 import { validateDocx } from "../src/docx/ooxml.js";
 import { parseKatipWorkspace } from "../src/docx/parser.js";
@@ -197,7 +197,7 @@ test("W1-D: exportDergiparkDocx applies dynamic locale (en-US), wide-table lands
 	assert.equal(res.profileId, "itu");
 	assert.ok(res.validation.landscapeSections >= 1, `expected >= 1 landscape section for wide table, got ${res.validation.landscapeSections}`);
 
-	const zip = await JSZip.loadAsync(readFileSync(outPath));
+	const zip = loadZip(readFileSync(outPath));
 	const stylesXml = await zip.file("word/styles.xml")!.async("string");
 	assert.match(stylesXml, /<w:lang\b[^>]*w:val="en-US"/u);
 	assert.match(stylesXml, new RegExp(ituProfile.font.body, "u"));

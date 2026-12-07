@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import JSZip from "jszip";
 import { convertMillimetersToTwip } from "docx";
+import { loadZip } from "./helpers/zip-test.js";
 
 import { handlePublishRun } from "../extensions/research-tools/engine/research-stage-tool.js";
 import { runResearchCommand } from "../src/commands/research.js";
@@ -196,7 +196,7 @@ async function createKaeuLiteraturFixture(publishNow: boolean): Promise<{ worksp
 }
 
 async function readDocxXmlParts(docxPath: string): Promise<{ documentXml: string; stylesXml: string; plainText: string }> {
-	const zip = await JSZip.loadAsync(readFileSync(docxPath));
+	const zip = loadZip(readFileSync(docxPath));
 	const documentXml = await zip.file("word/document.xml")!.async("string");
 	const stylesXml = (await zip.file("word/styles.xml")?.async("string")) ?? "";
 	const plainText = documentXml.replace(/<[^>]+>/gu, " ").replace(/&amp;/gu, "&").replace(/&lt;/gu, "<").replace(/&gt;/gu, ">").replace(/\s+/gu, " ");
