@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/version-1.0.5-f59e0b?style=flat-square" alt="Version 1.0.5" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.6"><img src="https://img.shields.io/badge/version-1.0.6-f59e0b?style=flat-square" alt="Version 1.0.6" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v105">What's New</a> ·
+  <a href="#whats-new-in-v106">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,18 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.5 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.6 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v1.0.5
+## What's New in v1.0.6
 
-Patch release **v1.0.5** resolves the **2 cross-OS path canonicalization CI failures** observed on `macos-latest` and `windows-latest` GitHub Actions runs:
+Supply-chain hardening and dependency release **v1.0.6** upgrades Pi to `1.8.0`, eliminates all local CVEs, and replaces copyleft and unmaintained runtime packages with pure MIT / Node.js implementations:
 
-- **Reference library cache-key canonicalization (`scripts/lib/research/reference-library-store.mjs`, `BUG-SCR-6`):** Adds `canonicalizeCachePath` (`resolve()` + `realpathSync.native()`, with a nearest-existing-ancestor fallback so post-delete eviction matches canonical keys), lowercases keys on `win32`, runs `statSync` before `cacheKeyFor`, and passes the precomputed key into `setCacheEntry`. Unifies Windows 8.3 short paths (e.g., `RUNNER~1` → `runneradmin`), NTFS junctions/symlinks, forward slashes/`..` segments, and macOS `/var` ↔ `/private/var` paths under one cache key; expands regression coverage in `tests/v1-bugfix-scripts.test.ts`.
-- **PDF layout fallback canonical `outputPath` assertion (`tests/ext-resilience-pdf-layout.test.ts`):** Aligns `pdf-layout-fallback` `outputPath` and collision checks against `realpathSync.native(dir)` (leaving production code untouched and keeping raw `/var` and `RUNNER~1` test inputs), and adds a symlink/junction `tmpAlias` regression check for `resolveSafeDocparserJsonPath`.
+- **Pi `1.8.0` & zero-CVE dependency refresh (`package.json`, `package-lock.json`, `scripts/npm-audit.mjs`):** Upgraded `@earendil-works/pi-*` (`1.4.0 → 1.8.0`), `fast-xml-parser` (`5.12.1`), `undici` (`^8.14.1`), `docx` (`^9.16.2`), `yaml` (`2.9.1`), `@clack/prompts` (`^1.9.0`), `pi-subagents` (`0.90.0`), `pi-web-access` (`0.48.0`), refreshed transitive lockfile resolutions (`hono`, `@hono/node-server`, `ws`, `cross-spawn`, `@smithy/core`, `overrides.minimatch >=11.0.10`), and removed the obsolete Pi `1.4.0` `undici` allowlist from `scripts/npm-audit.mjs` (**`0` local CVEs**; **`0` Critical/High/Medium** downstream).
+- **Zero copyleft runtime dependencies (`src/docx/zip-fast.ts`, `scripts/lib/research/csl-{formatter,renderers}.mjs`):** Replaced `jszip` with zero-dep MIT `fflate` (`^0.8.4`, preserving zip-slip, 64/256 MiB zip-bomb, CRC32, and encrypted-archive guards) and replaced `@citation-js/core`, `@citation-js/plugin-csl`, and `citeproc` (`CPAL-1.0 OR AGPL-1.0`) with a clean-room pure-JS MIT CSL formatter for APA 7, İSNAD 2, IEEE, numeric, and Vancouver with linear `O(n)` HTML sanitization (**`3 → 0` copyleft/non-permissive runtime licenses**; direct runtime deps **`13 → 10`**).
+- **Pure `node:fs` atomic file lock (`extensions/research-tools/databases/fs-lock.ts`):** Removed unmaintained `proper-lockfile` (and `@types/proper-lockfile`) in favor of an atomic `mkdir` + `.recover` stale-recovery lock with clock-skew guards, `unref()` heartbeats, and race-safe `release()`.
+- **Pi `1.8.0` model catalog & runtime alignment (`src/model/catalog.ts`, TUI/schema):** Prioritized `opencode-go/kimi-k3` alongside OpenAI `gpt-6.1-terra`, aligned TUI cache refs with Pi `1.6+` `Component.render(): readonly string[]`, and updated `pi-schema` array-coercion test contracts.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -467,4 +469,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.5`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.6`

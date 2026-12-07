@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.5-f59e0b?style=flat-square" alt="Sürüm 1.0.5" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.6"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.6-f59e0b?style=flat-square" alt="Sürüm 1.0.6" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v105-yenilikleri">Yenilikler</a> ·
+  <a href="#v106-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,18 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.5 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.6 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v1.0.5 Yenilikleri
+## v1.0.6 Yenilikleri
 
-Kararlı bakım sürümü **v1.0.5**, `macos-latest` ve `windows-latest` GitHub Actions koşularında görülen **2 çapraz işletim sistemi yol kanonikleştirme CI hatasını** giderir:
+Kararlı bakım ve tedarik zinciri sertleştirme sürümü **v1.0.6**, Pi `1.8.0` yükseltmesiyle tüm doğrudan/geçişli güvenlik açıklarını sıfırlar ve copyleft/bakımsız bağımlılıkları saf MIT/Node.js uygulamalarıyla değiştirir:
 
-- **Referans kütüphanesi önbellek anahtarı kanonikleştirmesi (`scripts/lib/research/reference-library-store.mjs`, `BUG-SCR-6`):** `canonicalizeCachePath` (`resolve()` + `realpathSync.native()`, silme sonrası tahliye için var olan en yakın üst dizin yedeğiyle) eklendi; `win32` üzerinde anahtarlar küçük harfe indirgenir, `statSync` `cacheKeyFor` öncesinde çağrılır ve hesaplanan anahtar `setCacheEntry`'ye aktarılır. Windows 8.3 kısa yolları (ör. `RUNNER~1` → `runneradmin`), NTFS junction/sembolik bağları, eğik çizgi/`..` parçaları ve macOS `/var` ↔ `/private/var` yolları artık tek önbellek anahtarında birleşir; `tests/v1-bugfix-scripts.test.ts` regresyon kapsamı genişletildi.
-- **PDF düzen yedeği kanonik `outputPath` karşılaştırması (`tests/ext-resilience-pdf-layout.test.ts`):** `pdf-layout-fallback` çıktı yolu (`outputPath`) ve çakışma doğrulamaları `realpathSync.native(dir)` ile hizalandı (üretim kodu değiştirilmedi; ham `/var` ve `RUNNER~1` test girdileri korunur) ve `resolveSafeDocparserJsonPath` için sembolik bağ/junction `tmpAlias` regresyon denetimi eklendi.
+- **Pi `1.8.0` ve sıfır CVE bağımlılık güncellemesi (`package.json`, `package-lock.json`, `scripts/npm-audit.mjs`):** `@earendil-works/pi-*` (`1.4.0 → 1.8.0`), `fast-xml-parser` (`5.12.1`), `undici` (`^8.14.1`), `docx` (`^9.16.2`), `yaml` (`2.9.1`), `@clack/prompts` (`^1.9.0`), `pi-subagents` (`0.90.0`), `pi-web-access` (`0.48.0`) ve kilit dosyası tazelendi (`overrides.minimatch >=11.0.10`); `scripts/npm-audit.mjs` içindeki eski Pi `1.4.0` `undici` istisnası kaldırıldı (**`0` yerel CVE**, yayımlanan alt akış grafiğinde **`0` Kritik/Yüksek/Orta**).
+- **Sıfır copyleft çalışma zamanı (`src/docx/zip-fast.ts`, `scripts/lib/research/csl-{formatter,renderers}.mjs`):** `jszip` sıfır bağımlılıklı MIT `fflate` (`^0.8.4`) ile değiştirildi (zip-slip, 64/256 MiB zip-bomb, CRC32 ve şifreli arşiv korumalarıyla); `@citation-js/core`, `@citation-js/plugin-csl` ve `citeproc` (CPAL/AGPL) tamamen kaldırılarak APA 7, İSNAD 2, IEEE, numeric ve Vancouver için doğrusal `O(n)` HTML temizleyicili saf JavaScript MIT CSL biçimlendirici eklendi (**`3 → 0` copyleft/izin-dışı lisans**, doğrudan çalışma zamanı bağımlılığı **`13 → 10`**).
+- **Saf `node:fs` atomik dosya kilidi (`extensions/research-tools/databases/fs-lock.ts`):** 5+ yıldır bakımsız `proper-lockfile` (`@types/proper-lockfile` dâhil) kaldırılarak `mkdir` + `.recover` bayat kilit kurtarma, saat sapması koruması, `unref()` kalp atışı ve eşzamanlı `release()` yarış güvenliği sunan saf `node:fs` kilidiyle değiştirildi.
+- **Pi `1.8.0` uyumluluğu ve model kataloğu (`src/model/catalog.ts`, TUI/şema):** Pi `1.8.0` yerleşik kataloglarına göre OpenCode Go için `kimi-k3` önceliklendirildi, OpenAI `gpt-6.1-terra` ve Pi `1.6+` `Component.render(): readonly string[]` / `pi-schema` dizi dönüştürme sözleşmeleri hizalandı.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -464,4 +466,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.5`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.6`

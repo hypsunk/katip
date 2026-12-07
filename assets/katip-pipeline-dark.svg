@@ -15,7 +15,7 @@
   <rect x="1" y="1" width="898" height="324" rx="6" fill="url(#pipeGrid_dark)" stroke="#27272A" stroke-width="1.2"/>
   <line x1="1" y1="38" x2="899" y2="38" stroke="#27272A" stroke-width="1"/>
   <text x="24" y="24" class="m" font-size="12" font-weight="700" letter-spacing="1.2" fill="#A1A1AA">MİMARİ // UÇTAN UCA ARAŞTIRMA VE YAYIN HATTI</text>
-  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#A1A1AA">v1.0.5 · KEŞİF → KANIT → CSL → DOCX</text>
+  <text x="876" y="24" text-anchor="end" class="m" font-size="12" fill="#A1A1AA">v1.0.6 · KEŞİF → KANIT → CSL → DOCX</text>
 
   <!-- 01 -->
   <g transform="translate(24, 56)">
