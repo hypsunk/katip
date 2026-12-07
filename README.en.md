@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/version-1.0.4-f59e0b?style=flat-square" alt="Version 1.0.4" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/version-1.0.5-f59e0b?style=flat-square" alt="Version 1.0.5" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v104">What's New</a> ·
+  <a href="#whats-new-in-v105">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,21 +48,18 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.4 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.5 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
 
-## What's New in v1.0.4
+## What's New in v1.0.5
 
-Patch release **v1.0.4** fixes the SciDB `ECONNRESET`/DDoS-Guard block without breaking the user flow: the browser fallback is now on by default, navigation retries up to 10 times, and when a manual check is required a **visible Chrome window** opens; once the user completes it, cookies are captured and the same run continues automatically (CAPTCHA is never auto-solved):
+Patch release **v1.0.5** resolves the **2 cross-OS path canonicalization CI failures** observed on `macos-latest` and `windows-latest` GitHub Actions runs:
 
-- **Retry, classification, and default browser (`scidb-browser.ts`, `science-database-scidb.ts`):** 10 attempts / 30 s network budget / 45 s call timeout for `ERR_CONNECTION_RESET` and the auto-passing DDoS-Guard JS challenge; the browser fallback is on by default (`KATIP_SCIDB_BROWSER=0` disables); manual CAPTCHA is reported with a distinct `manualCheckRequired` signal, never mixed with `ECONNRESET`; HTTP challenges no longer abort before the browser loop.
-- **Automatic interactive clearance (`scidb-browser-interactive.ts`, `science-database-scidb.ts`, `batch-reconcile-access.ts`):** On a manual check, a visible Chrome window opens on the persistent profile, the user solves it, the tool detects the real page automatically (no Enter), captures annas-archive cookies via `Network.getAllCookies`, and retries the same request. If the window is closed after solving, it retries once using the profile cookie. `KATIP_SCIDB_INTERACTIVE=0` disables; `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` sets the wait (default `180000`, 30–600 s).
-- **Breaker, mirror aggregation, and budget (`batch-scrape.ts`, `batch-reconcile-access.ts`):** A manual check on one mirror is reported as `bot_challenge` even when other mirrors return `network_reset`/challenge, and no persistent infra-block is written; the DOI matrix uses the browser path and trips the breaker immediately on a manual check; the SciDB stage budget is extended for the human wait.
-- **Docs and flow (`README.md`, `README.en.md`, `REHBER-TR.md`, `.env.example`, `scripts/scidb-clearance.mjs`, `science-database-dispatch.ts`, `src/setup/research-fields.ts`):** Documents the user flow, `KATIP_SCIDB_INTERACTIVE`/`KATIP_SCIDB_BROWSER` settings, and the one-time `npm run scidb:clearance` fallback; the script opens a visible browser on the same profile.
-- **Verification:** `npm run typecheck` (0 errors), `npm run build` (96 extension files / 1,846.6 KB), `npm run architecture:check` (538 source files, 0 violations), `node scripts/check-pi-rpc.mjs` (79 commands, empty stderr), and **248/248** dependent/targeted tests passed; live verification covered the visible Chrome window, automatic page detection, and cookie capture.
+- **Reference library cache-key canonicalization (`scripts/lib/research/reference-library-store.mjs`, `BUG-SCR-6`):** Adds `canonicalizeCachePath` (`resolve()` + `realpathSync.native()`, with a nearest-existing-ancestor fallback so post-delete eviction matches canonical keys), lowercases keys on `win32`, runs `statSync` before `cacheKeyFor`, and passes the precomputed key into `setCacheEntry`. Unifies Windows 8.3 short paths (e.g., `RUNNER~1` → `runneradmin`), NTFS junctions/symlinks, forward slashes/`..` segments, and macOS `/var` ↔ `/private/var` paths under one cache key; expands regression coverage in `tests/v1-bugfix-scripts.test.ts`.
+- **PDF layout fallback canonical `outputPath` assertion (`tests/ext-resilience-pdf-layout.test.ts`):** Aligns `pdf-layout-fallback` `outputPath` and collision checks against `realpathSync.native(dir)` (leaving production code untouched and keeping raw `/var` and `RUNNER~1` test inputs), and adds a symlink/junction `tmpAlias` regression check for `resolveSafeDocparserJsonPath`.
 
 See [RELEASES.md](RELEASES.md) for the complete version history.
 
@@ -470,4 +467,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.4`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.5`

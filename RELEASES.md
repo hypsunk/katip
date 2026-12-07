@@ -4,6 +4,13 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v1.0.5 — 2026-12-07
+
+Kararlı bakım sürümü **v1.0.5**, `macos-latest` ve `windows-latest` GitHub Actions koşularında görülen **2 çapraz işletim sistemi yol kanonikleştirme CI hatasını** giderir (`scripts/lib/research/reference-library-store.mjs`, `tests/v1-bugfix-scripts.test.ts`, `tests/ext-resilience-pdf-layout.test.ts`):
+
+- **Referans kütüphanesi önbellek anahtarı kanonikleştirmesi (`scripts/lib/research/reference-library-store.mjs`, `BUG-SCR-6`):** `canonicalizeCachePath` (`resolve()` + `realpathSync.native()`, silme sonrası tahliye için var olan en yakın üst dizin yedeğiyle) eklendi; `win32` üzerinde anahtarlar küçük harfe indirgenir, `statSync` `cacheKeyFor` öncesinde çağrılır ve hesaplanan anahtar `setCacheEntry`'ye geçirilir. Windows 8.3 kısa yolları (ör. `RUNNER~1` → `runneradmin`), NTFS junction/sembolik bağları, eğik çizgi/`..` parçaları ve macOS `/var` ↔ `/private/var` takma adları artık ayrı önbellek anahtarlarına bölünmez; `tests/v1-bugfix-scripts.test.ts` büyük harf `I`, üst dizin junction'ı, gerçek NTFS 8.3 kısa yolu, kısa mutlak `libraryPath` ve silme sonrası tahliye denetimleriyle genişletildi.
+- **PDF düzen yedeği kanonik `outputPath` karşılaştırması (`tests/ext-resilience-pdf-layout.test.ts`):** `makeDocparserDir()` ham (kanonikleştirilmemiş) tutularak gerçek `/var` ve `RUNNER~1` girdileri korunurken, `firstDetails.outputPath` ve çakışma doğrulamaları `realpathSync.native(dir)` ile karşılaştırıldı (üretim kodu değiştirilmedi); `resolveSafeDocparserJsonPath` için tam `realpathSync.native(validJson)` eşitliği ve sembolik bağ/junction `tmpAlias` regresyon denetimi eklendi.
+
 ## v1.0.4 — 2026-12-06
 
 Kararlı bakım sürümü **v1.0.4**, SciDB kanalındaki `ECONNRESET` / DDoS-Guard engelini kullanıcı akışını kesmeden çözer: tarayıcı yedeği varsayılan açıktır, gezinme 10 denemeye kadar yeniden denenir ve manuel doğrulama gerektiğinde görünür bir Chrome penceresi açılıp kullanıcı kontrolü tamamlayınca çerezler alınarak aynı koşu otomatik sürdürülür (CAPTCHA asla otomatik çözülmez):

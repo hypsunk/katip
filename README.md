@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.4-f59e0b?style=flat-square" alt="Sürüm 1.0.4" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.5-f59e0b?style=flat-square" alt="Sürüm 1.0.5" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v104-yenilikleri">Yenilikler</a> ·
+  <a href="#v105-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,21 +45,18 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.4 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.5 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
 
-## v1.0.4 Yenilikleri
+## v1.0.5 Yenilikleri
 
-Kararlı bakım sürümü **v1.0.4**, SciDB kanalındaki `ECONNRESET`/DDoS-Guard engelini kullanıcı akışını kesmeden çözer: tarayıcı yedeği artık varsayılan açıktır, gezinme 10 denemeye kadar yeniden denenir ve manuel doğrulama gerektiğinde **görünür bir Chrome penceresi** açılıp kullanıcı kontrolü tamamlayınca çerezler alınarak aynı koşu otomatik sürdürülür (CAPTCHA asla otomatik çözülmez):
+Kararlı bakım sürümü **v1.0.5**, `macos-latest` ve `windows-latest` GitHub Actions koşularında görülen **2 çapraz işletim sistemi yol kanonikleştirme CI hatasını** giderir:
 
-- **Yeniden deneme, sınıflandırma ve varsayılan tarayıcı (`scidb-browser.ts`, `science-database-scidb.ts`):** `ERR_CONNECTION_RESET` ve otomatik geçen DDoS-Guard JS challenge'ı için 10 deneme / 30 sn ağ bütçesi / 45 sn çağrı zaman aşımı; tarayıcı yedeği varsayılan açık (`KATIP_SCIDB_BROWSER=0` kapatır); manuel CAPTCHA ayrı `manualCheckRequired` sinyaliyle raporlanır ve `ECONNRESET` ile karıştırılmaz; HTTP challenge artık tarayıcı döngüsünden önce fırlatılmaz.
-- **Otomatik etkileşimli clearance (`scidb-browser-interactive.ts`, `science-database-scidb.ts`, `batch-reconcile-access.ts`):** Manuel kontrol algılanınca kalıcı profilde görünür Chrome açılır, kullanıcı kontrolü çözer, araç gerçek sayfayı otomatik algılar (Enter yok), `Network.getAllCookies` ile annas-archive çerezlerini alır ve aynı isteği yeniden dener. Pencere çözümden sonra kapatılsa bile profildeki çerezle bir kez yeniden denenir. `KATIP_SCIDB_INTERACTIVE=0` kapatır; `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` bekleme süresini belirler (varsayılan `180000`, 30–600 sn).
-- **Devre kesici, ayna birleştirme ve bütçe (`batch-scrape.ts`, `batch-reconcile-access.ts`):** Tek aynadaki manuel doğrulama, diğer aynalar `network_reset`/challenge olsa bile `bot_challenge` olarak raporlanır ve kalıcı infra-block yazılmaz; batch DOI matrisi tarayıcı yolunu kullanır, manuel kontrol devre kesiciyi hemen açar; SciDB aşama bütçesi insan beklemesi için uzatılır.
-- **Belge ve akış (`README.md`, `README.en.md`, `REHBER-TR.md`, `.env.example`, `scripts/scidb-clearance.mjs`, `science-database-dispatch.ts`, `src/setup/research-fields.ts`):** Kullanıcı akışı, `KATIP_SCIDB_INTERACTIVE`/`KATIP_SCIDB_BROWSER` ayarları ve bir kerelik `npm run scidb:clearance` yedeği belgelendi; `scidb:clearance` görünür tarayıcı açar ve aynı profili kullanır.
-- **Doğrulama:** `npm run typecheck` (`0` hata), `npm run build` (`96` uzantı dosyası / `1.846,6 KB`), `npm run architecture:check` (`538` kaynak dosyası, `0` ihlal), `node scripts/check-pi-rpc.mjs` (`79` komut, `stderr` boş) ve bağımlı/hedefli **`248/248` test** geçti; canlı olarak görünür Chrome, otomatik sayfa algılama ve çerez yakalama doğrulandı.
+- **Referans kütüphanesi önbellek anahtarı kanonikleştirmesi (`scripts/lib/research/reference-library-store.mjs`, `BUG-SCR-6`):** `canonicalizeCachePath` (`resolve()` + `realpathSync.native()`, silme sonrası tahliye için var olan en yakın üst dizin yedeğiyle) eklendi; `win32` üzerinde anahtarlar küçük harfe indirgenir, `statSync` `cacheKeyFor` öncesinde çağrılır ve hesaplanan anahtar `setCacheEntry`'ye aktarılır. Windows 8.3 kısa yolları (ör. `RUNNER~1` → `runneradmin`), NTFS junction/sembolik bağları, eğik çizgi/`..` parçaları ve macOS `/var` ↔ `/private/var` yolları artık tek önbellek anahtarında birleşir; `tests/v1-bugfix-scripts.test.ts` regresyon kapsamı genişletildi.
+- **PDF düzen yedeği kanonik `outputPath` karşılaştırması (`tests/ext-resilience-pdf-layout.test.ts`):** `pdf-layout-fallback` çıktı yolu (`outputPath`) ve çakışma doğrulamaları `realpathSync.native(dir)` ile hizalandı (üretim kodu değiştirilmedi; ham `/var` ve `RUNNER~1` test girdileri korunur) ve `resolveSafeDocparserJsonPath` için sembolik bağ/junction `tmpAlias` regresyon denetimi eklendi.
 
 Tüm sürüm geçmişi için [RELEASES.md](RELEASES.md) dosyasına bakın.
 
@@ -467,4 +464,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.4`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.5`
