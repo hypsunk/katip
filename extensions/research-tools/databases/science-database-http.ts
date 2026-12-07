@@ -9,7 +9,7 @@
 // Semantic Scholar bireysel API anahtarı bütün uç noktalar toplamında saniyede
 // bir istek verir. Pi paralel araç çağrılarını aynı süreçte, alt ajanları ayrı
 // süreçlerde çalıştırdığı için süreç içi bir kuyruk yetmez: kota, geçici dizinde
-// anahtar başına tutulan küçük bir durum dosyası ve proper-lockfile kilidiyle
+// anahtar başına tutulan küçük bir durum dosyası ve atomik dizin kilidiyle
 // aynı yerel kullanıcının bütün süreçleri arasında paylaşılır. Dosyada yalnız iki
 // sayı (son başlangıç anı, bekleme bitişi) durur; anahtar, URL, yanıt veya
 // araştırma metni asla yazılmaz.
@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 
 import { writeFileAtomicSync } from "../../../scripts/lib/research/workspace.mjs";
 import { readDatabaseEnv } from "./database-env.js";
+import { acquireFileLock } from "./fs-lock.js";
 import { createRequestPacer, pacingDisabled } from "./request-pacer.js";
 
 export const REQUEST_TIMEOUT_MS = 25_000;
@@ -34,7 +35,8 @@ export const SEMANTIC_SCHOLAR_MAX_RETRY_WAIT_MS = 8_000;
 export const SEMANTIC_SCHOLAR_TERMINAL_COOLDOWN_KEYED_MS = 30_000;
 export const SEMANTIC_SCHOLAR_TERMINAL_COOLDOWN_ANON_MS = 60_000;
 const SEMANTIC_SCHOLAR_BACKOFF_JITTER_MS = 250;
-const QUOTA_LOCK_MAX_RETRIES = 120;
+const QUOTA_LOCK_MAX_RETRIES = 180;
+const QUOTA_LOCK_RETRY_MIN_MS = 150;
 const QUOTA_LOCK_RETRY_MS = 500;
 // Kişisel anahtar da anonim havuz da bütün uç noktalar toplamında saniyede bir
 // istek kaldırır; anahtarlı aralığı kısaltmak kotayı aşmanın en hızlı yoluydu.
@@ -306,7 +308,6 @@ type QuotaGate = {
 
 const quotaBucketCache = new Map<string, string>();
 const ensuredQuotaDirs = new Set<string>();
-let cachedLockFn: ((file: string, options: Record<string, unknown>) => Promise<() => Promise<void>>) | undefined;
 
 function quotaStatePath(apiKey: string | undefined): string {
 	const key = apiKey ?? "anonymous";
@@ -388,39 +389,19 @@ async function acquireQuotaLock(
 ): Promise<() => Promise<void>> {
 	if (signal?.aborted) throw abortError(signal);
 	try {
-		if (!cachedLockFn) {
-			const mod = await import("proper-lockfile");
-			cachedLockFn = mod.lock as unknown as typeof cachedLockFn;
-		}
+		return await acquireFileLock(statePath, {
+			staleMs: 30_000,
+			updateMs: 5_000,
+			maxRetries: QUOTA_LOCK_MAX_RETRIES,
+			retryMinMs: QUOTA_LOCK_RETRY_MIN_MS,
+			retryMaxMs: QUOTA_LOCK_RETRY_MS,
+			signal,
+			onCompromised,
+		});
 	} catch (error) {
+		if (signal?.aborted) throw abortError(signal);
 		throw new Error(`Semantic Scholar kota kilidi alınamadı (${statePath}): ${errorText(error)}. İstek gönderilmedi.`);
 	}
-	for (let attempt = 0; attempt <= QUOTA_LOCK_MAX_RETRIES; attempt += 1) {
-		if (signal?.aborted) throw abortError(signal);
-		try {
-			const release = await cachedLockFn!(statePath, {
-				realpath: false,
-				stale: 30_000,
-				update: 5_000,
-				retries: 0,
-				onCompromised,
-			});
-			if (signal?.aborted) {
-				await release().catch(() => {});
-				throw abortError(signal);
-			}
-			return release;
-		} catch (error) {
-			if (signal?.aborted) throw abortError(signal);
-			const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-			if (code === "ELOCKED" && attempt < QUOTA_LOCK_MAX_RETRIES) {
-				await sleep(QUOTA_LOCK_RETRY_MS, signal);
-				continue;
-			}
-			throw new Error(`Semantic Scholar kota kilidi alınamadı (${statePath}): ${errorText(error)}. İstek gönderilmedi.`);
-		}
-	}
-	throw new Error(`Semantic Scholar kota kilidi alınamadı (${statePath}): bekleme sınırı aşıldı. İstek gönderilmedi.`);
 }
 
 async function withQuotaLock<T>(statePath: string, run: (gate: QuotaGate) => Promise<T>, signal?: AbortSignal): Promise<T> {
