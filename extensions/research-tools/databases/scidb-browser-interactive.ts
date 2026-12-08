@@ -132,7 +132,7 @@ async function runInteractiveClearance(
 		signal?.addEventListener("abort", onAbort, { once: true });
 		await navigateInteractive(socket, url, signal);
 		options.onPrompt(
-			`SciDB: DDoS-Guard manuel doğrulaması istiyor. Açılan Chrome penceresinde kontrolü tamamlayın; en fazla ${Math.round(options.timeoutMs / 1000)} sn bekleniyor.`,
+			`SciDB: DDoS-Guard/Turnstile doğrulaması veya ağ/ISS engeli algılandı. Açılan Chrome penceresinde sayfayı açın; doğrulama istiyorsa tamamlayın. Sayfa ERR_CONNECTION_RESET/ERR_TIMED_OUT gösteriyorsa sistem geneli VPN/proxy açıp sayfayı yenileyin. Kontrol otomatik algılanınca devam edilecek; en fazla ${Math.round(options.timeoutMs / 1000)} sn bekleniyor.`,
 		);
 		const deadline = Date.now() + options.timeoutMs;
 		let lastNavigationAt = Date.now();

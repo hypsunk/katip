@@ -76,7 +76,7 @@ export const RESEARCH_GROUP_NOTES: Readonly<Record<ResearchGroup["id"], string>>
 	web: "Seçim anahtar yapılandırmasıdır; arama kanalını açıp kapatmaz. auto, all ve DuckDuckGo kimlik gerektirmez.",
 	document:
 		"pi-docparser yerel LiteParse/Tesseract kullanır ve anahtar istemez. Cloudflare Clairic, cloudflare-workers-ai model sağlayıcı kimliğini kullanır; model adımında ayarlanır.",
-	scidb: "SciDB isteğe bağlı bir kapalı erişim PDF yedeğidir (ön baskı kanalı değildir). Tarayıcı yedeği varsayılan olarak açıktır; KATIP_SCIDB_BROWSER=0 ile kapatılır. Doğrulama sayfaları otomatik çözülmez; DDoS-Guard manuel doğrulaması için bir kez `npm run scidb:clearance` çalıştırılır (görünür Chrome, aynı profil). Kendi oturum çerezinizi de isteğe bağlı verebilirsiniz (atlamak için KATIP_SKIP_SCIDB=1).",
+	scidb: "SciDB isteğe bağlı bir kapalı erişim PDF yedeğidir (ön baskı kanalı değildir). Tarayıcı yedeği varsayılan olarak açıktır; KATIP_SCIDB_BROWSER=0 ile kapatılır. Doğrulama sayfaları otomatik çözülmez; manuel DDoS-Guard/Turnstile doğrulaması veya tüm aynalarda ECONNRESET sıfırlaması algılandığında KATIP kalıcı profilde görünür bir Chrome penceresi açar, kullanıcı kontrolü tamamlayınca çerezler yakalanır ve aynı koşu sürer. Pencere açılmazsa bir kez `npm run scidb:clearance` çalıştırılır. Sci-Hub/Sci-Net yedeği varsayılan olarak açıktır (`KATIP_SCIHUB_FALLBACK=0` kapatır); DOI önce `sci-hub.ru` üzerinden çözülür, bulunamazsa SciDB yolu çalışır. Kendi oturum çerezinizi de isteğe bağlı verebilirsiniz (atlamak için KATIP_SKIP_SCIDB=1).",
 };
 
 export const RESEARCH_GROUPS: readonly ResearchGroup[] = [

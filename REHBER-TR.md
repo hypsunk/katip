@@ -146,12 +146,12 @@ Tarama motoru İngilizce ağırlıklı kanallara yalnız EN sorgularını, Türk
 `katip_science_database_search` (`source: "scidb"`), açık erişim bağlantısı (`unpaywall`, `pmc`, `europepmc`, `arxiv`, `iascholar`, `core`) bulunmayan DOI kayıtları için **isteğe bağlı bir kapalı erişim PDF yedeğidir** (ön baskı veya konu keşif kanalı değildir):
 
 1. KATIP SciDB kullanılmadan önce resmî aynaları (`annas-archive.gl`, `.pk`, `.gd` + varsa `ANNAS_ARCHIVE_MIRRORS`) 5 sn bütçeli paralel sağlık yoklamasıyla test eder; ISS engel sayfalarını (HTTP 451 / BTK engeli), DNS/TLS sıfırlamalarını (`ECONNRESET`) ve zaman aşımına düşen aynaları eleyip erişilebilir aynayı `~/.katip/.state/scidb-mirror.json` içinde 30 dk önbellekler. Tüm resmî aynalar ağ/altyapı hatasıyla başarısız olursa `10 dk` soğuma (`infraBlockedUntil`) kaydedilir ve kalan DOI'ler devre kesiciyle hızla atlanır (`ANNAS_ARCHIVE_MIRROR` ile tek ayna sabitlenebilir, `KATIP_SCIDB_PROBE=0` ile yoklama kapatılabilir).
-2. **Tarayıcı yedeği varsayılan olarak açıktır** (`KATIP_SCIDB_BROWSER=0` kapatır). Gezinme yeniden denemeleri (~30 sn'ye kadar) bölgesel ağ/TLS sıfırlamalarını (`ECONNRESET`) ve kendiliğinden geçen DDoS-Guard JS challenge'ını ele alır; **elle CAPTCHA doğrulaması asla çözülmez veya tıklanmaz** — gerektiğinde aynı profille bir kez `npm run scidb:clearance` çalıştırın, ardından yeniden deneyin.
+2. **Tarayıcı yedeği varsayılan olarak açıktır** (`KATIP_SCIDB_BROWSER=0` kapatır). Gezinme yeniden denemeleri (~30 sn'ye kadar) bölgesel ağ/TLS sıfırlamalarını (`ECONNRESET`) ve kendiliğinden geçen DDoS-Guard JS challenge'ını ele alır; **elle CAPTCHA doğrulaması asla çözülmez veya tıklanmaz** — gerektiğinde aynı profille bir kez `npm run scidb:clearance` çalıştırın, ardından yeniden deneyin. Tüm resmî aynalar DDoS-Guard'a ulaşamadan `ECONNRESET` ile sıfırlanırsa KATIP aynı görünür pencereyi **HTTP/tarayıcı denemelerinden önce** açar; pencere `ERR_CONNECTION_RESET` gösteriyorsa sistem geneli VPN/proxy açıp sayfayı yenileyin.
 
 **Otomatik DDoS-Guard clearance akışı (varsayılan açık):**
 
-- Bir ayna elle doğrulama sayfası döndürürse (DDoS-Guard / "could not verify your browser automatically") KATIP kalıcı profille (`~/.katip/.state/scidb-browser/profile`) **görünür bir Chrome penceresi** açar.
-- Doğrulamayı pencerede siz tamamlarsınız; araç CAPTCHA'yı asla çözmez, tıklamaz veya token enjekte etmez.
+- Bir ayna elle doğrulama sayfası döndürürse (DDoS-Guard / "could not verify your browser automatically") veya **tüm resmî aynalar DDoS-Guard'a ulaşamadan ağ/TLS sıfırlaması (`ECONNRESET`) ile düşerse** KATIP kalıcı profille (`~/.katip/.state/scidb-browser/profile`) **görünür bir Chrome penceresi** açar. Sıfırlama durumunda pencere, başsız tarayıcı denemeleri bütçeyi tüketmeden önce açılır.
+- Doğrulamayı pencerede siz tamamlarsınız; araç CAPTCHA'yı asla çözmez, tıklamaz veya token enjekte etmez. Pencere `ERR_CONNECTION_RESET`/`ERR_TIMED_OUT` gösteriyorsa sistem geneli VPN/proxy açıp sayfayı yenileyin; KATIP hata sayfasını otomatik yeniden dener.
 - Gerçek sayfa yüklendiğinde araç bunu otomatik algılar (Enter beklenmez), çerezleri profile yazar ve aynı çalışma kaldığı yerden devam eder.
 - Pencere en fazla `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` (varsayılan `180000` ms) bekler; `KATIP_SCIDB_INTERACTIVE=0` bu akışı kapatır.
 - Akış atlanır veya zaman aşımına uğrarsa bir kez `npm run scidb:clearance` ile aynı profile elle clearance yapıp yeniden deneyin.
@@ -161,16 +161,29 @@ Erişilebilir bir ağda kendi tarayıcı oturumunuzdan geçerli çerez vermek i�
 1. Kendi tarayıcınızda `https://annas-archive.gl/scidb/10.1038/nature14539` (veya erişilebilir bir resmî ayna) adresini açın.
 2. `F12` → `Network` → `Doc` filtresiyle `200` dönen isteği seçin ve `Request Headers` altındaki `Cookie:` değerinin **tamamını** kopyalayın.
 3. Proje kökündeki `.env` veya genel `~/.katip/.env` dosyasına tek satır olarak ekleyin: `ANNAS_ARCHIVE_COOKIE="<değer>"` (farklı bir tarayıcı kullandıysanız `ANNAS_ARCHIVE_USER_AGENT` ekleyin).
-4. `npm run scidb:cookie` (veya `node scripts/scidb-cookie.mjs`) ile `TAMAM (HTTP 200)` çıktısını doğrulayın. (Ağınız resmî aynalara TLS/SNI sıfırlaması `ECONNRESET` uyguluyorsa çerez bunu çözmez; açık erişim kanallarını kullanın veya `KATIP_SKIP_SCIDB=1` ile SciDB adımını kapatın.)
+4. `npm run scidb:cookie` (veya `node scripts/scidb-cookie.mjs`) ile `TAMAM (HTTP 200)` çıktısını doğrulayın. (Ağınız resmî aynalara TLS/SNI sıfırlaması `ECONNRESET` uyguluyorsa çerez bunu çözmez; Sci-Hub/Sci-Net yedeği otomatik denenir, sistem geneli VPN/proxy açıp görünür pencereyi yenileyebilir, açık erişim kanallarını kullanabilir veya `KATIP_SKIP_SCIDB=1` ile SciDB adımını kapatabilirsiniz.)
+
+### Sci-Hub / Sci-Net yedeği
+
+SciDB DOI çözümünde resmî aynalar DDoS-Guard'a ulaşamadan sıfırlanırsa (veya tarayıcı yedeği `KATIP_SCIDB_BROWSER=0` ile kapatılmışsa), KATIP **Sci-Hub/Sci-Net yedeğini** dener:
+
+- DOI sorgusunda önce `https://sci-hub.ru/<DOI>` açılır; `sci-net.xyz` yönlendirmesi izlenir.
+- Sayfadaki `iframe`/`embed`/`object`/`a` PDF bağlantısı mutlak HTTPS adresine çözülür ve sonuçtaki `pdfUrl` alanına yazılır.
+- PDF bulunamazsa, sayfa CAPTCHA/403 döndürürse veya ağ hatası olursa SciDB yolu (yoklama → tarayıcı → görünür pencere) çalışmaya devam eder; hata mesajında Sci-Hub nedeni de görünür.
+- Yedek varsayılan açıktır; `KATIP_SCIHUB_FALLBACK=0` ile kapatılır. `KATIP_SCIHUB_MIRROR` tek ayna sabitler, `KATIP_SCIHUB_MIRRORS` varsayılanın önüne özel aynalar ekler.
+- Sci-Hub/Sci-Net üzerinden gelen PDF'ler telif hakkıyla korunuyor olabilir; künyeyi atıf için doğrulayın.
 
 | Değişken | Etki |
 | --- | --- |
 | `KATIP_SKIP_SCIDB=1` | Toplu uzlaştırma (`katip_kimlik_uzlastir`) ve `/scrape` sırasında SciDB adımını tamamen atlar (`n/a`) |
 | `KATIP_SCIDB_BROWSER=0` | Tarayıcı yedeğini kapatır (varsayılan açıktır; `ECONNRESET` ve kendiliğinden geçen JS challenge yeniden denenir, CAPTCHA asla çözülmez) |
-| `KATIP_SCIDB_INTERACTIVE=0` | Elle DDoS-Guard doğrulamasında görünür Chrome penceresi akışını kapatır (varsayılan açık) |
+| `KATIP_SCIDB_INTERACTIVE=0` | Elle DDoS-Guard doğrulamasında veya tüm aynalarda `ECONNRESET` sıfırlamasında görünür Chrome penceresi akışını kapatır (varsayılan açık) |
 | `KATIP_SCIDB_INTERACTIVE_TIMEOUT_MS` | Görünür pencere bekleme süresi (ms, varsayılan `180000`) |
 | `ANNAS_ARCHIVE_MIRROR` | Tek bir resmî `https://` SciDB aynasını sabitler (ör. `https://annas-archive.pk`) |
 | `ANNAS_ARCHIVE_MIRRORS` | Resmî havuzun önüne eklenecek özel `https://` ayna listesi (virgül veya boşlukla ayrılmış) |
+| `KATIP_SCIHUB_FALLBACK=0` | Sci-Hub/Sci-Net DOI→PDF yedeğini kapatır (varsayılan açık) |
+| `KATIP_SCIHUB_MIRROR` | Tek bir `https://` Sci-Hub aynası sabitler (varsayılan `https://sci-hub.ru`) |
+| `KATIP_SCIHUB_MIRRORS` | Varsayılan aynanın önüne eklenecek özel Sci-Hub aynaları (virgül veya boşlukla) |
 | `KATIP_CHROME_PATH` | Chrome/Edge çalıştırılabilir dosyasının tam yolu (SciDB ve Web Getir ortak) |
 | `KATIP_SCIDB_BROWSER_HEADLESS=0` | Tarayıcı yedeği açıkken sessiz `--headless=new` yerine simge durumuna küçültülmüş pencere kullanır (`KATIP_SCIDB_BROWSER_IDLE_MS` varsayılan `15000` ms) |
 

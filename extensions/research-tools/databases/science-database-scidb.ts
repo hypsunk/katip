@@ -25,6 +25,9 @@ import {
 	pageOrigin, parseSciDbRecordHtml, parseSciDbSearchHtml, SCIDB_DEFAULT_BASE, scidbBase, scidbDoi, scidbDoiPath,
 } from "./science-database-scidb-page.js";
 import {
+	getLastSciHubFailure, resetSciHubForTests, resolveSciHubDoi, sciHubFallbackEnabled, sciHubSearchResult,
+} from "./science-database-scihub.js";
+import {
 	clearPersistedSciDbInfraBlock, extractConciseSciDbReason, formatSciDbBlockCategoryLabel, formatSciDbBlockReason,
 	getCachedSciDbMirrorInfo, getPersistedSciDbInfraBlock, getSciDbMirrorPool, getSciDbNegativeProbeDetails,
 	inferSciDbBlockCategory, invalidateSciDbMirrorCache, isIspBlockPage, isSciDbChallengeResponse,
@@ -103,9 +106,10 @@ function currentMirrorScopeKey(): string {
 }
 
 export function isScidbInfraBlocked(now = Date.now()): boolean {
-	// The browser fallback (on by default) can get through a DDoS-Guard block, so
-	// a persisted HTTP cooldown must not suppress it.
-	if (browserFallbackEnabled()) return false;
+	// The browser fallback (on by default) can get through a DDoS-Guard block and
+	// the Sci-Hub fallback can resolve the DOI without SciDB at all, so a persisted
+	// HTTP cooldown must not suppress either path.
+	if (browserFallbackEnabled() || sciHubFallbackEnabled()) return false;
 	const scopeKey = currentMirrorScopeKey();
 	if (scidbInfraBlockedUntil > 0) {
 		if (scidbInfraBlockedScopeKey !== scopeKey) {
@@ -131,7 +135,7 @@ export function isScidbInfraBlocked(now = Date.now()): boolean {
 }
 
 export function getScidbInfraBlockInfo(now = Date.now()): { until: number; reason: string; category: SciDbBlockCategory; label: string; shortReason: string } | null {
-	if (browserFallbackEnabled()) return null;
+	if (browserFallbackEnabled() || sciHubFallbackEnabled()) return null;
 	if (!isScidbInfraBlocked(now)) return null;
 	const reason = scidbInfraBlockedReason ?? "SciDB altyapı/ağ engeli";
 	return { until: scidbInfraBlockedUntil, reason, ...formatSciDbBlockReason(reason) };
@@ -280,6 +284,7 @@ export function resetSciDbTransportForTests(): void {
 	setSciDbBrowserHooksForTests(undefined);
 	setSciDbTransportHooksForTests(undefined);
 	resetSciDbInteractiveClearanceForTests();
+	resetSciHubForTests();
 	clearSciDbCapturedCookie();
 }
 
@@ -454,6 +459,11 @@ function cookieHint(): string {
 		"SciDB doğrulama (DDoS-Guard/Turnstile) sayfaları otomatik atlanmaz ve CAPTCHA otomatik çözülmez. Otomatik tarayıcı yedeği varsayılan olarak açıktır (`KATIP_SCIDB_BROWSER=0` ile kapatılır). Manuel doğrulama için bir kez `npm run scidb:clearance` çalıştırın veya kendi oturumunuzdan geçerli bir `ANNAS_ARCHIVE_COOKIE` verin; açık erişim kaynaklarını (Unpaywall/PMC/arXiv) da kullanabilirsiniz.",
 		"El ile çerez gerekiyorsa adım adım anlatım: REHBER-TR.md → \"SciDB çerezi nasıl alınır?\".",
 	].join("\n") + `\n${cookieDiagnosis()}`;
+}
+
+function sciHubFailureNote(): string {
+	const failure = sciHubFallbackEnabled() ? getLastSciHubFailure() : undefined;
+	return failure ? ` Sci-Hub/Sci-Net yedeği de başarısız: ${failure}.` : "";
 }
 
 function safeLimit(value: number | undefined): number {
@@ -644,6 +654,13 @@ const HTTP_BYPASS_ELIGIBLE_CODES = new Set([
 	"ECONNRESET", "ETIMEDOUT", "ECONNABORTED", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "FETCH_FAILED",
 ]);
 
+// A reset never reaches DDoS-Guard: it is the ISP/DPI or the edge dropping the
+// connection. The visible window is still the right place to ask the human,
+// because that is where a VPN/proxy can be enabled and the page reloaded.
+const INTERACTIVE_RESET_CODES: Record<string, true> = {
+	ECONNRESET: true, ECONNABORTED: true, EPIPE: true, UND_ERR_SOCKET: true, FETCH_FAILED: true,
+};
+
 type SciDbPage = { html: string; url: string; viaBrowser: boolean; origin: string; endpoints: string[] };
 
 // A redirect can leave the requested URL behind, so the final URL is appended
@@ -759,7 +776,7 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 					const blockCategory = categoryFromProbeClassifications(neg.classifications, neg.reason);
 					if (!browserOptedIn) markScidbInfraBlocked(neg.reason);
 					throw new SciDbBlockedError(
-						`SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı (ön yoklama başarısız): ${neg.reason}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).`,
+						`SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı (ön yoklama başarısız): ${neg.reason}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).${sciHubFailureNote()}`,
 						{ allMirrorsExhausted: true, infraBlocked: !browserOptedIn, browserAttempted: false, attemptedMirrors: [...neg.mirrors], blockCategory, shortReason: neg.reason },
 					);
 				}
@@ -779,6 +796,42 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 		const candidates = mirrorCandidates();
 		if (probeInfraFailure) {
 			for (const mirror of candidates) attempts.push(`${mirror}${path}`);
+		}
+
+		const probeAllNetworkReset =
+			probeInfraFailure !== undefined &&
+			probeInfraFailure.classifications.length > 0 &&
+			probeInfraFailure.classifications.every((classification) => classification === "network_reset");
+
+		let interactiveTried = false;
+		let interactiveFailure: string | undefined;
+		// One human window per process: a manual CAPTCHA and an ISP/DPI reset are
+		// both cleared in the same persistent Chrome profile, and the replay below
+		// uses that same session. A closed window still leaves the cookies behind.
+		const tryInteractiveOnMirror = async (mirror: string): Promise<SciDbPage | undefined> => {
+			if (interactiveTried || !browserAllowed || options.allowInteractiveBrowser === false || !scidbInteractiveClearanceEnabled()) {
+				return undefined;
+			}
+			interactiveTried = true;
+			const url = `${mirror}${path}`;
+			const clearance = await requestInteractiveClearance(url, { signal: options.signal });
+			const retryAfterClearance = clearance.cleared || (clearance.cleared === false && clearance.disconnected === true);
+			if (!retryAfterClearance) {
+				interactiveFailure = clearance.reason;
+				return undefined;
+			}
+			const retried = await tryBrowserOnMirror(mirror, url, attempts, options.signal);
+			if (retried.ok) return retried.page;
+			const prefix = clearance.cleared ? "doğrulama sonrası" : "pencere kapandıktan sonra";
+			interactiveFailure = `${prefix} sayfa alınamadı: ${retried.reason}`;
+			return undefined;
+		};
+
+		// The probe already proved every host resets before DDoS-Guard answers.
+		// Ask the human before the headless loop spends its network budget.
+		if (probeAllNetworkReset && candidates.length > 0) {
+			const page = await tryInteractiveOnMirror(candidates[0]!);
+			if (page) return page;
 		}
 
 		for (const mirror of probeInfraFailure ? [] : candidates) {
@@ -852,7 +905,7 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 					continue;
 				}
 				if (result.status >= 400) {
-					throw new Error(`SciDB isteği başarısız: HTTP ${result.status} (${result.url}).`);
+					throw new Error(`SciDB isteği başarısız: HTTP ${result.status} (${result.url}).${sciHubFailureNote()}`);
 				}
 				if (result.body.trim().length === 0) {
 					clearPreferredMirror(mirror);
@@ -874,7 +927,19 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 
 		// Preserve standard HTTP 5xx error if every mirror failed solely with 5xx.
 		if (lastHttp5xx && failures.length > 0 && failures.every((f) => /^HTTP_5\d\d$/.test(f.code))) {
-			throw new Error(`SciDB isteği başarısız: HTTP ${lastHttp5xx.status} (${lastHttp5xx.url}).`);
+			throw new Error(`SciDB isteği başarısız: HTTP ${lastHttp5xx.status} (${lastHttp5xx.url}).${sciHubFailureNote()}`);
+		}
+
+		// Probe disabled or pinned mirror: the HTTP loop itself proved every host
+		// resets. Ask the human now instead of burning the browser network budget.
+		const httpAllNetworkReset =
+			!probeInfraFailure &&
+			candidates.length > 0 &&
+			failures.length >= candidates.length &&
+			failures.every((failure) => INTERACTIVE_RESET_CODES[failure.code] === true);
+		if (httpAllNetworkReset && candidates.length > 0) {
+			const page = await tryInteractiveOnMirror(candidates[0]!);
+			if (page) return page;
 		}
 
 		const detail = probeInfraFailure?.reason ?? failures.map((failure) => `${failure.host} (${failure.code}: ${failure.label})`).join("; ");
@@ -916,6 +981,13 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 			: botChallengeOnly ? "bot_challenge" : inferSciDbBlockCategory(detail);
 		const conciseReason = allBrowserNetworkBlocked && browserSummary ? `${browserSummary} (${detail})` : detail;
 
+		// Every mirror was tried in the headless browser and every one reset before
+		// any challenge page: this is the same human-in-the-loop case as a CAPTCHA.
+		if (allBrowserNetworkBlocked) {
+			const page = await tryInteractiveOnMirror(candidates[0]!);
+			if (page) return page;
+		}
+
 		// A manual CAPTCHA needs a human once; one manual-checked mirror is enough
 		// to require clearance, and it is not an infra block, so never persist it.
 		if (anyBrowserManualChecked) {
@@ -939,25 +1011,12 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 				otherFailures.push(`${host} (${browserNetworkBlockedMirrors.has(mirrorUrl) ? "network_reset" : "browser_error"})`);
 			}
 			const interactiveWanted = scidbInteractiveClearanceEnabled() && options.allowInteractiveBrowser !== false;
-			let interactiveFailure: string | undefined;
-			if (interactiveWanted) {
+			if (interactiveWanted && !interactiveTried) {
 				if (options.signal?.aborted) throw new Error("SciDB isteği iptal edildi.");
 				// One human check is enough: drive it on the first manual-check mirror,
 				// then replay the exact URL in the same (now cleared) browser session.
-				const manualMirror = manualMirrors[0];
-				const manualUrl = `${manualMirror}${path}`;
-				const clearance = await requestInteractiveClearance(manualUrl, { signal: options.signal });
-				// A closed window is not a failed check: the clearance cookie is already
-				// in the persistent profile, and the retry relaunches Chrome on it.
-				const retryAfterClearance = clearance.cleared || (clearance.cleared === false && clearance.disconnected === true);
-				if (retryAfterClearance) {
-					const retried = await tryBrowserOnMirror(manualMirror, manualUrl, attempts, options.signal);
-					if (retried.ok) return retried.page;
-					const prefix = clearance.cleared ? "doğrulama sonrası" : "pencere kapandıktan sonra";
-					interactiveFailure = `${prefix} sayfa alınamadı: ${retried.reason}`;
-				} else {
-					interactiveFailure = clearance.reason;
-				}
+				const page = await tryInteractiveOnMirror(manualMirrors[0]!);
+				if (page) return page;
 			}
 			const interactiveNote = interactiveFailure ? `; etkileşimli doğrulama: ${interactiveFailure}` : "";
 			const manualReason = truncateCleanText(
@@ -968,7 +1027,7 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 				? `SciDB için DDoS-Guard manuel doğrulaması (CAPTCHA) gerekiyor; araç görünür bir Chrome penceresi açarak kontrolü bekledi ama tamamlanamadı${interactiveFailure ? ` (${interactiveFailure})` : ""}. Pencere açıldıysa kontrolü tamamlayıp komutu yeniden çalıştırın; pencere açılmadıysa \`npm run scidb:clearance\` ile bir kez tamamlayın. Doğrulama otomatik çözülmez.`
 				: `SciDB için DDoS-Guard manuel doğrulaması (CAPTCHA) gerekiyor; \`npm run scidb:clearance\` ile bir kez tamamlayın, sonra tekrar deneyin. Etkileşimli doğrulama \`KATIP_SCIDB_INTERACTIVE=0\` ile kapatılmış veya \`allowInteractiveBrowser=false\` ile devre dışı bırakılmış olabilir. Doğrulama otomatik çözülmez; açılan Chrome penceresinde manuel kontrolü tamamlayın.`;
 			throw new SciDbBlockedError(
-				`${manualMessage}${browserSummary ? ` Tarayıcı: ${browserSummary}.` : ""}`,
+				`${manualMessage}${sciHubFailureNote()}${browserSummary ? ` Tarayıcı: ${browserSummary}.` : ""}`,
 				{
 					allMirrorsExhausted: false,
 					infraBlocked: false,
@@ -991,8 +1050,9 @@ async function fetchSciDbPage(path: string, options: { signal?: AbortSignal; all
 		// A pure bot-challenge failure is not a dead mirror: pinning another mirror
 		// will not help, so name the cookie/clearance path instead.
 		const challengeHint = botChallengeOnly ? `\n${cookieHint()}` : "";
+		const interactiveFailureNote = interactiveFailure ? `; etkileşimli doğrulama: ${interactiveFailure}` : "";
 		throw new SciDbBlockedError(
-			`${browserSummary ? `Otomatik tarayıcı yedeği de başarısız: ${browserSummary}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).${challengeHint}`,
+			`${browserSummary ? `Otomatik tarayıcı yedeği de başarısız: ${browserSummary}. ` : ""}SciDB'ye hiçbir resmî ayna üzerinden ulaşılamadı: ${detail}. Ağ hatası bir kaydın yokluğu değildir ve "kayıt yok" diye raporlanmaz. Erişilebilen resmî bir ayna varsa ${SCIDB_BASE_ENV} ile sabitleyin (resmî aynalar: ${SCIDB_OFFICIAL_MIRRORS.join(", ")}).${sciHubFailureNote()}${interactiveFailureNote}${challengeHint}`,
 			blockedMeta,
 		);
 	});
@@ -1018,8 +1078,15 @@ export async function searchSciDb(params: SciDbSearchParams): Promise<Record<str
 	if (!query) throw new Error("SciDB araması için boş olmayan bir sorgu veya DOI gerekir.");
 	const limit = safeLimit(params.limit);
 	const doi = scidbDoi(query);
+	// Sci-Hub resolves a DOI directly and is tried before SciDB: the official
+	// SciDB mirrors are frequently reset before DDoS-Guard answers. If it fails,
+	// the SciDB probe/browser/window path below still runs.
+	if (doi && sciHubFallbackEnabled()) {
+		const hit = await resolveSciHubDoi(doi, { signal: params.signal });
+		if (hit) return sciHubSearchResult(hit, query, doi);
+	}
 	// A persisted HTTP cooldown must not suppress the browser path (on by
-	// default); only consult it when the browser fallback is disabled.
+	// default) or the Sci-Hub fallback; only consult it when both are disabled.
 	const activeBlock = browserFallbackEnabled() ? null : getScidbInfraBlockInfo();
 	if (activeBlock) {
 		const remainingMinutes = Math.max(1, Math.ceil((activeBlock.until - Date.now()) / 60_000));

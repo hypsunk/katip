@@ -57,6 +57,12 @@ function challengeResponse(): Response {
 	return new Response("<html><title>DDoS-Guard</title>Checking your browser</html>", { status: 403 });
 }
 
+function socketError(code: string): TypeError {
+	const error = new TypeError("fetch failed");
+	Object.assign(error, { cause: Object.assign(new Error(code), { code }) });
+	return error;
+}
+
 beforeEach(() => {
 	for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
 	home = mkdtempSync(join(tmpdir(), "katip-scidb-interactive-"));
@@ -223,4 +229,106 @@ test("yakalanan çerez yokken ANNAS_ARCHIVE_COOKIE ortam çerezi HTTP isteğine 
 	const result = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
 	assert.equal(result.mode, "doi");
 	assert.equal(sentCookie, "__ddg1=env-cookie");
+});
+
+test("ön yoklama tüm aynalarda ECONNRESET görünce pencereyi HTTP DOI denemelerinden önce açar", async () => {
+	process.env.KATIP_SCIDB_BROWSER = "1";
+	process.env.KATIP_SCIDB_INTERACTIVE = "1";
+	process.env.KATIP_NO_REQUEST_PACING = "1";
+	process.env.KATIP_SCIDB_PROBE = "1";
+	const httpPaths: string[] = [];
+	let browserCalls = 0;
+	const interactiveCalls: string[] = [];
+	globalThis.fetch = (async (input: string | URL) => {
+		const url = new URL(String(input));
+		httpPaths.push(`${url.host}${url.pathname}`);
+		throw socketError("ECONNRESET");
+	}) as typeof fetch;
+	setSciDbBrowserHooksForTests({
+		enabled: () => true,
+		fetchViaBrowser: async (url) => {
+			browserCalls += 1;
+			return { body: recordPage("Probe Reset Cleared"), status: 200, url };
+		},
+		openInteractiveClearance: async (url): Promise<SciDbInteractiveClearanceResult> => {
+			interactiveCalls.push(url);
+			return { cleared: true, url, cookieNames: ["__ddg1"] };
+		},
+	});
+
+	const result = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+	assert.equal(result.mode, "doi");
+	const record = (result.results as Array<Record<string, unknown>>)[0]!;
+	assert.equal(record.title, "Probe Reset Cleared");
+	assert.deepEqual(interactiveCalls, [manualCheckUrl()]);
+	assert.equal(browserCalls, 1);
+	assert.ok(httpPaths.length > 0);
+	assert.ok(httpPaths.every((path) => path.endsWith("/scidb")), `unexpected DOI HTTP attempts: ${httpPaths.join(", ")}`);
+});
+
+test("yoklama kapalıyken HTTP turu tüm aynalarda ECONNRESET görünce pencere açılır ve koşu sürer", async () => {
+	process.env.KATIP_SCIDB_BROWSER = "1";
+	process.env.KATIP_SCIDB_INTERACTIVE = "1";
+	process.env.KATIP_NO_REQUEST_PACING = "1";
+	process.env.KATIP_SCIDB_PROBE = "0";
+	let browserCalls = 0;
+	const interactiveCalls: string[] = [];
+	globalThis.fetch = (async () => {
+		throw socketError("ECONNRESET");
+	}) as typeof fetch;
+	setSciDbBrowserHooksForTests({
+		enabled: () => true,
+		fetchViaBrowser: async (url) => {
+			browserCalls += 1;
+			return { body: recordPage("HTTP Reset Cleared"), status: 200, url };
+		},
+		openInteractiveClearance: async (url): Promise<SciDbInteractiveClearanceResult> => {
+			interactiveCalls.push(url);
+			return { cleared: true, url, cookieNames: ["__ddg1"] };
+		},
+	});
+
+	const result = await searchSciDb({ query: "10.1038/nature14539", limit: 1 });
+	assert.equal(result.mode, "doi");
+	const record = (result.results as Array<Record<string, unknown>>)[0]!;
+	assert.equal(record.title, "HTTP Reset Cleared");
+	assert.deepEqual(interactiveCalls, [manualCheckUrl()]);
+	assert.equal(browserCalls, 1);
+});
+
+test("ağ sıfırlaması penceresi kapatılırsa altyapı hatası pencere nedeniyle raporlanır", async () => {
+	process.env.KATIP_SCIDB_BROWSER = "1";
+	process.env.KATIP_SCIDB_INTERACTIVE = "1";
+	process.env.KATIP_NO_REQUEST_PACING = "1";
+	process.env.KATIP_SCIDB_PROBE = "0";
+	let browserCalls = 0;
+	const interactiveCalls: string[] = [];
+	globalThis.fetch = (async () => {
+		throw socketError("ECONNRESET");
+	}) as typeof fetch;
+	setSciDbBrowserHooksForTests({
+		enabled: () => true,
+		fetchViaBrowser: async (url) => {
+			browserCalls += 1;
+			throw new ScidbBrowserError(`chrome-error net::ERR_CONNECTION_RESET (${url})`, { networkBlocked: true });
+		},
+		openInteractiveClearance: async (url): Promise<SciDbInteractiveClearanceResult> => {
+			interactiveCalls.push(url);
+			return { cleared: false, reason: "pencere kapatıldı" };
+		},
+	});
+
+	await assert.rejects(
+		() => searchSciDb({ query: "10.1038/nature14539", limit: 1 }),
+		(error: unknown) => {
+			assert.ok(error instanceof SciDbBlockedError);
+			assert.equal(error.infraBlocked, true);
+			assert.equal(error.allMirrorsExhausted, true);
+			assert.equal(error.blockCategory, "network_reset");
+			assert.match(error.message, /pencere kapatıldı/);
+			return true;
+		},
+	);
+	assert.deepEqual(interactiveCalls, [manualCheckUrl()]);
+	assert.equal(browserCalls, SCIDB_OFFICIAL_MIRRORS.length);
 });

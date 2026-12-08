@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.6"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.6-f59e0b?style=flat-square" alt="Sürüm 1.0.6" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.7"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.7-f59e0b?style=flat-square" alt="Sürüm 1.0.7" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v106-yenilikleri">Yenilikler</a> ·
+  <a href="#v107-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,11 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.6 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.7 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
+
+## v1.0.7 Yenilikleri
+
+Kararlı bakım sürümü **v1.0.7**, SciDB kanalında DDoS-Guard/Turnstile öncesinde oluşan ağ/TLS sıfırlamalarını (`ECONNRESET`) görünür doğrulama penceresine bağlar:
+
+- **Tüm aynalarda `ECONNRESET` → görünür pencere (`extensions/research-tools/databases/science-database-scidb.ts`, `scidb-browser-interactive.ts`):** Ön yoklama veya HTTP turu tüm resmî aynaların DDoS-Guard'a ulaşamadan sıfırlandığını gösterdiğinde KATIP, başsız tarayıcı denemeleri bütçeyi tüketmeden önce kalıcı profilde görünür Chrome penceresini açar; kullanıcı sistem geneli VPN/proxy açıp sayfayı yenileyebilir, gerçek sayfa otomatik algılanınca çerezler yakalanır ve aynı koşu sürer. Manuel CAPTCHA yine asla otomatik çözülmez; pencere bir süreçte bir kez açılır.
+- **Batch bütçesi ve hata teşhisi (`batch-reconcile-access.ts`, `batch-reconcile-scidb-budget.ts`):** İnteraktif clearance ek süresi 15 sn'den 90 sn'ye çıkarıldı; Sci-Hub fallback'i 6 sn ile sınırlandı ve her DOI'ye 8 sn'lik Sci-Hub payı eklendi (sıcak DOI 8 → 16 sn, soğuk ilk DOI 280 → 288 sn, aşama bütçesi DOI sayısı × 8 sn; açık bütçeler korunur). Pencere kapanır veya zaman aşımına uğrarsa altyapı hatası `pencere kapatıldı`/`zaman aşımı` nedeniyle raporlanır.
+- **Sci-Hub/Sci-Net DOI→PDF yedeği (`science-database-scihub.ts`, `science-database-scidb.ts`):** SciDB DOI çözümünde önce `sci-hub.ru` denenir; `sci-net.xyz` yönlendirmesi izlenir ve sayfadaki PDF iframe'i mutlak HTTPS adresine çözülüp `pdfUrl` olarak döndürülür. PDF yoksa/CAPTCHA gelirse SciDB yolu çalışır. Varsayılan açık; `KATIP_SCIHUB_FALLBACK=0` kapatır, `KATIP_SCIHUB_MIRROR`/`KATIP_SCIHUB_MIRRORS` ayna seçimini yönetir.
+- **Belge ve doğrulama (`README.md`, `README.en.md`, `REHBER-TR.md`, `.env.example`, `tests/science-database-scihub.test.ts`, `tests/scidb-interactive-clearance.test.ts`):** Ağ sıfırlamasında pencere, VPN/proxy yönlendirmesi, `ERR_CONNECTION_RESET` ve Sci-Hub yedeği belgelendi; 7 Sci-Hub + 4 bütçe + 3 pencere regresyon testi eklendi (`npm run typecheck` 0 hata; Sci-Hub 7/7; bütçe 4/4; SciDB/interactive 9/9; SciDB + reconcile 104/104; toplam 115/115; canlı `sci-hub.ru` → `sci-net.xyz` çözümü ~1,2 sn).
 
 ## v1.0.6 Yenilikleri
 
@@ -250,7 +259,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
   | `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `NCBI_API_KEY`, `CROSSREF_MAILTO`, `DATACITE_MAILTO` | Ana akademik dizinlerde daha yüksek hız sınırı ve polite pool erişimi |
   | `LENS_API_KEY`, `DIMENSIONS_API_KEY`, `HF_TOKEN` | Lens patent araması, Dimensions DSL v2 konu araması ve kapalı Hugging Face veri kümeleri için isteğe bağlı anahtarlar |
   | `OPENAIRE_API_TOKEN`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN` | Daha yüksek sayfa tavanı ve hız sınırı için isteğe bağlı taşıyıcı belirteçler |
-  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0` | İsteğe bağlı kapalı erişim PDF yedeği (`scidb`) kontrolleri: aşamayı atlama, ayna sabitleme, kullanıcı çerezi (`node scripts/scidb-cookie.mjs`) ve varsayılan açık tarayıcı yedeği (`KATIP_SCIDB_BROWSER=0` kapatır; `ECONNRESET` ve kendiliğinden geçen JS challenge gezinmelerini yeniden dener, elle DDoS-Guard doğrulamasında kalıcı profilde görünür Chrome penceresi açıp doğrulama bitince aynı çalışmaya devam eder — `KATIP_SCIDB_INTERACTIVE=0` kapatır; yedek olarak bir kez `npm run scidb:clearance`, CAPTCHA asla otomatik çözülmez) |
+  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0`, `KATIP_SCIHUB_FALLBACK=0` | İsteğe bağlı kapalı erişim PDF yedeği (`scidb`) kontrolleri: aşamayı atlama, ayna sabitleme, kullanıcı çerezi (`node scripts/scidb-cookie.mjs`) ve varsayılan açık tarayıcı yedeği (`KATIP_SCIDB_BROWSER=0` kapatır; `ECONNRESET` ve kendiliğinden geçen JS challenge gezinmelerini yeniden dener, elle DDoS-Guard doğrulamasında veya tüm aynalarda `ECONNRESET` sıfırlamasında kalıcı profilde görünür Chrome penceresi açıp doğrulama bitince aynı çalışmaya devam eder — `KATIP_SCIDB_INTERACTIVE=0` kapatır; yedek olarak bir kez `npm run scidb:clearance`, CAPTCHA asla otomatik çözülmez). Sci-Hub/Sci-Net yedeği varsayılan açıktır (`KATIP_SCIHUB_FALLBACK=0` kapatır): DOI önce `sci-hub.ru` → `sci-net.xyz` üzerinden çözülür, bulunamazsa SciDB yolu çalışır. |
   | `KATIP_RETRACTION_WATCH=1` | İsteğe bağlı yerel Retraction Watch CSV indirme/önbellekleme (~67 MB, 7 gün TTL, `~/.katip/cache/`) |
   | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE` | `~/.katip/agent/settings.json` içindeki varsayılan DOCX ayarlarını geçersiz kılar |
   | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM` | Veri dizini ve terminal arayüz davranışı geçersiz kılmaları |
@@ -467,4 +476,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.6`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.7`

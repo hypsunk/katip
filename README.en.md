@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.6"><img src="https://img.shields.io/badge/version-1.0.6-f59e0b?style=flat-square" alt="Version 1.0.6" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.7"><img src="https://img.shields.io/badge/version-1.0.7-f59e0b?style=flat-square" alt="Version 1.0.7" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v106">What's New</a> ·
+  <a href="#whats-new-in-v107">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,11 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.6 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.7 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
+
+## What's New in v1.0.7
+
+Maintenance release **v1.0.7** connects SciDB network/TLS resets (`ECONNRESET`) — which happen before DDoS-Guard/Turnstile can answer — to the visible clearance window:
+
+- **All-mirror `ECONNRESET` → visible window (`extensions/research-tools/databases/science-database-scidb.ts`, `scidb-browser-interactive.ts`):** When the mirror probe or HTTP pass proves every official mirror is reset before DDoS-Guard answers, KATIP opens the visible Chrome window on the persistent profile before the headless browser spends its network budget. The user can enable a system-wide VPN/proxy and reload; the real page is detected automatically, cookies are captured, and the same run continues. Manual CAPTCHAs are still never auto-solved; the window opens once per process.
+- **Batch budget & diagnostics (`batch-reconcile-access.ts`, `batch-reconcile-scidb-budget.ts`):** Interactive-clearance headroom grows from 15 s to 90 s; the Sci-Hub fallback is capped at 6 s and every DOI gets an 8 s Sci-Hub headroom (warm DOI 8 → 16 s, cold first DOI 280 → 288 s, stage budget DOI count × 8 s; explicit budgets are preserved). If the window closes or times out, the infra error names `pencere kapatıldı`/`zaman aşımı`.
+- **Sci-Hub/Sci-Net DOI→PDF fallback (`science-database-scihub.ts`, `science-database-scidb.ts`):** SciDB DOI lookups try `sci-hub.ru` first; the `sci-net.xyz` redirect is followed, the page's PDF iframe is resolved to an absolute HTTPS URL, and it is returned as `pdfUrl`. If no PDF/CAPTCHA appears, the SciDB path runs. ON by default; `KATIP_SCIHUB_FALLBACK=0` disables it, `KATIP_SCIHUB_MIRROR`/`KATIP_SCIHUB_MIRRORS` manage mirrors.
+- **Docs & verification (`README.md`, `README.en.md`, `REHBER-TR.md`, `.env.example`, `tests/science-database-scihub.test.ts`, `tests/scidb-interactive-clearance.test.ts`):** Documented the network-reset window, VPN/proxy guidance, `ERR_CONNECTION_RESET`, and the Sci-Hub fallback; added 7 Sci-Hub + 4 budget + 3 window regression tests (`npm run typecheck` 0 errors; Sci-Hub 7/7; budget 4/4; SciDB/interactive 9/9; SciDB + reconcile 104/104; total 115/115; live `sci-hub.ru` → `sci-net.xyz` resolution ~1.2 s).
 
 ## What's New in v1.0.6
 
@@ -253,7 +262,7 @@ katip docx uret ornek-lit --bicim dergipark --on-kontrol --kor-hakem --dogrula
   | `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `NCBI_API_KEY`, `CROSSREF_MAILTO`, `DATACITE_MAILTO` | Higher rate limits &amp; polite pools on major scholarly indexes |
   | `LENS_API_KEY`, `DIMENSIONS_API_KEY`, `HF_TOKEN` | Optional keys for Lens patent search, Dimensions DSL v2 topic search, and gated Hugging Face datasets |
   | `OPENAIRE_API_TOKEN`, `ZENODO_TOKEN`, `OSF_TOKEN`, `OPENCITATIONS_TOKEN` | Optional bearer tokens for higher page caps / rate limits |
-  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0` | Optional closed-access PDF fallback (`scidb`) controls: skip stage, pin mirror, supply user cookie (`node scripts/scidb-cookie.mjs`), and browser fallback ON by default (`KATIP_SCIDB_BROWSER=0` disables; retries `ECONNRESET` and auto-passing JS-challenge navigations; on a manual DDoS-Guard check opens a visible Chrome window on the persistent profile and continues the same run once verified — `KATIP_SCIDB_INTERACTIVE=0` disables; fallback `npm run scidb:clearance`; CAPTCHA is never auto-solved) |
+  | `KATIP_SKIP_SCIDB=1`, `ANNAS_ARCHIVE_MIRROR`, `ANNAS_ARCHIVE_COOKIE`, `KATIP_SCIDB_BROWSER=0`, `KATIP_SCIHUB_FALLBACK=0` | Optional closed-access PDF fallback (`scidb`) controls: skip stage, pin mirror, supply user cookie (`node scripts/scidb-cookie.mjs`), and browser fallback ON by default (`KATIP_SCIDB_BROWSER=0` disables; retries `ECONNRESET` and auto-passing JS-challenge navigations; on a manual DDoS-Guard check or an all-mirror `ECONNRESET` reset opens a visible Chrome window on the persistent profile and continues the same run once verified — `KATIP_SCIDB_INTERACTIVE=0` disables; fallback `npm run scidb:clearance`; CAPTCHA is never auto-solved). Sci-Hub/Sci-Net fallback is ON by default (`KATIP_SCIHUB_FALLBACK=0` disables): the DOI is resolved via `sci-hub.ru` → `sci-net.xyz` first, then the SciDB path runs if no PDF is found. |
   | `KATIP_RETRACTION_WATCH=1` | Opt-in local download/caching (~67 MB CSV, 7-day TTL) of Retraction Watch inside `~/.katip/cache/` |
   | `KATIP_DOCX_FORMAT`, `KATIP_DOCX_PROFILE`, `KATIP_DOCX_STYLE`, `KATIP_DOCX_LOCALE` | Override default DOCX export settings from `~/.katip/agent/settings.json` |
   | `KATIP_HOME`, `NO_COLOR`, `KATIP_NO_SPLASH`, `KATIP_NO_ANIM` | Data directory and terminal UI behavior overrides |
@@ -470,4 +479,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.6`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.7`

@@ -5,16 +5,16 @@ import type { ScienceDatabaseSearchParams } from "../databases/science-databases
 import { buildArxivNotFoundLogEntries, extractArxivIdFromRecord, type ArxivBatchLookupEntry } from "../databases/science-database-arxiv-doi.js";
 import type { IntegrityParams } from "../databases/science-database-integrity.js";
 import { formatSciDbBlockReason, getScidbInfraBlockInfo, isScidbInfraBlocked, markScidbInfraBlocked, SciDbBlockedError, scidbInteractiveClearanceEnabled, scidbInteractiveClearanceTimeoutMs, truncateCleanText } from "../databases/science-database-scidb.js";
+import { SCIHUB_TIMEOUT_MS, sciHubFallbackEnabled } from "../databases/science-database-scihub.js";
 import { readEnvFallbackValue } from "../../../dist/config/env-file.js";
 import { isBiomedicalRecord, isLikelyPdfUrl, type ReconcileRecord } from "./batch-reconcile-abstracts.js";
 import { clearSciDbBlockMeta, isAllMirrorsExhaustedInfraBlock, isSciDbInfraBlock, mergeCheckedDoiSets, readReturnedDoisFromResult, readSciDbErrorFlags, resolveSciDbResponseBlockMeta, setArxivFallbackMarker, type SciDbBlockMeta } from "./batch-reconcile-helpers.js";
+import { computeSciDbBudgets } from "./batch-reconcile-scidb-budget.js";
+export { SCIDB_COLD_FIRST_DOI_TIMEOUT_MS, SCIDB_PER_DOI_TIMEOUT_MS, SCIDB_STAGE_BUDGET_MS } from "./batch-reconcile-scidb-budget.js";
 
 export const INTEGRITY_BATCH_SIZE = 40;
 const INTEGRITY_CONCURRENCY = 2;
 const UNPAYWALL_CONCURRENCY = 3;
-export const SCIDB_STAGE_BUDGET_MS = 30_000;
-export const SCIDB_COLD_FIRST_DOI_TIMEOUT_MS = 10_000;
-export const SCIDB_PER_DOI_TIMEOUT_MS = 8_000;
 const SCIDB_CIRCUIT_BREAKER_THRESHOLD = 3;
 export const isSciDbSkippedByEnv = (): boolean => /^(?:1|true)$/i.test((readEnvFallbackValue("KATIP_SKIP_SCIDB") ?? "").trim());
 
@@ -448,23 +448,15 @@ export async function reconcileWaveB(input: {
 	const unpaywallEmail =
 		input.unpaywallEmail !== undefined ? (input.unpaywallEmail ?? "").trim() : (readEnvFallbackValue("UNPAYWALL_EMAIL") ?? "").trim();
 	const isInfraBlocked = input.isScidbInfraBlockedFn ?? isScidbInfraBlocked;
-	// İnteraktif DDoS-Guard çözümü için yalnızca ek süre payı (headroom): değerler her zaman artırılır,
-	// ancak insan beklemesi sadece bir manuel kontrol gerçekten tetiklendiğinde yaşanır.
-	const interactiveHeadroomMs = scidbInteractiveClearanceEnabled() ? scidbInteractiveClearanceTimeoutMs() + 15_000 : 0;
-	const scidbBudgetMs =
-		typeof input.scidbBudgetMs === "number" && Number.isFinite(input.scidbBudgetMs) && input.scidbBudgetMs > 0
-			? input.scidbBudgetMs
-			: SCIDB_STAGE_BUDGET_MS + interactiveHeadroomMs;
-	const hasExplicitPerDoiTimeout =
-		typeof input.scidbPerDoiTimeoutMs === "number" && Number.isFinite(input.scidbPerDoiTimeoutMs) && input.scidbPerDoiTimeoutMs > 0;
-	const warmPerDoiTimeoutMs = hasExplicitPerDoiTimeout ? input.scidbPerDoiTimeoutMs! : SCIDB_PER_DOI_TIMEOUT_MS;
-	const hasExplicitColdFirstTimeout =
-		typeof input.scidbColdFirstDoiTimeoutMs === "number" &&
-		Number.isFinite(input.scidbColdFirstDoiTimeoutMs) &&
-		input.scidbColdFirstDoiTimeoutMs > 0;
-	const coldFirstDoiTimeoutMs = hasExplicitColdFirstTimeout
-		? input.scidbColdFirstDoiTimeoutMs!
-		: (hasExplicitPerDoiTimeout ? warmPerDoiTimeoutMs : SCIDB_COLD_FIRST_DOI_TIMEOUT_MS) + interactiveHeadroomMs;
+	// İnteraktif DDoS-Guard çözümü için ek süre payı; insan beklemesi yalnızca manuel kontrol tetiklenince yaşanır.
+	const interactiveHeadroomMs = scidbInteractiveClearanceEnabled() ? scidbInteractiveClearanceTimeoutMs() + 90_000 : 0;
+	// Sci-Hub 6 sn + SciDB 8 sn, 8 sn'lik sıcak DOI bütçesini aşmasın diye her DOI'ye ek pay.
+	const sciHubHeadroomMs = sciHubFallbackEnabled() ? SCIHUB_TIMEOUT_MS + 2_000 : 0;
+	const { scidbBudgetMs, warmPerDoiTimeoutMs, coldFirstDoiTimeoutMs, stageHeadroomMs } = computeSciDbBudgets(input, {
+		interactiveHeadroomMs,
+		sciHubHeadroomMs,
+		sciHubEnabled: sciHubFallbackEnabled(),
+	});
 
 	const skipSciDb = Boolean(input.skipSciDb) || isSciDbSkippedByEnv();
 	let scidbDois: string[] = [];
@@ -534,6 +526,8 @@ export async function reconcileWaveB(input: {
 				return targets.some((item) => !isTerminalScidbStatus(item)) && !targets.some(hasAlternativeAccess);
 			});
 			if (scidbDois.length === 0) return;
+			// Her DOI'nin Sci-Hub payı kadar ek süre; çağıran açık bütçe verdiyse dokunulmaz.
+			const stageBudgetMs = scidbBudgetMs + scidbDois.length * stageHeadroomMs;
 			let lastBlockInfo: SciDbBlockMeta | null = null;
 			const resolveBlockMeta = (): SciDbBlockMeta => {
 				const active = input.isScidbInfraBlockedFn ? null : getScidbInfraBlockInfo();
@@ -546,7 +540,7 @@ export async function reconcileWaveB(input: {
 				markRemainingScidbBlocked(0, `devre kesici: ${info.label} etkin olduğundan ${scidbDois.length} DOI atlandı`, `SciDB devre kesici (${scidbDois.length} DOI atlandı)`, "circuit_breaker", info);
 				return;
 			}
-			const deadline = start + scidbBudgetMs;
+			const deadline = start + stageBudgetMs;
 			let consecutiveInfraBlocks = 0, consecutiveTimeouts = 0, coldAttemptUsed = false, scidbHadSuccess = false;
 			for (let idx = 0; idx < scidbDois.length; idx += 1) {
 				const doi = scidbDois[idx]!;
@@ -562,7 +556,7 @@ export async function reconcileWaveB(input: {
 				const remainingBudget = deadline - Date.now();
 				if (remainingBudget <= 0) {
 					const remaining = scidbDois.length - idx;
-					markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
+					markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${stageBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
 					break;
 				}
 				try {
@@ -581,7 +575,7 @@ export async function reconcileWaveB(input: {
 						const hitPerDoiTimeout = callBudget >= perDoiTimeoutMs || (wouldTripBreaker && callBudget >= perDoiTimeoutMs * 0.5);
 						if (stageBudgetExhausted && !hitPerDoiTimeout) {
 							const remaining = scidbDois.length - idx;
-							markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
+							markRemainingScidbBlocked(idx, `SciDB aşama zaman bütçesi (${stageBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
 							break;
 						}
 						scidbErrors += 1;
@@ -608,7 +602,7 @@ export async function reconcileWaveB(input: {
 						}
 						if (stageBudgetExhausted) {
 							const remaining = scidbDois.length - (idx + 1);
-							if (remaining > 0) markRemainingScidbBlocked(idx + 1, `SciDB aşama zaman bütçesi (${scidbBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
+							if (remaining > 0) markRemainingScidbBlocked(idx + 1, `SciDB aşama zaman bütçesi (${stageBudgetMs} ms) doldu; kalan ${remaining} DOI atlandı`, `SciDB bütçe doldu (${remaining} DOI atlandı)`, "budget_timeout");
 							break;
 						}
 						continue;
@@ -628,7 +622,7 @@ export async function reconcileWaveB(input: {
 					input.logReceipt({ source: "scidb", query: doi, status: isDirectHit ? "ok" : "empty", results: isDirectHit ? hits.length : 0 });
 					if (isDirectHit) {
 						scidbFound += 1;
-						const hit = asObj(hits[0]);
+						const viaSciHub = asObj(res.provenance).resolvedVia === "sci-hub", hit = asObj(hits[0]);
 						const downloadUrl = cleanStr(hit.downloadUrl), recordUrl = cleanStr(hit.recordUrl), rawUrl = cleanStr(hit.url);
 						const verifiedPdf =
 							cleanStr(hit.pdfUrl) ??
@@ -645,7 +639,7 @@ export async function reconcileWaveB(input: {
 								if (!verifiedPdf && !item.oaLandingUrl) item.oaLandingUrl = landingUrl;
 							}
 						}
-						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "ok", returned: hits.length, used: 1, reason: verifiedPdf ? "PDF konumu çözüldü" : "SciDB iniş sayfası kaydedildi (doğrulanmış PDF yok)" });
+						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "ok", returned: hits.length, used: 1, reason: verifiedPdf ? (viaSciHub ? "PDF konumu Sci-Hub/Sci-Net yedeğinden çözüldü" : "PDF konumu çözüldü") : "SciDB iniş sayfası kaydedildi (doğrulanmış PDF yok)" });
 					} else {
 						scidbNotFound += 1;
 						for (const item of targets) { item.scidbStatus = "not_found"; clearSciDbBlockMeta(item); }
