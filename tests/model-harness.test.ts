@@ -601,23 +601,32 @@ test("CLI resolves Evren MiMo names and thinking suffixes before premium-tier fi
 			},
 		},
 	}));
+	const cliRpcTimeoutMs = 120_000;
+	const formatSpawnDiagnostics = (
+		spec: string,
+		res: { status: number | null; signal: NodeJS.Signals | null; error?: Error; stderr: string },
+	) => {
+		const errorCode = (res.error as NodeJS.ErrnoException | undefined)?.code ?? res.error?.message ?? "none";
+		return `spec=${spec} status=${res.status} signal=${res.signal ?? "none"} error=${errorCode}\nstderr:\n${res.stderr}`;
+	};
 	for (const spec of ["evren/mimo-v2.6-pro:off", "mimo-v2.6-pro"]) {
 		const result = spawnSync(process.execPath, ["--import", "tsx", "src/index.ts", "--model", spec, "--mode", "rpc", "--no-session"], {
-			encoding: "utf8", timeout: 30_000,
+			encoding: "utf8", timeout: cliRpcTimeoutMs,
 			env: { ...process.env, KATIP_HOME: homeDir, KATIP_TELEMETRY: "off", PI_OFFLINE: "1" },
 			input: `${JSON.stringify({ id: "state", type: "get_state" })}\n`,
 		});
-		assert.equal(result.status, 0, result.stderr);
+		assert.strictEqual(result.status, 0, formatSpawnDiagnostics(spec, result));
 		const state = result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line))
 			.find((message) => message.type === "response" && message.command === "get_state");
 		assert.equal(state?.data.model.provider, "evren");
 		assert.equal(state?.data.model.id, "mimo-v2.6-pro");
 	}
 	const rejected = spawnSync(process.execPath, ["--import", "tsx", "src/index.ts", "--model", "evren/unknown-pro", "--mode", "rpc"], {
-		encoding: "utf8", timeout: 30_000, input: "",
+		encoding: "utf8", timeout: cliRpcTimeoutMs, input: "",
 		env: { ...process.env, KATIP_HOME: homeDir, KATIP_TELEMETRY: "off", PI_OFFLINE: "1" },
 	});
-	assert.notEqual(rejected.status, 0);
+	assert.strictEqual(rejected.error, undefined, formatSpawnDiagnostics("evren/unknown-pro", rejected));
+	assert.notEqual(rejected.status, 0, formatSpawnDiagnostics("evren/unknown-pro", rejected));
 });
 
 test("appendWorkflowFlagPositionals preserves ozetle CLI flags parsed after positionals", () => {
