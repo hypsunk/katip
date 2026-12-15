@@ -1,8 +1,8 @@
 // Pure node:fs atomic directory lock (<filePath>.lock) for cross-process coordination:
 // atomic mkdir (POSIX + Windows NTFS), guarded stale-lock recovery with clock-skew safety,
 // unref'd utimes heartbeats, compromise detection, and AbortSignal-aware jittered retries.
-import { rmSync, statSync } from "node:fs";
-import { mkdir, rm, stat, utimes } from "node:fs/promises";
+import { constants as fsConstants, rmSync, statSync } from "node:fs";
+import { type FileHandle, mkdir, open, rm, stat, utimes } from "node:fs/promises";
 
 export interface FileLockOptions {
 	staleMs?: number;
@@ -15,8 +15,8 @@ export interface FileLockOptions {
 }
 
 export type ReleaseLock = () => Promise<void>;
-type LockIdentity = { readonly ino: bigint; mtimeNs: bigint };
-type ActiveLock = { readonly lockPath: string; readonly ino: bigint; mtimeNs: bigint };
+type LockIdentity = { readonly dev: bigint; readonly ino: bigint; mtimeNs: bigint };
+type ActiveLock = { readonly lockPath: string; readonly dev: bigint; readonly ino: bigint; mtimeNs: bigint };
 type SkewTracker = { seen?: LockIdentity; sinceMono: number };
 
 const MAX_TIMER_MS = 2_147_483_647;
@@ -39,8 +39,11 @@ const lockError = (message: string, code: string): NodeJS.ErrnoException => Obje
 const finiteInt = (value: number | undefined, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER): number =>
 	typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
 
+const sameInode = (st: Pick<LockIdentity, "dev" | "ino">, expected: Pick<LockIdentity, "dev" | "ino">): boolean =>
+	expected.ino === 0n || (st.ino === expected.ino && st.dev === expected.dev);
+
 const sameLock = (st: LockIdentity, expected: LockIdentity): boolean =>
-	st.mtimeNs === expected.mtimeNs && (expected.ino === 0n || st.ino === expected.ino);
+	st.mtimeNs === expected.mtimeNs && sameInode(st, expected);
 
 const computeBackoffMs = (attempt: number, retryMinMs: number, retryMaxMs: number): number => {
 	const cap = Math.min(retryMaxMs, retryMinMs * (1.5 ** Math.min(attempt, 10)));
@@ -58,7 +61,7 @@ function isStaleWithSkew(st: LockIdentity, staleMs: number, tracker: SkewTracker
 	}
 	if (mtimeMs > nowMs) {
 		if (!tracker.seen || !sameLock(st, tracker.seen)) {
-			tracker.seen = { ino: st.ino, mtimeNs: st.mtimeNs };
+			tracker.seen = { dev: st.dev, ino: st.ino, mtimeNs: st.mtimeNs };
 			tracker.sinceMono = nowMono;
 			return false;
 		}
@@ -113,11 +116,52 @@ function ensureExitHook(): void {
 	});
 }
 
-async function touchMtime(lockPath: string, nowMs = Date.now()): Promise<LockIdentity> {
+const posixDirOpenFlags = (): number =>
+	fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0);
+
+async function touchPathMtime(lockPath: string, nowMs = Date.now()): Promise<LockIdentity> {
 	const now = new Date(nowMs);
 	await utimes(lockPath, now, now);
 	const st = await stat(lockPath, { bigint: true });
-	return { ino: st.ino, mtimeNs: st.mtimeNs };
+	return { dev: st.dev, ino: st.ino, mtimeNs: st.mtimeNs };
+}
+
+// On POSIX, refresh mtime via futimens(fd) on the pinned directory handle so a
+// concurrent remove+recreate (even with Linux ext4/tmpfs inode reuse) can never
+// have its mtime touched or its replacement inode adopted.
+async function touchHandleMtime(
+	handle: FileHandle,
+	lockPath: string,
+	expected: LockIdentity,
+	nowMs = Date.now(),
+): Promise<LockIdentity | undefined> {
+	const now = new Date(nowMs);
+	try {
+		await handle.utimes(now, now);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code !== "EBADF" && code !== "EINVAL" && code !== "EACCES" && code !== "ENOSYS" && code !== "EOPNOTSUPP") {
+			throw error;
+		}
+		// Exotic filesystem fallback: handle remains open (pinning expected.ino)
+		// and we verify both handle linkage and path identity before touching path.
+		const hCheck = await handle.stat({ bigint: true });
+		if (hCheck.nlink === 0n || !sameLock(hCheck, expected)) return undefined;
+		const pCheck = await stat(lockPath, { bigint: true });
+		if (!sameLock(pCheck, expected)) return undefined;
+		await utimes(lockPath, now, now);
+	}
+	const afterHandle = await handle.stat({ bigint: true });
+	if (afterHandle.nlink === 0n || !sameInode(afterHandle, expected)) return undefined;
+	let afterPath;
+	try {
+		afterPath = await stat(lockPath, { bigint: true });
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") return undefined;
+		throw error;
+	}
+	if (!sameInode(afterPath, expected) || afterPath.mtimeNs !== afterHandle.mtimeNs) return undefined;
+	return { dev: afterHandle.dev, ino: afterHandle.ino, mtimeNs: afterHandle.mtimeNs };
 }
 
 async function acquireRecoverGuard(
@@ -146,7 +190,7 @@ async function acquireRecoverGuard(
 		recoverTracker.seen = undefined;
 		const st = await stat(recoverPath, { bigint: true }).catch(() => undefined);
 		if (!st) return undefined;
-		return { ino: st.ino, mtimeNs: st.mtimeNs };
+		return { dev: st.dev, ino: st.ino, mtimeNs: st.mtimeNs };
 	};
 
 	if (signal?.aborted) return undefined;
@@ -161,7 +205,7 @@ async function acquireRecoverGuard(
 	if (signal?.aborted) return undefined;
 	if (rst === null) return await claimFresh().catch(() => undefined);
 	if (!rst) return undefined;
-	const staleRecover: LockIdentity = { ino: rst.ino, mtimeNs: rst.mtimeNs };
+	const staleRecover: LockIdentity = { dev: rst.dev, ino: rst.ino, mtimeNs: rst.mtimeNs };
 	if (!isStaleWithSkew(staleRecover, staleMs, recoverTracker)) return undefined;
 
 	// Serialize stale .recover cleanup via <recoverPath>.clean + identity check so
@@ -175,14 +219,14 @@ async function acquireRecoverGuard(
 			cleanTracker.seen = undefined;
 			const cst = await stat(cleanPath, { bigint: true }).catch(() => undefined);
 			if (!cst) return undefined;
-			cleanId = { ino: cst.ino, mtimeNs: cst.mtimeNs };
+			cleanId = { dev: cst.dev, ino: cst.ino, mtimeNs: cst.mtimeNs };
 			break;
 		} catch (error) {
 			if (errorCode(error) !== "EEXIST" || attempt > 0) return undefined;
 			const cst = await stat(cleanPath, { bigint: true }).catch((err) => (errorCode(err) === "ENOENT" ? null : undefined));
 			if (cst === null) continue;
 			if (!cst) return undefined;
-			const staleClean: LockIdentity = { ino: cst.ino, mtimeNs: cst.mtimeNs };
+			const staleClean: LockIdentity = { dev: cst.dev, ino: cst.ino, mtimeNs: cst.mtimeNs };
 			if (!isStaleWithSkew(staleClean, staleMs, cleanTracker)) return undefined;
 			if (!(await removeOwnedDir(cleanPath, staleClean).catch(() => false))) return undefined;
 		}
@@ -275,13 +319,14 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 			if (signal?.aborted) throw abortError(signal);
 			if (st === null && immediateRetries < 2) { immediateRetries += 1; continue; }
 			if (st) {
-				const stale = isStaleWithSkew({ ino: st.ino, mtimeNs: st.mtimeNs }, staleMs, lockTracker);
+				const observed: LockIdentity = { dev: st.dev, ino: st.ino, mtimeNs: st.mtimeNs };
+				const stale = isStaleWithSkew(observed, staleMs, lockTracker);
 				if (stale && immediateRetries < 2) {
 					if (signal?.aborted) throw abortError(signal);
 					immediateRetries += 1;
 					const recovered = await tryRecoverStaleLock(
 						lockPath,
-						{ ino: st.ino, mtimeNs: st.mtimeNs },
+						observed,
 						staleMs,
 						recoverTracker,
 						cleanTracker,
@@ -301,26 +346,55 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 	}
 
 	let identity: LockIdentity | undefined;
+	let dirHandle: FileHandle | undefined;
+	let closePromise: Promise<void> | undefined;
+	const closeDirHandle = (): Promise<void> => {
+		if (closePromise) return closePromise;
+		const handle = dirHandle;
+		if (!handle) return Promise.resolve();
+		dirHandle = undefined;
+		closePromise = handle.close().catch(() => {});
+		return closePromise;
+	};
 	try {
 		const st = await stat(lockPath, { bigint: true });
-		identity = { ino: st.ino, mtimeNs: st.mtimeNs };
+		identity = { dev: st.dev, ino: st.ino, mtimeNs: st.mtimeNs };
 		if (signal?.aborted) throw abortError(signal);
-		const nowMs = Date.now();
-		const mtimeMs = Number(st.mtimeNs / 1_000_000n);
-		if (Math.abs(mtimeMs - nowMs) > 500) {
-			const next = await touchMtime(lockPath, nowMs);
-			if (st.ino !== 0n && next.ino !== st.ino) {
+		if (process.platform !== "win32") {
+			// Hold an O_RDONLY directory fd on POSIX so Linux ext4/tmpfs cannot recycle
+			// state.ino while this holder is active, and heartbeats can use futimens(fd).
+			dirHandle = await open(lockPath, posixDirOpenFlags());
+			const hst = await dirHandle.stat({ bigint: true });
+			if (hst.nlink === 0n || !sameLock(hst, identity)) {
 				throw lockError(`Lock file was replaced during acquisition: ${lockPath}`, "ECOMPROMISED");
 			}
-			identity = { ino: st.ino, mtimeNs: next.mtimeNs };
+			if (signal?.aborted) throw abortError(signal);
+		}
+		const nowMs = Date.now();
+		const mtimeMs = Number(identity.mtimeNs / 1_000_000n);
+		if (Math.abs(mtimeMs - nowMs) > 500) {
+			if (dirHandle) {
+				const next = await touchHandleMtime(dirHandle, lockPath, identity, nowMs);
+				if (!next) {
+					throw lockError(`Lock file was replaced during acquisition: ${lockPath}`, "ECOMPROMISED");
+				}
+				identity = next;
+			} else {
+				const next = await touchPathMtime(lockPath, nowMs);
+				if (!sameInode(next, identity)) {
+					throw lockError(`Lock file was replaced during acquisition: ${lockPath}`, "ECOMPROMISED");
+				}
+				identity = { dev: identity.dev, ino: identity.ino, mtimeNs: next.mtimeNs };
+			}
 		}
 		if (signal?.aborted) throw abortError(signal);
 	} catch (error) {
 		if (identity) await removeOwnedDir(lockPath, identity).catch(() => {});
+		await closeDirHandle();
 		throw error;
 	}
 
-	const state: ActiveLock = { lockPath, ino: identity.ino, mtimeNs: identity.mtimeNs };
+	const state: ActiveLock = { lockPath, dev: identity.dev, ino: identity.ino, mtimeNs: identity.mtimeNs };
 	activeLocks.add(state);
 	ensureExitHook();
 
@@ -335,6 +409,7 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		compromised = true;
 		activeLocks.delete(state);
 		if (timer) { clearTimeout(timer); timer = undefined; }
+		void closeDirHandle();
 		if (!onCompromised) return;
 		const err = lockError(reason, "ECOMPROMISED");
 		try {
@@ -347,18 +422,53 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		}
 	};
 
+	const noteReplacement = (reason: string) => {
+		if (released) {
+			compromised = true;
+			activeLocks.delete(state);
+			return;
+		}
+		markCompromised(reason);
+	};
+
 	const runBeat = async () => {
 		if (released || compromised) return;
 		try {
+			const handle = dirHandle;
+			if (handle) {
+				const hst = await handle.stat({ bigint: true });
+				if (released || compromised) return;
+				if (hst.nlink === 0n || !sameLock(hst, state)) {
+					markCompromised(`Lock file was unlinked or modified externally: ${lockPath}`);
+					return;
+				}
+				const pst = await stat(lockPath, { bigint: true });
+				if (released || compromised) return;
+				if (!sameLock(pst, state)) {
+					markCompromised(`Lock file was modified externally: ${lockPath}`);
+					return;
+				}
+				const next = await touchHandleMtime(handle, lockPath, state);
+				if (!next) {
+					noteReplacement(`Lock file was replaced externally: ${lockPath}`);
+					return;
+				}
+				if (!compromised) {
+					state.mtimeNs = next.mtimeNs;
+					lastBeatMono = performance.now();
+				}
+				return;
+			}
+
 			const current = await stat(lockPath, { bigint: true });
 			if (released || compromised) return;
 			if (!sameLock(current, state)) {
 				markCompromised(`Lock file was modified externally: ${lockPath}`);
 				return;
 			}
-			const next = await touchMtime(lockPath);
-			if (state.ino !== 0n && next.ino !== state.ino) {
-				markCompromised(`Lock file was replaced externally: ${lockPath}`);
+			const next = await touchPathMtime(lockPath);
+			if (!sameInode(next, state)) {
+				noteReplacement(`Lock file was replaced externally: ${lockPath}`);
 				return;
 			}
 			if (!compromised) {
@@ -395,45 +505,56 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		released = true;
 		if (timer) { clearTimeout(timer); timer = undefined; }
 		releasePromise = (async () => {
-			if (beatInFlight) await beatInFlight.catch(() => {});
-			if (compromised) {
-				activeLocks.delete(state);
-				return;
-			}
-			let current: LockIdentity | undefined;
-			let statError: unknown;
-			for (let i = 0; i < 4; i += 1) {
-				try {
-					const st = await stat(lockPath, { bigint: true });
-					current = { ino: st.ino, mtimeNs: st.mtimeNs };
-					statError = undefined;
-					break;
-				} catch (error) {
-					const code = errorCode(error);
-					if (code === "ENOENT") {
+			try {
+				if (beatInFlight) await beatInFlight.catch(() => {});
+				if (compromised) {
+					activeLocks.delete(state);
+					return;
+				}
+				if (dirHandle) {
+					const hst = await dirHandle.stat({ bigint: true }).catch(() => undefined);
+					if (!hst || hst.nlink === 0n || !sameLock(hst, state)) {
 						activeLocks.delete(state);
 						return;
 					}
-					if (code === "EBUSY" || code === "EPERM") {
-						statError = error;
-						if (i < 3) await sleepWithAbort(25);
-						continue;
-					}
-					throw error;
 				}
-			}
-			if (!current) {
-				throw statError ?? lockError(`Unable to verify lock ownership before release: ${lockPath}`, "EBUSY");
-			}
-			if (!sameLock(current, state)) {
+				let current: LockIdentity | undefined;
+				let statError: unknown;
+				for (let i = 0; i < 4; i += 1) {
+					try {
+						const st = await stat(lockPath, { bigint: true });
+						current = { dev: st.dev, ino: st.ino, mtimeNs: st.mtimeNs };
+						statError = undefined;
+						break;
+					} catch (error) {
+						const code = errorCode(error);
+						if (code === "ENOENT") {
+							activeLocks.delete(state);
+							return;
+						}
+						if (code === "EBUSY" || code === "EPERM") {
+							statError = error;
+							if (i < 3) await sleepWithAbort(25);
+							continue;
+						}
+						throw error;
+					}
+				}
+				if (!current) {
+					throw statError ?? lockError(`Unable to verify lock ownership before release: ${lockPath}`, "EBUSY");
+				}
+				if (!sameLock(current, state)) {
+					activeLocks.delete(state);
+					return;
+				}
+				const removed = await removeLockDirSafe(lockPath);
+				if (!removed) {
+					throw lockError(`Failed to remove lock directory: ${lockPath}`, "EBUSY");
+				}
 				activeLocks.delete(state);
-				return;
+			} finally {
+				await closeDirHandle();
 			}
-			const removed = await removeLockDirSafe(lockPath);
-			if (!removed) {
-				throw lockError(`Failed to remove lock directory: ${lockPath}`, "EBUSY");
-			}
-			activeLocks.delete(state);
 		})();
 		return releasePromise;
 	};

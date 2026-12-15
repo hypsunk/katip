@@ -14,6 +14,15 @@ function makeTarget(prefix: string): { dir: string; file: string; lockDir: strin
 	return { dir, file, lockDir: `${file}.lock` };
 }
 
+async function waitUntil(predicate: () => boolean, timeoutMs = 400, intervalMs = 10): Promise<boolean> {
+	const deadline = performance.now() + timeoutMs;
+	while (!predicate()) {
+		if (performance.now() >= deadline) return false;
+		await new Promise((r) => setTimeout(r, intervalMs));
+	}
+	return true;
+}
+
 describe("fs-lock pure node:fs atomic directory lock", () => {
 	it("enforces mutual exclusion via <filePath>.lock and supports idempotent release", async (t) => {
 		const { dir, file, lockDir } = makeTarget("katip-fslock-basic-");
@@ -172,14 +181,18 @@ describe("fs-lock pure node:fs atomic directory lock", () => {
 			await new Promise((r) => setTimeout(r, 14 + (i % 10)));
 			rmSync(lockDir, { recursive: true, force: true });
 			const releaseB = await acquireFileLock(file, { staleMs: 5_000, maxRetries: 0 });
-			const inoB = statSync(lockDir, { bigint: true }).ino;
+			const stB = statSync(lockDir, { bigint: true });
 			try {
-				await new Promise((r) => setTimeout(r, 55));
+				await waitUntil(() => compromised.length >= 1, 400, 10);
 				assert.ok(compromised.length >= 1, `Holder A must be marked compromised on iteration ${i}`);
 				assert.equal((compromised[0] as NodeJS.ErrnoException).code, "ECOMPROMISED");
 				await releaseA();
 				assert.equal(existsSync(lockDir), true, `Holder A deleted Holder B's live lock on iteration ${i}`);
-				assert.equal(statSync(lockDir, { bigint: true }).ino, inoB, `Holder B's inode changed unexpectedly on iteration ${i}`);
+				const afterB = statSync(lockDir, { bigint: true });
+				assert.equal(afterB.ino, stB.ino, `Holder B's inode changed unexpectedly on iteration ${i}`);
+				if (process.platform !== "win32") {
+					assert.equal(afterB.mtimeNs, stB.mtimeNs, `Holder A's heartbeat touched Holder B's mtime on iteration ${i}`);
+				}
 			} finally {
 				await releaseB();
 			}
