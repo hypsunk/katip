@@ -4,6 +4,15 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v1.0.8 — 2026-12-15
+
+Kararlı bakım ve CI/CD sertleştirme sürümü **v1.0.8**, Linux `fs-lock` kalp atışındaki inode yeniden kullanım yarış koşulunu kapatır, paylaşılan Ubuntu/macOS CI koşucularındaki ZIP DEFLATE regresyon zamanlama sınırını kararlılaştırır, `publish-npm.yml` yayın boru hattını sertleştirir ve GitHub Release (`v1.0.8`) ile npm (`@hypsunk/katip@1.0.8`) arasında tam sürüm eşitliği sağlar:
+
+- **POSIX `fs-lock` dizin tanıtıcısı (fd) sabitleme (`extensions/research-tools/databases/fs-lock.ts`, `tests/fs-lock.test.ts`):** Linux `ext4`/`tmpfs` üzerinde `runBeat()` sırasında `stat(lockPath)` ile `utimes(lockPath)` arasındaki eşzamansız TOCTOU penceresinde serbest kalan inode'un yeni kilit sahibince yeniden kullanılması önlendi. POSIX sistemlerde kilit alındıktan hemen sonra kilit dizini için `O_RDONLY` `FileHandle` açılıp yaşam döngüsü boyunca tutulur, `dirHandle.stat()` üzerinden `nlink > 0n` denetlenir ve `mtime` güncellemesi doğrudan fd üzerinde `dirHandle.utimes()` (`futimens`) ile yapılır; tüm çıkış/hata yollarında tanıtıcı sızıntısız kapatılır, Windows'ta yol tabanlı semantik korunur ve stres testindeki sabit bekleme sınırlı yoklamaya dönüştürüldü.
+- **ZIP DEFLATE anti-DoS regresyon testi CI kararlılığı (`tests/zip-xml-audit-regressions.test.ts`):** Paylaşılan Ubuntu/macOS koşucularında 50 MB tampon ayrımı sonrası GC/zamanlama sapmaları nedeniyle kırılgan olan `< 5 ms` duvar saati eşiği gerçekçi anti-DoS tavanına çekildi; `src/docx/zip-fast.ts` içindeki `inflateRawSync(..., { maxOutputLength })` erken kesme ve `ERR_BUFFER_TOO_LARGE` anti-DoS garantisi korunur.
+- **`publish-npm.yml` idempotency ve aşamalı yayın (`E409`) sertleştirmesi (`.github/workflows/publish-npm.yml`):** npm 12+ sürümlerinde `npm view ... version --json` çıktısının JSON dizisi dönmesi nedeniyle kırılan sürüm tekrar kontrolü hem dizi hem dize biçimlerini destekleyecek şekilde düzeltildi; npm'in eşzamansız aşamalı yayın penceresinde tetiklenen `E409` (`Cannot publish over previously staged version`) çakışmaları için `$GITHUB_STEP_SUMMARY` içine açık teşhis bildirimi eklendi.
+- **GitHub Release ve npm sürüm eşitliği (`package.json`, `package-lock.json`, `AGENTS.md`, `README.md`, `README.en.md`, `RELEASES.md`, `assets/*.svg`):** Tüm sürüm bildirgeleri, belgeler ve 12 SVG görseli `v1.0.8` olarak senkronize edildi; Git etiketi (`v1.0.8`), GitHub Release (`v1.0.8`) ve OIDC Trusted Publishing ile yayımlanan npm sürümü (`@hypsunk/katip@1.0.8`) tam eşitliğe getirildi.
+
 ## v1.0.7 — 2026-12-09
 
 Kararlı bakım sürümü **v1.0.7**, SciDB kanalında DDoS-Guard/Turnstile öncesinde oluşan ağ/TLS sıfırlamalarını (`ECONNRESET`) görünür doğrulama penceresine bağlar; 2026-12-08 oturumundaki `scidb: blocked (ECONNRESET, 18 DOI devre kesiciyle atlandı)` hatasının kök nedeni, elle doğrulama penceresinin yalnızca CAPTCHA sayfası algılandığında açılması ve tüm aynalar bağlantı düzeyinde sıfırlandığında hiç açılmamasıydı:

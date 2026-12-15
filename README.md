@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.7"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.7-f59e0b?style=flat-square" alt="Sürüm 1.0.7" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.8"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.8-f59e0b?style=flat-square" alt="Sürüm 1.0.8" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v107-yenilikleri">Yenilikler</a> ·
+  <a href="#v108-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,11 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.7 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.8 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
+
+## v1.0.8 Yenilikleri
+
+Kararlı bakım ve CI/CD sertleştirme sürümü **v1.0.8**, Linux `fs-lock` inode-yeniden-kullanım yarış koşulunu giderir, paylaşılan CI koşucularındaki ZIP DEFLATE regresyon zamanlama sınırını kararlılaştırır, `publish-npm.yml` yayın boru hattını sertleştirir ve GitHub Release ile npm sürüm eşitliğini (`v1.0.8` / `@hypsunk/katip@1.0.8`) sağlar:
+
+- **POSIX `fs-lock` dizin tanıtıcısı (fd) sabitleme (`extensions/research-tools/databases/fs-lock.ts`, `tests/fs-lock.test.ts`):** Linux `ext4`/`tmpfs` üzerinde kilit kalp atışı (`runBeat`) sırasında oluşan TOCTOU inode yeniden kullanım yarış koşulu, POSIX platformlarında kilit dizininde `O_RDONLY` `FileHandle` tutulup `nlink > 0n` ve fd tabanlı `utimes` (`futimens`) doğrulamasıyla kapatıldı (Windows yol tabanlı semantiği korunur).
+- **ZIP DEFLATE anti-DoS test kararlılığı (`tests/zip-xml-audit-regressions.test.ts`):** Paylaşılan Ubuntu/macOS CI koşucularında 50 MB tampon ayrımı sonrası GC/zamanlama sapmalarına takılan `< 5 ms` sınırı gerçekçi anti-DoS tavanına çekildi; `src/docx/zip-fast.ts` içindeki `ERR_BUFFER_TOO_LARGE` erken kesme garantisi korunur.
+- **`publish-npm.yml` idempotency ve `E409` teşhisi (`.github/workflows/publish-npm.yml`):** npm 12+ `npm view ... --json` JSON dizisi çıktısı için sürüm eşleştirme düzeltildi ve npm'in eşzamansız aşamalı yayın penceresinde oluşan `E409` çakışmaları için `$GITHUB_STEP_SUMMARY` teşhis bildirimi eklendi.
+- **Sürüm ve yayın eşitliği:** Git etiketi (`v1.0.8`), GitHub Release (`v1.0.8`) ve OIDC Trusted Publishing ile yayımlanan npm paketi (`@hypsunk/katip@1.0.8`) tek sürümde hizalandı.
 
 ## v1.0.7 Yenilikleri
 
@@ -476,4 +485,4 @@ npm pack --dry-run                 # npm paket içeriğini ve 2 MiB sürüm büt
 
 ## Lisans
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.7`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.8`

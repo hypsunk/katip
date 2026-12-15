@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.7"><img src="https://img.shields.io/badge/version-1.0.7-f59e0b?style=flat-square" alt="Version 1.0.7" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.8"><img src="https://img.shields.io/badge/version-1.0.8-f59e0b?style=flat-square" alt="Version 1.0.8" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v107">What's New</a> ·
+  <a href="#whats-new-in-v108">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,11 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.7 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.8 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
+
+## What's New in v1.0.8
+
+Maintenance and CI/CD hardening release **v1.0.8** fixes a Linux `fs-lock` inode-reuse race condition, stabilizes the ZIP DEFLATE regression timing ceiling on shared CI runners, hardens `publish-npm.yml`, and restores full version parity between GitHub Release (`v1.0.8`) and npm (`@hypsunk/katip@1.0.8`):
+
+- **POSIX `fs-lock` directory fd pinning (`extensions/research-tools/databases/fs-lock.ts`, `tests/fs-lock.test.ts`):** Eliminates the Linux `ext4`/`tmpfs` TOCTOU inode-reuse race during lock heartbeats (`runBeat`) by pinning an `O_RDONLY` directory `FileHandle`, verifying `nlink > 0n`, and refreshing mtime via fd-bound `utimes` (`futimens`), while preserving Windows path-based semantics.
+- **ZIP DEFLATE anti-DoS CI stability (`tests/zip-xml-audit-regressions.test.ts`):** Relaxes the brittle `< 5 ms` wall-clock threshold affected by GC/scheduling jitter after 50 MB buffer allocation on shared Ubuntu/macOS runners while preserving the `src/docx/zip-fast.ts` `ERR_BUFFER_TOO_LARGE` anti-DoS guarantee.
+- **`publish-npm.yml` idempotency & `E409` diagnostics (`.github/workflows/publish-npm.yml`):** Handles npm 12+ JSON array responses from `npm view ... --json` in the idempotency check and emits clear `$GITHUB_STEP_SUMMARY` diagnostics on `E409` staged-publish conflicts.
+- **Release parity:** Aligns the Git tag (`v1.0.8`), GitHub Release (`v1.0.8`), and OIDC Trusted Publishing npm package (`@hypsunk/katip@1.0.8`).
 
 ## What's New in v1.0.7
 
@@ -479,4 +488,4 @@ npm pack --dry-run                 # Preview npm tarball contents & 2 MiB releas
 
 ## License
 
-[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.7`
+[MIT](LICENSE) © [hypsunk](https://github.com/hypsunk) · `https://github.com/hypsunk/katip` · `@hypsunk/katip` · `v1.0.8`

@@ -1,4 +1,4 @@
-# KATIP (`@hypsunk/katip` 1.0.7)
+# KATIP (`@hypsunk/katip` 1.0.8)
 
 TypeScript/ESM (NodeNext, Node >=22.22) CLI wrapping Pi. Do not edit `dist/` directly; run `npm run build` to compile `src/` into `dist/`.
 
