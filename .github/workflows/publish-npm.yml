@@ -210,15 +210,19 @@ jobs:
           if [ "$view_rc" -eq 0 ]; then
             matched="$(VIEW_OUT="$view_out" PKG_VERSION="$PKG_VERSION" node --input-type=module - <<'NODE'
             const raw = (process.env.VIEW_OUT ?? "").trim();
+            const expected = process.env.PKG_VERSION ?? "";
             if (!raw) {
               console.log("no");
               process.exit(0);
             }
             try {
               const parsed = JSON.parse(raw);
-              console.log(parsed === process.env.PKG_VERSION ? "yes" : "no");
+              const found = Array.isArray(parsed)
+                ? parsed.includes(expected)
+                : parsed === expected;
+              console.log(found ? "yes" : "no");
             } catch {
-              console.log(raw.replace(/^"|"$/g, "") === process.env.PKG_VERSION ? "yes" : "no");
+              console.log(raw.replace(/^"|"$/g, "") === expected ? "yes" : "no");
             }
           NODE
             )"
@@ -409,6 +413,22 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           }
 
+          is_already_staged_conflict() {
+            grep -Eq 'E409|409 Conflict' "$pub_log" \
+              && grep -Fq "Cannot publish over previously staged version \"${PKG_VERSION}\"" "$pub_log"
+          }
+
+          write_staged_conflict_notice() {
+            echo "::warning::${PKG_NAME}@${PKG_VERSION} zaten npm asenkron yayınlama aşamasında (E409 previously staged). İş akışını yeniden tetiklemeyin; ~5-6 dakika sonra npm view ile doğrulayın."
+            {
+              echo ""
+              echo "> [!NOTE]"
+              echo "> **Sürüm zaten npm hazırlık aşamasında (\`E409\`):** \`${PKG_NAME}@${PKG_VERSION}\` daha önceki bir yayınlama isteğiyle npm kayıt defterinde zaten sahnelenmiş (*previously staged*). npm OIDC/provenance asenkron işleme hattı yeni sürümü genellikle ~5–6 dakika içinde görünür kılar; bu pencerede \`npm view\` geçici olarak 404 döndürebilir. İş akışını yeniden tetiklemeyin ve birkaç dakika sonra \`npm view ${PKG_NAME}@${PKG_VERSION} version\` ile doğrulayın."
+              echo ">"
+              echo "> **Version already staged on npm (\`E409\`):** \`${PKG_NAME}@${PKG_VERSION}\` was already staged by an earlier publish request. npm's async OIDC/provenance pipeline typically takes ~5–6 minutes before \`npm view\` reflects the new version. Do not re-trigger this workflow; verify with \`npm view ${PKG_NAME}@${PKG_VERSION} version\` in a few minutes."
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+
           if [ "$DRY_RUN" = "true" ]; then
             auth_mode="dry-run (kimlik doğrulama yok)"
             unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_USERCONFIG npm_config_userconfig
@@ -436,15 +456,20 @@ jobs:
             unset token
             cat "$pub_log"
             if [ "$rc" -ne 0 ]; then
-              write_summary "Başarısız (exit ${rc})" "$auth_mode"
-              if grep -Eq 'E401|E403|ENEEDAUTH|401 Unauthorized|403 Forbidden|Unable to authenticate|need auth' "$pub_log"; then
-                cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+              if is_already_staged_conflict; then
+                write_summary "Zaten Hazırlık Aşamasında — E409 (exit ${rc})" "$auth_mode"
+                write_staged_conflict_notice
+              else
+                write_summary "Başarısız (exit ${rc})" "$auth_mode"
+                if grep -Eq 'E401|E403|ENEEDAUTH|401 Unauthorized|403 Forbidden|Unable to authenticate|need auth' "$pub_log"; then
+                  cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
 
           > [!WARNING]
           > **Kimlik doğrulama hatası (`NPM_TOKEN`):** Depodaki `NPM_TOKEN` gizli anahtarı geçersiz, süresi dolmuş veya `@hypsunk/katip` için yayınlama iznine sahip değil. `NPM_TOKEN` anahtarını yenileyin veya kaldırıp https://www.npmjs.com/package/@hypsunk/katip/access üzerinden OIDC Trusted Publisher tanımlayın.
           >
           > **Auth failure (`NPM_TOKEN`):** The repository `NPM_TOKEN` secret is invalid, expired, or lacks publish access for `@hypsunk/katip`. Rotate it, or remove it and configure OIDC Trusted Publishing at https://www.npmjs.com/package/@hypsunk/katip/access.
           EOF
+                fi
               fi
               exit "$rc"
             fi
@@ -463,9 +488,13 @@ jobs:
             set -e
             cat "$pub_log"
             if [ "$rc" -ne 0 ]; then
-              write_summary "Başarısız (exit ${rc})" "$auth_mode"
-              if grep -Eq 'E401|E403|ENEEDAUTH|401 Unauthorized|403 Forbidden|Unable to authenticate|need auth|E404' "$pub_log"; then
-                cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+              if is_already_staged_conflict; then
+                write_summary "Zaten Hazırlık Aşamasında — E409 (exit ${rc})" "$auth_mode"
+                write_staged_conflict_notice
+              else
+                write_summary "Başarısız (exit ${rc})" "$auth_mode"
+                if grep -Eq 'E401|E403|ENEEDAUTH|401 Unauthorized|403 Forbidden|Unable to authenticate|need auth|E404' "$pub_log"; then
+                  cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
 
           > [!IMPORTANT]
           > **npm kimlik doğrulaması gerekli (OIDC / `NPM_TOKEN`):**
@@ -478,6 +507,7 @@ jobs:
           >
           > **npm authentication required (OIDC / `NPM_TOKEN`):** Configure GitHub Actions Trusted Publishing at https://www.npmjs.com/package/@hypsunk/katip/access (owner `hypsunk`, repo `katip`, workflow `publish-npm.yml`, environment blank), or add an `NPM_TOKEN` repository secret.
           EOF
+                fi
               fi
               exit "$rc"
             fi

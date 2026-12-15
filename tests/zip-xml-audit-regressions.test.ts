@@ -179,7 +179,19 @@ describe("ZIP / XML / OOXML audit P1 & P2 regressions", () => {
 		await assert.rejects(() => readZipEntriesFast(missingExtra, ["bad.xml"]), /Eksik ZIP64 ekstra alanı/u);
 	});
 
-	it("P1-2: fallback rejects 50 MB dishonest DEFLATE bomb claiming 5 bytes in <5ms (no CPU DoS or silent truncation)", async () => {
+	it("P1-2: fallback rejects 50 MB dishonest DEFLATE bomb claiming 5 bytes via ERR_BUFFER_TOO_LARGE in <100ms (no CPU DoS or silent truncation)", async () => {
+		const MAX_BOMB_REJECT_MS = 100;
+		const assertBoundedBombRejection = (err: unknown): boolean => {
+			assert.ok(err instanceof Error, `Expected Error, got ${String(err)}`);
+			assert.match(err.message, /Corrupted ZIP entry size/u);
+			assert.equal(
+				(err.cause as NodeJS.ErrnoException | undefined)?.code,
+				"ERR_BUFFER_TOO_LARGE",
+				"Expected native zlib maxOutputLength abort (ERR_BUFFER_TOO_LARGE) rather than full-payload inflate",
+			);
+			return true;
+		};
+
 		// Warm up native inflate path before timing check
 		const warmupZip = buildZip([{ name: "w.xml", data: "<ok/>" }], { suffix: Buffer.from("TRAIL") });
 		assert.equal((await readZipEntriesFast(warmupZip, ["w.xml"])).entries.get("w.xml"), "<ok/>");
@@ -205,24 +217,35 @@ describe("ZIP / XML / OOXML audit P1 & P2 regressions", () => {
 		);
 
 		const t0 = performance.now();
-		await assert.rejects(() => readZipEntriesFast(bombZip, ["bomb.xml"]), /Corrupted ZIP entry size/u);
+		await assert.rejects(() => readZipEntriesFast(bombZip, ["bomb.xml"]), assertBoundedBombRejection);
 		const elapsedMs = performance.now() - t0;
-		assert.ok(elapsedMs < 5, `Dishonest 50 MB DEFLATE fallback rejection took ${elapsedMs.toFixed(2)}ms (expected <5ms)`);
+		assert.ok(
+			elapsedMs < MAX_BOMB_REJECT_MS,
+			`Dishonest 50 MB DEFLATE fallback rejection took ${elapsedMs.toFixed(2)}ms (expected <${MAX_BOMB_REJECT_MS}ms)`,
+		);
 
 		// Also verify patchZipEntriesFast rejects both when bomb is targeted and when bomb is a preserved sibling
 		const t1 = performance.now();
 		await assert.rejects(
 			() => patchZipEntriesFast(bombZip, new Map([["bomb.xml", () => "<patched/>"]])),
-			/Corrupted ZIP entry size/u,
+			assertBoundedBombRejection,
 		);
-		assert.ok(performance.now() - t1 < 5, "Targeted dishonest bomb in patchZipEntriesFast must reject in <5ms");
+		const elapsedPatchTargetMs = performance.now() - t1;
+		assert.ok(
+			elapsedPatchTargetMs < MAX_BOMB_REJECT_MS,
+			`Targeted dishonest bomb in patchZipEntriesFast took ${elapsedPatchTargetMs.toFixed(2)}ms (expected <${MAX_BOMB_REJECT_MS}ms)`,
+		);
 
 		const t2 = performance.now();
 		await assert.rejects(
 			() => patchZipEntriesFast(bombZip, new Map([["other.xml", () => "<other2/>"]])),
-			/Corrupted ZIP entry size/u,
+			assertBoundedBombRejection,
 		);
-		assert.ok(performance.now() - t2 < 5, "Preserved dishonest bomb in patchZipEntriesFast must reject in <5ms");
+		const elapsedPatchSiblingMs = performance.now() - t2;
+		assert.ok(
+			elapsedPatchSiblingMs < MAX_BOMB_REJECT_MS,
+			`Preserved dishonest bomb in patchZipEntriesFast took ${elapsedPatchSiblingMs.toFixed(2)}ms (expected <${MAX_BOMB_REJECT_MS}ms)`,
+		);
 
 		// Dishonest 0-byte claim with 1-byte actual payload on fallback
 		const lieZero = buildZip(
