@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.8"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.8-f59e0b?style=flat-square" alt="Sürüm 1.0.8" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.9"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.9-f59e0b?style=flat-square" alt="Sürüm 1.0.9" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v108-yenilikleri">Yenilikler</a> ·
+  <a href="#v109-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,11 +45,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.8 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.9 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
+
+## v1.0.9 Yenilikleri
+
+Derin denetim, güvenlik sertleştirme ve rastgele (fuzz) test sürümü **v1.0.9**, 24 `HIGH` bulguyu ve 4 yeni deterministik seed'li fuzz paketinin yakaladığı ek hataları kapatır, `npm audit` açıklarını `0`'a indirir ve tam test paketini **1.978/1.981 geçti (`0` hata)** ile geçirir:
+
+- **Araştırma motoru, kanıt ve bütünlük (`research-*.ts`, `batch-*.ts`, `fetch-content-pubmed.ts`, `scidb-browser-guards.ts`, `scripts/lib/research/*.mjs`):** 4 engine aracında `isBlockedCanonicalWrite` (symlink/junction/case ve `*-engine` kök koruması), `before_agent_start` canlı `binding` yenileme, `batch-reconcile`/`batch-scrape` tam `AbortSignal` yayılımı, PubMed `tool_result` auth/domain-policy denetimi, ayrıştırılmış CDP/fetch/download/traversal korumaları (`scidb-browser-guards.ts`), `does_not_address` kanıt doğrulaması, `!item.doi` Retraction Watch + rank downgrade koruması, tek kanonik `inventory-biblio.mjs` integrity enum/rank birliği, IEEE `[N]` ve aralık/kod/fence linter uyumu, sentetik `ref-N`/`arxivId` birleştirme korumaları, `author-identity.mjs` subsumed initial temizliği, `normalize-json.mjs` `Object.hasOwn` güvenliği ve `quick-scan-schema.mjs` `RETRACTED`/`ÇELİŞKİLİ` düzeltmesi.
+- **DOCX, ZIP, Türkçe ve akademik DB adaptörleri (`src/docx/**`, `extensions/docx-export/**`, `science-database-*.ts`, `overlay-picker.ts`, `research-inspector.ts`):** Çelişen DOI/PMID/arXiv koruması, TS + Python (`render_dergipark.py`) Türkçe `İ`/`ı` ve NFD `i\u0307` katlaması, KAEÜ `thesisMeta`/`derece`/`kurum` ve bağımsız `## SONUÇ` bölümlemesi, kör-hakem `etikBeyani`/`cikarCatismasi`/`telifFormu`/`konu`/`slug` redaksiyonu, `kaeu.ts`/`dergipark.ts` `integrityReport` + snapshot/restore, `Tablo 4.1` ondalık koruması ve `key: "4.1"`, `computeColumnWidths` tam-toplam dağılımı, `zip-fast.ts` LFH/CD byte eşitliği + 128-bayt CP437 çözümü, `ooxml.ts` XML escaping + self-closing `<w:rPr/>` + yorum maskeleme, DataCite/ERIC/Zenodo implicit-OR ve dengesiz parantez koruması (surrogate filtresiyle), OpenAlex exact/BioC `limit: 100`, DBLP yıl filtresi SPARQL-first + örnekleme bildirimi, PubMed/Europe PMC `<pmc-articleset>` unwrap + 0-bölüm `not_retrieved` ve TUI Öklid modulo `wrapSelectionIndex`.
+- **Tedarik zinciri sıfır açık ve arayüz/çekirdek sertleştirmesi (`package.json`, `package-lock.json`, `src/{cli-args,config/env-file,model/catalog}.ts`, `extensions/research-tools/ui/*.ts`):** `overrides` içine `"semver": ">=7.8.6"` ve `"pi-web-access": { "linkedom": "^0.18.15" }` eklenerek (`css-what` `8.1.0`, `ALLOWED_ADVISORIES` boş) `npm audit --omit=dev` **`0` güvenlik açığına** indirildi; `local-links.ts` UNC/control-char/uzantı engeli, `markdown-polish.ts` fence eşleşmesi, `builtin-tool-renderers.ts` aralık/çıkış/Windows `grep` düzeltmeleri, `header.ts` ayırıcı sınırı, `env-file.ts` çok satırlı boşluklu `=` ve enjeksiyon koruması, `catalog.ts` geçişli strict-weak-ordering + `snapshotDate` + GPT standart `terra` önceliği ve `cli-args.ts` `--` sonlandırıcı koruması eklendi.
+- **Doğrulama ve fuzz testleri:** 9 faz regresyon testi + 4 deterministik seed'li fuzz paketi (`tests/fuzz-{docx-zip,research-lib,db-engine,ui-core}.test.ts`) eklendi; `npm run build` (`98` dosya / `1.879,9 KB`), `npm run typecheck` (`0`), `npm run architecture:check` (`567` dosya, `0` ihlal), `node scripts/check-pi-rpc.mjs` (`79` komut), `node scripts/npm-audit.mjs` (`0` açık) ve `npm test` (**`1.978` geçti, `0` hata, `3` atlandı** / `1.981` test, `116` suite).
 
 ## v1.0.8 Yenilikleri
 

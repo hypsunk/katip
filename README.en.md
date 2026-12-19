@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.8"><img src="https://img.shields.io/badge/version-1.0.8-f59e0b?style=flat-square" alt="Version 1.0.8" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.9"><img src="https://img.shields.io/badge/version-1.0.9-f59e0b?style=flat-square" alt="Version 1.0.9" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v108">What's New</a> ·
+  <a href="#whats-new-in-v109">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,11 +48,20 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.8 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.9 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
+
+## What's New in v1.0.9
+
+Deep audit, security hardening, and randomized (fuzz) testing release **v1.0.9** resolves 24 `HIGH` findings plus additional defects caught by 4 new deterministic seeded fuzz suites, drives `npm audit` vulnerabilities back to **`0`**, and passes the full test suite (**1,978/1,981 passed, `0` failed**):
+
+- **Research engine, evidence & integrity (`research-*.ts`, `batch-*.ts`, `fetch-content-pubmed.ts`, `scidb-browser-guards.ts`, `scripts/lib/research/*.mjs`):** Enforces `isBlockedCanonicalWrite` (symlink/junction/case and `*-engine` root guards) across all 4 engine tools; refreshes live `binding` in `before_agent_start`; propagates `AbortSignal` across reconcile/scrape without swallowing aborts, flipping `citationAttempted`, tripping breakers, or persisting partial bundles; enforces auth/domain-policy checks and error extraction in PubMed `tool_result`; extracts hardened CDP/fetch/download/traversal guards into `scidb-browser-guards.ts`; validates `does_not_address` passage refs; honors `metadataRetracted` and Retraction Watch (with rank-downgrade guard) on `!item.doi`; unifies integrity enums/ranks in `inventory-biblio.mjs`; supports IEEE `[N]`, ranges, inline code, and nested fences in `output-linter.mjs`; prevents synthetic `ref-N` and dropped-`arxivId` merges; prunes subsumed initials in `author-identity.mjs`; uses `Object.hasOwn` in `normalize-json.mjs`; and fixes `RETRACTED`/`ÇELİŞKİLİ` handling in `quick-scan-schema.mjs`.
+- **DOCX, ZIP, Turkish & academic DB adapters (`src/docx/**`, `extensions/docx-export/**`, `science-database-*.ts`, `overlay-picker.ts`, `research-inspector.ts`):** Rejects conflicting DOI/PMID/arXiv matches and preserves `matched.title`; fixes Turkish `İ`/`ı` and NFD `i\u0307` folding across TS and Python (`render_dergipark.py`); honors KAEÜ `thesisMeta`/`derece`/`kurum` and standalone `## SONUÇ`; scans/redacts `etikBeyani`, `cikarCatismasi`, `telifFormu`, `konu`, and `slug` in blind review; passes `integrityReport` and snapshot/restore in `kaeu.ts`/`dergipark.ts`; guards decimal cross-refs (`Tablo 4.1`); fixes `computeColumnWidths` overflow/NaN; enforces LFH/CD filename equality and 128-byte CP437 decoding in `zip-fast.ts`; escapes `lang`, expands self-closing `<w:rPr/>`, and masks XML comments in `ooxml.ts`; parenthesizes implicit-OR/unbalanced queries and guards UTF-16 surrogates across DataCite/ERIC/Zenodo; raises OpenAlex exact & BioC limits to `100`; routes DBLP year filters to SPARQL first with honest REST sampling disclosure; unwraps `<pmc-articleset>` and avoids `retrieved` on 0-section bodies in PubMed/Europe PMC; and fixes negative-modulo wraparound via `wrapSelectionIndex`.
+- **Zero-vulnerability supply chain & UI/core hardening (`package.json`, `package-lock.json`, `src/{cli-args,config/env-file,model/catalog}.ts`, `extensions/research-tools/ui/*.ts`):** Adds `"semver": ">=7.8.6"` and `"pi-web-access": { "linkedom": "^0.18.15" }` overrides (`css-what` `8.1.0`, empty `ALLOWED_ADVISORIES`), driving `npm audit --omit=dev` to **`0` vulnerabilities**; blocks UNC/control-char/executable links in `local-links.ts`; fixes fence pairing in `markdown-polish.ts`, `read`/exit/Windows `grep` rendering in `builtin-tool-renderers.ts`, and home-boundary shortening in `header.ts`; fixes multiline whitespace-after-`=` parsing and injected-key detection in `env-file.ts`; restores strict weak ordering transitivity, `snapshotDate` desc, and standard GPT `terra` tier priority in `catalog.ts`; and honors `--` in `cli-args.ts`.
+- **Verification & fuzz suites:** Adds 9 phase regression tests and 4 deterministic seeded fuzz suites (`tests/fuzz-{docx-zip,research-lib,db-engine,ui-core}.test.ts`); `npm run build` (`98` files / `1,879.9 KB`), `npm run typecheck` (`0`), `npm run architecture:check` (`567` files, `0` violations), `node scripts/check-pi-rpc.mjs` (`79` commands), `node scripts/npm-audit.mjs` (`0` advisories), and `npm test` (**`1,978` passed, `0` failed, `3` skipped** / `1,981` tests, `116` suites).
 
 ## What's New in v1.0.8
 
