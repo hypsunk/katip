@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -240,7 +241,11 @@ def _has_prisma_counts(prisma: dict[str, Any] | None) -> bool:
 
 
 def _tr_lower(text: str) -> str:
-    return text.replace("İ", "i").replace("I", "ı").lower()
+    return unicodedata.normalize("NFC", text).replace("İ", "i").replace("I", "ı").lower().replace("\u0307", "")
+
+
+def _fold_tr(text: str) -> str:
+    return _tr_lower(text).replace("ı", "i")
 
 
 def render_prisma_flowchart(prisma: dict[str, Any], out_path: Path) -> None:
@@ -452,8 +457,8 @@ def render_prisma_flowchart(prisma: dict[str, Any], out_path: Path) -> None:
 _INLINE_TOKEN_RE = re.compile(
     r"(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\([^)]+\))"
 )
-_CROSS_REF_RE = re.compile(r"(?<![\w])(Tablo|Şekil)\s+(\d+)(?!\d)", re.IGNORECASE | re.UNICODE)
-_HAS_XREF_WORD_RE = re.compile(r"(?:tablo|şekil)\s+\d", re.IGNORECASE | re.UNICODE)
+_CROSS_REF_RE = re.compile(r"(?<![\w])([Tt][Aa][Bb][Ll][Oo]|[Şş][Ee][Kk][iİıI][Ll])\s+(\d+)(?!\d|\.\d)", re.UNICODE)
+_HAS_XREF_WORD_RE = re.compile(r"(?:[Tt][Aa][Bb][Ll][Oo]|[Şş][Ee][Kk][iİıI][Ll])\s+\d", re.UNICODE)
 _SAFE_BM_SUB_RE = re.compile(r"[^A-Za-z0-9_]")
 _SAFE_BM_LEAD_RE = re.compile(r"^[A-Za-z_]")
 _HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -603,6 +608,8 @@ def _add_plain_with_cross_refs(
 ) -> None:
     if not text:
         return
+    if not text.isascii():
+        text = unicodedata.normalize("NFC", text)
     if (
         not cross_ref_targets
         or (not cross_ref_targets.get("tables") and not cross_ref_targets.get("figures"))
@@ -1329,8 +1336,8 @@ _SKIP_BODY_TITLES = frozenset(
 
 _LEADING_HEADING_NUM_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+")
 _TR_KW_LINE_RE = re.compile(
-    r"^(?:\*\*)?anahtar\s+(?:kelimeler|sözcükler)(?::\*\*|\*\*:|:)\s*(.+)$",
-    re.IGNORECASE,
+    r"^(?:\*\*)?[Aa][Nn][Aa][Hh][Tt][Aa][Rr]\s+(?:[Kk][Ee][Ll][iİıI][Mm][Ee][Ll][Ee][Rr]|[Ss][Öö][Zz][Cc][Üü][Kk][Ll][Ee][Rr])(?::\*\*|\*\*:|:)\s*(.+)$",
+    re.UNICODE,
 )
 
 
@@ -1353,7 +1360,7 @@ def _extract_tr_abstract_from_sections(raw_sections: list[dict[str, Any]]) -> tu
             txt = (blk.get("text") or "").strip()
             if not txt:
                 continue
-            m = _TR_KW_LINE_RE.match(txt)
+            m = _TR_KW_LINE_RE.match(unicodedata.normalize("NFC", txt))
             if m:
                 kws = [k.strip(" .;,*") for k in _KW_SPLIT_RE.split(m.group(1)) if k.strip(" .;,*")]
             else:
@@ -1530,8 +1537,10 @@ def _build_dergipark_docx_body(
     r_title.font.size = Pt(15)
     r_title.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
 
-    author_text = (metadata.get("yazar") or "").strip() or "KATIP Araştırma Sentezi Çalışma Grubu¹"
-    inst_text = (metadata.get("kurum") or "").strip() or "Otomatik Literatür Tarama ve Kanıt Sentezi Birimi"
+    blind_mask = "[Kör Hakemlik İçin Gizlendi]"
+    author_text = blind_mask if strip_metadata else ((metadata.get("yazar") or "").strip() or "KATIP Araştırma Sentezi Çalışma Grubu¹")
+    inst_text = blind_mask if strip_metadata else ((metadata.get("kurum") or "").strip() or "Otomatik Literatür Tarama ve Kanıt Sentezi Birimi")
+    slug_text = blind_mask if strip_metadata else str(ir.get("slug") or "-")
 
     p_auth = doc.add_paragraph()
     p_auth.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -1547,7 +1556,7 @@ def _build_dergipark_docx_body(
     raf = p_aff.add_run(
         f"¹ {inst_text}  |  "
         f"Profil: {metadata.get('profil', 'Standart')}  |  "
-        f"Slug: {ir.get('slug', '-')}"
+        f"Slug: {slug_text}"
     )
     raf.font.name = _ACTIVE_FONT
     raf.font.size = Pt(9)
@@ -1749,23 +1758,29 @@ def _build_dergipark_docx_body(
     # TR Dizin Beyanlar section (explicit author-supplied metadata or honest placeholder)
     sec_num += 1
     doc.add_heading(f"{sec_num}. Beyanlar", level=1)
-    etik_text = (metadata.get("etikBeyani") or "").strip() or (
-        "[YAZAR TARAFINDAN DOLDURULMALIDIR — Etik kurul onay bilgileri veya muafiyet gerekçesi belirtilmedi]"
-    )
-    cikar_text = (metadata.get("cikarCatismasi") or "").strip() or (
-        "[YAZAR TARAFINDAN DOLDURULMALIDIR — Çıkar çatışması beyanı belirtilmedi]"
-    )
-    katki_text = (metadata.get("yazarKatkisi") or "").strip() or (
-        "[YAZAR TARAFINDAN DOLDURULMALIDIR — Yazar katkı oranları belirtilmedi]"
-    )
+    if strip_metadata:
+        etik_text = blind_mask
+        cikar_text = blind_mask
+        katki_text = blind_mask
+        provenance_text = "Çalışmaya ait tarama sorguları, PRISMA sayıları, kanıt envanteri ve doğrulama kayıtları kör hakemlik kopyasında gizlenmiştir."
+    else:
+        etik_text = (metadata.get("etikBeyani") or "").strip() or (
+            "[YAZAR TARAFINDAN DOLDURULMALIDIR — Etik kurul onay bilgileri veya muafiyet gerekçesi belirtilmedi]"
+        )
+        cikar_text = (metadata.get("cikarCatismasi") or "").strip() or (
+            "[YAZAR TARAFINDAN DOLDURULMALIDIR — Çıkar çatışması beyanı belirtilmedi]"
+        )
+        katki_text = (metadata.get("yazarKatkisi") or "").strip() or (
+            "[YAZAR TARAFINDAN DOLDURULMALIDIR — Yazar katkı oranları belirtilmedi]"
+        )
+        provenance_text = (
+            f"Çalışmaya ait tarama sorguları, PRISMA sayıları, kanıt envanteri ve doğrulama kayıtları `.provenance.md` ve `-verification.md` dosyalarında (slug: {slug_text}) arşivlenmiştir."
+        )
     beyanlar = [
         ("Etik Kurul Onayı", etik_text),
         ("Çıkar Çatışması", cikar_text),
         ("Yazar Katkı Oranı", katki_text),
-        (
-            "Veri ve Kaynak Kökeni Erişimi",
-            f"Çalışmaya ait tarama sorguları, PRISMA sayıları, kanıt envanteri ve doğrulama kayıtları `.provenance.md` ve `-verification.md` dosyalarında (slug: {ir.get('slug', '-')}) arşivlenmiştir.",
-        ),
+        ("Veri ve Kaynak Kökeni Erişimi", provenance_text),
     ]
     for label, text in beyanlar:
         p = doc.add_paragraph()

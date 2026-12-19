@@ -15,6 +15,7 @@ import {
 	type ResolvedWorkspacePath,
 } from "../../../scripts/lib/research/index.mjs";
 import type { ReportToolOutcome } from "./research-report-tool.js";
+import { isBlockedCanonicalWrite } from "./research-run.js";
 
 const DEFAULT_MAX_CHUNK_CHARS = 16_000;
 const DEFAULT_OVERLAP_CHARS = 400;
@@ -304,6 +305,10 @@ export function handleRecordExperiment(input: {
 			target: input.ledgerPath?.trim() || "autoresearch.jsonl",
 			label: "deney defteri",
 		});
+		const ledgerBlock = isBlockedCanonicalWrite(input.workspaceRoot, target.absolute);
+		if (ledgerBlock.blocked) {
+			throw new ResearchError("E_CANONICAL_WRITE_BLOCKED", ledgerBlock.reason);
+		}
 		const existingEntries: Array<Record<string, unknown>> = [];
 		if (existsSync(target.absolute)) {
 			for (const line of readFileSync(target.absolute, "utf8").split("\n")) {

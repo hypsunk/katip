@@ -375,6 +375,30 @@ function candidateListsMatch(candsA, candsB, allowSurnameOnly) {
 	return false;
 }
 
+function isSubsumedInitialCandidate(cand, cands) {
+	if (cand.isOrg || cand.givenTokens.length === 0 || cand.fullGivenCount > 0) return false;
+	for (let i = 0; i < cands.length; i += 1) {
+		const other = cands[i];
+		if (other === cand || other.isOrg || other.isAlt || other.fullGivenCount === 0) continue;
+		if (parsedNamesMatch(cand, other, false)) return true;
+	}
+	return false;
+}
+
+function pruneSubsumedInitialCandidates(cands) {
+	let hasFull = false;
+	let hasInitialOnly = false;
+	for (let i = 0; i < cands.length; i += 1) {
+		const c = cands[i];
+		if (c.isOrg) continue;
+		if (c.fullGivenCount > 0) hasFull = true;
+		else if (c.givenTokens.length > 0) hasInitialOnly = true;
+		if (hasFull && hasInitialOnly) break;
+	}
+	if (!hasFull || !hasInitialOnly) return cands;
+	return cands.filter((cand) => !isSubsumedInitialCandidate(cand, cands));
+}
+
 function collectProfileCandidates(profile) {
 	const primary = parseAuthorCandidates(profile.canonicalName);
 	if (profile.aliases.length === 0) return primary;
@@ -383,7 +407,7 @@ function collectProfileCandidates(profile) {
 		const aliasCands = parseAuthorCandidates(profile.aliases[i]);
 		for (let j = 0; j < aliasCands.length; j += 1) out.push(aliasCands[j]);
 	}
-	return out;
+	return pruneSubsumedInitialCandidates(out);
 }
 
 function profilesMatch(profA, profB, allowSurnameOnly) {
@@ -657,6 +681,7 @@ export function canonicalizeCorpusAuthors(records) {
 		cluster.aliases = updated.aliases;
 		appendNameCands(cluster, prof.canonicalName);
 		for (const alias of prof.aliases) appendNameCands(cluster, alias);
+		cluster.cands = pruneSubsumedInitialCandidates(cluster.cands);
 		indexClusterFamilies(byFamily, cluster, entry.families);
 	};
 

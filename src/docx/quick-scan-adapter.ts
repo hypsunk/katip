@@ -2,18 +2,24 @@ import { existsSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 
 import { foldTurkish } from "../../scripts/lib/research/identity.mjs";
+import { normalizeIntegrityStatus } from "../../scripts/lib/research/inventory-biblio.mjs";
 import type { DocxMetadata, DocxSection, DocxSource, DocxWorkspacePaths } from "./types.js";
 
-const QUICK_SCAN_SUFFIX_RE = /-hizli(?:-\d+)?$/iu;
-const QUICK_SCAN_HEADER_RE = /^#\s+Hızlı Kaynak Taraması\s*:/imu;
+const QUICK_SCAN_SUFFIX_RE = /-h[iİıI]zl[iİıI](?:-\d+)?$/iu;
+const QUICK_SCAN_HEADER_RE = /^#\s+H[iİıI]zl[iİıI]\s+Kaynak\s+Taramas[iİıI]\s*:/imu;
 const BIB_TITLE_RE = /^kaynak(?:ça|ca|lar)$/iu;
 
 const INTEGRITY_MAP = new Map<string, string>([
-	["doğrulandı", "clean"], ["dogrulandi", "clean"], ["clean", "clean"],
-	["geri çekilmiş", "retracted"], ["geri cekilmis", "retracted"], ["retracted", "retracted"],
-	["yayın içi uyarı", "expression_of_concern"], ["yayin ici uyari", "expression_of_concern"],
-	["düzeltilmiş", "corrected"], ["duzeltilmis", "corrected"], ["corrected", "corrected"],
-	["yeniden geçerli", "reinstated"], ["reinstated", "reinstated"],
+	["dogrulandi", "clean"], ["clean", "clean"], ["verified", "clean"],
+	["geri_cekilmis", "retracted"], ["retracted", "retracted"],
+	["yayin_ici_uyari", "expression_of_concern"], ["expression_of_concern", "expression_of_concern"], ["concern", "expression_of_concern"],
+	["duzeltilmis", "corrected"], ["corrected", "corrected"],
+	["yeniden_gecerli", "reinstated"], ["reinstated", "reinstated"],
+	["bulunamadi", "not_found"], ["not_found", "not_found"],
+	["ustveri_uyusmazligi", "metadata_mismatch"], ["metadata_mismatch", "metadata_mismatch"],
+	["dogrulama_hatasi", "error"], ["error", "error"],
+	["beklemede", "pending"], ["pending", "pending"],
+	["unverified", "unknown"], ["unchecked", "unknown"],
 	["denetlenmedi", "unknown"], ["unknown", "unknown"],
 ]);
 
@@ -69,7 +75,7 @@ export function resolveQuickScanPaths(workspaceRoot: string, slug: string, final
 
 function extractResultTableHints(sections: DocxSection[]): Map<number, TableRowHint> {
 	const hints = new Map<number, TableRowHint>();
-	const table = sections.find((s) => /^sonuç listesi/iu.test(s.title.trim()))?.blocks.find((b) => b.type === "table");
+	const table = sections.find((s) => /^sonuc listesi/u.test(foldTurkish(s.title.trim())))?.blocks.find((b) => b.type === "table");
 	if (!table || table.type !== "table") return hints;
 	for (const row of table.rows) {
 		const numMatch = /^(\d+)\b/u.exec((row[0] ?? "").trim());
@@ -90,7 +96,7 @@ function extractResultTableHints(sections: DocxSection[]): Map<number, TableRowH
 }
 
 function splitQuickScanAuthor(rest: string): { authors: string[]; afterAuthor: string } {
-	const unknown = /^Yazar bilinmiyor\.\s+(.+)$/iu.exec(rest);
+	const unknown = /^Yazar b[iİıI]l[iİıI]nm[iİıI]yor\.\s+(.+)$/iu.exec(rest);
 	if (unknown) return { authors: [], afterAuthor: unknown[1] };
 	const etAl = /^(.+?\bve ark\.)\s+(.+)$/iu.exec(rest);
 	if (etAl) return { authors: [etAl[1].trim()], afterAuthor: etAl[2] };
@@ -115,8 +121,9 @@ function parseLinkFields(link: string | null): { url: string | null; doi: string
 function parseQuickScanBibLine(rawItem: string, idx: number, hint?: TableRowHint): DocxSource {
 	let text = rawItem.trim().replace(/^\d+\.\s+/u, "");
 	const intMatch = /\s*\(bütünlük:\s*([^)]+)\)\s*$/iu.exec(text);
-	const rawInt = intMatch ? intMatch[1].trim().toLowerCase() : "unknown";
-	const integrity = INTEGRITY_MAP.get(rawInt) ?? rawInt;
+	const rawFolded = intMatch ? foldTurkish(intMatch[1].trim()) : "unknown";
+	const normInt = normalizeIntegrityStatus(rawFolded) ?? rawFolded;
+	const integrity = INTEGRITY_MAP.get(normInt) ?? normInt;
 	if (intMatch) text = text.slice(0, intMatch.index).trim();
 
 	const urlMatch = /\s+(https?:\/\/\S+|URL yok)\s*$/iu.exec(text);
@@ -250,7 +257,7 @@ export function synthesizeQuickScanVerification(provenanceRaw: string | null): s
 	const verMatch = /^(?:[-*]\s*)?(?:\*\*)?Verification(?:\*\*)?:\s*(?:\*\*)?([^\n*]+?)(?:\*\*)?\s*$/imu.exec(provenanceRaw);
 	if (!verMatch) return null;
 	const lines = ["# Doğrulama Özeti (Hızlı Tarama)", "", `Motor hükmü: **${verMatch[1].trim()}**`];
-	const foundMatch = /^(?:[-*]\s*)?(?:\*\*)?Bulunan\s*\/\s*eşiği geçen(?:\*\*)?:\s*(.+)$/imu.exec(provenanceRaw);
+	const foundMatch = /^(?:[-*]\s*)?(?:\*\*)?Bulunan\s*\/\s*e[şs][iİıI][ğg][iİıI]\s+ge[çc]en(?:\*\*)?:\s*(.+)$/imu.exec(provenanceRaw);
 	if (foundMatch) lines.push("", `- Kaynak: ${foundMatch[1].trim()}`);
 	const notesMatch = /^(?:[-*]\s*)?(?:\*\*)?Doğrulama notları(?:\*\*)?:\s*(.+)$/imu.exec(provenanceRaw);
 	if (notesMatch) {
@@ -270,7 +277,7 @@ export function applyQuickScanMetadata(metadata: DocxMetadata): void {
 /** `(#1, #2)` hızlı tarama atıf işaretçilerini `[1, 2]` biçimine normalleştirir. */
 export function rewriteQuickScanCitations(maskedText: string): string {
 	return maskedText.replace(
-		/\(\s*((?:çelişki\s*:\s*)?#\d+(?:\s*[,;]\s*(?:çelişki\s*:\s*)?#\d+)*)\s*\)/giu,
+		/\(\s*((?:çel[iİıI]şk[iİıI]\s*:\s*)?#\d+(?:\s*[,;]\s*(?:çel[iİıI]şk[iİıI]\s*:\s*)?#\d+)*)\s*\)/giu,
 		(_, inner: string) => `[${inner.replace(/#/gu, "")}]`,
 	);
 }

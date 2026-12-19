@@ -117,6 +117,7 @@ export function registerDergiparkDocxTool(pi: ExtensionAPI): void {
 					formats: ["dergipark"],
 					...(tempDir ? { outDir: tempDir } : {}),
 					appRoot: APP_ROOT,
+					...(integrityReport ? { integrityReport } : {}),
 					...(params.profile?.trim() ? { profile: params.profile.trim() } : {}),
 					...(params.citationStyle ?? active.citationStyle ? { citationStyle: params.citationStyle ?? active.citationStyle } : {}),
 					...(params.locale ?? active.locale ? { locale: params.locale ?? active.locale } : {}),

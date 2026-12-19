@@ -179,11 +179,15 @@ export function reconstructAbstractInvertedIndex(index: unknown): string | undef
 	return clean && clean.length > 0 ? clean : undefined;
 }
 
+const ABORT_MESSAGE = "İşlem kullanıcı tarafından iptal edildi.";
+const isAbortError = (error: unknown): boolean =>
+	Boolean(error && typeof error === "object" && ((error as { name?: unknown }).name === "AbortError" || (error instanceof Error && error.message === ABORT_MESSAGE)));
+
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-	if (signal?.aborted) return Promise.reject(new Error("İşlem kullanıcı tarafından iptal edildi."));
+	if (signal?.aborted) return Promise.reject(new Error(ABORT_MESSAGE));
 	if (ms <= 0) return Promise.resolve();
 	return new Promise<void>((resolve, reject) => {
-		const onAbort = () => { clearTimeout(timer); reject(new Error("İşlem kullanıcı tarafından iptal edildi.")); };
+		const onAbort = () => { clearTimeout(timer); reject(new Error(ABORT_MESSAGE)); };
 		const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
@@ -293,6 +297,7 @@ export async function enrichRecordsByDoiBatch(input: {
 		const queryLabel = `${chunk.length} DOI (toplu üstveri/özet)`;
 		try {
 			const works = await lookupFn(chunk, input.signal);
+			if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 			let chunkEnriched = 0;
 			for (const rawWork of works) {
 				const work = asObj(rawWork);
@@ -379,7 +384,7 @@ export async function enrichRecordsByDoiBatch(input: {
 				reason: chunkEnriched > 0 ? `${chunkEnriched} kaydın eksik üstveri/özet alanı OpenAlex toplu DOI ile tamamlandı` : "OpenAlex toplu sorguda ek eksik alan bulunamadı",
 			});
 		} catch (error) {
-			if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+			if (input.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 			errors += 1;
 			const message = error instanceof Error ? error.message : String(error);
 			lastError ??= message;
@@ -440,7 +445,8 @@ export async function fillMissingPubmedAbstracts(input: {
 		const chunk = pmids.slice(offset, offset + PUBMED_ABSTRACT_BATCH_SIZE);
 		const query = `metadata:${chunk.join(",")}`;
 		try {
-			const res = await input.searchFn({ source: "pubmed", query, limit: chunk.length });
+			const res = await input.searchFn({ source: "pubmed", query, limit: chunk.length, ...(input.signal ? { signal: input.signal } : {}) });
+			if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 			const hits = Array.isArray(res.results) ? res.results : [];
 			input.logReceipt({ source: "pubmed", query, status: hits.length > 0 ? "ok" : "empty", results: hits.length, channels: ["pubmed"] });
 			let chunkFilled = 0;
@@ -480,6 +486,7 @@ export async function fillMissingPubmedAbstracts(input: {
 			filled += chunkFilled;
 			input.queryLog.push({ stage: "kimlik", source: "pubmed", query: `${chunk.length} PMID (${chunk[0]}…)`, status: chunkFilled > 0 ? "ok" : "empty", returned: hits.length, used: chunkFilled, reason: chunkFilled > 0 ? `${chunkFilled} kaydın özeti toplu efetch ile tamamlandı` : "efetch yanıtında özet bulunamadı" });
 		} catch (error) {
+			if (input.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 			errors += 1;
 			const message = error instanceof Error ? error.message : String(error);
 			input.logReceipt({ source: "pubmed", query, status: "error", results: 0, channels: ["pubmed"], error: message });

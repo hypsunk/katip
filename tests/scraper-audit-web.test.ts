@@ -269,8 +269,8 @@ test("WEB-H8: scidb-browser WebSocket onclose rejects pending CDP calls without 
 	}
 	globalThis.fetch = (async (u: string | URL | Request) => {
 		const s = String(u);
-		if (s.endsWith("/json/version")) return new Response(JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:9333/b" }), { status: 200 });
-		if (s.endsWith("/json/list")) return new Response(JSON.stringify([{ type: "page", url: "https://annas-archive.gl/", webSocketDebuggerUrl: "ws://127.0.0.1:9333/p" }]), { status: 200 });
+		if (s.endsWith("/json/version")) return new Response(JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/browser/b" }), { status: 200 });
+		if (s.endsWith("/json/list")) return new Response(JSON.stringify([{ type: "page", url: "https://annas-archive.gl/", webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/page/p" }]), { status: 200 });
 		return new Response("", { status: 404 });
 	}) as typeof fetch;
 	globalThis.WebSocket = makeMockCdpWs((idx, ws) => {
@@ -508,8 +508,8 @@ test("WEB-M18 & WEB-M20: waitForChallenge handles '|' in <title> and browserStat
 	let probed9334 = false;
 	globalThis.fetch = (async (u: string | URL | Request) => {
 		const s = String(u);
-		if (s.includes(":9334/json/version")) { probed9334 = true; return new Response(JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:9334/b" }), { status: 200 }); }
-		if (s.includes(":9334/json/list")) return new Response(JSON.stringify([{ type: "page", url: "https://annas-archive.gl/", webSocketDebuggerUrl: "ws://127.0.0.1:9334/p" }]), { status: 200 });
+		if (s.includes(":9334/json/version")) { probed9334 = true; return new Response(JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:9334/devtools/browser/b" }), { status: 200 }); }
+		if (s.includes(":9334/json/list")) return new Response(JSON.stringify([{ type: "page", url: "https://annas-archive.gl/", webSocketDebuggerUrl: "ws://127.0.0.1:9334/devtools/page/p" }]), { status: 200 });
 		return new Response("", { status: 404 });
 	}) as typeof fetch;
 	globalThis.WebSocket = makeMockCdpWs();
@@ -656,8 +656,8 @@ test("Peer-review #91: scidb-browser rejects send() after silent WHATWG close & 
 	writeFileSync(join(dir, "DevToolsActivePort"), "9335\n", "utf8");
 	globalThis.fetch = (async (u: string | URL | Request) => {
 		const s = String(u);
-		if (s.endsWith("/json/version")) return new Response(JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:9335/b" }), { status: 200 });
-		if (s.endsWith("/json/list")) return new Response(JSON.stringify([{ type: "page", url: "https://annas-archive.gl/", webSocketDebuggerUrl: "ws://127.0.0.1:9335/p" }]), { status: 200 });
+		if (s.endsWith("/json/version")) return new Response(JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:9335/devtools/browser/b" }), { status: 200 });
+		if (s.endsWith("/json/list")) return new Response(JSON.stringify([{ type: "page", url: "https://annas-archive.gl/", webSocketDebuggerUrl: "ws://127.0.0.1:9335/devtools/page/p" }]), { status: 200 });
 		return new Response("", { status: 404 });
 	}) as typeof fetch;
 	let opened = 0;

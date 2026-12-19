@@ -391,7 +391,10 @@ function scanAssignments(body: string): AssignmentSpan[] {
 			continue;
 		}
 		const key = match[1]!;
-		const valueStart = lineStart + match[0].length;
+		let valueStart = lineStart + match[0].length;
+		while (valueStart < contentEnd && (body[valueStart] === " " || body[valueStart] === "\t")) {
+			valueStart += 1;
+		}
 		const quote = body[valueStart];
 		if (quote === undefined || !QUOTES.has(quote)) {
 			spans.push({ key, start: lineStart, end: contentEnd });
@@ -487,6 +490,10 @@ export function updateEnvText(source: string, updates: Readonly<Record<string, s
 	for (const [key, value] of Object.entries(before)) {
 		if (updatedKeys.has(key)) continue;
 		if (after[key] !== value) throw new Error(UNSAFE_STRUCTURE_MESSAGE);
+	}
+	for (const key of Object.keys(after)) {
+		if (updatedKeys.has(key)) continue;
+		if (!Object.hasOwn(before, key)) throw new Error(UNSAFE_STRUCTURE_MESSAGE);
 	}
 	return `${bom}${result}`;
 }

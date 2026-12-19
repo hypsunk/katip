@@ -453,15 +453,27 @@ function assertNotHtmlJats(xml: string): string {
 	return trimmed;
 }
 
+function extractArticleBlock(xml: string): string | undefined {
+	const direct = extractRootElementBlock(xml, "article");
+	if (direct) return direct;
+	const articleSet = extractRootElementBlock(xml, "pmc-articleset");
+	return articleSet ? extractDirectChildBlocks(articleSet, "article", 1)[0] : undefined;
+}
+
+function unwrapParsedArticle(parsed: Record<string, unknown>): Record<string, unknown> {
+	const raw = parsed.article ?? recordValue(parsed["pmc-articleset"]).article;
+	return recordValue(Array.isArray(raw) ? raw[0] : raw);
+}
+
 /** Lightweight permissions-only parser for `copyrightStatus()`: slices root `<article>`'s direct `<front>` to skip body & back references. */
 export function parseJatsPermissionsXml(xml: string): { license: Record<string, unknown>; copyright: Record<string, unknown> } {
 	const trimmed = assertNotHtmlJats(xml);
-	const articleBlock = extractRootElementBlock(trimmed, "article");
+	const articleBlock = extractArticleBlock(trimmed);
 	const frontBlock = articleBlock ? extractDirectChildBlocks(articleBlock, "front", 1)[0] : undefined;
 	const parsed = articleBlock
 		? recordValue(xmlParser.parse(frontBlock ? `<article>${frontBlock}</article>` : "<article/>"))
 		: recordValue(xmlParser.parse(trimmed));
-	const article = recordValue(parsed.article);
+	const article = unwrapParsedArticle(parsed);
 	const meta = recordValue(recordValue(article.front)["article-meta"]);
 	const { permissions, type: licenseType, url: licenseUrl, isOpenAccess } = selectJatsLicense(meta);
 	return {
@@ -475,12 +487,12 @@ export function parseJatsPermissionsXml(xml: string): { license: Record<string, 
 
 export function parseFullTextXml(xml: string, pmcid: string, fallback: Record<string, unknown> = {}): Record<string, unknown> {
 	const trimmed = assertNotHtmlJats(xml);
-	const articleBlock = extractRootElementBlock(trimmed, "article");
+	const articleBlock = extractArticleBlock(trimmed);
 	const frontBlock = articleBlock ? extractDirectChildBlocks(articleBlock, "front", 1)[0] : undefined;
 	const bodyBlock = articleBlock ? extractDirectChildBlocks(articleBlock, "body", 1)[0] : undefined;
 	const useSlices = Boolean(articleBlock && (frontBlock || bodyBlock));
 	const parsed = recordValue(xmlParser.parse(frontBlock ? `<article>${frontBlock}</article>` : useSlices ? "<article/>" : trimmed));
-	const article = recordValue(parsed.article);
+	const article = unwrapParsedArticle(parsed);
 	const meta = recordValue(recordValue(article.front)["article-meta"]);
 
 	const sections: Array<{ index: number; title: string; textSnippet: string | undefined }> = [];
@@ -520,7 +532,9 @@ export function parseFullTextXml(xml: string, pmcid: string, fallback: Record<st
 			}
 		}
 	} else {
-		const orderedArticle = orderedChildren(orderedTextParser.parse(trimmed), "article")[0];
+		const orderedRoot = orderedTextParser.parse(articleBlock ?? trimmed);
+		const orderedArticle = orderedChildren(orderedRoot, "article")[0]
+			?? orderedChildren(orderedChildren(orderedRoot, "pmc-articleset")[0], "article")[0];
 		const orderedFront = orderedChildren(orderedArticle, "front")[0];
 		const orderedMeta = orderedChildren(orderedFront, "article-meta")[0];
 		const orderedBody = orderedChildren(orderedArticle, "body")[0];
@@ -546,6 +560,7 @@ export function parseFullTextXml(xml: string, pmcid: string, fallback: Record<st
 		orderedAbstractText = primaryAbstract ? orderedTextValue(primaryAbstract.children, JATS_EXCLUDED_TAGS, true) : undefined;
 	}
 	const { permissions, type: licenseType, url: licenseUrl, isOpenAccess } = selectJatsLicense(meta);
+	const hasFullText = sections.length > 0;
 	return prune({
 		inputId: pmcid,
 		pmcid,
@@ -553,8 +568,8 @@ export function parseFullTextXml(xml: string, pmcid: string, fallback: Record<st
 		doi: jatsArticleId(meta, "doi") ?? stringValue(fallback.doi),
 		title: orderedTitle ?? textValue(recordValue(meta["title-group"])["article-title"]) ?? stringValue(fallback.title),
 		abstract: truncateText(orderedAbstractText, 2_000) ?? stringValue(fallback.abstractText),
-		fullTextStatus: "retrieved",
-		fullTextAvailable: true,
+		fullTextStatus: hasFullText ? "retrieved" : "not_retrieved",
+		fullTextAvailable: hasFullText,
 		sectionCount: sections.length,
 		sections,
 		license: prune({

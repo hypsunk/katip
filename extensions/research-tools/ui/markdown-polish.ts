@@ -13,18 +13,24 @@ function isBlankTableRow(line: string): boolean {
 function cleanEmptyTableHeaders(markdown: string): string {
 	const lines = markdown.split("\n");
 	const out: string[] = [];
-	let inFence = false;
+	let openFence: { char: "`" | "~"; length: number } | undefined;
 
 	for (let i = 0; i < lines.length; i += 1) {
 		const line = lines[i]!;
-		const trimmed = line.trimStart();
-		if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-			inFence = !inFence;
+		if (openFence) {
+			if (isFenceClose(line, 0, openFence.char, openFence.length) !== undefined) {
+				openFence = undefined;
+			}
+			out.push(line);
+			continue;
+		}
+		const fence = matchFenceOpen(line, 0);
+		if (fence) {
+			openFence = { char: fence.char, length: fence.length };
 			out.push(line);
 			continue;
 		}
 		if (
-			!inFence &&
 			i + 2 < lines.length &&
 			isBlankTableRow(line) &&
 			TABLE_SEP.test(lines[i + 1]!) &&

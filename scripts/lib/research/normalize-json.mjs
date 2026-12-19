@@ -148,10 +148,13 @@ export function normalizeEnumFields(value, enumRules = {}, options = {}) {
 			}
 			return out;
 		}
-		if (typeof node === "string" && fieldName && enumRules[fieldName]) {
-			const key = node.trim().toLowerCase().replace(/i\u0307/gu, "i");
-			if (key in enumRules[fieldName]) {
-				return enumRules[fieldName][key];
+		if (typeof node === "string" && fieldName && enumRules && typeof enumRules === "object" && Object.hasOwn(enumRules, fieldName)) {
+			const rules = enumRules[fieldName];
+			if (rules && typeof rules === "object") {
+				const key = node.trim().toLowerCase().replace(/i\u0307/gu, "i");
+				if (Object.hasOwn(rules, key)) {
+					return rules[key];
+				}
 			}
 		}
 		return node;

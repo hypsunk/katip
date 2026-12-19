@@ -219,7 +219,7 @@ test("eric: pub_date sort sends publicationdateyear desc, pagination uses rows/s
 
 	const url = seenUrls[0]!;
 	assert.equal(url.searchParams.get("format"), "json");
-	assert.equal(url.searchParams.get("search"), "stem literacy AND peerreviewed:T AND e_fulltextauth:1 AND publicationdateyear:[2020 TO 2024]");
+	assert.equal(url.searchParams.get("search"), "(stem literacy) AND peerreviewed:T AND e_fulltextauth:1 AND publicationdateyear:[2020 TO 2024]");
 	assert.equal(url.searchParams.get("rows"), "15");
 	assert.equal(url.searchParams.get("start"), "30");
 	assert.equal(url.searchParams.get("sort"), "publicationdateyear desc");

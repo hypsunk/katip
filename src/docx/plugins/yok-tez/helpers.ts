@@ -403,15 +403,45 @@ export function makeSimpleCell(
 }
 
 export function computeColumnWidths(headers: string[], rows: string[][], totalWidthTwip: number): number[] {
-	const colCount = Math.max(1, headers.length);
+	const colCount = headers.length;
+	if (colCount === 0) return [];
+	const total = Math.floor(totalWidthTwip);
+	if (!Number.isFinite(total) || total <= 0) return headers.map(() => 0);
+	if (total <= colCount) return headers.map((_, idx) => (idx < total ? 1 : 0));
 	const maxLens = headers.map((h, colIdx) => {
 		let max = String(h ?? "").length;
 		for (const row of rows) max = Math.max(max, String(row[colIdx] ?? "").length);
 		return Math.min(48, Math.max(8, max));
 	});
-	const sum = maxLens.reduce((a, b) => a + b, 0) || colCount;
-	const widths = maxLens.map((len) => Math.max(900, Math.floor((len / sum) * totalWidthTwip)));
-	widths[widths.length - 1] += totalWidthTwip - widths.reduce((a, b) => a + b, 0);
+	const minPerCol = Math.min(900, Math.max(1, Math.floor(total / colCount)));
+	const widths = new Array<number>(colCount).fill(0);
+	const fixed = new Array<boolean>(colCount).fill(false);
+	let remWidth = total;
+	let remWeight = maxLens.reduce((a, b) => a + b, 0) || colCount;
+	while (true) {
+		let newlyFixed = false;
+		for (let i = 0; i < colCount; i += 1) {
+			if (fixed[i]) continue;
+			if ((maxLens[i] / remWeight) * remWidth < minPerCol) {
+				fixed[i] = true;
+				widths[i] = minPerCol;
+				remWidth -= minPerCol;
+				remWeight -= maxLens[i];
+				newlyFixed = true;
+			}
+		}
+		if (!newlyFixed) break;
+	}
+	let assigned = 0;
+	let lastFree = -1;
+	for (let i = 0; i < colCount; i += 1) {
+		if (fixed[i]) { assigned += widths[i]; continue; }
+		lastFree = i;
+		widths[i] = remWeight > 0 ? Math.floor((maxLens[i] / remWeight) * remWidth) : minPerCol;
+		assigned += widths[i];
+	}
+	if (lastFree >= 0) widths[lastFree] += total - assigned;
+	else if (assigned !== total) widths[colCount - 1] += total - assigned;
 	return widths;
 }
 

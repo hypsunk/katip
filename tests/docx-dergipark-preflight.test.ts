@@ -156,6 +156,7 @@ test("runDergiparkPreflight: passes completely when all statements, ORCID, and t
 	const ir = createSampleIr({
 		metadata: {
 			orcid: "0000-0002-1825-0097, https://orcid.org/0000-0001-5109-3700",
+			etikBeyani: "İlgili üniversitenin etik kurulu 2026/42 sayılı kararı ile onaylanmıştır.",
 		},
 	});
 	const report = runDergiparkPreflight(ir, { blindReview: true });

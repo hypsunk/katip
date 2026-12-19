@@ -67,13 +67,19 @@ export function registerKaeuDocxTool(pi: ExtensionAPI): void {
 					const err = "thesisMode için slug parametresi zorunludur.";
 					return { isError: true, content: [{ type: "text", text: err }], details: { ok: false, error: err }, structuredContent: { ok: false, error: err } };
 				}
-				const { assembleThesis } = await import("../../../scripts/lib/research/thesis-assembler.mjs");
+				const trimmedSlug = params.slug.trim();
+				const [{ assembleThesis }, { restoreThesisInventoryIntegrity, snapshotThesisInventoryIntegrity }] = await Promise.all([
+					import("../../../scripts/lib/research/thesis-assembler.mjs"),
+					import("./thesis-integrity.js"),
+				]);
+				const integritySnapshot = snapshotThesisInventoryIntegrity(ctx.cwd, trimmedSlug);
 				const assembled = assembleThesis({
 					workspace: ctx.cwd,
-					slug: params.slug.trim(),
+					slug: trimmedSlug,
 					...(citationStyle ? { citationStyle } : {}),
 					...(locale ? { locale } : {}),
 				});
+				restoreThesisInventoryIntegrity(ctx.cwd, trimmedSlug, integritySnapshot, assembled.inventoryPath);
 				reportPath = assembled.outputPath;
 				citationStyle = citationStyle ?? assembled.citationStyle;
 				locale = locale ?? assembled.locale;
@@ -121,6 +127,7 @@ export function registerKaeuDocxTool(pi: ExtensionAPI): void {
 					...(tempDir ? { outDir: tempDir } : {}),
 					appRoot: APP_ROOT,
 					profile: "kaeu",
+					...(integrityReport ? { integrityReport } : {}),
 					...(effectiveStyle ? { citationStyle: effectiveStyle } : {}),
 					...(effectiveLocale ? { locale: effectiveLocale } : {}),
 					...(effectivePreflight ? { preflight: true } : {}),

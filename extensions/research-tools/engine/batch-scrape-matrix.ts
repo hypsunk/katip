@@ -55,6 +55,10 @@ export {
 	type PmcFullTextLinks,
 };
 
+const ABORT_MESSAGE = "İşlem kullanıcı tarafından iptal edildi.";
+const isAbortError = (error: unknown): boolean =>
+	Boolean(error && typeof error === "object" && ((error as { name?: unknown }).name === "AbortError" || (error instanceof Error && error.message === ABORT_MESSAGE)));
+
 const S2_BATCH_CHUNK = 100;
 const PUBMED_BATCH_CHUNK = 25;
 const EUROPE_PMC_BATCH_CHUNK = 25;
@@ -444,6 +448,7 @@ export async function runBatchedDoiHydration(input: BatchedDoiHydrationInput): P
 			const fn = input.batchHydrators?.[source] ?? DEFAULT_BATCH_HYDRATORS[source];
 			try {
 				const map = await fn(normalizedDois, ctx);
+				checkAborted(input.signal);
 				let matched = 0;
 				for (const [rawKey, rawRecord] of map.entries()) {
 					const key = (normalizeDoi(rawKey) ?? rawKey).toLowerCase();
@@ -461,7 +466,7 @@ export async function runBatchedDoiHydration(input: BatchedDoiHydrationInput): P
 					reason: matched > 0 ? "toplu DOI zenginleştirmesi tamamlandı" : "eşleşen kayıt yok",
 				});
 			} catch (error) {
-				if (input.signal?.aborted) throw error;
+				if (input.signal?.aborted || isAbortError(error)) throw error;
 				const msg = error instanceof Error ? error.message : String(error);
 				provenanceRows.push({ stage: "DOI takibi", source, language: "—", query: `batch:${normalizedDois.length} DOI`, status: "error", returned: null, reason: msg.slice(0, 160) });
 			}
@@ -519,6 +524,7 @@ export async function resolveMissingDoisParallel(options: ResolveMissingDoisOpti
 				attemptedArxivIds.add(rec.arxivId);
 				try {
 					const res = await searchFn({ source: "arxiv", query: rec.arxivId, limit: 1, signal });
+					checkAborted(signal);
 					const hits = asArray(res.results);
 					const firstHit = asObj(hits[0]);
 					const resolvedDoi = normalizeDoi(firstHit.doi ?? firstHit.publishedDoi ?? firstHit.published_doi);
@@ -537,6 +543,7 @@ export async function resolveMissingDoisParallel(options: ResolveMissingDoisOpti
 						reason: resolvedDoi ? "arXiv kimliğinden resmî DOI çözüldü" : "arXiv kaydı döndü; yayıncı DOI yok",
 					});
 				} catch (error) {
+					if (signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 					const msg = error instanceof Error ? error.message : String(error);
 					provenanceRows.push({ stage: "kimlik", source: "arxiv", language: "—", query: rec.arxivId, status: "error", returned: null, reason: msg.slice(0, 140) });
 				}
@@ -548,6 +555,7 @@ export async function resolveMissingDoisParallel(options: ResolveMissingDoisOpti
 					checkAborted(signal);
 					try {
 						const res = await searchFn({ source, query: citationQuery, limit: 3, signal });
+						checkAborted(signal);
 						const hits = asArray(res.results);
 						let solved: { doi: string; hit: Record<string, unknown>; reason: string } | null = null;
 						for (const rawHit of hits) {
@@ -573,6 +581,7 @@ export async function resolveMissingDoisParallel(options: ResolveMissingDoisOpti
 							reason: solved ? `DOI çözüldü (${solved.reason})` : "DOI çözülemedi (tam başlık/yazar/yıl eşleşmedi)",
 						});
 					} catch (error) {
+						if (signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 						const msg = error instanceof Error ? error.message : String(error);
 						provenanceRows.push({ stage: "kimlik", source, language: "—", query: citationQuery, status: "error", returned: null, reason: msg.slice(0, 140) });
 					}

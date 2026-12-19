@@ -82,6 +82,7 @@ import {
 } from "./research-bundle-tool.js";
 import { clearPendingPayload, sanitizeEvidenceJudgment, savePendingPayload } from "./research-engine-helpers.js";
 import { appendSchemaHint } from "./research-engine-schemas.js";
+import { isBlockedCanonicalWrite } from "./research-run.js";
 
 export { sanitizeEvidenceJudgment };
 
@@ -456,13 +457,20 @@ export function handleRenderReport(input: {
 			target: input.outputPath ?? defaultTarget,
 			label: "rapor çıktısı",
 		});
-		writeFileAtomicSync(target.absolute, rendered.final);
-
+		const targetBlock = isBlockedCanonicalWrite(input.workspaceRoot, target.absolute);
+		if (targetBlock.blocked) {
+			throw new ResearchError("E_CANONICAL_WRITE_BLOCKED", targetBlock.reason);
+		}
 		const provenanceTarget = resolveWorkspacePath({
 			workspaceRoot: input.workspaceRoot,
 			target: join("outputs", ".drafts", `${slug}-provenance.md`),
 			label: "kaynak kökeni taslağı",
 		});
+		const provBlock = isBlockedCanonicalWrite(input.workspaceRoot, provenanceTarget.absolute);
+		if (provBlock.blocked) {
+			throw new ResearchError("E_CANONICAL_WRITE_BLOCKED", provBlock.reason);
+		}
+		writeFileAtomicSync(target.absolute, rendered.final);
 		writeFileAtomicSync(provenanceTarget.absolute, rendered.provenance);
 
 		let proposalPath: string | null = null;

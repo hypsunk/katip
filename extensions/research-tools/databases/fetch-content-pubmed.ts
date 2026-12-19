@@ -693,6 +693,9 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI, options: PubMedFet
 			}
 			while (remCursor < remainingEntries.length) entries.push(remainingEntries[remCursor++]!);
 		} else {
+			if (input.auth !== undefined) return undefined;
+			const policy = readFetchDomainPolicy(options);
+			if (policy === "fail-closed") return undefined;
 			entries = rawEntries;
 			const inputUrls = collectInputUrls(input);
 			// Girdi listesinde olup yanıtta hiç görünmeyen PubMed ve PMC URL'leri de onarılır (kanonik yönlendirmeler yinelenmez).
@@ -708,11 +711,14 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI, options: PubMedFet
 				const existingPmcid = pmcIdFromUrl(existingUrl);
 				if (existingPmcid) knownPmcids.add(existingPmcid);
 			}
+			const fallbackErr = stringField(asRecord(event.details), "error");
 			for (const url of inputUrls) {
 				const pmid = pubmedPmid(url);
 				const pmcid = pmcIdFromUrl(url);
 				if (knownUrls.has(url) || (!pmid && !pmcid) || (pmid && knownPmids.has(pmid)) || (pmcid && knownPmcids.has(pmcid))) continue;
-				entries.push({ url, title: "", content: "", error: null });
+				if (!isAllowedByDomainPolicy(url, policy)) continue;
+				const rawError = extractRawErrorFromContent(event.content, url) ?? fallbackErr ?? null;
+				entries.push({ url, title: "", content: "", error: rawError });
 				knownUrls.add(url);
 				if (pmid) knownPmids.add(pmid);
 				if (pmcid) knownPmcids.add(pmcid);
@@ -722,6 +728,7 @@ export function registerPubMedFetchFallback(pi: ExtensionAPI, options: PubMedFet
 			const pmcIndexes: { index: number; pmcid: string }[] = [];
 			entries.forEach((entry, index) => {
 				const url = stringField(entry, "url") ?? "";
+				if (!isAllowedByDomainPolicy(url, policy)) return;
 				const pmid = pubmedPmid(url);
 				if (pmid) { pubmedIndexes.push({ index, pmid }); return; }
 				const pmcid = pmcIdFromUrl(url);

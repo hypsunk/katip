@@ -96,11 +96,11 @@ function decodeNumericEntities(text: string): string {
 	return text
 		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => {
 			const code = Number.parseInt(hex, 16);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
+			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : _match;
 		})
 		.replace(/&#(\d+);/g, (_match, dec: string) => {
 			const code = Number(dec);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
+			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : _match;
 		});
 }
 
@@ -174,6 +174,62 @@ function isPdfFile(key: string | undefined, selfUrl: string): boolean {
 	} catch {
 		return /\.pdf(?:$|\?|\/content)/i.test(selfUrl);
 	}
+}
+
+function wrapQueryForFilter(query: string): string {
+	const trimmed = query.trim();
+	const chars: string[] = [];
+	const openStack: number[] = [];
+	let inQuote = false;
+	let escaped = false;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		const ch = trimmed[i]!;
+		if (escaped) { escaped = false; chars.push(ch); continue; }
+		if (ch === "\\") { escaped = true; chars.push(ch); continue; }
+		if (ch === '"') { inQuote = !inQuote; chars.push(ch); continue; }
+		if (!inQuote) {
+			if (ch === "(") { openStack.push(chars.length); chars.push(ch); continue; }
+			if (ch === ")") {
+				if (openStack.length === 0) continue;
+				openStack.pop();
+			}
+		}
+		chars.push(ch);
+	}
+	if (inQuote) {
+		if (escaped) chars.push("\\");
+		chars.push('"');
+	}
+	while (openStack.length > 0) {
+		const idx = openStack.pop()!;
+		const hasContent = chars.slice(idx + 1).some((c) => !/\s/.test(c));
+		if (hasContent) chars.push(")");
+		else chars[idx] = "";
+	}
+	const balanced = chars.join("").trim();
+	if (/^[\p{L}\p{N}]+(?:[_-][\p{L}\p{N}]+)*$/u.test(balanced) && !/^(?:and|or|not|to)$/i.test(balanced)) {
+		return balanced;
+	}
+	if (balanced.startsWith("(") && balanced.endsWith(")")) {
+		let depth = 0;
+		let quoted = false;
+		let esc = false;
+		let outerWrapsAll = true;
+		for (let i = 0; i < balanced.length; i += 1) {
+			const ch = balanced[i]!;
+			if (esc) { esc = false; continue; }
+			if (ch === "\\") { esc = true; continue; }
+			if (ch === '"') { quoted = !quoted; continue; }
+			if (quoted) continue;
+			if (ch === "(") depth += 1;
+			else if (ch === ")") {
+				depth -= 1;
+				if ((depth === 0 && i < balanced.length - 1) || depth < 0) { outerWrapsAll = false; break; }
+			}
+		}
+		if (outerWrapsAll && depth === 0 && !quoted) return balanced;
+	}
+	return `(${balanced})`;
 }
 
 function normalizeZenodoRecord(item: unknown, abstractChars: number): Record<string, unknown> {
@@ -404,7 +460,7 @@ export async function searchZenodo(params: ZenodoSearchParams): Promise<Record<s
 	const pageSize = Math.min(limit, hasToken ? MAX_AUTH_PAGE_SIZE : MAX_ANON_PAGE_SIZE);
 	const maxPages = Math.min(4, Math.ceil(limit / pageSize));
 	const hasDateFilter = Boolean(parsed.yearFrom || parsed.yearTo);
-	const baseQuery = hasDateFilter && /\bOR\b/i.test(parsed.query) ? `(${parsed.query})` : parsed.query;
+	const baseQuery = hasDateFilter ? wrapQueryForFilter(parsed.query) : parsed.query;
 	const dateFilter = hasDateFilter
 		? ` AND publication_date:[${parsed.yearFrom ?? "1900"}-01-01 TO ${parsed.yearTo ?? "2100"}-12-31]`
 		: "";

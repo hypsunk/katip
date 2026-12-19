@@ -135,11 +135,11 @@ function decodeNumericEntities(text: string): string {
 	return text
 		.replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => {
 			const code = Number.parseInt(hex, 16);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
+			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : _match;
 		})
 		.replace(/&#(\d+);/g, (_match, dec: string) => {
 			const code = Number(dec);
-			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
+			return Number.isFinite(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : _match;
 		});
 }
 
@@ -166,6 +166,59 @@ function validYear(value: unknown): number | undefined {
 	if (!match?.[1]) return undefined;
 	const parsed = Number.parseInt(match[1], 10);
 	return parsed >= 1500 && parsed <= maxYear ? parsed : undefined;
+}
+
+function wrapQueryForFilter(query: string): string {
+	const trimmed = query.trim();
+	const chars: string[] = [];
+	const openStack: number[] = [];
+	let inQuote = false;
+	let escaped = false;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		const ch = trimmed[i]!;
+		if (escaped) { escaped = false; chars.push(ch); continue; }
+		if (ch === "\\") { escaped = true; chars.push(ch); continue; }
+		if (ch === '"') { inQuote = !inQuote; chars.push(ch); continue; }
+		if (!inQuote) {
+			if (ch === "(") { openStack.push(chars.length); chars.push(ch); continue; }
+			if (ch === ")") {
+				if (openStack.length === 0) continue;
+				openStack.pop();
+			}
+		}
+		chars.push(ch);
+	}
+	if (inQuote) {
+		if (escaped) chars.push("\\");
+		chars.push('"');
+	}
+	while (openStack.length > 0) {
+		const idx = openStack.pop()!;
+		const hasContent = chars.slice(idx + 1).some((c) => !/\s/.test(c));
+		if (hasContent) chars.push(")");
+		else chars[idx] = "";
+	}
+	const balanced = chars.join("").trim();
+	if (balanced.startsWith("(") && balanced.endsWith(")")) {
+		let depth = 0;
+		let quoted = false;
+		let esc = false;
+		let outerWrapsAll = true;
+		for (let i = 0; i < balanced.length; i += 1) {
+			const ch = balanced[i]!;
+			if (esc) { esc = false; continue; }
+			if (ch === "\\") { esc = true; continue; }
+			if (ch === '"') { quoted = !quoted; continue; }
+			if (quoted) continue;
+			if (ch === "(") depth += 1;
+			else if (ch === ")") {
+				depth -= 1;
+				if ((depth === 0 && i < balanced.length - 1) || depth < 0) { outerWrapsAll = false; break; }
+			}
+		}
+		if (outerWrapsAll && depth === 0 && !quoted) return balanced;
+	}
+	return `(${balanced})`;
 }
 
 function parsePeerReviewed(value: unknown): boolean | undefined {
@@ -383,7 +436,7 @@ export async function searchEric(params: EricSearchParams): Promise<Record<strin
 		if (parsed.yearFrom || parsed.yearTo) {
 			filters.push(`publicationdateyear:[${parsed.yearFrom ?? "*"} TO ${parsed.yearTo ?? "*"}]`);
 		}
-		const base = filters.length && /\bOR\b/i.test(parsed.searchText) ? `(${parsed.searchText})` : parsed.searchText;
+		const base = filters.length ? wrapQueryForFilter(parsed.searchText) : parsed.searchText;
 		url.searchParams.set("search", [base, ...filters].join(" AND "));
 		url.searchParams.set("rows", String(limit));
 		url.searchParams.set("start", String(offset));

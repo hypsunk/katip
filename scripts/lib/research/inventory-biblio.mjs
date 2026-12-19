@@ -1,18 +1,76 @@
 // Envanter kayıtları için künye çıkarma, açık erişim üstverisi ve kayıt
 // birleştirme yardımcıları (`inventory.mjs` ile `batch-scrape` arasında ortak).
 import { authorsMatch, extractAuthorProfiles, unifyAuthors } from "./author-identity.mjs";
+import { foldTurkish } from "./identity.mjs";
 import { PREPRINT_DOI_PREFIXES, isPreprintDoi } from "./preprint-linker.mjs";
 
 export { PREPRINT_DOI_PREFIXES, isPreprintDoi };
 
-export const INTEGRITY_RANK = {
+// Her iki bütünlük sözlüğünü (envanter/kanıt ve DOI/halüsinasyon) tek sıralamada birleştirir.
+export const INTEGRITY_RANK = Object.freeze({
 	unknown: 0,
-	clean: 1,
-	reinstated: 2,
-	corrected: 3,
-	expression_of_concern: 4,
-	retracted: 5,
-};
+	unchecked: 0,
+	pending: 0,
+	unverified: 1,
+	error: 1,
+	clean: 2,
+	verified: 2,
+	reinstated: 3,
+	corrected: 4,
+	expression_of_concern: 5,
+	concern: 5,
+	metadata_mismatch: 6,
+	not_found: 7,
+	retracted: 8,
+});
+
+export const INTEGRITY_LABELS_TR = Object.freeze({
+	retracted: "geri çekilmiş",
+	not_found: "bulunamadı",
+	metadata_mismatch: "üstveri uyuşmazlığı",
+	expression_of_concern: "yayın içi uyarı",
+	concern: "yayın içi uyarı",
+	corrected: "düzeltilmiş",
+	reinstated: "yeniden geçerli",
+	clean: "doğrulandı",
+	verified: "doğrulandı",
+	error: "doğrulama hatası",
+	unverified: "denetlenmedi",
+	unchecked: "denetlenmedi",
+	pending: "beklemede",
+	unknown: "denetlenmedi",
+});
+
+export function normalizeIntegrityStatus(value) {
+	if (typeof value !== "string") return undefined;
+	const normalized = foldTurkish(value.trim()).replace(/[\s-]+/gu, "_");
+	return normalized.length > 0 ? normalized : undefined;
+}
+
+export function getIntegrityRank(status) {
+	const norm = normalizeIntegrityStatus(status);
+	if (!norm) return 0;
+	return Object.hasOwn(INTEGRITY_RANK, norm) ? INTEGRITY_RANK[norm] : 1;
+}
+
+export function resolveIntegrityStatus(current, incoming) {
+	const cur = normalizeIntegrityStatus(current);
+	const next = normalizeIntegrityStatus(incoming);
+	if (!next) return cur;
+	if (!cur) return next;
+	if (next === "unknown" && cur !== "unknown") return cur;
+	if (cur === "unknown" && next !== "unknown") return next;
+	return getIntegrityRank(next) > getIntegrityRank(cur) ? next : cur;
+}
+
+export function isRetractedIntegrity(value) {
+	return normalizeIntegrityStatus(value) === "retracted";
+}
+
+export function formatIntegrityLabelTr(status) {
+	const norm = normalizeIntegrityStatus(status);
+	return norm && Object.hasOwn(INTEGRITY_LABELS_TR, norm) ? INTEGRITY_LABELS_TR[norm] : "denetlenmedi";
+}
 
 export const STUDY_DESIGN_RANK = {
 	article: 0,
@@ -183,9 +241,8 @@ export function mergePreprintIntoPublishedRecord(published, preprint) {
 	if (published.citationCount === null && preprint.citationCount !== null) {
 		published.citationCount = preprint.citationCount;
 	}
-	if ((INTEGRITY_RANK[preprint.integrity] ?? 0) > (INTEGRITY_RANK[published.integrity] ?? 0)) {
-		published.integrity = preprint.integrity;
-	}
+	const resolvedIntegrity = resolveIntegrityStatus(published.integrity, preprint.integrity);
+	if (resolvedIntegrity) published.integrity = resolvedIntegrity;
 	for (const notice of preprint.integrityNotices ?? []) {
 		if (!published.integrityNotices.some((item) => item.type === notice.type && item.noticeDoi === notice.noticeDoi)) {
 			published.integrityNotices.push(notice);
@@ -304,9 +361,8 @@ export function mergeRecordInto(target, incoming) {
 	if (incoming.citationCount !== null && (target.citationCount === null || incoming.citationCount > target.citationCount)) {
 		target.citationCount = incoming.citationCount;
 	}
-	if ((INTEGRITY_RANK[incoming.integrity] ?? 0) > (INTEGRITY_RANK[target.integrity] ?? 0)) {
-		target.integrity = incoming.integrity;
-	}
+	const resolvedIntegrity = resolveIntegrityStatus(target.integrity, incoming.integrity);
+	if (resolvedIntegrity) target.integrity = resolvedIntegrity;
 	for (const notice of incoming.integrityNotices ?? []) {
 		if (!target.integrityNotices.some((item) => item.type === notice.type && item.noticeDoi === notice.noticeDoi)) {
 			target.integrityNotices.push(notice);

@@ -104,6 +104,12 @@ function parseBibItemWithHint(rawItem: string, idx: number): { source: DocxSourc
 	};
 }
 
+interface NormalizedIds {
+	doi: string | undefined;
+	pmid: string | undefined;
+	arxiv: string | undefined;
+}
+
 interface PoolIndex {
 	byDoi: Map<string, DocxSource>;
 	byPmid: Map<string, DocxSource>;
@@ -112,6 +118,38 @@ interface PoolIndex {
 	byId: Map<string, DocxSource>;
 	byTitle: Map<string, DocxSource[]>;
 	longTitles: Array<{ key: string; source: DocxSource }>;
+	idsBySource: Map<DocxSource, NormalizedIds>;
+}
+
+function extractSourceIds(source: DocxSource): NormalizedIds {
+	return {
+		doi: normalizeDoi(source.doi) ?? normalizeDoi(source.url),
+		pmid: normalizePmid(source.pmid) ?? normalizePmid(source.url),
+		arxiv: normalizeArxivId(source.arxivId) ?? normalizeArxivId(source.url),
+	};
+}
+
+function hasConflictingIds(a: NormalizedIds, b: NormalizedIds): boolean {
+	return Boolean(
+		(a.doi && b.doi && a.doi !== b.doi) ||
+		(a.pmid && b.pmid && a.pmid !== b.pmid) ||
+		(a.arxiv && b.arxiv && a.arxiv !== b.arxiv),
+	);
+}
+
+function isSubstringTitleMatch(titleKey: string, candidateKey: string): boolean {
+	if (titleKey.length < 12 || candidateKey.length < 12) return false;
+	if (titleKey.length > candidateKey.length) {
+		if (!(` ${titleKey} `).includes(` ${candidateKey} `)) return false;
+		const ratio = candidateKey.length / titleKey.length;
+		if (ratio >= 0.7) return true;
+		const words = candidateKey.split(" ").length;
+		if (words >= 4 && candidateKey.length >= 24) return true;
+		return titleKey.startsWith(`${candidateKey} `) && ratio >= 0.5;
+	}
+	if (!candidateKey.startsWith(`${titleKey} `)) return false;
+	const ratio = titleKey.length / candidateKey.length;
+	return ratio >= 0.5 || (titleKey.split(" ").length >= 4 && titleKey.length >= 24);
 }
 
 function buildPoolIndex(pool: DocxSource[]): PoolIndex {
@@ -122,14 +160,14 @@ function buildPoolIndex(pool: DocxSource[]): PoolIndex {
 	const byId = new Map<string, DocxSource>();
 	const byTitle = new Map<string, DocxSource[]>();
 	const longTitles: Array<{ key: string; source: DocxSource }> = [];
+	const idsBySource = new Map<DocxSource, NormalizedIds>();
 
 	for (const r of pool) {
-		const doi = normalizeDoi(r.doi) ?? normalizeDoi(r.url);
-		if (doi && !byDoi.has(doi)) byDoi.set(doi, r);
-		const pmid = normalizePmid(r.pmid) ?? normalizePmid(r.url);
-		if (pmid && !byPmid.has(pmid)) byPmid.set(pmid, r);
-		const arxiv = normalizeArxivId(r.arxivId) ?? normalizeArxivId(r.url);
-		if (arxiv && !byArxiv.has(arxiv)) byArxiv.set(arxiv, r);
+		const ids = extractSourceIds(r);
+		idsBySource.set(r, ids);
+		if (ids.doi && !byDoi.has(ids.doi)) byDoi.set(ids.doi, r);
+		if (ids.pmid && !byPmid.has(ids.pmid)) byPmid.set(ids.pmid, r);
+		if (ids.arxiv && !byArxiv.has(ids.arxiv)) byArxiv.set(ids.arxiv, r);
 		if (r.url !== null) {
 			const u = normUrl(r.url);
 			if (u && !byUrl.has(u)) byUrl.set(u, r);
@@ -146,7 +184,7 @@ function buildPoolIndex(pool: DocxSource[]): PoolIndex {
 			if (tk.length >= 12) longTitles.push({ key: tk, source: r });
 		}
 	}
-	return { byDoi, byPmid, byArxiv, byUrl, byId, byTitle, longTitles };
+	return { byDoi, byPmid, byArxiv, byUrl, byId, byTitle, longTitles, idsBySource };
 }
 
 function matchPoolSourceIndexed(
@@ -154,28 +192,27 @@ function matchPoolSourceIndexed(
 	explicitRecordId: string | null,
 	index: PoolIndex,
 ): DocxSource | undefined {
-	const doi = normalizeDoi(entry.doi) ?? normalizeDoi(entry.url);
-	if (doi) {
-		const hit = index.byDoi.get(doi);
-		if (hit) return hit;
+	const entryIds = extractSourceIds(entry);
+	const idsOk = (r: DocxSource) => !hasConflictingIds(entryIds, index.idsBySource.get(r) ?? extractSourceIds(r));
+	if (entryIds.doi) {
+		const hit = index.byDoi.get(entryIds.doi);
+		if (hit && idsOk(hit)) return hit;
 	}
-	const pmid = normalizePmid(entry.pmid) ?? normalizePmid(entry.url);
-	if (pmid) {
-		const hit = index.byPmid.get(pmid);
-		if (hit) return hit;
+	if (entryIds.pmid) {
+		const hit = index.byPmid.get(entryIds.pmid);
+		if (hit && idsOk(hit)) return hit;
 	}
-	const arxiv = normalizeArxivId(entry.arxivId) ?? normalizeArxivId(entry.url);
-	if (arxiv) {
-		const hit = index.byArxiv.get(arxiv);
-		if (hit) return hit;
+	if (entryIds.arxiv) {
+		const hit = index.byArxiv.get(entryIds.arxiv);
+		if (hit && idsOk(hit)) return hit;
 	}
 	if (entry.url) {
 		const hit = index.byUrl.get(normUrl(entry.url));
-		if (hit) return hit;
+		if (hit && idsOk(hit)) return hit;
 	}
 	if (explicitRecordId) {
 		const hit = index.byId.get(explicitRecordId.toLowerCase());
-		if (hit) return hit;
+		if (hit && idsOk(hit)) return hit;
 	}
 	const titleKey = normTitleKey(entry.title);
 	if (!titleKey) return undefined;
@@ -183,13 +220,21 @@ function matchPoolSourceIndexed(
 	const exactBucket = index.byTitle.get(titleKey);
 	if (exactBucket) {
 		for (const r of exactBucket) {
-			if (yearOk(r)) return r;
+			if (yearOk(r) && idsOk(r)) return r;
 		}
 	}
 	if (titleKey.length >= 12) {
+		let best: { source: DocxSource; overlap: number; ratio: number } | undefined;
 		for (const item of index.longTitles) {
-			if (titleKey.includes(item.key) && yearOk(item.source)) return item.source;
+			if (!yearOk(item.source) || !idsOk(item.source)) continue;
+			if (!isSubstringTitleMatch(titleKey, item.key)) continue;
+			const overlap = Math.min(titleKey.length, item.key.length);
+			const ratio = overlap / Math.max(titleKey.length, item.key.length);
+			if (!best || overlap > best.overlap || (overlap === best.overlap && ratio > best.ratio)) {
+				best = { source: item.source, overlap, ratio };
+			}
 		}
+		if (best) return best.source;
 	}
 	return undefined;
 }
@@ -213,7 +258,7 @@ function mergeEnrichedSource(parsed: DocxSource, matched: DocxSource): DocxSourc
 		index: parsed.index,
 		id: matched.id || parsed.id,
 		citekey: parsed.citekey,
-		title: parsed.title.trim() ? (matched.title.trim() || parsed.title) : "",
+		title: matched.title.trim() || parsed.title,
 		authors: matched.authors.length > 0 ? matched.authors : parsed.authors,
 		year: matched.year ?? parsed.year,
 		venue: matched.venue?.trim() ? matched.venue : parsed.venue,

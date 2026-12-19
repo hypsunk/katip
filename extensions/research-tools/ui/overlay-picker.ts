@@ -61,6 +61,11 @@ export function normalizeSearchText(text: string): string {
 		.trim();
 }
 
+export function wrapSelectionIndex(cursor: number, delta: number, length: number): number {
+	if (length <= 0) return 0;
+	return (((cursor + delta) % length) + length) % length;
+}
+
 function padLine(content: string, innerWidth: number): string {
 	const clipped = visibleWidth(content) > innerWidth ? truncateToWidth(content, innerWidth, "…") : content;
 	const gap = Math.max(0, innerWidth - visibleWidth(clipped));
@@ -170,8 +175,10 @@ function createPickerCore<T, R>(
 			}
 		}
 
-		if (selectedCursor >= itemRowIndices.length) {
-			selectedCursor = Math.max(0, itemRowIndices.length - 1);
+		if (itemRowIndices.length === 0 || selectedCursor < 0) {
+			selectedCursor = 0;
+		} else if (selectedCursor >= itemRowIndices.length) {
+			selectedCursor = itemRowIndices.length - 1;
 		}
 		scrollTop = 0;
 	};
@@ -189,8 +196,11 @@ function createPickerCore<T, R>(
 	};
 
 	const moveSelection = (delta: number) => {
-		if (itemRowIndices.length === 0) return;
-		selectedCursor = (selectedCursor + delta + itemRowIndices.length) % itemRowIndices.length;
+		if (itemRowIndices.length === 0) {
+			selectedCursor = 0;
+			return;
+		}
+		selectedCursor = wrapSelectionIndex(selectedCursor, delta, itemRowIndices.length);
 		invalidate();
 		tui.requestRender();
 	};

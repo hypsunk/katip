@@ -149,8 +149,12 @@ function formatStarterSentence(starters: readonly string[]): string {
 }
 
 function formatHeaderPath(path: string): string {
-	const home = homedir();
-	return path.startsWith(home) ? `~${path.slice(home.length)}` : path;
+	const raw = homedir();
+	const home = /^[A-Za-z]:[\\/]+$/.test(raw) ? raw.slice(0, 3) : raw.replace(/[\\/]+$/, "") || (raw ? raw[0]! : "");
+	const win = /^[A-Za-z]:[\\/]/.test(home) && /^[A-Za-z]:[\\/]/.test(path);
+	const [p, h] = win ? [path.toLowerCase(), home.toLowerCase()] : [path, home];
+	if (!home || !p.startsWith(h)) return path;
+	return p.length === h.length ? "~" : p[h.length] === "/" || p[h.length] === "\\" ? `~${path.slice(home.length)}` : path;
 }
 
 function truncateVisible(text: string, maxVisible: number): string {

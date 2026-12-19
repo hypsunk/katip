@@ -2,6 +2,7 @@
 // shared profile and waits for the human to finish the check; it never clicks,
 // solves, or injects tokens, and it only reads the session cookies afterwards.
 import { readDatabaseEnv } from "./database-env.js";
+import { validateFallbackUrl } from "./fetch-content-helpers.js";
 import {
 	isScidbBrowserChallenge, isScidbManualCheckPage, scidbNavigationFailure, scidbNavigationRetryable,
 } from "./scidb-browser-detect.js";
@@ -96,7 +97,9 @@ export function isSciDbInteractiveClearancePage(page: PageSnapshot, expectHost: 
 async function navigateInteractive(socket: CdpSocket, url: string, signal?: AbortSignal): Promise<void> {
 	for (let attempt = 0; attempt <= INTERACTIVE_NAV_RETRIES; attempt += 1) {
 		if (signal?.aborted) throw new Error("iptal edildi");
-		const response = await socket.send("Page.navigate", { url });
+		const urlCheck = await validateFallbackUrl(url);
+		if (!urlCheck.ok) throw new Error(`güvensiz adres: ${urlCheck.reason}`);
+		const response = await socket.send("Page.navigate", { url: urlCheck.url.toString() });
 		const failure = scidbNavigationFailure(typeof response.errorText === "string" ? response.errorText : undefined);
 		if (!failure) return;
 		if (!scidbNavigationRetryable(failure) || attempt >= INTERACTIVE_NAV_RETRIES) {
@@ -118,8 +121,10 @@ async function runInteractiveClearance(
 	if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
 		return { cleared: false, reason: "görüntü oturumu yok" };
 	}
-	let expectHost: string;
-	try { expectHost = new URL(url).host; } catch { return { cleared: false, reason: "geçersiz adres" }; }
+	const urlCheck = await validateFallbackUrl(url);
+	if (!urlCheck.ok) return { cleared: false, reason: `güvensiz adres: ${urlCheck.reason}` };
+	const safeUrl = urlCheck.url.toString();
+	const expectHost = urlCheck.url.host;
 	let socket: CdpSocket | undefined;
 	let onAbort: (() => void) | undefined;
 	try {
@@ -130,7 +135,7 @@ async function runInteractiveClearance(
 		socket = await openSocket(port, expectHost, signal);
 		onAbort = () => socket?.close();
 		signal?.addEventListener("abort", onAbort, { once: true });
-		await navigateInteractive(socket, url, signal);
+		await navigateInteractive(socket, safeUrl, signal);
 		options.onPrompt(
 			`SciDB: DDoS-Guard/Turnstile doğrulaması veya ağ/ISS engeli algılandı. Açılan Chrome penceresinde sayfayı açın; doğrulama istiyorsa tamamlayın. Sayfa ERR_CONNECTION_RESET/ERR_TIMED_OUT gösteriyorsa sistem geneli VPN/proxy açıp sayfayı yenileyin. Kontrol otomatik algılanınca devam edilecek; en fazla ${Math.round(options.timeoutMs / 1000)} sn bekleniyor.`,
 		);
@@ -150,14 +155,16 @@ async function runInteractiveClearance(
 				const cookieNames = await captureSciDbCookies(socket);
 				setSciDbReadyHost(expectHost);
 				debugSciDbBrowser(`etkileşimli doğrulama tamamlandı (${cookieNames.length} çerez)`);
-				return { cleared: true, url: page.href || url, cookieNames };
+				return { cleared: true, url: page.href || safeUrl, cookieNames };
 			}
 			const onErrorPage = page.href.startsWith("chrome-error://");
 			const onBlankPage = page.href === "about:blank" || page.href.startsWith("about:blank");
 			if ((onErrorPage || onBlankPage) && Date.now() - lastNavigationAt >= INTERACTIVE_RENAVIGATE_MS) {
 				lastNavigationAt = Date.now();
 				try {
-					await socket.send("Page.navigate", { url });
+					const retryCheck = await validateFallbackUrl(safeUrl);
+					if (!retryCheck.ok) return { cleared: false, reason: `güvensiz adres: ${retryCheck.reason}` };
+					await socket.send("Page.navigate", { url: retryCheck.url.toString() });
 				} catch (error) {
 					if (isDisconnectError(error, socket)) return { cleared: false, reason: "tarayıcı kapandı", disconnected: true };
 				}

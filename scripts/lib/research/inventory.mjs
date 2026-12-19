@@ -13,7 +13,6 @@ import {
 	normalizeTitle,
 } from "./identity.mjs";
 import {
-	INTEGRITY_RANK,
 	STUDY_DESIGN_RANK,
 	asObj,
 	canMergeRecords,
@@ -27,6 +26,7 @@ import {
 	mergePreprintIntoPublishedRecord,
 	mergeRecordInto,
 	preferOaStatus,
+	resolveIntegrityStatus,
 } from "./inventory-biblio.mjs";
 import { collapsePreprintPairs, extractPreprintLinks } from "./preprint-linker.mjs";
 
@@ -589,12 +589,6 @@ export function renderQueryLogMarkdown(queryLog) {
 	return lines.join("\n");
 }
 
-function resolveEnrichedIntegrity(current, incoming) {
-	if (!incoming || incoming === "unknown") return current ?? incoming;
-	if (!current || current === "unknown") return incoming;
-	return (INTEGRITY_RANK[incoming] ?? 0) > (INTEGRITY_RANK[current] ?? 0) ? incoming : current;
-}
-
 export function extractDoiFromUrl(url) {
 	const raw = cleanStr(url);
 	if (!raw) return undefined;
@@ -717,7 +711,7 @@ export function enrichSourcesFromInventory(sources, inventory) {
 			...(src.issue !== undefined || matched.issue != null ? { issue: src.issue ?? matched.issue } : {}),
 			...(src.pages !== undefined || matched.pages != null ? { pages: src.pages ?? matched.pages } : {}),
 			...(src.type !== undefined || matchedType != null ? { type: src.type ?? matchedType } : {}),
-			integrity: resolveEnrichedIntegrity(src.integrity, matched.integrity),
+			integrity: resolveIntegrityStatus(src.integrity, matched.integrity),
 		};
 	});
 }
@@ -785,7 +779,7 @@ export function mergeScopedPublicationSources(selectedFromInventory, baseSources
 			target.authors = incoming.authors;
 		}
 		if (target.year == null && incoming.year != null) target.year = incoming.year;
-		target.integrity = resolveEnrichedIntegrity(target.integrity, incoming.integrity);
+		target.integrity = resolveIntegrityStatus(target.integrity, incoming.integrity);
 	};
 
 	for (const raw of [...(Array.isArray(selectedFromInventory) ? selectedFromInventory : []), ...enrichedBase]) {

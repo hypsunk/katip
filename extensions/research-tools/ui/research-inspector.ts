@@ -20,6 +20,7 @@ import {
 	type ChannelReceipt,
 } from "../../../scripts/lib/research/index.mjs";
 import { formatAttemptLabel, formatWebSearchLabel, labelStageTr, labelStatusTr } from "./labels-tr.js";
+import { wrapSelectionIndex } from "./overlay-picker.js";
 
 export type ResearchInspectorQuickAction = "resume" | "check" | "docx" | "status";
 
@@ -373,8 +374,11 @@ function createResearchInspectorInternal(
 	};
 
 	const moveSelection = (delta: number) => {
-		if (items.length === 0) return;
-		selectedIndex = (selectedIndex + delta + items.length) % items.length;
+		if (items.length === 0) {
+			selectedIndex = 0;
+			return;
+		}
+		selectedIndex = wrapSelectionIndex(selectedIndex, delta, items.length);
 		invalidate();
 		tui.requestRender();
 	};

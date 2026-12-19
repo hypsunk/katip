@@ -26,6 +26,9 @@ import type { BatchHydrators, DiscoveryVariant } from "./batch-scrape-matrix.js"
 
 export { relaxLongQuery };
 
+const ABORT_MESSAGE = "İşlem kullanıcı tarafından iptal edildi.";
+const isAbortError = (e: unknown): boolean => Boolean(e && typeof e === "object" && ((e as { name?: unknown }).name === "AbortError" || (e instanceof Error && e.message === ABORT_MESSAGE)));
+
 const MAX_DOI_MATRIX_QUEUE = 120;
 const DOI_MATRIX_CONCURRENCY = 3;
 const SCIDB_BREAKER_THRESHOLD = 3;
@@ -413,12 +416,8 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 						const arxivTargetId = source === "arxiv" ? targets.find((t) => Boolean(t.arxivId))?.arxivId ?? undefined : undefined;
 						const { query, limit } = buildMatrixQuery(source, arxivTargetId ?? doi);
 						try {
-							const res = await searchFn({
-								source: source as ScienceDatabaseSource,
-								query,
-								limit,
-								signal: deps.signal,
-							});
+							const res = await searchFn({ source: source as ScienceDatabaseSource, query, limit, signal: deps.signal });
+							if (deps.signal?.aborted) throw new Error(ABORT_MESSAGE);
 							const effectiveSource = typeof res.source === "string" && res.source ? res.source : source;
 							if (res.blocked === true || res.status === "blocked") {
 								if (source === "scidb") {
@@ -448,6 +447,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 								row: { stage: "DOI takibi", source, effectiveSource, language: "—", query, status: validHits.length > 0 ? "ok" : "empty", returned: validHits.length, linked: validHits.length > 0 ? `${validHits.length} eşleşme` : "0", reason: validHits.length > 0 ? "künye/bağlantı zenginleştirildi" : "eşleşen kayıt yok" },
 							};
 						} catch (error) {
+							if (deps.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 							if (source === "scidb") {
 								const tripNow = isImmediateSciDbTrip(error) || isScidbInfraBlocked();
 								scidbInfraFailures = tripNow ? SCIDB_BREAKER_THRESHOLD : isSciDbBlocked(error) ? scidbInfraFailures + 1 : 0;
@@ -517,6 +517,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	deps.progress?.setStage("render", { status: "running" });
 	deps.progress?.update({ phase: `${styleLabel} kaynakça ve dışa aktarım dosyaları yazılıyor`, detail: `${records.length} kayıt biçimleniyor`, completed: 1, total: 1 }, { force: true });
 
+	if (deps.signal?.aborted) throw new Error(ABORT_MESSAGE);
 	records = dedupeScrapeRecords([...records, ...extraEnrichedRecords]);
 
 	const integrityByDoi = new Map<string, string>();
@@ -538,12 +539,9 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 			else if (rec.isRetracted) rec.integrity = "retracted";
 		}
 		integritySummary = {
-			total: gate.report.summary.total,
-			retracted: gate.report.summary.retracted,
-			concern: gate.report.summary.concern,
-			corrected: gate.report.summary.corrected,
-			unverified: gate.report.summary.unverified,
-			retractionWatchLoaded: gate.report.retractionWatchLoaded,
+			total: gate.report.summary.total, retracted: gate.report.summary.retracted,
+			concern: gate.report.summary.concern, corrected: gate.report.summary.corrected,
+			unverified: gate.report.summary.unverified, retractionWatchLoaded: gate.report.retractionWatchLoaded,
 		};
 		integrityWarnings = gate.warnings;
 	}
@@ -581,6 +579,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 		: input.sort ? `, sıralama: ${input.sort}` : "";
 	const windowNotes = maxPages > 1 || input.sort ? `Keşif çağrısı başına limit: ${SCRAPE_DISCOVERY_PAGE_SIZE}, en fazla ${maxPages} sayfa${sortNote}` : undefined;
 
+	if (deps.signal?.aborted) throw new Error(ABORT_MESSAGE);
 	const allocated = allocateScrapePaths(workspaceRoot, baseSlug);
 	let rendered: ReturnType<typeof renderScrapeOutputs>;
 	try {
@@ -599,6 +598,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 			...(integrityWarnings.length > 0 ? { integrityWarnings } : {}),
 		});
 
+		if (deps.signal?.aborted) throw new Error(ABORT_MESSAGE);
 		writeScrapeBundle(allocated, {
 			report: rendered.report,
 			provenance: rendered.provenance,
@@ -617,6 +617,7 @@ export async function runBatchScrape(input: BatchScrapeInput, deps: BatchScrapeD
 	// Kütüphane kaydı yalnızca rapor ve bundle başarıyla yazıldıktan sonra yapılır.
 	let librarySaved: BatchScrapeResult["librarySaved"];
 	let libraryWarning: string | undefined;
+	if (deps.signal?.aborted) throw new Error(ABORT_MESSAGE);
 	if (input.saveToLibrary !== false && records.length > 0) {
 		try {
 			const saved = upsertRecordsToLibrary({

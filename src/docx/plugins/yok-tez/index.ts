@@ -7,6 +7,7 @@ import {
 } from "docx";
 
 import { normalizeCitationStyle, normalizeCslLocale } from "../../../../scripts/lib/research/csl-formatter.mjs";
+import { foldTurkish } from "../../../../scripts/lib/research/identity.mjs";
 import { postProcessDocxBuffer, validateDocxBuffer } from "../../ooxml.js";
 import { createBookmarkedCaptionParagraph, type CrossReferenceTargets } from "../../ooxml-fields.js";
 import { runYokTezPreflight } from "../../preflight.js";
@@ -22,7 +23,7 @@ import {
 } from "./helpers.js";
 import { exportKaeuDocx } from "./kaeu.js";
 
-const SKIP_BODY_SECTION_RE = /^(yönetici özeti|özet|öz|abstract|kaynakça|program kontrolü)$/iu;
+const SKIP_BODY_SECTION_RE = /^(yonetici ozeti|ozet|oz|abstract|kaynakca|program kontrolu)$/u;
 
 export interface ExportYokTezDocxOptions {
 	ir: DocxIr;
@@ -479,7 +480,7 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 	const theme = createYokTheme(activeProfile);
 	const isThesis = isThesisDocument(ir, options.thesisMode);
 
-	const bodySections = (ir.sections ?? []).filter((s) => !SKIP_BODY_SECTION_RE.test(s.title));
+	const bodySections = (ir.sections ?? []).filter((s) => !SKIP_BODY_SECTION_RE.test(foldTurkish(s.title.trim())));
 	const { tableCaptions, figureCaptions, targets } = collectCaptionsAndTargets(ir, bodySections);
 	const verificationInfo = parseVerificationSummary(ir.verificationRaw, ir.integrityReport);
 	const provenanceInfo = parseProvenanceSummary(ir.provenanceRaw, ir.sources, ir.integrityReport);

@@ -669,7 +669,7 @@ describe("v1 bugfix regressions: DOCX pipeline (BUG-DOCX-1..12)", () => {
 		assert.equal(z64Patched.changed, true);
 		assert.equal((await readZipEntriesFast(z64Patched.buffer, ["a.xml"])).entries.get("a.xml"), "<z64-ok/>");
 
-		// 3. Legacy non-UTF8 (CP437/Latin-1, UTF-8 bit clear) filename + ASCII XML part
+		// 3. Legacy non-UTF8 (CP437, UTF-8 bit clear; 0x84 -> 'ä') filename + ASCII XML part
 		const legacyName = Buffer.from([0x66, 0x84, 0x2e, 0x74, 0x78, 0x74]);
 		const legPlain = Buffer.from("legacy", "utf8");
 		const legComp = deflateRawSync(legPlain, { level: 6 });
@@ -704,13 +704,13 @@ describe("v1 bugfix regressions: DOCX pipeline (BUG-DOCX-1..12)", () => {
 		legEocd.writeUInt32LE(legLfh.length + legComp.length, 16);
 		const legacyZip = Buffer.concat([legLfh, legComp, legCd, legEocd]);
 
-		const legRead = await readZipEntriesFast(legacyZip, ["f\u0084.txt"]);
-		assert.equal(legRead.entries.get("f\u0084.txt"), "legacy");
+		const legRead = await readZipEntriesFast(legacyZip, ["f\u00e4.txt"]);
+		assert.equal(legRead.entries.get("f\u00e4.txt"), "legacy");
 		const legPatched = await patchZipEntriesFast(legacyZip, new Map([["a.xml", () => "<added/>"]]));
 		assert.equal(legPatched.changed, true);
-		const legAfter = await readZipEntriesFast(legPatched.buffer, ["a.xml", "f\u0084.txt"]);
+		const legAfter = await readZipEntriesFast(legPatched.buffer, ["a.xml", "f\u00e4.txt"]);
 		assert.equal(legAfter.entries.get("a.xml"), "<added/>");
-		assert.equal(legAfter.entries.get("f\u0084.txt"), "legacy");
+		assert.equal(legAfter.entries.get("f\u00e4.txt"), "legacy");
 	});
 
 	it("BUG-DOCX-14: zip-fast enforces zip-slip traversal, zip-bomb size caps, CRC32, and encrypted guards on fast & fallback paths", async () => {

@@ -11,11 +11,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const WINDOWS_DRIVE = /^[a-z]:[\\/]/i;
-const UNC_PATH = /^\\\\/;
+const UNC_PATH = /^[\\/]{2}/;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 // Plain file names are links only when they name a document we plausibly wrote.
 const FILE_EXTENSION =
 	/\.(?:md|markdown|txt|json|jsonl|pdf|csv|tsv|ya?ml|toml|html?|tsx?|js|mjs|cjs|py|ipynb|png|jpe?g|svg|webp|zip|docx|xlsx|pptx)$/i;
-const LOCAL_PREFIX = /^(?:\.{1,2}[\\/]|~(?=[\\/]|$)|(?:outputs|papers|experiments|notes)[\\/])/;
 
 // `![alt](target "title")` and `[label](target)`, with an optional `<target>` form.
 const MARKDOWN_LINK = /(!?)\[([^\]]*)\]\((\s*)(<[^>]*>|[^\s()]*)((?:\s+(?:"[^"]*"|'[^']*'))?\s*\))/g;
@@ -40,6 +40,7 @@ function localPath(target: string): string {
  * anything that is not a path.
  */
 export function resolveLocalFilePath(href: string, cwd: string): string | undefined {
+	if (CONTROL_CHARS.test(href)) return undefined;
 	let target = href.trim();
 	if (target.startsWith("<") && target.endsWith(">")) target = target.slice(1, -1).trim();
 	if (!target || target.startsWith("#")) return undefined;
@@ -50,19 +51,16 @@ export function resolveLocalFilePath(href: string, cwd: string): string | undefi
 	if (marker !== -1) target = target.slice(0, marker);
 	if (!target) return undefined;
 
+	if (UNC_PATH.test(target)) return undefined;
+	if (!FILE_EXTENSION.test(target)) return undefined;
+
 	if (WINDOWS_DRIVE.test(target)) return `${windowsFileUrl(target)}${suffix}`;
 	if (SCHEME.test(target)) return undefined;
-	if (UNC_PATH.test(target)) return `${pathToFileURL(localPath(target)).href}${suffix}`;
 
-	if (target.startsWith("~")) {
-		const home = homedir();
-		if (target === "~") return `${pathToFileURL(home).href}${suffix}`;
-		if (target.startsWith("~/") || target.startsWith("~\\")) {
-			return `${pathToFileURL(join(home, localPath(target.slice(2)))).href}${suffix}`;
-		}
+	if (target.startsWith("~/") || target.startsWith("~\\")) {
+		return `${pathToFileURL(join(homedir(), localPath(target.slice(2)))).href}${suffix}`;
 	}
 	if (isAbsolute(target)) return `${pathToFileURL(localPath(target)).href}${suffix}`;
-	if (!LOCAL_PREFIX.test(target) && !FILE_EXTENSION.test(target)) return undefined;
 	return `${pathToFileURL(resolve(cwd, localPath(target))).href}${suffix}`;
 }
 

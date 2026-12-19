@@ -169,6 +169,10 @@ export function resolveSubcommandPassthroughArgs(
 	const rest: string[] = [];
 	for (let i = cmdIndex + 1; i < rawArgs.length; i += 1) {
 		const arg = rawArgs[i];
+		if (arg === "--") {
+			rest.push(...rawArgs.slice(i));
+			break;
+		}
 		if (arg === "--cwd") {
 			const next = rawArgs[i + 1];
 			if (!next) return null;

@@ -28,6 +28,7 @@ import { upsertRecordsToLibrary } from "../../../scripts/lib/research/reference-
 import { exportDocxOnPublish, resolveActiveDocxExport } from "../../../dist/docx/settings.js";
 import { APP_ROOT } from "../shared.js";
 import type { ReportToolOutcome } from "./research-report-tool.js";
+import { isBlockedCanonicalWrite } from "./research-run.js";
 import { clearSessionResearchBinding } from "./research-session-state.js";
 
 const publicationRuntime = publicationLib as typeof publicationLib & {
@@ -113,6 +114,10 @@ export async function handleStageCommit(input: {
 				target: proposalPath,
 				label: "aşama önerisi",
 			});
+			const canonicalCheck = isBlockedCanonicalWrite(input.workspace, resolvedProposal.absolute);
+			if (canonicalCheck.blocked) {
+				throw new ResearchError("E_CANONICAL_WRITE_BLOCKED", canonicalCheck.reason);
+			}
 			writeFileAtomicSync(resolvedProposal.absolute, `${JSON.stringify(payload, null, 2)}\n`);
 			proposalPath = resolvedProposal.relative;
 		}

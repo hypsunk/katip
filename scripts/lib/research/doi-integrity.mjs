@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 
+import { getIntegrityRank } from "./inventory-biblio.mjs";
 import { validateEntryJournal } from "./journal-validation.mjs";
 import { formatIntegrityReportMarkdown, verifyDoiLessReference, verifyDoiMetadataMatch } from "./reference-hallucination.mjs";
 
@@ -1080,39 +1081,56 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		}
 	}
 
+	const addMetaRetractionNotice = (notices) => {
+		if (!notices.some((n) => noticeStatus(n.type) === "retracted")) notices.push({ type: "retraction", label: "Retracted (metadata)", source: "metadata" });
+	};
 	for (const item of prepared) {
 		if (!item.doi) {
-			const fuzzy = doiLessMap.get(item.idx);
-			const notices = [];
-			const journalCheck = journalResultsByIdx.get(item.idx);
+			const fuzzy = doiLessMap.get(item.idx), notices = [], journalCheck = journalResultsByIdx.get(item.idx);
 			if (journalCheck && !journalCheck.ok) {
 				summary.journalWarnings += 1;
 				for (const issue of journalCheck.issues) notices.push({ type: issue.code, label: issue.message, source: "journal-validation" });
 			}
-			if (!fuzzy) {
-				summary.unverified += 1;
-				results.push({
-					...(item.citekey ? { citekey: item.citekey } : {}), ...(item.title ? { title: item.title } : {}),
-					...(item.rawDoi ? { rawDoi: item.rawDoi } : {}), status: "unverified", isRetracted: false,
-					notices, sourcesChecked: [], ...(journalCheck ? { journalCheck } : {}),
-					reason: item.rawDoi ? "Geçersiz DOI biçimi." : "DOI eksik.",
-				});
-				continue;
+			let status = fuzzy ? fuzzy.status : "unverified";
+			let reason = fuzzy ? fuzzy.reason : (item.rawDoi ? "Geçersiz DOI biçimi." : "DOI eksik.");
+			const sourcesChecked = fuzzy ? [...fuzzy.sourcesChecked] : [];
+			const resolvedDoi = fuzzy?.resolvedDoi ? (normalizeIntegrityDoi(fuzzy.resolvedDoi) ?? fuzzy.resolvedDoi.toLowerCase()) : undefined;
+			const preserveMismatch = () => {
+				if (status === "metadata_mismatch" && fuzzy?.reason && !notices.some((n) => n.type === "metadata_mismatch")) {
+					notices.push({ type: "metadata_mismatch", label: fuzzy.reason, source: fuzzy.matchedSource ?? "fuzzy_metadata" });
+				}
+			};
+			let retractionWatch;
+			if (resolvedDoi && rw.loaded) {
+				if (!sourcesChecked.includes("retraction-watch")) sourcesChecked.push("retraction-watch");
+				const built = buildDoiIntegrityResult(resolvedDoi, undefined, undefined, rw.index);
+				retractionWatch = built.result.retractionWatch;
+				const mappedWatch = mapToLibraryStatus(built.result.status, false, "found");
+				if (mappedWatch === "retracted" || mappedWatch === "concern" || mappedWatch === "corrected") {
+					notices.push(...built.result.notices);
+					preserveMismatch();
+					if (getIntegrityRank(mappedWatch) > getIntegrityRank(status)) status = mappedWatch;
+					reason = reason || `Çözümlenen DOI (${resolvedDoi}) yerel Retraction Watch önbelleği ile eşleşti.`;
+				}
 			}
-			summary[summaryKey[fuzzy.status]] += 1;
+			if (item.metadataRetracted && status !== "retracted") {
+				preserveMismatch();
+				status = "retracted";
+				addMetaRetractionNotice(notices);
+				reason = fuzzy ? (reason || "Kaynak üstverisinde geri çekilmiş (retracted) olarak işaretli.") : `${reason} Kaynak üstverisinde geri çekilmiş (retracted) olarak işaretli.`;
+			}
+			summary[summaryKey[status]] += 1;
 			results.push({
 				...(item.citekey ? { citekey: item.citekey } : {}), ...(item.title ? { title: item.title } : {}),
-				...(item.rawDoi ? { rawDoi: item.rawDoi } : {}), status: fuzzy.status, isRetracted: false,
-				notices, sourcesChecked: fuzzy.sourcesChecked,
-				...(fuzzy.matchMethod ? { matchMethod: fuzzy.matchMethod } : {}),
-				...(fuzzy.confidence !== undefined ? { confidence: fuzzy.confidence } : {}),
-				...(fuzzy.resolvedDoi ? { resolvedDoi: fuzzy.resolvedDoi, url: `https://doi.org/${fuzzy.resolvedDoi}` } : {}),
-				...(fuzzy.matchedTitle ? { matchedTitle: fuzzy.matchedTitle } : {}),
-				...(fuzzy.matchedAuthors?.length ? { matchedAuthors: fuzzy.matchedAuthors } : {}),
-				...(fuzzy.matchedYear !== undefined ? { matchedYear: fuzzy.matchedYear } : {}),
-				...(fuzzy.suspectedHallucination ? { suspectedHallucination: true } : {}),
-				...(journalCheck ? { journalCheck } : {}),
-				...(fuzzy.reason ? { reason: fuzzy.reason } : {}), ...(fuzzy.error ? { error: fuzzy.error } : {}),
+				...(item.rawDoi ? { rawDoi: item.rawDoi } : {}), status, isRetracted: status === "retracted", notices, sourcesChecked,
+				...(retractionWatch ? { retractionWatch } : {}), ...(fuzzy?.matchMethod ? { matchMethod: fuzzy.matchMethod } : {}),
+				...(fuzzy?.confidence !== undefined ? { confidence: fuzzy.confidence } : {}),
+				...(resolvedDoi ? { resolvedDoi, url: `https://doi.org/${resolvedDoi}` } : {}),
+				...(fuzzy?.matchedTitle ? { matchedTitle: fuzzy.matchedTitle } : {}),
+				...(fuzzy?.matchedAuthors?.length ? { matchedAuthors: fuzzy.matchedAuthors } : {}),
+				...(fuzzy?.matchedYear !== undefined ? { matchedYear: fuzzy.matchedYear } : {}),
+				...(fuzzy?.suspectedHallucination ? { suspectedHallucination: true } : {}),
+				...(journalCheck ? { journalCheck } : {}), ...(reason ? { reason } : {}), ...(fuzzy?.error ? { error: fuzzy.error } : {}),
 			});
 			continue;
 		}
@@ -1123,9 +1141,7 @@ export async function verifyReferencesIntegrity(entries, options = {}) {
 		let effectiveBuiltStatus = built.result.status;
 		if (metadataRetractedDois.has(item.doi) && effectiveBuiltStatus !== "retracted") {
 			effectiveBuiltStatus = "retracted";
-			if (!notices.some((n) => noticeStatus(n.type) === "retracted")) {
-				notices.push({ type: "retraction", label: "Retracted (metadata)", source: "metadata" });
-			}
+			addMetaRetractionNotice(notices);
 		}
 		let status = mapToLibraryStatus(effectiveBuiltStatus, offlineOnly, cr?.state);
 		let reason = buildReferenceReason(status, offlineOnly, cr?.state, rw.loaded, cr?.registry);

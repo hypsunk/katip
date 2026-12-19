@@ -130,16 +130,41 @@ function findUncitedNumericClaims(sections) {
 	return hits;
 }
 
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})(.*)$/u;
+
+function parseFenceOpen(line) {
+	const match = FENCE_OPEN_RE.exec(line);
+	if (!match) return null;
+	const marker = match[1];
+	const ch = marker[0];
+	if (ch === "`" && match[2].includes("`")) return null;
+	return { ch, len: marker.length };
+}
+
+function isFenceClose(line, openFence) {
+	const trimmed = line.trim();
+	if (trimmed.length < openFence.len) return false;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		if (trimmed[i] !== openFence.ch) return false;
+	}
+	return true;
+}
+
 function stripFencedCode(markdown) {
 	const lines = markdown.split(/\r?\n/u);
 	const out = [];
-	let inFence = false;
+	let openFence = null;
 	for (const line of lines) {
-		if (/^\s*```/u.test(line) || /^\s*~~~/u.test(line)) {
-			inFence = !inFence;
+		if (openFence) {
+			if (isFenceClose(line, openFence)) openFence = null;
 			continue;
 		}
-		if (!inFence) out.push(line);
+		const opened = parseFenceOpen(line);
+		if (opened) {
+			openFence = opened;
+			continue;
+		}
+		out.push(line);
 	}
 	return out.join("\n");
 }
@@ -191,17 +216,77 @@ function parseSections(prose) {
 	return sections;
 }
 
+const MAX_CITATION_RANGE_SPAN = 500;
+
+function hasOddLeadingBackslashes(text, index) {
+	let count = 0;
+	for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) count += 1;
+	return (count & 1) === 1;
+}
+
+function stripInlineCodeSpansInBlock(text) {
+	if (!text.includes("`")) return text;
+	const runs = [];
+	const runsByLen = new Map();
+	for (let i = 0; i < text.length; ) {
+		if (text[i] !== "`") {
+			i += 1;
+			continue;
+		}
+		let end = i + 1;
+		while (end < text.length && text[end] === "`") end += 1;
+		const len = end - i;
+		const idx = runs.length;
+		runs.push({ start: i, end, len });
+		let bucket = runsByLen.get(len);
+		if (!bucket) {
+			bucket = [];
+			runsByLen.set(len, bucket);
+		}
+		bucket.push(idx);
+		i = end;
+	}
+	const cursors = new Map();
+	let out = "";
+	let pos = 0;
+	for (let r = 0; r < runs.length; r += 1) {
+		const open = runs[r];
+		if (hasOddLeadingBackslashes(text, open.start)) continue;
+		const bucket = runsByLen.get(open.len);
+		let ptr = cursors.get(open.len) ?? 0;
+		while (ptr < bucket.length && bucket[ptr] <= r) ptr += 1;
+		cursors.set(open.len, ptr);
+		if (ptr >= bucket.length) continue;
+		const closeIdx = bucket[ptr];
+		const close = runs[closeIdx];
+		out += `${text.slice(pos, open.start)} `;
+		pos = close.end;
+		r = closeIdx;
+	}
+	return pos === 0 ? text : out + text.slice(pos);
+}
+
+function stripInlineCodeSpans(text) {
+	if (!text.includes("`")) return text;
+	return text.split(/(?:\r?\n[ \t]*){2,}/u).map(stripInlineCodeSpansInBlock).join("\n\n");
+}
+
 function collectSectionsWithFencedContent(markdown) {
 	const hasFence = new Set();
 	let currentIdx = -1;
-	let inFence = false;
+	let openFence = null;
 	for (const line of markdown.split(/\r?\n/u)) {
-		if (/^\s*```/u.test(line) || /^\s*~~~/u.test(line)) {
-			inFence = !inFence;
+		if (openFence) {
+			if (isFenceClose(line, openFence)) {
+				openFence = null;
+			} else if (currentIdx >= 0 && line.trim().length > 0) {
+				hasFence.add(currentIdx);
+			}
 			continue;
 		}
-		if (inFence) {
-			if (currentIdx >= 0 && line.trim().length > 0) hasFence.add(currentIdx);
+		const opened = parseFenceOpen(line);
+		if (opened) {
+			openFence = opened;
 			continue;
 		}
 		if (/^##\s+.+?\s*$/u.test(line)) currentIdx += 1;
@@ -210,16 +295,29 @@ function collectSectionsWithFencedContent(markdown) {
 }
 
 function extractBodyCitationNumbers(proseWithoutRefs) {
-	// Markdown bağlantı hedeflerini ve link etiketlerini ([metin](url)) çıkar ki
-	// örneğin [10] yanlışlıkla sayısal atıf sanılmasın; [1], [1, 2], [1; çelişki: 2] yakalansın.
-	const scrubbed = proseWithoutRefs.replace(/\[[^\]]*\]\([^)]*\)/gu, " ");
+	// Önce satır içi kod aralıklarını (eşleşen backtick dizileri), ardından Markdown bağlantılarını
+	// ([metin](url)) çıkar ki örnek kod veya link etiketleri yanlışlıkla atıf sanılmasın;
+	// [1], [1, 2], [1-5], [1–5], [1, 3-5], [1; çelişki: 2] yakalansın.
+	const scrubbed = stripInlineCodeSpans(proseWithoutRefs).replace(/\[[^\]]*\]\([^)]*\)/gu, " ");
 	const numbers = new Set();
-	for (const match of scrubbed.matchAll(/(?<![\p{L}\p{N}_$])\[([0-9][0-9,\s;çelişki:]*)\](?![\p{L}\p{N}_])/giu)) {
+	for (const match of scrubbed.matchAll(/(?<![\p{L}\p{N}_$])\[([0-9][0-9,\s;çelişki:\-–]*)\](?![\p{L}\p{N}_])/giu)) {
 		const inner = match[1];
 		if (/\d,\d/u.test(inner) && inner.includes(";")) continue;
-		for (const numMatch of inner.matchAll(/\b(\d+)\b/gu)) {
-			const num = Number.parseInt(numMatch[1], 10);
-			if (num > 0) numbers.add(num);
+		if (/\d,\d+\s*[-–]\s*\d+,\d+/u.test(inner)) continue;
+		for (const part of inner.matchAll(/(\d+)\s*[-–]\s*(\d+)|(\d+)/gu)) {
+			if (part[1] !== undefined && part[2] !== undefined) {
+				const start = Number.parseInt(part[1], 10);
+				const end = Number.parseInt(part[2], 10);
+				if (start > 0 && end >= start && end - start <= MAX_CITATION_RANGE_SPAN) {
+					for (let n = start; n <= end; n += 1) numbers.add(n);
+				} else {
+					if (start > 0) numbers.add(start);
+					if (end > 0) numbers.add(end);
+				}
+			} else {
+				const num = Number.parseInt(part[3], 10);
+				if (num > 0) numbers.add(num);
+			}
 		}
 	}
 	return numbers;
@@ -228,8 +326,8 @@ function extractBodyCitationNumbers(proseWithoutRefs) {
 function extractReferenceNumbers(sectionLines) {
 	const numbers = new Set();
 	for (const line of sectionLines) {
-		const match = /^\s*(\d+)\.\s+\S/u.exec(line);
-		if (match) numbers.add(Number.parseInt(match[1], 10));
+		const match = /^\s*(?:\[(\d+)\]|(\d+)\.)\s+\S/u.exec(line);
+		if (match) numbers.add(Number.parseInt(match[1] ?? match[2], 10));
 	}
 	return numbers;
 }

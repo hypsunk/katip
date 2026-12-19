@@ -1,6 +1,7 @@
 import type { CanonicalRecord, CanonicalStudyDesign, RecordIntegrity } from "./inventory.mjs";
 
-export declare const INTEGRITY_RANK: Readonly<Record<RecordIntegrity, number>>;
+export declare const INTEGRITY_RANK: Readonly<Record<string, number>>;
+export declare const INTEGRITY_LABELS_TR: Readonly<Record<string, string>>;
 export declare const PREPRINT_DOI_PREFIXES: readonly string[];
 export declare const STUDY_DESIGN_RANK: Readonly<Record<CanonicalStudyDesign, number>>;
 
@@ -15,6 +16,11 @@ export interface OaMetadata {
 	oaLandingUrl: string | null;
 }
 
+export declare function normalizeIntegrityStatus(value: unknown): string | undefined;
+export declare function getIntegrityRank(status: unknown): number;
+export declare function resolveIntegrityStatus(current: unknown, incoming: unknown): string | undefined;
+export declare function isRetractedIntegrity(value: unknown): boolean;
+export declare function formatIntegrityLabelTr(status: unknown): string;
 export declare function cleanStr(value: unknown): string | undefined;
 export declare function asObj(value: unknown): Record<string, unknown>;
 export declare function isPreprintDoi(doi: string | null | undefined): boolean;

@@ -638,7 +638,7 @@ test("L2, L3, L5, L8: OpenAlex Retry-After/safeExactLimit, Europe PMC body <p> &
 	};
 	await searchExactOpenAlex("openalex_references:W1");
 	assert.equal(exactCalls, 3); // 1st 429 + retry for work + 1 hydrate
-	assert.equal(refPerPage, "50");
+	assert.equal(refPerPage, "80"); // MAX_EXACT_RECORDS=100 (DBB-02) hydrates all 80 refs in one request
 
 	const letterXml = `<article><body><p>Letter with α β γ.</p></body></article>`;
 	globalThis.fetch = async (u) => String(u).includes("/search")

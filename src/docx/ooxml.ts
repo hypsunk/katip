@@ -32,11 +32,15 @@ const XML_PARTS_TO_VALIDATE = [
 
 const UPDATE_FIELDS_TAG_RE = /<w:updateFields\b[^>]*\/>|<w:updateFields\b[^>]*>(?:\s*<\/w:updateFields>)?/u;
 const CLOSE_SETTINGS_RE = /<\/w:settings>/u;
+const SELF_CLOSING_SETTINGS_RE = /<w:settings\b((?:[^>"']|"[^"]*"|'[^']*')*)\/>/u;
 const DOC_DEFAULTS_BLOCK_RE = /<w:docDefaults\b[^>]*>[\s\S]*?<\/w:docDefaults>/u;
+const RPR_DEFAULT_BLOCK_RE = /<w:rPrDefault\b[^>]*>[\s\S]*?<\/w:rPrDefault>/u;
 const OPEN_STYLES_RE = /<w:styles\b[^>]*>/u;
 const LANG_TAG_RE = /<w:lang\b[^>]*>/u;
 const CLOSE_RPR_RE = /<\/w:rPr>/u;
+const SELF_CLOSING_RPR_RE = /<w:rPr\b((?:[^>"']|"[^"]*"|'[^']*')*)\/>/u;
 const CLOSE_RPR_DEFAULT_RE = /<\/w:rPrDefault>/u;
+const SELF_CLOSING_RPR_DEFAULT_RE = /<w:rPrDefault\b((?:[^>"']|"[^"]*"|'[^']*')*)\/>/u;
 const CLOSE_DOC_DEFAULTS_RE = /<\/w:docDefaults>/u;
 
 const HEADING_STYLE_RE = /^(Heading\d|Başlık\d|Balk\d|TOC\s*Heading|Subtitle|Title)/iu;
@@ -127,56 +131,118 @@ function containsTurkishChar(text: string): boolean {
 	return false;
 }
 
+function escapeXmlAttr(value: string): string {
+	return value
+		.replace(/&/gu, "&amp;")
+		.replace(/</gu, "&lt;")
+		.replace(/>/gu, "&gt;")
+		.replace(/"/gu, "&quot;")
+		.replace(/'/gu, "&apos;");
+}
+
+function maskXmlComments(xml: string): string {
+	if (!xml.includes("<!--")) return xml;
+	return xml.replace(DOC_MASK_RE, (tok) => (tok.startsWith("<!--") ? " ".repeat(tok.length) : tok));
+}
+
+function spliceAt(source: string, start: number, length: number, replacement: string): string {
+	return `${source.slice(0, start)}${replacement}${source.slice(start + length)}`;
+}
+
 function injectUpdateFieldsXml(settingsXml: string, enable: boolean): string {
 	if (!enable) return settingsXml;
-	const match = UPDATE_FIELDS_TAG_RE.exec(settingsXml);
+	const scan = maskXmlComments(settingsXml);
+	const match = UPDATE_FIELDS_TAG_RE.exec(scan);
 	if (match) {
 		const replacement = '<w:updateFields w:val="true"/>';
-		if (match[0] === replacement) return settingsXml;
-		return `${settingsXml.slice(0, match.index)}${replacement}${settingsXml.slice(match.index + match[0].length)}`;
+		if (settingsXml.slice(match.index, match.index + match[0].length) === replacement) return settingsXml;
+		return spliceAt(settingsXml, match.index, match[0].length, replacement);
 	}
-	const closeMatch = CLOSE_SETTINGS_RE.exec(settingsXml);
+	const closeMatch = CLOSE_SETTINGS_RE.exec(scan);
 	if (closeMatch) {
-		return `${settingsXml.slice(0, closeMatch.index)}  <w:updateFields w:val="true"/>\n</w:settings>${settingsXml.slice(closeMatch.index + closeMatch[0].length)}`;
+		return spliceAt(settingsXml, closeMatch.index, closeMatch[0].length, '  <w:updateFields w:val="true"/>\n</w:settings>');
+	}
+	const selfCloseMatch = SELF_CLOSING_SETTINGS_RE.exec(scan);
+	if (selfCloseMatch) {
+		const attrs = selfCloseMatch[1].trimEnd();
+		return spliceAt(
+			settingsXml,
+			selfCloseMatch.index,
+			selfCloseMatch[0].length,
+			`<w:settings${attrs}>\n  <w:updateFields w:val="true"/>\n</w:settings>`,
+		);
 	}
 	return settingsXml;
 }
 
 function ensureDocDefaultsLangXml(stylesXml: string, lang: string): string {
 	if (!lang) return stylesXml;
-	const docDefaultsMatch = DOC_DEFAULTS_BLOCK_RE.exec(stylesXml);
+	const safeLang = escapeXmlAttr(lang);
+	const scan = maskXmlComments(stylesXml);
+	const docDefaultsMatch = DOC_DEFAULTS_BLOCK_RE.exec(scan);
 	if (!docDefaultsMatch) {
-		const openMatch = OPEN_STYLES_RE.exec(stylesXml);
+		const openMatch = OPEN_STYLES_RE.exec(scan);
 		if (openMatch) {
 			const insertAt = openMatch.index + openMatch[0].length;
-			const block = `\n  <w:docDefaults>\n    <w:rPrDefault>\n      <w:rPr>\n        <w:lang w:val="${lang}"/>\n      </w:rPr>\n    </w:rPrDefault>\n  </w:docDefaults>`;
-			return `${stylesXml.slice(0, insertAt)}${block}${stylesXml.slice(insertAt)}`;
+			const block = `\n  <w:docDefaults>\n    <w:rPrDefault>\n      <w:rPr>\n        <w:lang w:val="${safeLang}"/>\n      </w:rPr>\n    </w:rPrDefault>\n  </w:docDefaults>`;
+			return spliceAt(stylesXml, insertAt, 0, block);
 		}
 		return stylesXml;
 	}
 
-	const block = docDefaultsMatch[0];
-	if (LANG_TAG_RE.test(block)) {
+	const blockStart = docDefaultsMatch.index;
+	const blockScan = docDefaultsMatch[0];
+	if (LANG_TAG_RE.test(blockScan)) {
 		return stylesXml;
 	}
 
-	let updatedBlock = block;
-	if (CLOSE_RPR_RE.test(block)) {
-		updatedBlock = block.replace(CLOSE_RPR_RE, () => `  <w:lang w:val="${lang}"/>\n      </w:rPr>`);
-	} else if (CLOSE_RPR_DEFAULT_RE.test(block)) {
-		updatedBlock = block.replace(
-			CLOSE_RPR_DEFAULT_RE,
-			() => `  <w:rPr><w:lang w:val="${lang}"/></w:rPr>\n    </w:rPrDefault>`,
-		);
-	} else {
-		updatedBlock = block.replace(
-			CLOSE_DOC_DEFAULTS_RE,
-			() => `  <w:rPrDefault><w:rPr><w:lang w:val="${lang}"/></w:rPr></w:rPrDefault>\n  </w:docDefaults>`,
+	const rprDefaultMatch = RPR_DEFAULT_BLOCK_RE.exec(blockScan);
+	if (rprDefaultMatch) {
+		const rprStart = blockStart + rprDefaultMatch.index;
+		const rprScan = rprDefaultMatch[0];
+		const closeRpr = CLOSE_RPR_RE.exec(rprScan);
+		if (closeRpr) {
+			return spliceAt(stylesXml, rprStart + closeRpr.index, closeRpr[0].length, `  <w:lang w:val="${safeLang}"/>\n      </w:rPr>`);
+		}
+		const selfRpr = SELF_CLOSING_RPR_RE.exec(rprScan);
+		if (selfRpr) {
+			return spliceAt(
+				stylesXml,
+				rprStart + selfRpr.index,
+				selfRpr[0].length,
+				`<w:rPr${selfRpr[1].trimEnd()}><w:lang w:val="${safeLang}"/></w:rPr>`,
+			);
+		}
+		const closeRprDefault = CLOSE_RPR_DEFAULT_RE.exec(rprScan);
+		if (closeRprDefault) {
+			return spliceAt(
+				stylesXml,
+				rprStart + closeRprDefault.index,
+				closeRprDefault[0].length,
+				`  <w:rPr><w:lang w:val="${safeLang}"/></w:rPr>\n    </w:rPrDefault>`,
+			);
+		}
+		return stylesXml;
+	}
+	const selfRprDefault = SELF_CLOSING_RPR_DEFAULT_RE.exec(blockScan);
+	if (selfRprDefault) {
+		return spliceAt(
+			stylesXml,
+			blockStart + selfRprDefault.index,
+			selfRprDefault[0].length,
+			`<w:rPrDefault${selfRprDefault[1].trimEnd()}><w:rPr><w:lang w:val="${safeLang}"/></w:rPr></w:rPrDefault>`,
 		);
 	}
-
-	const start = docDefaultsMatch.index;
-	return `${stylesXml.slice(0, start)}${updatedBlock}${stylesXml.slice(start + block.length)}`;
+	const closeDocDefaults = CLOSE_DOC_DEFAULTS_RE.exec(blockScan);
+	if (closeDocDefaults) {
+		return spliceAt(
+			stylesXml,
+			blockStart + closeDocDefaults.index,
+			closeDocDefaults[0].length,
+			`  <w:rPrDefault><w:rPr><w:lang w:val="${safeLang}"/></w:rPr></w:rPrDefault>\n  </w:docDefaults>`,
+		);
+	}
+	return stylesXml;
 }
 
 /**

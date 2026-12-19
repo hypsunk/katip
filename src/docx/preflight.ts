@@ -2,6 +2,7 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import { XMLValidator } from "fast-xml-parser";
 
 import { hasBibliographySection, resolveBibliographySources } from "./bibliography.js";
+import { foldTurkish } from "../../scripts/lib/research/identity.mjs";
 import type { DocxProfile } from "./profiles.js";
 import type { DocxBlock, DocxIr, DocxSource } from "./types.js";
 import { patchZipEntriesFast } from "./zip-fast.js";
@@ -32,9 +33,9 @@ const ORCID_INLINE_RE = /(?:https?:\/\/(?:www\.)?orcid\.org\/)?\b\d{4}-\d{4}-\d{
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu;
 const HARD_TODO_RE = /\b(?:TODO|TBD|FIXME)\b/iu;
 const COVER_ETHICS_PLACEHOLDER_RE =
-	/(?:\[\s*(?:enstitü\s+adı|anabilim\s+dalı|institute\s+name|department\s+name)\s*\]|\[\s*yazar\s+taraf[ıi]ndan\s+doldurulmal[ıi]d[ıi]r[^\]]*\]?|(?:unvan[ıi],?\s+)?ad[ıi]\s+soyad[ıi]\b)/iu;
+	/(?:\[\s*(?:enst[iİıI]tü\s+ad[ıiIİ]|anab[iİıI]l[iİıI]m\s+dal[ıiIİ]|[iİıI]nst[iİıI]tute\s+name|department\s+name)\s*\]|\[\s*yazar\s+taraf[ıiIİ]ndan\s+doldurulmal[ıiIİ]d[ıiIİ]r[^\]]*\]?|(?:unvan[ıiIİ],?\s+)?ad[ıiIİ]\s+soyad[ıiIİ](?![\p{L}\p{N}_]))/iu;
 const PLACEHOLDER_RE =
-	/(?:\[[^\]]*(?:etik|doldurulmal[ıi]d[ıi]r|belirtilmelidir|yazar|kurul|beyan|telif|katk[ıi]|eklenecek|enstitü\s+adı|anabilim\s+dalı|institute\s+name|department\s+name)[^\]]*\]|\[\s*yazar\s+taraf[ıi]ndan\s+doldurulmal[ıi]d[ıi]r|(?:unvan[ıi],?\s+)?ad[ıi]\s+soyad[ıi]\b|\.{3}\s*(?:belirtilmelidir|doldurulmal[ıi]d[ıi]r)|yazar taraf[ıi]ndan doldurulmal[ıi]d[ıi]r|belirtilmelidir)/iu;
+	/(?:\[[^\]]*(?:et[iİıI]k|doldurulmal[ıiIİ]d[ıiIİ]r|bel[iİıI]rt[iİıI]lmel[iİıI]d[iİıI]r|yazar|kurul|beyan|tel[iİıI]f|katk[ıiIİ]|eklenecek|enst[iİıI]tü\s+ad[ıiIİ]|anab[iİıI]l[iİıI]m\s+dal[ıiIİ]|[iİıI]nst[iİıI]tute\s+name|department\s+name)[^\]]*\]|\[\s*yazar\s+taraf[ıiIİ]ndan\s+doldurulmal[ıiIİ]d[ıiIİ]r|(?:unvan[ıiIİ],?\s+)?ad[ıiIİ]\s+soyad[ıiIİ](?![\p{L}\p{N}_])|\.{3}\s*(?:bel[iİıI]rt[iİıI]lmel[iİıI]d[ıiIİ]r|doldurulmal[ıiIİ]d[ıiIİ]r)|yazar\s+taraf[ıiIİ]ndan\s+doldurulmal[ıiIİ]d[ıiIİ]r|bel[iİıI]rt[iİıI]lmel[iİıI]d[ıiIİ]r)/iu;
 const PARENTHETICAL_RE = /\(([^()]{4,200})\)/gu;
 const AUTHOR_YEAR_ENTRY_RE = /^\s*([^,;()]{2,80}?)\s*,\s*(?:(?:19|20)\d{2}[a-z]?|n\.d\.|t\.y\.)\b/iu;
 const ACADEMIC_TITLE_RE =
@@ -58,6 +59,9 @@ const APP_XML_STRIP_TAGS = ["Company", "Manager"] as const;
 const BLIND_METADATA_FIELDS: ReadonlyArray<readonly [string, string | undefined]> = [
 	["yazar", BLIND_METADATA_MASK], ["kurum", BLIND_METADATA_MASK], ["danisman", undefined],
 	["orcid", undefined], ["yazarKatkisi", BLIND_METADATA_MASK], ["eposta", undefined], ["email", undefined],
+	["etikBeyani", BLIND_METADATA_MASK], ["cikarCatismasi", BLIND_METADATA_MASK], ["konu", BLIND_METADATA_MASK],
+	["telifFormu", BLIND_METADATA_MASK], ["telifHakki", BLIND_METADATA_MASK],
+	["telif formu", BLIND_METADATA_MASK], ["telif hakkı", BLIND_METADATA_MASK],
 ];
 
 const trLower = (value: string): string => value.toLocaleLowerCase("tr-TR");
@@ -186,11 +190,17 @@ function visitBlockTexts(block: DocxBlock, loc: string, visitor: (location: stri
 	visitor(loc, block.text);
 }
 
+const BLIND_SCAN_META_KEYS = ["etikBeyani", "cikarCatismasi", "telifFormu", "telifHakki", "telif formu", "telif hakkı", "yazarKatkisi", "konu"] as const;
+
 function visitIrTextChunks(
 	ir: DocxIr,
-	options: { abstractTrLabel: string; includeKeywords: boolean },
+	options: { abstractTrLabel: string; includeKeywords: boolean; includeBlindMetadata?: boolean },
 	visitor: (location: string, text: string | null | undefined, isKeyword: boolean) => void,
 ): void {
+	if (options.includeBlindMetadata) {
+		visitor("Slug", ir.slug, false);
+		for (const key of BLIND_SCAN_META_KEYS) visitor(`Meta veri: ${key}`, ir.metadata?.[key], false);
+	}
 	visitor("Başlık", ir.title, false);
 	visitor(options.abstractTrLabel, ir.abstractTr, false);
 	visitor("Abstract", ir.abstractEn, false);
@@ -211,17 +221,30 @@ function createLeakageScanner(ir: DocxIr) {
 	const findings: LeakageFinding[] = [];
 	const seen = new Set<string>();
 	const identityRules = collectIdentityRules(ir);
+	const foldSlugText = (value: string): string => foldTurkish(value.replace(/[-_./]+/gu, " ")).replace(/\s+/gu, " ").trim();
+	const foldedSlugTerms = [
+		["yazar adı", extractIdentityTerms(ir.metadata?.yazar, true)],
+		["danışman adı", extractIdentityTerms(ir.metadata?.danisman, true)],
+		["kurum adı", extractIdentityTerms(ir.metadata?.kurum, false)],
+	].flatMap(([kind, values]) =>
+		(values as string[])
+			.map((term) => ({ kind: kind as string, term: foldSlugText(term) }))
+			.filter((entry) => entry.term.length > 0),
+	);
 
 	const record = (location: string, kind: string, match: string): void => {
 		const key = `${location}|${kind}|${trLower(match)}`;
-		if (!seen.has(key)) {
-			seen.add(key);
-			findings.push({ location, kind, match });
-		}
+		if (!seen.has(key)) { seen.add(key); findings.push({ location, kind, match }); }
 	};
 
 	const scanText = (location: string, text: string | null | undefined): void => {
-		if (!text?.trim()) return;
+		if (!text?.trim() || isMaskedPlaceholder(text)) return;
+		if (location === "Slug") {
+			const padded = ` ${foldSlugText(text)} `;
+			for (const entry of foldedSlugTerms) {
+				if (padded.includes(` ${entry.term} `)) record(location, entry.kind, text);
+			}
+		}
 		for (const rule of identityRules) {
 			rule.regex.lastIndex = 0;
 			const found = rule.regex.exec(text);
@@ -400,8 +423,9 @@ export function runDergiparkPreflight(
 	const placeholderScanner = createCoverPlaceholderScanner();
 	const doubledScanner = createDoubledCitationScanner();
 	for (const key of COVER_META_KEYS) placeholderScanner.scan(`Meta veri: ${key}`, md?.[key]);
-	visitIrTextChunks(ir, { abstractTrLabel: "Öz", includeKeywords: true }, (loc, text, isKeyword) => {
+	visitIrTextChunks(ir, { abstractTrLabel: "Öz", includeKeywords: true, includeBlindMetadata: true }, (loc, text, isKeyword) => {
 		leakScanner.scanText(loc, text);
+		if (loc === "Slug" || loc.startsWith("Meta veri: ")) return;
 		placeholderScanner.scan(loc, text);
 		if (!isKeyword) doubledScanner.scan(loc, text);
 	});
@@ -412,9 +436,9 @@ export function runDergiparkPreflight(
 
 	const checks: DergiparkPreflightCheck[] = [
 		evaluateOrcidCheck(md.orcid),
-		evaluateStatement("ethics", "Etik Kurul Beyanı", md.etikBeyani, "Etik kurul beyanı (etikBeyani) belirtilmemiş.", "Etik kurul beyanı yer tutucu metin içeriyor; gönderim öncesi doldurulmalıdır.", "Etik kurul beyanı mevcut."),
-		evaluateStatement("conflict", "Çıkar Çatışması Beyanı", md.cikarCatismasi, "Çıkar çatışması beyanı (cikarCatismasi) belirtilmemiş.", "Çıkar çatışması beyanı yer tutucu metin içeriyor.", "Çıkar çatışması beyanı mevcut."),
-		evaluateStatement("copyright", "Telif Devir Formu", copyrightRaw, "DergiPark telif devir formu onayı (telifFormu/telifHakki) belirtilmemiş.", "Telif devir formu alanı yer tutucu metin içeriyor.", "Telif devir formu onayı mevcut."),
+		evaluateStatement("ethics", "Etik Kurul Beyanı", md.etikBeyani, "Etik kurul beyanı (etikBeyani) belirtilmemiş.", "Etik kurul beyanı yer tutucu metin içeriyor; gönderim öncesi doldurulmalıdır.", "Etik kurul beyanı mevcut.", blindReview),
+		evaluateStatement("conflict", "Çıkar Çatışması Beyanı", md.cikarCatismasi, "Çıkar çatışması beyanı (cikarCatismasi) belirtilmemiş.", "Çıkar çatışması beyanı yer tutucu metin içeriyor.", "Çıkar çatışması beyanı mevcut.", blindReview),
+		evaluateStatement("copyright", "Telif Devir Formu", copyrightRaw, "DergiPark telif devir formu onayı (telifFormu/telifHakki) belirtilmemiş.", "Telif devir formu alanı yer tutucu metin içeriyor.", "Telif devir formu onayı mevcut.", blindReview),
 		evaluateStatement("author_contributions", "Yazar Katkı Oranı", md.yazarKatkisi, "Yazar katkı oranı beyanı (yazarKatkisi) belirtilmemiş.", "Yazar katkı oranı beyanı yer tutucu metin içeriyor.", "Yazar katkı oranı beyanı mevcut.", blindReview),
 		leakages.length === 0
 			? { id: "blind_review_leakage", label: "Kör Hakemlik Sızıntı Denetimi", status: "pass", message: "Gövde, özet ve başlıklarda kör hakemlik kimlik sızıntısı tespit edilmedi." }
@@ -496,6 +520,9 @@ export function createBlindReviewIr(ir: DocxIr): BlindReviewRedactionResult {
 		return next;
 	};
 
+	const slug = ir.slug?.trim() && !isMaskedPlaceholder(ir.slug)
+		? (redactionCount += 1, redactedFields.add("slug"), BLIND_METADATA_MASK)
+		: ir.slug;
 	const title = redactText(ir.title, "title");
 	const abstractTr = ir.abstractTr ? redactText(ir.abstractTr, "abstractTr") : ir.abstractTr;
 	const abstractEn = ir.abstractEn ? redactText(ir.abstractEn, "abstractEn") : ir.abstractEn;
@@ -531,6 +558,7 @@ export function createBlindReviewIr(ir: DocxIr): BlindReviewRedactionResult {
 
 	const cloned: DocxIr = {
 		...ir,
+		slug,
 		metadata,
 		...(ir.thesisMeta ? { thesisMeta: { ...ir.thesisMeta } } : {}),
 		...(ir.integrityReport

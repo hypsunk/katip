@@ -433,7 +433,7 @@ function extractAbstractAndKeywords(
 	headingPattern: RegExp,
 	keywordPrefixRe: RegExp,
 ): { abstract: string | null; keywords: string[] } {
-	const sec = sections.find((s) => headingPattern.test(s.title));
+	const sec = sections.find((s) => headingPattern.test(foldTurkish(s.title.trim())));
 	if (!sec) return { abstract: null, keywords: [] };
 	const paras: string[] = [];
 	let keywords: string[] = [];
@@ -473,14 +473,14 @@ const PRISMA_LABEL_MAP = new Map<string, keyof DocxPrismaCounts>([
 
 function extractPrisma(sections: DocxSection[]): DocxPrismaCounts | null {
 	const prismaSec = sections.find(
-		(s) => /\bprisma\b/iu.test(s.title) && s.blocks.some((b) => b.type === "table"),
+		(s) => /\bprisma\b/u.test(foldTurkish(s.title)) && s.blocks.some((b) => b.type === "table"),
 	);
 	if (!prismaSec) return null;
 	const table = prismaSec.blocks.find((b) => b.type === "table");
 	if (!table || table.type !== "table") return null;
 	const counts: DocxPrismaCounts = {};
 	for (const row of table.rows) {
-		const key = PRISMA_LABEL_MAP.get((row[0] ?? "").toLocaleLowerCase("tr-TR").trim());
+		const key = PRISMA_LABEL_MAP.get((row[0] ?? "").normalize("NFC").replace(/i\u0307/gu, "i").toLocaleLowerCase("tr-TR").trim());
 		if (!key) continue;
 		const num = Number(row[1]);
 		counts[key] = Number.isFinite(num) ? num : row[1];
@@ -673,29 +673,29 @@ export function parseKatipWorkspace(options: ParseKatipWorkspaceOptions): DocxIr
 	}
 	const siblingProvenance = join(dirname(paths.final), `${basename(paths.final, extname(paths.final))}.provenance.md`);
 	const legacyWorkflow = paths.provenance === siblingProvenance
-		? /^\s*-\s+(?:İş akışı|Is akisi):\s*([^\r\n]+)/imu.exec(provenanceRaw ?? "")?.[1]
+		? /^\s*-\s+(?:[iİıI][şs]\s+ak[iİıI][şs][iİıI]):\s*([^\r\n]+)/imu.exec(provenanceRaw ?? "")?.[1]
 		: undefined;
 	const workflow = (metadata.isAkisi ?? legacyWorkflow)?.trim();
-	const sections = !isQuickScan && /^(?:literatur|derinarastir)(?:\s*\([^)]*\))?$/iu.test(workflow ?? "")
+	const sections = !isQuickScan && /^(?:literatur|derinarastir)(?:\s*\([^)]*\))?$/u.test(foldTurkish(workflow ?? ""))
 		? omitResearchAuditTables(parsed.sections)
 		: parsed.sections;
 	for (const sec of sections) if (BIBLIOGRAPHY_TITLE_RE.test(sec.title.trim())) sec.title = "Kaynakça";
 	if (isQuickScan) applyQuickScanMetadata(metadata);
 	extractDeclarationMetadata(sections, metadata);
-	const trKeywordsRe = /^(?:\*\*)?anahtar\s+(?:kelimeler|sözcükler)(?::\*\*|\*\*:|:)\s*(.+)$/iu;
+	const trKeywordsRe = /^(?:\*\*)?anahtar\s+(?:kel[iİıI]meler|sözcükler)(?::\*\*|\*\*:|:)\s*(.+)$/iu;
 	const enKeywordsRe = /^(?:\*\*)?keywords(?::\*\*|\*\*:|:)\s*(.+)$/iu;
 	const trBase = extractAbstractAndKeywords(
 		sections,
-		/^(yönetici özeti|özet|öz)$/iu,
+		/^(?:yonetici ozeti|ozet|oz)$/u,
 		trKeywordsRe,
 	);
 	const { abstract: abstractTr, keywords: keywordsTr } =
 		trBase.abstract || !isQuickScan
 			? trBase
-			: extractAbstractAndKeywords(sections, /^(?:soruya\s+)?doğrudan yanıt ve sentez$/iu, trKeywordsRe);
+			: extractAbstractAndKeywords(sections, /^(?:soruya\s+)?dogrudan yanit ve sentez$/u, trKeywordsRe);
 	const { abstract: abstractEn, keywords: keywordsEn } = extractAbstractAndKeywords(
 		sections,
-		/^abstract$/iu,
+		/^abstract$/u,
 		enKeywordsRe,
 	);
 	const prisma = extractPrisma(sections);
@@ -710,7 +710,7 @@ export function parseKatipWorkspace(options: ParseKatipWorkspaceOptions): DocxIr
 		? join(workspaceRoot, "outputs", ".tez", thesisSlugCandidate, "tez.json")
 		: "";
 	let thesisMeta: DocxThesisMeta | undefined;
-	let isThesisDoc = /-tez\.md$/iu.test(finalBase) || /^(?:tez|thesis)$/iu.test(metadata.isAkisi ?? "");
+	let isThesisDoc = /-tez\.md$/iu.test(finalBase) || /^(?:tez|thesis)$/u.test(foldTurkish(metadata.isAkisi ?? ""));
 	if (manifestPath && /-tez\.md$/iu.test(finalBase) && existsSync(manifestPath)) {
 		try {
 			const rawManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;

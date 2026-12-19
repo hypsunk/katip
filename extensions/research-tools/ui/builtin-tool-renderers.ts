@@ -182,9 +182,11 @@ function formatBuiltinCallHeader(toolName: string, args: RenderArgs, theme: Them
 	}
 	if (toolName === "read") {
 		const path = clip(args.path, 68);
-		const range = args.offset || args.limit
-			? theme.fg("dim", ` (${args.offset ?? 1}..${Number(args.offset ?? 1) + Number(args.limit ?? 0) || "son"})`)
-			: "";
+		const hasOffset = typeof args.offset === "number" && Number.isFinite(args.offset) && args.offset >= 1;
+		const hasLimit = typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit >= 1;
+		const start = hasOffset ? Math.floor(args.offset as number) : 1;
+		const end = hasLimit ? start + Math.floor(args.limit as number) - 1 : "son";
+		const range = hasOffset || hasLimit ? theme.fg("dim", ` (${start}..${end})`) : "";
 		return `${theme.fg("toolTitle", theme.bold(label))} ${theme.fg("accent", path)}${range}`;
 	}
 	if (toolName === "write") {
@@ -238,9 +240,10 @@ export function createBuiltinToolRenderer(toolName: string): ToolRenderers {
 			}
 
 			if (toolName === "bash" || toolName === "powershell") {
-				const exitMatch = text.match(/exit code:\s*(\d+)/i);
-				const exitCode = exitMatch ? Number.parseInt(exitMatch[1]!, 10) : 0;
 				const rawLines = text.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+				const lastLine = rawLines[rawLines.length - 1]?.trim() ?? "";
+				const exitMatch = /^exit code:\s*(\d+)\s*$/i.exec(lastLine);
+				const exitCode = exitMatch ? Number.parseInt(exitMatch[1]!, 10) : 0;
 				const nonEmpty = rawLines.length;
 				const badge = exitCode === 0 ? theme.fg("success", "✓ tamam") : theme.fg("error", `✗ çıkış ${exitCode}`);
 				const head = `${badge} ${theme.fg("dim", `(${nonEmpty} satır)`)}`;
@@ -263,7 +266,9 @@ export function createBuiltinToolRenderer(toolName: string): ToolRenderers {
 
 			if (toolName === "grep") {
 				const lines = text.split("\n").filter((l) => l.trim());
-				const files = new Set(lines.map((l) => l.split(":")[0]).filter(Boolean));
+				const files = new Set(
+					lines.map((l) => /^(?:[A-Za-z]:[\\/][^:]*|[^:]+)/.exec(l)?.[0]).filter(Boolean),
+				);
 				const head = lines.length === 0
 					? theme.fg("dim", "Eşleşme yok")
 					: theme.fg("success", `✓ ${lines.length} eşleşme`) + theme.fg("dim", ` (${files.size} dosya)`);

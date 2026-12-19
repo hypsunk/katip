@@ -1,6 +1,7 @@
 // `/arastir` (hızlı kaynak taraması) için okur-öncelikli Türkçe Markdown + kaynak kökeni üreticisi.
 import { EXTENDED_RESEARCH_CHANNELS, RESEARCH_CHANNELS, TOPIC_CHANNELS } from "./coverage.mjs";
 import { formatBibliography, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
+import { formatIntegrityLabelTr, isRetractedIntegrity, normalizeIntegrityStatus } from "./inventory-biblio.mjs";
 import { renderCoverageTableMarkdown, renderQueryLogMarkdown } from "./inventory.mjs";
 import { lintRenderedReport } from "./output-linter.mjs";
 import {
@@ -143,12 +144,7 @@ function formatAuthorsShort(authors) {
 }
 
 function formatIntegrityBadge(record) {
-	if (record.integrity === "retracted") return "geri çekilmiş";
-	if (record.integrity === "expression_of_concern") return "yayın içi uyarı";
-	if (record.integrity === "corrected") return "düzeltilmiş";
-	if (record.integrity === "clean") return "doğrulandı";
-	if (record.integrity === "reinstated") return "yeniden geçerli";
-	return "denetlenmedi";
+	return formatIntegrityLabelTr(record?.integrity);
 }
 
 function collectFullTextIds(valid, byId) {
@@ -262,7 +258,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 	});
 
 	const passingAll = ordered.filter(
-		(record) => (scoreById.get(record.recordId)?.relevance ?? 0) >= QUICK_SCAN_RELEVANCE_THRESHOLD && record.integrity !== "retracted",
+		(record) => (scoreById.get(record.recordId)?.relevance ?? 0) >= QUICK_SCAN_RELEVANCE_THRESHOLD && !isRetractedIntegrity(record.integrity),
 	);
 	let displayed = ordered;
 	let omittedCount = 0;
@@ -281,7 +277,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 		passingAll.length < 3
 			? ordered.filter((record) => {
 					const rel = scoreById.get(record.recordId)?.relevance ?? 0;
-					return rel >= QUICK_SCAN_SUPPORTING_THRESHOLD && rel < QUICK_SCAN_RELEVANCE_THRESHOLD && record.integrity !== "retracted";
+					return rel >= QUICK_SCAN_SUPPORTING_THRESHOLD && rel < QUICK_SCAN_RELEVANCE_THRESHOLD && !isRetractedIntegrity(record.integrity);
 				})
 			: [];
 
@@ -432,10 +428,17 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 				`İnceleme düzeyi: ${isFullText ? "Tam metin incelendi" : "Özet ve üstveri"}`,
 			].filter(Boolean);
 			lines.push(metaParts.join(" · "), "");
-			if (record.integrity === "corrected") {
+			const integrityStatus = normalizeIntegrityStatus(record.integrity);
+			if (integrityStatus === "corrected") {
 				lines.push("_Bütünlük notu: Bu çalışma için yayıncı düzeltmesi yayımlanmıştır._", "");
-			} else if (record.integrity === "expression_of_concern") {
+			} else if (integrityStatus === "expression_of_concern" || integrityStatus === "concern") {
 				lines.push("_Bütünlük uyarısı: Bu çalışma için yayın içi uyarı mevcuttur._", "");
+			} else if (integrityStatus === "metadata_mismatch") {
+				lines.push("_Bütünlük uyarısı: Bu çalışmanın DOI/üstveri bilgileri çelişmektedir._", "");
+			} else if (integrityStatus === "not_found") {
+				lines.push("_Bütünlük uyarısı: Bu çalışmanın kimliği dizinlerde doğrulanamadı (bulunamadı)._", "");
+			} else if (integrityStatus === "error") {
+				lines.push("_Bütünlük notu: Bu çalışmanın bütünlük denetimi hata nedeniyle tamamlanamadı._", "");
 			}
 			lines.push(summary?.summary.trim() ?? "", "");
 			const structuredBullets = [];
@@ -535,7 +538,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 		const detail = String(entry.detail || entry.status).replace(/\.+$/u, "");
 		autoLimits.push(`${entry.channel} kanalı tamamlanamadı: ${detail}.`);
 	}
-	const retractedCount = records.filter((record) => record.integrity === "retracted").length;
+	const retractedCount = records.filter((record) => isRetractedIntegrity(record.integrity)).length;
 	if (retractedCount > 0) {
 		autoLimits.push(`${retractedCount} geri çekilmiş kayıt özetten ve çıkarımlardan dışlandı.`);
 	}
@@ -557,7 +560,7 @@ export function renderQuickScanReport({ inventory, judgment, date, citationStyle
 			const score = scoreById.get(record.recordId);
 			const summary = summaryById.get(record.recordId);
 			const rowLabel = `${rowNum} (${record.recordId})`;
-			const badge = record.integrity === "retracted"
+			const badge = isRetractedIntegrity(record.integrity)
 				? `${rowLabel} ⚠ geri çekilmiş`
 				: (score?.relevance ?? 0) >= QUICK_SCAN_RELEVANCE_THRESHOLD
 					? `${rowLabel} ✅`
@@ -732,14 +735,14 @@ function buildQuickScanProvenance({
 	const acceptedTitles = passingAll.map((record) => `#${rowByRecordId.get(record.recordId)} ${record.title}`);
 	const rejectedRecords = records.filter(
 		(record) =>
-			record.integrity === "retracted" ||
+			isRetractedIntegrity(record.integrity) ||
 			(!record.doi && !record.url && !record.pmid && !record.arxivId) ||
 			(scoreById.get(record.recordId)?.relevance ?? -1) < QUICK_SCAN_RELEVANCE_THRESHOLD,
 	);
 	const rejectedOverflow = Math.max(0, rejectedRecords.length - MAX_PROVENANCE_REJECTED);
 	const rejectedTitles = rejectedRecords.slice(0, MAX_PROVENANCE_REJECTED).map((record) => {
 		const relevance = scoreById.get(record.recordId)?.relevance;
-		const reason = record.integrity === "retracted"
+		const reason = isRetractedIntegrity(record.integrity)
 			? "geri çekilmiş"
 			: relevance == null
 				? "puanlanmadı"

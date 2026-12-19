@@ -3,7 +3,7 @@ import { reconstructInvertedAbstract } from "./database-utils.js";
 import { createRequestPacer } from "./request-pacer.js";
 import { parseRetryAfterMs, requestSignal, ScienceDatabaseRequestError } from "./science-database-http.js";
 
-const MAX_EXACT_RECORDS = 50;
+const MAX_EXACT_RECORDS = 100;
 const REQUEST_TIMEOUT_MS = 25_000;
 const EXACT_MIN_GAP_MS = 120;
 const MAX_RETRY_WAIT_MS = 5_000;

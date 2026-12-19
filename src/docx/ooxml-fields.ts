@@ -29,14 +29,20 @@ export interface BookmarkedCaptionOptions {
 	separator?: string;
 }
 
+export interface CrossReferenceTarget {
+	number: number;
+	bookmarkId: string;
+	key?: string;
+}
+
 export interface CrossReferenceTargets {
-	tables?: ReadonlyArray<{ number: number; bookmarkId: string }>;
-	figures?: ReadonlyArray<{ number: number; bookmarkId: string }>;
+	tables?: ReadonlyArray<CrossReferenceTarget>;
+	figures?: ReadonlyArray<CrossReferenceTarget>;
 }
 
 export type CrossReferenceToken =
 	| { type: "text"; text: string }
-	| { type: "ref"; kind: "Tablo" | "Şekil"; number: number; bookmarkId: string; text: string };
+	| { type: "ref"; kind: "Tablo" | "Şekil"; number: number; key?: string; bookmarkId: string; text: string };
 
 class FieldCharAttributes extends XmlAttributeComponent<{ fldCharType: "begin" | "separate" | "end" }> {
 	protected readonly xmlKeys = { fldCharType: "w:fldCharType" };
@@ -157,19 +163,26 @@ export function createBookmarkedCaptionParagraph(options: BookmarkedCaptionOptio
 	});
 }
 
-const CROSS_REF_RE = /(?<![\p{L}\p{N}_])(Tablo|Şek[iİıI]l)\s+(\d+)(?!\d)/giu;
-const HAS_CROSS_REF_CANDIDATE_RE = /(?:tablo|şek[iİıI]l)\s+\d/iu;
+const CROSS_REF_RE = /(?<![\p{L}\p{N}_])(Tablo|(?:Ş|S\u0327)ek(?:i\u0307|[iİıI])l)\s+(\d+(?:\.\d+)?)(?!\d|\.\d)/giu;
+const HAS_CROSS_REF_CANDIDATE_RE = /(?:tablo|(?:ş|s\u0327)ek(?:i\u0307|[iİıI])l)\s+\d/iu;
 const SKIP_SPAN_RE = /`[^`]+`|\]\([^)]*\)/gu;
+
+interface ResolvedTarget {
+	number: number;
+	bookmarkId: string;
+}
 
 interface CachedTargetMaps {
 	tablesRef: CrossReferenceTargets["tables"];
 	figuresRef: CrossReferenceTargets["figures"];
 	tableNums: number[];
+	tableKeys: Array<string | undefined>;
 	tableIds: string[];
 	figNums: number[];
+	figKeys: Array<string | undefined>;
 	figIds: string[];
-	tableMap: Map<number, string>;
-	figureMap: Map<number, string>;
+	tableMap: Map<string, ResolvedTarget>;
+	figureMap: Map<string, ResolvedTarget>;
 }
 
 const targetMapsCache = new WeakMap<CrossReferenceTargets, CachedTargetMaps>();
@@ -177,18 +190,44 @@ const targetMapsCache = new WeakMap<CrossReferenceTargets, CachedTargetMaps>();
 function targetsUnchanged(
 	list: CrossReferenceTargets["tables"],
 	nums: number[],
+	keys: Array<string | undefined>,
 	ids: string[],
 ): boolean {
 	const len = list?.length ?? 0;
 	if (len !== nums.length) return false;
 	for (let i = 0; i < len; i += 1) {
 		const item = list![i];
-		if (!Object.is(item.number, nums[i]) || item.bookmarkId !== ids[i]) return false;
+		if (!Object.is(item.number, nums[i]) || item.key !== keys[i] || item.bookmarkId !== ids[i]) return false;
 	}
 	return true;
 }
 
-function getTargetMaps(targets: CrossReferenceTargets): { tableMap: Map<number, string>; figureMap: Map<number, string> } {
+function buildTargetMap(
+	list: CrossReferenceTargets["tables"],
+): { nums: number[]; keys: Array<string | undefined>; ids: string[]; map: Map<string, ResolvedTarget> } {
+	const nums: number[] = [];
+	const keys: Array<string | undefined> = [];
+	const ids: string[] = [];
+	const map = new Map<string, ResolvedTarget>();
+	if (list) {
+		for (const item of list) {
+			nums.push(item.number);
+			keys.push(item.key);
+			ids.push(item.bookmarkId);
+			if (!item.bookmarkId) continue;
+			const resolved: ResolvedTarget = { number: item.number, bookmarkId: item.bookmarkId };
+			if (Number.isFinite(item.number)) map.set(String(item.number), resolved);
+			const explicitKey = item.key?.trim();
+			if (explicitKey) map.set(explicitKey, resolved);
+		}
+	}
+	return { nums, keys, ids, map };
+}
+
+function getTargetMaps(targets: CrossReferenceTargets): {
+	tableMap: Map<string, ResolvedTarget>;
+	figureMap: Map<string, ResolvedTarget>;
+} {
 	const tables = targets.tables;
 	const figures = targets.figures;
 	const cached = targetMapsCache.get(targets);
@@ -196,32 +235,25 @@ function getTargetMaps(targets: CrossReferenceTargets): { tableMap: Map<number, 
 		cached &&
 		cached.tablesRef === tables &&
 		cached.figuresRef === figures &&
-		targetsUnchanged(tables, cached.tableNums, cached.tableIds) &&
-		targetsUnchanged(figures, cached.figNums, cached.figIds)
+		targetsUnchanged(tables, cached.tableNums, cached.tableKeys, cached.tableIds) &&
+		targetsUnchanged(figures, cached.figNums, cached.figKeys, cached.figIds)
 	) {
 		return cached;
 	}
-	const tableNums: number[] = [];
-	const tableIds: string[] = [];
-	const tableMap = new Map<number, string>();
-	if (tables) {
-		for (const t of tables) {
-			tableNums.push(t.number);
-			tableIds.push(t.bookmarkId);
-			if (Number.isFinite(t.number) && t.bookmarkId) tableMap.set(t.number, t.bookmarkId);
-		}
-	}
-	const figNums: number[] = [];
-	const figIds: string[] = [];
-	const figureMap = new Map<number, string>();
-	if (figures) {
-		for (const f of figures) {
-			figNums.push(f.number);
-			figIds.push(f.bookmarkId);
-			if (Number.isFinite(f.number) && f.bookmarkId) figureMap.set(f.number, f.bookmarkId);
-		}
-	}
-	const entry: CachedTargetMaps = { tablesRef: tables, figuresRef: figures, tableNums, tableIds, figNums, figIds, tableMap, figureMap };
+	const builtTables = buildTargetMap(tables);
+	const builtFigures = buildTargetMap(figures);
+	const entry: CachedTargetMaps = {
+		tablesRef: tables,
+		figuresRef: figures,
+		tableNums: builtTables.nums,
+		tableKeys: builtTables.keys,
+		tableIds: builtTables.ids,
+		figNums: builtFigures.nums,
+		figKeys: builtFigures.keys,
+		figIds: builtFigures.ids,
+		tableMap: builtTables.map,
+		figureMap: builtFigures.map,
+	};
 	targetMapsCache.set(targets, entry);
 	return entry;
 }
@@ -235,8 +267,8 @@ function pushTextToken(tokens: CrossReferenceToken[], chunk: string): void {
 
 function scanPlainSegmentForRefs(
 	segment: string,
-	tableMap: Map<number, string>,
-	figureMap: Map<number, string>,
+	tableMap: Map<string, ResolvedTarget>,
+	figureMap: Map<string, ResolvedTarget>,
 	tokens: CrossReferenceToken[],
 ): void {
 	CROSS_REF_RE.lastIndex = 0;
@@ -245,11 +277,18 @@ function scanPlainSegmentForRefs(
 	while ((match = CROSS_REF_RE.exec(segment)) !== null) {
 		const c0 = match[1].charCodeAt(0);
 		const isTable = c0 === 84 || c0 === 116; // 'T' | 't'
-		const num = Number.parseInt(match[2], 10);
-		const bookmarkId = isTable ? tableMap.get(num) : figureMap.get(num);
-		if (!bookmarkId) continue;
+		const rawKey = match[2];
+		const hit = isTable ? tableMap.get(rawKey) : figureMap.get(rawKey);
+		if (!hit) continue;
 		if (match.index > lastIndex) pushTextToken(tokens, segment.slice(lastIndex, match.index));
-		tokens.push({ type: "ref", kind: isTable ? "Tablo" : "Şekil", number: num, bookmarkId, text: match[0] });
+		tokens.push({
+			type: "ref",
+			kind: isTable ? "Tablo" : "Şekil",
+			number: hit.number,
+			...(rawKey.includes(".") ? { key: rawKey } : {}),
+			bookmarkId: hit.bookmarkId,
+			text: match[0],
+		});
 		lastIndex = CROSS_REF_RE.lastIndex;
 	}
 	if (lastIndex < segment.length) pushTextToken(tokens, segment.slice(lastIndex));

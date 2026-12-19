@@ -15,13 +15,20 @@ export interface ParsedCaptionLine {
 
 const IMAGE_LINE_RE =
 	/^!\[([^\]]*)\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))(?:\s+(?:"([^"]*)"|'([^']*)'))?\s*\)\s*$/u;
-const FIGURE_CAPTION_RE = /^(?:şekil|sekil|figure|fig\.?)\s*(\d+)\s*(?:[:.\-–—])\s*(.+)$/iu;
-const TABLE_CAPTION_RE = /^(?:tablo|table)\s*(\d+)\s*(?:[:.\-–—])\s*(.+)$/iu;
-const BOLD_LABEL_RE = /^\*\*((?:şekil|sekil|figure|fig\.?|tablo|table)\s*\d+\s*[:.\-–—]?)\*\*\s*/iu;
-const PRISMA_TITLE_RE = /\bprisma\b/iu;
+const FIGURE_CAPTION_RE =
+	/^(?:[şs]ek(?:i\u0307|[iİıI])l|graf(?:i\u0307|[iİıI])k|f(?:i\u0307|[iİıI])gure|f(?:i\u0307|[iİıI])g\.?)\s*(\d+(?:\.\d+)*)\s*(?:[:\-–—]|\.(?!\d))\s*(.+)$/iu;
+const TABLE_CAPTION_RE = /^(?:tablo|table)\s*(\d+(?:\.\d+)*)\s*(?:[:\-–—]|\.(?!\d))\s*(.+)$/iu;
+const BOLD_LABEL_RE =
+	/^\*\*((?:[şs]ek(?:i\u0307|[iİıI])l|graf(?:i\u0307|[iİıI])k|f(?:i\u0307|[iİıI])gure|f(?:i\u0307|[iİıI])g\.?|tablo|table)\s*\d+(?:\.\d+)*\s*(?:[:\-–—]|\.(?!\d))?)\*\*\s*/iu;
+const PRISMA_TITLE_RE = /\bpr(?:i\u0307|[iİıI])sma\b/iu;
+
+function parseCaptionNumber(raw: string): number | undefined {
+	const n = Number(raw);
+	return Number.isFinite(n) ? n : undefined;
+}
 
 function stripMarkdownWrappers(raw: string): string {
-	let s = raw.trim();
+	let s = raw.trim().normalize("NFC");
 	for (let pass = 0; pass < 3; pass += 1) {
 		const prev = s;
 		if (s.startsWith("**") && s.endsWith("**") && s.length > 4) s = s.slice(2, -2).trim();
@@ -40,8 +47,8 @@ export function stripCaptionPrefix(
 	const cleaned = stripMarkdownWrappers(raw);
 	const match = (kind === "figure" ? FIGURE_CAPTION_RE : TABLE_CAPTION_RE).exec(cleaned);
 	if (!match) return { caption: cleaned };
-	const explicitNumber = Number.parseInt(match[1], 10);
-	return { ...(Number.isFinite(explicitNumber) ? { explicitNumber } : {}), caption: match[2].trim() };
+	const explicitNumber = parseCaptionNumber(match[1]);
+	return { ...(explicitNumber !== undefined ? { explicitNumber } : {}), caption: match[2].trim() };
 }
 
 /** Bağımsız bir `Şekil N: ...`, `*Şekil N. ...*` veya `Tablo N: ...` başlık satırını ayrıştırır. */
@@ -51,15 +58,15 @@ export function parseCaptionLine(line: string, kind?: "figure" | "table"): Parse
 	if (!kind || kind === "figure") {
 		const m = FIGURE_CAPTION_RE.exec(cleaned);
 		if (m) {
-			const n = Number.parseInt(m[1], 10);
-			return { kind: "figure", ...(Number.isFinite(n) ? { explicitNumber: n } : {}), caption: m[2].trim() };
+			const n = parseCaptionNumber(m[1]);
+			return { kind: "figure", ...(n !== undefined ? { explicitNumber: n } : {}), caption: m[2].trim() };
 		}
 	}
 	if (!kind || kind === "table") {
 		const m = TABLE_CAPTION_RE.exec(cleaned);
 		if (m) {
-			const n = Number.parseInt(m[1], 10);
-			return { kind: "table", ...(Number.isFinite(n) ? { explicitNumber: n } : {}), caption: m[2].trim() };
+			const n = parseCaptionNumber(m[1]);
+			return { kind: "table", ...(n !== undefined ? { explicitNumber: n } : {}), caption: m[2].trim() };
 		}
 	}
 	return null;
@@ -92,12 +99,13 @@ export function isFigureOrCaptionStart(line: string): boolean {
 	const trimmed = line.trim();
 	if (trimmed.length === 0) return false;
 	const c0 = trimmed.charCodeAt(0);
-	// Fast guard: only !, *, _, T/t, S/s, F/f, Ş (0x015e), ş (0x015f), ſ (0x017f) can start an image or figure/table caption.
+	// Fast guard: only !, *, _, T/t, S/s, F/f, G/g, Ş (0x015e), ş (0x015f), ſ (0x017f) can start an image or figure/table caption.
 	if (
 		c0 !== 33 && c0 !== 42 && c0 !== 95 &&
 		c0 !== 84 && c0 !== 116 &&
 		c0 !== 83 && c0 !== 115 &&
 		c0 !== 70 && c0 !== 102 &&
+		c0 !== 71 && c0 !== 103 &&
 		c0 !== 0x015e && c0 !== 0x015f &&
 		c0 !== 0x017f
 	) {

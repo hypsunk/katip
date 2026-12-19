@@ -1,6 +1,8 @@
 // `/arastir` (hızlı kaynak taraması) için TypeBox yargı şeması ve envanter doğrulayıcısı.
 import { Type } from "typebox";
 
+import { foldTurkish } from "./identity.mjs";
+import { isRetractedIntegrity } from "./inventory-biblio.mjs";
 import { formatRepairFeedback, normalizeEnumFields, parseTolerantJson } from "./normalize-json.mjs";
 
 export const QUICK_SCAN_RELEVANCE_THRESHOLD = 85;
@@ -114,12 +116,13 @@ export const QUICK_SCAN_JUDGMENT_SCHEMA = Type.Object(
 
 function normalizeEvidenceStrength(value) {
 	if (typeof value !== "string") return value;
-	const lowered = value.trim().toLowerCase();
-	if (lowered === "guclu" || lowered === "güçlü") return "güçlü";
-	if (lowered === "orta") return "orta";
-	if (lowered === "sinirli" || lowered === "sınırlı") return "sınırlı";
-	if (lowered === "celiskili" || lowered === "çelişkili") return "çelişkili";
-	return value.trim();
+	const trimmed = value.trim();
+	const folded = foldTurkish(trimmed);
+	if (folded === "guclu") return "güçlü";
+	if (folded === "orta") return "orta";
+	if (folded === "sinirli") return "sınırlı";
+	if (folded === "celiskili") return "çelişkili";
+	return trimmed;
 }
 
 function coerceCommaSeparatedIds(value) {
@@ -318,7 +321,7 @@ export function validateQuickScanJudgment(rawJudgment, inventory) {
 	const primaryPassing = [];
 	for (const record of records) {
 		const score = scoreById.get(record.recordId);
-		if (score && score.relevance >= QUICK_SCAN_RELEVANCE_THRESHOLD && record.integrity !== "retracted") {
+		if (score && score.relevance >= QUICK_SCAN_RELEVANCE_THRESHOLD && !isRetractedIntegrity(record.integrity)) {
 			primaryPassing.push({ recordId: record.recordId, relevance: score.relevance });
 		}
 	}
@@ -331,7 +334,7 @@ export function validateQuickScanJudgment(rawJudgment, inventory) {
 		for (const id of block.recordIds) {
 			const record = byId.get(id);
 			const message = !record ? `Bilinmeyen kayıt kimliği "${id}".`
-				: record.integrity === "retracted" ? `Geri çekilmiş kayıt "${id}" yanıta dayanak olamaz.`
+				: isRetractedIntegrity(record.integrity) ? `Geri çekilmiş kayıt "${id}" yanıta dayanak olamaz.`
 				: (scoreById.get(id)?.relevance ?? 0) < minAllowed ? `Yanıt kaydı "${id}" için en az ${minAllowed} alaka puanı gerekir.`
 				: null;
 			if (message) domainErrors.push({ path: `/directAnswerBlocks/${index}/recordIds`, message });
@@ -348,7 +351,7 @@ export function validateQuickScanJudgment(rawJudgment, inventory) {
 				});
 				continue;
 			}
-			if (record.integrity === "retracted") {
+			if (isRetractedIntegrity(record.integrity)) {
 				domainErrors.push({
 					path: `/readFullTextIds/${index}`,
 					message: `Geri çekilmiş kayıt "${refId}" readFullTextIds içinde yer alamaz.`,
@@ -375,7 +378,7 @@ export function validateQuickScanJudgment(rawJudgment, inventory) {
 			continue;
 		}
 		seenSummaryIds.add(item.recordId);
-		if (record.integrity === "retracted") {
+		if (isRetractedIntegrity(record.integrity)) {
 			domainErrors.push({
 				path: `/summaries/${index}/recordId`,
 				message: `Geri çekilmiş kayıt "${item.recordId}" özetlenemez; summaries listesinden çıkarın.`,
@@ -426,7 +429,7 @@ export function validateQuickScanJudgment(rawJudgment, inventory) {
 				});
 				continue;
 			}
-			if (record.integrity === "retracted") {
+			if (isRetractedIntegrity(record.integrity)) {
 				domainErrors.push({
 					path: `/takeaways/${index}/recordIds`,
 					message: `Geri çekilmiş kayıt "${refId}" çıkarıma dayanak olamaz.`,
@@ -459,7 +462,7 @@ export function validateQuickScanJudgment(rawJudgment, inventory) {
 					});
 					continue;
 				}
-				if (record.integrity === "retracted") {
+				if (isRetractedIntegrity(record.integrity)) {
 					domainErrors.push({
 						path: `/themes/${index}/recordIds`,
 						message: `Geri çekilmiş kayıt "${refId}" temaya dayanak olamaz.`,

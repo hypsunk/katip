@@ -12,6 +12,9 @@ import { clearSciDbBlockMeta, isAllMirrorsExhaustedInfraBlock, isSciDbInfraBlock
 import { computeSciDbBudgets } from "./batch-reconcile-scidb-budget.js";
 export { SCIDB_COLD_FIRST_DOI_TIMEOUT_MS, SCIDB_PER_DOI_TIMEOUT_MS, SCIDB_STAGE_BUDGET_MS } from "./batch-reconcile-scidb-budget.js";
 
+const ABORT_MESSAGE = "İşlem kullanıcı tarafından iptal edildi.";
+const isAbortError = (e: unknown): boolean => Boolean(e && typeof e === "object" && ((e as { name?: unknown }).name === "AbortError" || (e instanceof Error && e.message === ABORT_MESSAGE)));
+
 export const INTEGRITY_BATCH_SIZE = 40;
 const INTEGRITY_CONCURRENCY = 2;
 const UNPAYWALL_CONCURRENCY = 3;
@@ -310,7 +313,8 @@ export async function reconcileWaveA(input: {
 				if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 				const targets = recordsByDoi.get(doi) ?? [];
 				try {
-					const res = await input.searchFn({ source: "arxiv", query: doi, limit: 1 });
+					const res = await input.searchFn({ source: "arxiv", query: doi, limit: 1, ...(input.signal ? { signal: input.signal } : {}) });
+					if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 					const hits = Array.isArray(res.results) ? res.results : [];
 					const effectiveSource = typeof res.source === "string" && res.source ? res.source : "arxiv";
 					input.logReceipt({ source: "arxiv", query: doi, status: hits.length > 0 ? "ok" : "empty", results: hits.length, channels: [effectiveSource] });
@@ -331,6 +335,7 @@ export async function reconcileWaveA(input: {
 						arxivLogs.push({ stage: "kimlik", source: "arxiv", query: doi, status: "not_found", returned: 0, used: 0, reason: "DOI→arXiv eşlemesi bulunamadı", ...(effectiveSource !== "arxiv" ? { effectiveSource } : {}) });
 					}
 				} catch (error) {
+					if (input.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 					arxivDoiErrors += 1;
 					const message = error instanceof Error ? error.message : String(error);
 					for (const item of targets) item.arxivDoiStatus = "error";
@@ -361,8 +366,9 @@ export async function reconcileWaveA(input: {
 				}
 				try {
 					const res = input.integrityCheckFn
-						? await input.integrityCheckFn({ query, limit: chunk.length, biomedicalDois, allowAllUnknown: true })
-						: await input.searchFn({ source: "integrity", query, limit: chunk.length });
+						? await input.integrityCheckFn({ query, limit: chunk.length, biomedicalDois, allowAllUnknown: true, ...(input.signal ? { signal: input.signal } : {}) })
+						: await input.searchFn({ source: "integrity", query, limit: chunk.length, ...(input.signal ? { signal: input.signal } : {}) });
+					if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 					const hits = Array.isArray(res.results) ? res.results : [];
 					input.logReceipt({ source: "integrity", query, status: hits.length > 0 ? "ok" : "empty", results: hits.length });
 					for (const rawHit of hits) {
@@ -399,6 +405,7 @@ export async function reconcileWaveA(input: {
 					}
 					integrityLogs.push({ stage: "doğrulama", source: "integrity", query: `${chunk.length} DOI (${chunk[0]}…)`, status: "ok", returned: hits.length, used: hits.length, reason: `${hits.length} DOI bütünlük durumu denetlendi` });
 				} catch (error) {
+					if (input.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 					integrityErrors += 1;
 					const message = error instanceof Error ? error.message : String(error);
 					input.logReceipt({ source: "integrity", query, status: "error", results: 0, error: message });
@@ -569,6 +576,7 @@ export async function reconcileWaveB(input: {
 						input.signal,
 					);
 					if (outcome.timedOut) {
+						if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 						const stageBudgetExhausted = deadline - Date.now() <= 0 || callBudget === remainingBudget;
 						const timeoutLimit = scidbHadSuccess ? 2 : 1;
 						const wouldTripBreaker = consecutiveTimeouts + 1 >= timeoutLimit || consecutiveInfraBlocks + 1 >= SCIDB_CIRCUIT_BREAKER_THRESHOLD;
@@ -608,6 +616,7 @@ export async function reconcileWaveB(input: {
 						continue;
 					}
 					const res = outcome.value;
+					if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 					if (res.infraBlocked === true || res.status === "blocked") {
 						const info = resolveSciDbResponseBlockMeta(res, resolveBlockMeta());
 						lastBlockInfo = info;
@@ -646,7 +655,7 @@ export async function reconcileWaveB(input: {
 						scidbLogs.push({ stage: "erişim", source: "scidb", query: doi, status: "not_found", returned: 0, used: 0, reason: res.doiNotInSciDb === true ? "doiNotInSciDb (SciDB arşivinde yok)" : "arşivde bulunamadı" });
 					}
 				} catch (error) {
-					if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
+					if (input.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 					scidbErrors += 1;
 					const message = error instanceof Error ? error.message : String(error);
 					const flags = readSciDbErrorFlags(error);
@@ -713,7 +722,8 @@ export async function reconcileWaveB(input: {
 				if (input.signal?.aborted) throw new Error("İşlem kullanıcı tarafından iptal edildi.");
 				const targets = recordsByDoi.get(doi) ?? [];
 				try {
-					const res = await input.searchFn({ source: "unpaywall", query: doi, limit: 1 });
+					const res = await input.searchFn({ source: "unpaywall", query: doi, limit: 1, ...(input.signal ? { signal: input.signal } : {}) });
+					if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 					const hits = Array.isArray(res.results) ? res.results : [];
 					input.logReceipt({ source: "unpaywall", query: doi, status: hits.length > 0 ? "ok" : "empty", results: hits.length });
 					const hit = asObj(hits[0]);
@@ -742,6 +752,7 @@ export async function reconcileWaveB(input: {
 						unpaywallLogs.push({ stage: "erişim", source: "unpaywall", query: doi, status: hits.length > 0 ? "ok" : "not_found", returned: hits.length, used: hits.length, reason: hits.length > 0 ? "kapalı erişim (OA konumu yok)" : "Unpaywall kaydı yok" });
 					}
 				} catch (error) {
+					if (input.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 					unpaywallErrors += 1;
 					const message = error instanceof Error ? error.message : String(error);
 					for (const item of targets) item.unpaywallStatus = "error";
@@ -764,22 +775,12 @@ export async function reconcileWaveB(input: {
 
 /** Geriye dönük uyumlu tek çağrı: Wave A ve Wave B'yi paralel yürütür ve özetleri birleştirir. */
 export async function reconcileDoiAccessAndIntegrity(input: {
-	records: CanonicalRecord[];
-	sequentialRecords?: CanonicalRecord[];
-	attemptedArxivIds: Set<string>;
-	skipSciDb?: boolean;
-	unpaywallEmail?: string | null;
-	scidbBudgetMs?: number;
-	scidbPerDoiTimeoutMs?: number;
-	scidbColdFirstDoiTimeoutMs?: number;
-	isScidbInfraBlockedFn?: () => boolean;
-	queryLog: QueryLogEntry[];
-	searchFn: AccessSearchFn;
-	batchArxivLookupFn?: ArxivBatchLookupFn;
-	openAlexCheckedDois?: ReadonlySet<string>;
-	integrityCheckFn?: IntegrityCheckFn;
-	logReceipt: ReceiptLogger;
-	signal?: AbortSignal;
+	records: CanonicalRecord[]; sequentialRecords?: CanonicalRecord[]; attemptedArxivIds: Set<string>;
+	skipSciDb?: boolean; unpaywallEmail?: string | null;
+	scidbBudgetMs?: number; scidbPerDoiTimeoutMs?: number; scidbColdFirstDoiTimeoutMs?: number;
+	isScidbInfraBlockedFn?: () => boolean; queryLog: QueryLogEntry[]; searchFn: AccessSearchFn;
+	batchArxivLookupFn?: ArxivBatchLookupFn; openAlexCheckedDois?: ReadonlySet<string>;
+	integrityCheckFn?: IntegrityCheckFn; logReceipt: ReceiptLogger; signal?: AbortSignal;
 	onProgressTick?: (info: DoiAccessProgressInfo) => void;
 }): Promise<DoiAccessAndIntegritySummary> {
 	const [waveA, waveB] = await Promise.all([reconcileWaveA(input), reconcileWaveB(input)]);

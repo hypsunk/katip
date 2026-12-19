@@ -17,6 +17,10 @@ import type { ScienceDatabaseSearchParams } from "../databases/science-databases
 import type { ToolProgressReporter } from "../ui/tool-progress.js";
 import type { ReconcileRecord } from "./batch-reconcile-abstracts.js";
 
+const ABORT_MESSAGE = "İşlem kullanıcı tarafından iptal edildi.";
+const isAbortError = (error: unknown): boolean =>
+	Boolean(error && typeof error === "object" && ((error as { name?: unknown }).name === "AbortError" || (error instanceof Error && error.message === ABORT_MESSAGE)));
+
 export const DEFAULT_CITATION_BUDGET_MS = 20_000;
 export const ARXIV_ID_BATCH_SIZE = 50;
 
@@ -254,7 +258,8 @@ export async function resolveMissingDoisByCitation(input: {
 				stats: [`${crossrefSolved + openalexFallbackSolved} DOI çözüldü`],
 			});
 			try {
-				const crRes = await input.searchFn({ source: "crossref", query: citationQuery, limit: 3 });
+				const crRes = await input.searchFn({ source: "crossref", query: citationQuery, limit: 3, ...(input.signal ? { signal: input.signal } : {}) });
+				if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 				consecutiveCrossref429 = 0;
 				const crHits = Array.isArray(crRes.results) ? crRes.results : [];
 				input.logReceipt({
@@ -306,6 +311,7 @@ export async function resolveMissingDoisByCitation(input: {
 					});
 				}
 			} catch (error) {
+				if (input.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 				crossrefErrors += 1;
 				const message = error instanceof Error ? error.message : String(error);
 				if (/429|hız sınırı|too many requests/iu.test(message)) consecutiveCrossref429 += 1;
@@ -323,13 +329,19 @@ export async function resolveMissingDoisByCitation(input: {
 			}
 
 			if (solvedByCrossref) continue;
+			if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 			if (Date.now() >= deadline) {
 				budgetExhausted = true;
 				break;
 			}
 
+			let aborted = false;
 			try {
-				const oaRes = await input.searchFn({ source: "openalex", query: citationQuery, limit: 3 });
+				const oaRes = await input.searchFn({ source: "openalex", query: citationQuery, limit: 3, ...(input.signal ? { signal: input.signal } : {}) });
+				if (input.signal?.aborted) {
+					aborted = true;
+					throw new Error(ABORT_MESSAGE);
+				}
 				const oaHits = Array.isArray(oaRes.results) ? oaRes.results : [];
 				input.logReceipt({
 					source: "openalex",
@@ -397,6 +409,10 @@ export async function resolveMissingDoisByCitation(input: {
 					});
 				}
 			} catch (error) {
+				if (input.signal?.aborted || isAbortError(error)) {
+					aborted = true;
+					throw new Error(ABORT_MESSAGE);
+				}
 				record.doiResolution = "unresolved";
 				const message = error instanceof Error ? error.message : String(error);
 				input.logReceipt({ source: "openalex", query: citationQuery, status: "error", results: 0, error: message });
@@ -410,7 +426,7 @@ export async function resolveMissingDoisByCitation(input: {
 					reason: message.slice(0, 140),
 				});
 			} finally {
-				record.citationAttempted = true;
+				if (!aborted) record.citationAttempted = true;
 			}
 		}
 	};
@@ -474,7 +490,8 @@ export async function resolveArxivIdsFromRecords(input: {
 		});
 		input.progress?.setStage("arxiv_id", { status: "running", completed: done, total: input.candidates.length });
 		try {
-			const res = await input.searchFn({ source: "arxiv", query, limit: chunk.length });
+			const res = await input.searchFn({ source: "arxiv", query, limit: chunk.length, ...(input.signal ? { signal: input.signal } : {}) });
+			if (input.signal?.aborted) throw new Error(ABORT_MESSAGE);
 			const hits = Array.isArray(res.results) ? res.results : [];
 			input.logReceipt({ source: "arxiv", query, status: hits.length > 0 ? "ok" : "empty", results: hits.length });
 			const hitById = new Map<string, Record<string, unknown>>();
@@ -525,6 +542,7 @@ export async function resolveArxivIdsFromRecords(input: {
 							: "arXiv kayıtları bulunamadı",
 			});
 		} catch (error) {
+			if (input.signal?.aborted || isAbortError(error)) throw new Error(ABORT_MESSAGE);
 			const message = error instanceof Error ? error.message : String(error);
 			for (const id of chunk) {
 				const targets = byNormalizedId.get(id.toLowerCase()) ?? [];

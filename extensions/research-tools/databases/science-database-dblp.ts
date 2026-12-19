@@ -372,6 +372,7 @@ function blockedEnvelope(
 function searchEnvelope(
 	parsed: ParsedDblpQuery, sort: "pub_date" | "relevance", results: Record<string, unknown>[], totalCount: number, endpoints: string[],
 	hasMore?: boolean,
+	extra?: Record<string, unknown>,
 ): Record<string, unknown> {
 	const queryLabel = parsed.mode === "doi" ? parsed.doi : parsed.searchText;
 	return {
@@ -386,6 +387,7 @@ function searchEnvelope(
 		returned: results.length,
 		results,
 		...(results.length ? {} : { not_found: [queryLabel], note: "DBLP bu sorgu için kayıt döndürmedi." }),
+		...extra,
 		provenance: { docs: DBLP_DOCS, endpoints },
 	};
 }
@@ -466,11 +468,15 @@ export async function searchDblpRest(
 	const sort = params.sort ?? "relevance";
 	const queryLabel = parsed.mode === "doi" ? parsed.doi : parsed.searchText;
 
+	const hasYearFilter = parsed.mode === "search" && (parsed.yearFrom !== undefined || parsed.yearTo !== undefined);
+	const fetchLimit = hasYearFilter ? Math.min(1_000, Math.max((offset + limit) * 10, 200)) : limit;
+	const fetchOffset = hasYearFilter ? 0 : offset;
+
 	const url = new URL(DBLP_REST_URL);
 	url.searchParams.set("q", queryLabel);
 	url.searchParams.set("format", "json");
-	url.searchParams.set("h", String(limit));
-	if (offset > 0) url.searchParams.set("f", String(offset));
+	url.searchParams.set("h", String(fetchLimit));
+	if (fetchOffset > 0) url.searchParams.set("f", String(fetchOffset));
 
 	const endpoints = [...extraEndpoints, url.toString()];
 	const fetched = await fetchDblpJson(url, "application/json", maxAttempts, params.signal);
@@ -482,6 +488,7 @@ export async function searchDblpRest(
 	}
 	const hitsObj = recordValue(resultObj.hits);
 	const hitList = Array.isArray(hitsObj.hit) ? hitsObj.hit : hitsObj.hit ? [hitsObj.hit] : [];
+	const rawTotal = numberValue(hitsObj["@total"]);
 	let results = hitList.map(normalizeRestHit).filter((row) => Object.keys(row).length > 0);
 	if (parsed.mode === "doi") {
 		results = results.filter((row) => row.doi === parsed.doi);
@@ -489,11 +496,28 @@ export async function searchDblpRest(
 		if (parsed.yearFrom !== undefined) results = results.filter((r) => typeof r.year === "number" && r.year >= parsed.yearFrom!);
 		if (parsed.yearTo !== undefined) results = results.filter((r) => typeof r.year === "number" && r.year <= parsed.yearTo!);
 	}
+	const filteredTotal = results.length;
 	if (sort === "pub_date") results = sortByYearDesc(results);
-	results = results.slice(0, limit);
-	const totalCount = parsed.mode === "doi" ? results.length : (numberValue(hitsObj["@total"]) ?? results.length);
-	const hasMore = parsed.mode === "search" ? hitList.length > 0 && totalCount > offset + hitList.length : undefined;
-	return searchEnvelope(parsed, sort, results, totalCount, endpoints, hasMore);
+	results = hasYearFilter ? results.slice(offset, offset + limit) : results.slice(0, limit);
+	const sampled = hasYearFilter && rawTotal !== undefined && rawTotal > hitList.length;
+	const totalCount = parsed.mode === "doi" ? results.length : hasYearFilter ? filteredTotal : (rawTotal ?? results.length);
+	const hasMore = parsed.mode === "search"
+		? hasYearFilter
+			? filteredTotal > offset + results.length
+			: hitList.length > 0 && totalCount > offset + hitList.length
+		: undefined;
+	const extra = hasYearFilter
+		? {
+			...(rawTotal !== undefined ? { filteredFrom: rawTotal } : {}),
+			...(sampled ? {
+				sampledHits: hitList.length,
+				note: results.length
+					? `DBLP REST yıl süzgeci istemci tarafında ilk ${hitList.length}/${rawTotal} ilgi düzeyi kaydına uygulandı.`
+					: `DBLP REST yıl süzgeci istemci tarafında ilk ${hitList.length}/${rawTotal} ilgi düzeyi kaydına uygulandı; eşleşen kayıt bulunamadı.`,
+			} : {}),
+		}
+		: undefined;
+	return searchEnvelope(parsed, sort, results, totalCount, endpoints, hasMore, extra);
 }
 
 function isAbortError(error: unknown): boolean {
@@ -530,7 +554,8 @@ async function searchDblpSparql(
 
 export async function searchDblp(params: DblpSearchParams): Promise<Record<string, unknown>> {
 	const parsed = parseDblpQuery(params.query);
-	const useSparqlPrimary = parsed.mode === "doi" || parsed.preferSparql === true;
+	const hasYearFilter = parsed.mode === "search" && (parsed.yearFrom !== undefined || parsed.yearTo !== undefined);
+	const useSparqlPrimary = parsed.mode === "doi" || parsed.preferSparql === true || hasYearFilter;
 	if (!useSparqlPrimary) {
 		try {
 			return await searchDblpRest(params);

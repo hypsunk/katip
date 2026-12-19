@@ -577,13 +577,17 @@ function parseJats(xml: string): Record<string, unknown> {
 		throw new ScienceDatabaseRequestError("Europe PMC fullTextXML yerine HTML sayfası döndürdü.", 200);
 	}
 	const parsed = recordValue(xmlParser.parse(trimmed));
-	const article = recordValue(parsed.article);
+	const rawArticle = parsed.article ?? recordValue(parsed["pmc-articleset"]).article;
+	const article = recordValue(Array.isArray(rawArticle) ? rawArticle[0] : rawArticle);
 	if (!Object.keys(article).length) {
 		throw new ScienceDatabaseRequestError("Europe PMC fullTextXML beklenen article yapısını içermiyor.", 200);
 	}
 	const counts = countJatsElements(article);
 	const body = recordValue(findFirst(article, "body"));
-	const articleXml = extractTopLevelXmlBlocks(trimmed, "article", 1)[0] ?? trimmed;
+	const articleSetXml = extractTopLevelXmlBlocks(trimmed, "pmc-articleset", 1)[0];
+	const articleXml = (articleSetXml ? extractDirectChildXmlBlocks(articleSetXml, "article", 1, false)[0] : undefined)
+		?? extractTopLevelXmlBlocks(trimmed, "article", 1)[0]
+		?? trimmed;
 	const bodyXml = extractDirectChildXmlBlocks(articleXml, "body", 1, false)[0]
 		?? extractTopLevelXmlBlocks(articleXml, "body", 1)[0]
 		?? "";
@@ -629,9 +633,11 @@ function parseJats(xml: string): Record<string, unknown> {
 				textSnippet: truncateText(bodyText, SECTION_TEXT_SNIPPET_CHARS),
 			}];
 		})();
-	const figureCaptions = extractOrderedCaptions(trimmed, "fig", counts.nFigures);
-	const tableCaptions = extractOrderedCaptions(trimmed, "table-wrap", counts.nTables);
-	const frontXml = extractTopLevelXmlBlocks(trimmed, "front", 1)[0] ?? "";
+	const figureCaptions = extractOrderedCaptions(articleXml, "fig", counts.nFigures);
+	const tableCaptions = extractOrderedCaptions(articleXml, "table-wrap", counts.nTables);
+	const frontXml = extractDirectChildXmlBlocks(articleXml, "front", 1, false)[0]
+		?? extractTopLevelXmlBlocks(articleXml, "front", 1)[0]
+		?? "";
 	const rawAbstractBlock = frontXml ? extractTopLevelXmlBlocks(frontXml, "abstract", 1)[0] : undefined;
 	const abstractCandidates = arrayValue(findFirst(article.front, "abstract"));
 	const abstract = truncateText(
@@ -724,12 +730,13 @@ async function fetchArticle(input: InputId, deadlineMs: number, signal?: AbortSi
 		};
 	}
 	const parsed = parseJats(fetched.text);
+	const hasFullText = typeof parsed.sectionCount === "number" && parsed.sectionCount > 0;
 	return {
 		endpoints: [availability.endpoint, xmlUrl.toString()],
 		result: {
 			...result,
-			fullTextAvailable: true,
-			fullTextStatus: "retrieved",
+			fullTextAvailable: hasFullText,
+			fullTextStatus: hasFullText ? "retrieved" : "not_retrieved",
 			rawXmlBytes: Buffer.byteLength(fetched.text, "utf8"),
 			title: stringValue(parsed.title) ?? result.title,
 			abstract: stringValue(parsed.abstract) ?? result.abstract,

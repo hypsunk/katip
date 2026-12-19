@@ -9,26 +9,25 @@ import { join } from "node:path";
 import { resolveChromeExecutablePath } from "../../../dist/config/fetch-browser-env.js";
 import { getKatipStateDir } from "../../../dist/config/paths.js";
 import { readDatabaseEnv } from "./database-env.js";
+import { validateFallbackUrl } from "./fetch-content-helpers.js";
 import {
 	CHALLENGE_TITLE, isScidbBrowserChallenge, isScidbManualCheckPage, scidbNavigationFailure, scidbNavigationRetryable,
 } from "./scidb-browser-detect.js";
+import {
+	type CdpSocket, connectScidbCdp, denyScidbDownloads, installScidbRequestGuard, isValidatedPortAlive,
+	type OpenSocketOptions, parseDevToolsActivePort, readValidatedBrowserWsUrl, ScidbBrowserError,
+	type ScidbUrlValidator, validateScidbCdpWebSocketUrl,
+} from "./scidb-browser-guards.js";
 import { registerScidbBrowserCloser } from "./scidb-browser-lifecycle.js";
 
 export { isScidbBrowserChallenge, isScidbManualCheckPage, scidbNavigationFailure, scidbNavigationRetryable } from "./scidb-browser-detect.js";
+export {
+	type CdpSocket, denyScidbDownloads, installScidbRequestGuard, type OpenSocketOptions, ScidbBrowserError,
+	type ScidbUrlValidator, validateScidbCdpWebSocketUrl,
+} from "./scidb-browser-guards.js";
 export * from "./scidb-browser-interactive.js";
 
 export type ScidbBrowserPage = { body: string; status: number; url: string };
-
-export class ScidbBrowserError extends Error {
-	readonly networkBlocked: boolean; readonly disconnected: boolean; readonly challengeDetected: boolean; readonly manualCheckRequired: boolean;
-	constructor(message: string, options?: { networkBlocked?: boolean; disconnected?: boolean; challengeDetected?: boolean; manualCheckRequired?: boolean }) {
-		super(message);
-		this.networkBlocked = options?.networkBlocked === true;
-		this.disconnected = options?.disconnected === true;
-		this.challengeDetected = options?.challengeDetected === true;
-		this.manualCheckRequired = options?.manualCheckRequired === true;
-	}
-}
 
 const READY_BUDGET_MS = 12_000, CALL_TIMEOUT_MS = 45_000, LAUNCH_BUDGET_MS = 20_000;
 const GRACEFUL_CLOSE_BUDGET_MS = 2_000, POLL_MS = 400;
@@ -133,31 +132,53 @@ export function resolveChromePath(env: NodeJS.ProcessEnv = process.env, exists =
 
 const browserStateDir = (): string => join(getKatipStateDir(), "scidb-browser");
 
-export type CdpSocket = { close: () => void; isClosed?: () => boolean; send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>> };
-
-export async function openSocket(port: number, expectHost: string, signal?: AbortSignal): Promise<CdpSocket> {
+export async function openSocket(
+	port: number,
+	expectHost: string,
+	signal?: AbortSignal,
+	options: OpenSocketOptions = {},
+): Promise<CdpSocket> {
 	const deadline = Date.now() + LAUNCH_BUDGET_MS;
+	const validateUrl = options.validateUrl ?? validateFallbackUrl;
 	while (Date.now() < deadline) {
 		if (signal?.aborted) throw abortError();
 		try {
 			const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: combineTimeoutSignal(2000, signal) });
-			const targets = (await response.json()) as Array<{ type?: string; url?: string; webSocketDebuggerUrl?: string }>;
-			const pages = targets.filter((target) => target.type === "page" && target.webSocketDebuggerUrl);
-			const page = pages.find((target) => (target.url ?? "").includes(expectHost)) ?? pages[0];
-			if (page?.webSocketDebuggerUrl) {
-				const socket = await connect(page.webSocketDebuggerUrl, signal);
-				const onAbort = () => socket.close();
-				if (signal?.aborted) { socket.close(); throw abortError(); }
-				signal?.addEventListener("abort", onAbort, { once: true });
-				try {
-					await socket.send("Page.enable");
-					await socket.send("Runtime.enable");
-					return socket;
-				} catch (error) {
-					socket.close();
-					throw error;
-				} finally {
-					signal?.removeEventListener("abort", onAbort);
+			if (!response.ok) { await response.body?.cancel().catch(() => {}); }
+			else {
+				const targets = (await response.json()) as Array<{ type?: string; url?: string; webSocketDebuggerUrl?: string }>;
+				const pages = targets.filter((target) => {
+					if (target.type !== "page" || typeof target.webSocketDebuggerUrl !== "string") return false;
+					try {
+						validateScidbCdpWebSocketUrl(target.webSocketDebuggerUrl, port);
+						return true;
+					} catch {
+						return false;
+					}
+				});
+				const page = pages.find((target) => (target.url ?? "").includes(expectHost)) ?? pages[0];
+				if (page?.webSocketDebuggerUrl) {
+					const socket = await connectScidbCdp(page.webSocketDebuggerUrl, signal, port);
+					const onAbort = () => socket.close();
+					if (signal?.aborted) { socket.close(); throw abortError(); }
+					signal?.addEventListener("abort", onAbort, { once: true });
+					try {
+						await socket.send("Page.enable");
+						await socket.send("Runtime.enable");
+						await denyScidbDownloads(socket, signal);
+						const guard = await installScidbRequestGuard(socket, validateUrl);
+						const rawClose = socket.close;
+						socket.close = () => {
+							rawClose();
+							void guard.close().catch(() => {});
+						};
+						return socket;
+					} catch (error) {
+						socket.close();
+						throw error;
+					} finally {
+						signal?.removeEventListener("abort", onAbort);
+					}
 				}
 			}
 		} catch (error) {
@@ -167,70 +188,6 @@ export async function openSocket(port: number, expectHost: string, signal?: Abor
 		await sleep(POLL_MS, signal);
 	}
 	throw new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı kurulamadı.");
-}
-
-function connect(webSocketDebuggerUrl: string, signal?: AbortSignal): Promise<CdpSocket> {
-	if (signal?.aborted) return Promise.reject(abortError());
-	const { promise, resolve, reject } = Promise.withResolvers<CdpSocket>();
-	const socket = new WebSocket(webSocketDebuggerUrl);
-	const pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
-	let nextId = 0;
-	let opened = false;
-	let closed = false;
-	let closeReason = "Tarayıcı hata ayıklama bağlantısı kapandı.";
-	const isSocketClosed = (): boolean => closed || (typeof socket.readyState === "number" && socket.readyState >= 2);
-	const failPending = (message: string): void => {
-		if (!closed) closeReason = message;
-		closed = true;
-		const err = new ScidbBrowserError(message, { disconnected: true });
-		for (const entry of pending.values()) entry.reject(err);
-		pending.clear();
-	};
-	const closeSocket = (): void => {
-		failPending("Tarayıcı hata ayıklama bağlantısı kapatıldı.");
-		try { socket.close(); } catch {}
-	};
-	const cleanupHandshake = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
-	const onAbort = (): void => { cleanupHandshake(); closeSocket(); if (!opened) reject(abortError()); };
-	const timer = setTimeout(() => {
-		cleanupHandshake();
-		closeSocket();
-		reject(new ScidbBrowserError("Tarayıcı bağlantısı zaman aşımına uğradı.", { disconnected: true }));
-	}, 10_000);
-	timer.unref?.();
-	signal?.addEventListener("abort", onAbort, { once: true });
-	socket.onopen = () => {
-		opened = true;
-		cleanupHandshake();
-		resolve({
-			close: closeSocket,
-			isClosed: isSocketClosed,
-			send: (method: string, params: Record<string, unknown> = {}) => {
-				if (isSocketClosed()) return Promise.reject(new ScidbBrowserError(closeReason, { disconnected: true }));
-				const { promise: p, resolve: sendResolve, reject: sendReject } = Promise.withResolvers<Record<string, unknown>>();
-				const id = ++nextId;
-				pending.set(id, { resolve: sendResolve, reject: sendReject });
-				try { socket.send(JSON.stringify({ id, method, params })); } catch (error) {
-					pending.delete(id);
-					sendReject(new ScidbBrowserError(error instanceof Error ? error.message : String(error), { disconnected: true }));
-				}
-				return p;
-			},
-		});
-	};
-	socket.onerror = () => { cleanupHandshake(); if (!opened) reject(new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı açılamadı.", { disconnected: true })); failPending("Tarayıcı hata ayıklama bağlantısında hata oluştu."); };
-	socket.onclose = () => { cleanupHandshake(); if (!opened) reject(new ScidbBrowserError("Tarayıcı hata ayıklama bağlantısı kapandı.", { disconnected: true })); failPending("Tarayıcı hata ayıklama bağlantısı kapandı."); };
-	socket.onmessage = (event: MessageEvent) => {
-		let data: { error?: { message?: string }; id?: number; result?: Record<string, unknown> };
-		try { data = JSON.parse(String(event.data)) as typeof data; } catch { return; }
-		if (typeof data.id !== "number") return;
-		const entry = pending.get(data.id);
-		if (!entry) return;
-		pending.delete(data.id);
-		if (data.error) entry.reject(new ScidbBrowserError(data.error.message ?? "CDP hatası"));
-		else entry.resolve(data.result ?? {});
-	};
-	return promise;
 }
 
 type Session = { child?: ChildProcess; port: number; profile: string };
@@ -265,20 +222,11 @@ function installExitHooks(): void {
 	});
 }
 
-async function readBrowserWsUrl(port: number): Promise<string | undefined> {
-	try {
-		const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
-		if (!response.ok) { await response.body?.cancel().catch(() => {}); return undefined; }
-		const info = (await response.json()) as { webSocketDebuggerUrl?: unknown };
-		return typeof info.webSocketDebuggerUrl === "string" ? info.webSocketDebuggerUrl : undefined;
-	} catch { return undefined; }
-}
-
 async function closeSessionGracefully(target: Session): Promise<void> {
-	const wsUrl = await readBrowserWsUrl(target.port);
+	const wsUrl = await readValidatedBrowserWsUrl(target.port);
 	if (wsUrl) {
 		try {
-			const socket = await connect(wsUrl);
+			const socket = await connectScidbCdp(wsUrl, undefined, target.port);
 			try { await Promise.race([socket.send("Browser.close"), sleep(1500)]); } finally { socket.close(); }
 		} catch {}
 	}
@@ -313,11 +261,8 @@ function scheduleIdleClose(): void {
 	idleTimer.unref?.();
 }
 
-function readPort(portFile: string): number {
-	if (!existsSync(portFile)) return 0;
-	const port = Number.parseInt(readFileSync(portFile, "utf8").split("\n")[0] ?? "", 10);
-	return Number.isInteger(port) && port > 0 ? port : 0;
-}
+const readPort = (portFile: string): number =>
+	existsSync(portFile) ? parseDevToolsActivePort(readFileSync(portFile, "utf8")) : 0;
 
 // A fixed port is required: with --remote-debugging-port=0 the DDoS-Guard check
 // never completes, while the same browser on a fixed port passes it in seconds.
@@ -333,16 +278,7 @@ async function freePort(): Promise<number> {
 	return promise;
 }
 
-async function portAlive(port: number, signal?: AbortSignal): Promise<boolean> {
-	if (signal?.aborted) return false;
-	try {
-		const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: combineTimeoutSignal(1500, signal) });
-		await response.body?.cancel().catch(() => {});
-		return response.ok;
-	} catch {
-		return false;
-	}
-}
+const portAlive = (port: number, signal?: AbortSignal): Promise<boolean> => isValidatedPortAlive(port, signal);
 
 export type LaunchOptions = { headless?: boolean; forceNew?: boolean; visible?: boolean };
 
@@ -469,6 +405,7 @@ export type WaitForChallengeOptions = {
 	now?: () => number; sleepMs?: (ms: number) => Promise<void>; pollMs?: number;
 	readyBudgetMs?: number; networkErrorBudgetMs?: number; errorPageReloadDelayMs?: number;
 	maxErrorPageReloads?: number; useReloadFirst?: boolean; signal?: AbortSignal;
+	validateUrl?: ScidbUrlValidator;
 };
 
 // Navigates to `url` with transient transport retries. DDoS-Guard's automatic JS
@@ -503,9 +440,19 @@ export async function waitForChallenge(
 		await sleep(ms, waitSignal);
 		ensureActive();
 	};
-	const navigateToTarget = async (): Promise<string | undefined> => {
+	const validateUrl = options.validateUrl ?? validateFallbackUrl;
+	const ensureValidatedUrl = async (): Promise<string> => {
 		ensureActive();
-		const res = await socket.send("Page.navigate", { url });
+		const urlCheck = await validateUrl(url);
+		if (!urlCheck.ok) {
+			throw new ScidbBrowserError(`Güvensiz SciDB adresi reddedildi: ${urlCheck.reason}`, { networkBlocked: true });
+		}
+		ensureActive();
+		return urlCheck.url.toString();
+	};
+	const navigateToTarget = async (): Promise<string | undefined> => {
+		const safeUrl = await ensureValidatedUrl();
+		const res = await socket.send("Page.navigate", { url: safeUrl });
 		return scidbNavigationFailure(typeof res.errorText === "string" ? res.errorText : undefined);
 	};
 
@@ -513,6 +460,7 @@ export async function waitForChallenge(
 	const startedAt = now();
 	let failure: string | undefined;
 	if (options.useReloadFirst) {
+		await ensureValidatedUrl();
 		const res = await socket.send("Page.reload", { ignoreCache: false });
 		failure = scidbNavigationFailure(typeof res.errorText === "string" ? res.errorText : undefined);
 	} else {
@@ -678,8 +626,13 @@ export const setSciDbReadyHost = (host: string | undefined): void => { readyHost
 
 async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBrowserPage> {
 	if (callSignal?.aborted) throw abortError();
+	const initialCheck = await validateFallbackUrl(url);
+	if (!initialCheck.ok) {
+		throw new ScidbBrowserError(`Güvensiz SciDB adresi reddedildi: ${initialCheck.reason}`, { networkBlocked: true });
+	}
+	const safeUrl = initialCheck.url.toString();
 	const started = Date.now();
-	const targetHost = new URL(url).host;
+	const targetHost = initialCheck.url.host;
 	const { port } = await ensureSession({}, callSignal);
 	debug(`oturum hazır (${Date.now() - started}ms), port ${port}`);
 	const socket = await openSocket(port, targetHost, callSignal);
@@ -691,20 +644,25 @@ async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBro
 	callSignal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		if (readyHost !== targetHost) {
-			await waitForChallenge(socket, targetHost, url, { signal: callSignal });
+			await waitForChallenge(socket, targetHost, safeUrl, { signal: callSignal });
 			debug(`doğrulama geçildi (${Date.now() - started}ms)`);
 			readyHost = targetHost;
 		}
 		const expression = `(async () => {
 			try {
-				const response = await fetch(${JSON.stringify(url)}, { credentials: "include" });
+				const response = await fetch(${JSON.stringify(safeUrl)}, { credentials: "include" });
 				return { body: await response.text(), status: response.status, url: response.url };
 			} catch (error) {
-				return { body: String(error), status: 0, url: ${JSON.stringify(url)} };
+				return { body: String(error), status: 0, url: ${JSON.stringify(safeUrl)} };
 			}
 		})()`;
 		for (let attempt = 0; attempt <= SCIDB_INPAGE_FETCH_RETRIES; attempt += 1) {
 			if (callSignal?.aborted) throw abortError();
+			const fetchCheck = await validateFallbackUrl(safeUrl);
+			if (!fetchCheck.ok) {
+				readyHost = undefined;
+				throw new ScidbBrowserError(`Güvensiz SciDB adresi reddedildi: ${fetchCheck.reason}`, { networkBlocked: true });
+			}
 			let page: ScidbBrowserPage | undefined;
 			try {
 				page = await evaluate<ScidbBrowserPage | undefined>(socket, expression);
@@ -715,6 +673,13 @@ async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBro
 				}
 			}
 			const validShape = Boolean(page && typeof page.status === "number");
+			if (validShape && typeof page!.url === "string" && page!.url) {
+				const finalCheck = await validateFallbackUrl(page!.url);
+				if (!finalCheck.ok) {
+					readyHost = undefined;
+					throw new ScidbBrowserError(`Güvensiz yönlendirme adresi reddedildi: ${finalCheck.reason}`, { networkBlocked: true });
+				}
+			}
 			const isManualCheck = validShape && isScidbManualCheckPage(page!.status, page!.body);
 			const isChallenge = validShape && isScidbBrowserChallenge(page!.status, page!.body);
 			const isEmptyBody = validShape && page!.status !== 404 && page!.body.trim().length === 0;
@@ -739,7 +704,7 @@ async function readPage(url: string, callSignal?: AbortSignal): Promise<ScidbBro
 			readyHost = undefined;
 			if (attempt < SCIDB_INPAGE_FETCH_RETRIES) {
 				await sleep(350 * (attempt + 1), callSignal);
-				await waitForChallenge(socket, targetHost, url, { signal: callSignal });
+				await waitForChallenge(socket, targetHost, safeUrl, { signal: callSignal });
 				readyHost = targetHost;
 				continue;
 			}

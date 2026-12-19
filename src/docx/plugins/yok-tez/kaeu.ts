@@ -9,6 +9,7 @@ import {
 } from "docx";
 
 import { formatBibliography, normalizeCitationStyle, normalizeCslLocale } from "../../../../scripts/lib/research/csl-formatter.mjs";
+import { foldTurkish } from "../../../../scripts/lib/research/identity.mjs";
 import { postProcessDocxBuffer, validateDocxBuffer } from "../../ooxml.js";
 import { createSeqFieldRuns, sanitizeBookmarkId, type CrossReferenceTargets } from "../../ooxml-fields.js";
 import { runYokTezPreflight } from "../../preflight.js";
@@ -28,14 +29,14 @@ const NO_BORDERS = { top: NO_BORDER, bottom: NO_BORDER, left: NO_BORDER, right: 
 const ALL_NO_BORDERS = { ...NO_BORDERS, insideHorizontal: NO_BORDER, insideVertical: NO_BORDER } as const;
 const MONTHS_TR = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"] as const;
 const MONTHS_EN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] as const;
-const SKIP_SECTION_RE = /^(yönetici özeti|özet|öz|abstract|kaynakça|kaynaklar|program kontrolü|beyanlar|etik ve beyanlar|etik beyanı|etik kurul onayı|çıkar çatışması|yazar katkı oranı|telif formu)$/iu;
+const SKIP_SECTION_RE = /^(yonetici ozeti|ozet|oz|abstract|kaynakca|kaynaklar|program kontrolu|beyanlar|etik ve beyanlar|etik beyani|etik kurul onayi|cikar catismasi|yazar katki orani|telif formu)$/u;
 
 const CANONICAL_CHAPTERS: ReadonlyArray<{ num: number; title: string; re: RegExp }> = [
-	{ num: 1, title: "GİRİŞ", re: /^(?:1\.?\s*)?giriş$/iu },
-	{ num: 2, title: "GENEL BİLGİLER", re: /^(?:2\.?\s*)?genel\s+bilgiler$/iu },
-	{ num: 3, title: "GEREÇ VE YÖNTEM", re: /^(?:3\.?\s*)?(?:gereç\s+ve\s+yöntem|yöntem\s+ve\s+gereç)$/iu },
-	{ num: 4, title: "BULGULAR", re: /^(?:4\.?\s*)?bulgular$/iu },
-	{ num: 5, title: "TARTIŞMA VE SONUÇ", re: /^(?:5\.?\s*)?tartışma(?:\s+ve\s+sonuç)?$/iu },
+	{ num: 1, title: "GİRİŞ", re: /^(?:1\.?\s*)?giris$/u },
+	{ num: 2, title: "GENEL BİLGİLER", re: /^(?:2\.?\s*)?genel\s+bilgiler$/u },
+	{ num: 3, title: "GEREÇ VE YÖNTEM", re: /^(?:3\.?\s*)?(?:gerec\s+ve\s+yontem|yontem\s+ve\s+gerec)$/u },
+	{ num: 4, title: "BULGULAR", re: /^(?:4\.?\s*)?bulgular$/u },
+	{ num: 5, title: "TARTIŞMA VE SONUÇ", re: /^(?:5\.?\s*)?tartisma(?:\s+ve\s+sonuc)?$/u },
 ];
 
 interface KaeuMeta {
@@ -63,7 +64,6 @@ export interface ExportKaeuDocxOptions extends ExportYokTezDocxOptions {
 }
 
 type Align = (typeof AlignmentType)[keyof typeof AlignmentType];
-const foldI = (s: string) => s.trim().toLocaleLowerCase("tr-TR").replace(/ı/gu, "i");
 const upperUnlessPlaceholder = (s: string) => (s.startsWith("[") && s.endsWith("]") ? s : s.toLocaleUpperCase("tr-TR"));
 
 function run(
@@ -113,24 +113,33 @@ function coverLine(text: string, theme: YokTheme, opts: { size?: number; bold?: 
 
 function extractKaeuMeta(ir: DocxIr): KaeuMeta {
 	const m = ir.metadata ?? {};
+	const tm = ir.thesisMeta;
 	const now = new Date();
-	const monthTr = m.ay?.trim() || MONTHS_TR[now.getMonth()];
-	const monthEn = m.monthEn?.trim() || MONTHS_EN[now.getMonth()];
-	const year = m.yil?.trim() || m["yıl"]?.trim() || String(now.getFullYear());
+	const dateRaw = tm?.date?.trim() || "";
+	const isoDate = /^(\d{4})(?:-(\d{1,2})(?:-\d{1,2})?)?$/u.exec(dateRaw);
+	const parsedYear = isoDate?.[1];
+	const parsedMonthIdx = isoDate?.[2] ? Number.parseInt(isoDate[2], 10) - 1 : -1;
+	const validMonthIdx = parsedMonthIdx >= 0 && parsedMonthIdx < 12 ? parsedMonthIdx : -1;
+	const monthTr = m.ay?.trim() || (validMonthIdx >= 0 ? MONTHS_TR[validMonthIdx] : MONTHS_TR[now.getMonth()]);
+	const monthEn = m.monthEn?.trim() || (validMonthIdx >= 0 ? MONTHS_EN[validMonthIdx] : MONTHS_EN[now.getMonth()]);
+	const year = m.yil?.trim() || m["yıl"]?.trim() || parsedYear || String(now.getFullYear());
 	const titleTr = (ir.title || ir.slug || "Tez Çalışması").trim();
 	const titleUpper = titleTr.toLocaleUpperCase("tr-TR");
 	const titleEn = (m.titleEn ?? m["ingilizce başlık"] ?? titleUpper).trim().toLocaleUpperCase("tr-TR");
-	const rawAuthor = m.yazar?.trim() || "Adı SOYADI";
+	const rawAuthor = m.yazar?.trim() || tm?.author?.trim() || "Adı SOYADI";
 	const authorNoTitle = rawAuthor.replace(/^(?:(?:Prof\.|Doç\.|Dr\.|Öğr\.|Üyesi|Arş\.|Gör\.|Uzm\.|Yrd\.)\s+)+/iu, "").trim() || rawAuthor;
-	const advisor = m.danisman?.trim() || "Unvanı Adı SOYADI";
+	const advisor = m.danisman?.trim() || tm?.advisor?.trim() || "Unvanı Adı SOYADI";
 	const coAdvisor = (m.ikinciDanisman ?? m["ii. danışman"] ?? m["ikinci danışman"])?.trim() || null;
 	const rawKurum = m.kurum?.trim() || "";
-	const usableKurum = rawKurum && !/^(?:t\.?c\.?\s*)?kırşehir\s+ahi\s+evran\s+üniversitesi$/iu.test(rawKurum) ? rawKurum : "";
-	const institute = m.enstitu?.trim() || m["enstitü"]?.trim() || usableKurum || "[Enstitü Adı]";
+	const kurumParts = rawKurum.split(/\s*\/\s*/u).map((s) => s.trim()).filter(Boolean);
+	const isKaeuName = (s: string) => /^(?:t\.?c\.?\s*)?kirsehir\s+ahi\s+evran\s+universitesi$/u.test(foldTurkish(s));
+	const usableSingleKurum = kurumParts.length === 1 && !isKaeuName(kurumParts[0]) ? kurumParts[0] : "";
+	const institute = m.enstitu?.trim() || m["enstitü"]?.trim() || tm?.institute?.trim() || kurumParts[1] || usableSingleKurum || "[Enstitü Adı]";
 	const instituteEn = m.instituteEn?.trim() || m["ingilizce enstitü"]?.trim() || "[Institute Name]";
-	const department = (m.anabilimDali ?? m["anabilim dalı"] ?? m.bolum ?? m["bölüm"])?.trim() || "[Anabilim Dalı]";
+	const department = (m.anabilimDali ?? m["anabilim dalı"] ?? m.bolum ?? m["bölüm"])?.trim() || tm?.department?.trim() || kurumParts[2] || "[Anabilim Dalı]";
 	const departmentEn = (m.departmentEn ?? m["ingilizce anabilim dalı"])?.trim() || "[Department Name]";
-	const isPhd = /doktora|ph\.?d/iu.test(m.tezTuru ?? m["tez türü"] ?? "");
+	const degreeRaw = m.tezTuru?.trim() || m["tez türü"]?.trim() || tm?.degree?.trim() || m.derece?.trim() || "";
+	const isPhd = /doktora|ph\.?\s*d/u.test(foldTurkish(degreeRaw));
 	const bapNote = (m.bap ?? m.projeNo ?? m["proje no"] ?? m.fon)?.trim() || null;
 	return {
 		titleTr, titleUpper, titleEn, authorNoTitle, advisor, coAdvisor,
@@ -266,24 +275,24 @@ function buildUnnumberedFrontSection(ir: DocxIr, meta: KaeuMeta, theme: YokTheme
 }
 
 function classifySectionToChapter(title: string): number {
-	const t = foldI(title);
-	if (/^(?:1\.?\s*)?giriş|\bamaç\b|araştirma sorusu|problem durumu/iu.test(t)) return 1;
-	if (/kavramsal|kuramsal|genel\s+bilgi|literatür\s+özeti|arka\s+plan|teorik\s+çerçeve|tarihçe/iu.test(t)) return 2;
-	if (/yöntem|gereç|tarama\s+yöntem|protokol|prisma|kisayol|kapsam\s+tablosu|kimlik\s+ve\s+erişim|kalite\s+değerlendir|veri\s+toplama|dahil\s+etme/iu.test(t)) return 3;
-	if (/tartişma|sonuç\s+ve\s+öneri|sinirlilik|sinirlama|görüş\s+birliği|kanit\s+boşluk|hangi\s+yeni\s+kanit|açik\s+sorular|öneriler/iu.test(t)) return 5;
-	if (/bulgu|sentez|karşilaştir|kanit\s+durumu|çelişkili\s+kanit|grade|meta[-\s]?analiz/iu.test(t)) return 4;
+	const t = foldTurkish(title.trim());
+	if (/^(?:1\.?\s*)?giris|\bamac\b|arastirma sorusu|problem durumu/u.test(t)) return 1;
+	if (/kavramsal|kuramsal|genel\s+bilgi|literatur\s+ozeti|arka\s+plan|teorik\s+cerceve|tarihce/u.test(t)) return 2;
+	if (/yontem|gerec|tarama\s+yontem|protokol|prisma|kisayol|kapsam\s+tablosu|kimlik\s+ve\s+erisim|kalite\s+degerlendir|veri\s+toplama|dahil\s+etme/u.test(t)) return 3;
+	if (/tartisma|\bsonuc\b(?!\s+(?:listesi|tablosu)\b)|sinirlilik|sinirlama|gorus\s+birligi|kanit\s+bosluk|hangi\s+yeni\s+kanit|acik\s+sorular|oneriler/u.test(t)) return 5;
+	if (/bulgu|sentez|karsilastir|kanit\s+durumu|celiskili\s+kanit|grade|meta[-\s]?analiz/u.test(t)) return 4;
 	return 4;
 }
 
 function organizeIntoKaeuChapters(ir: DocxIr, outPath: string, workspace?: string) {
-	const bodySections = (ir.sections ?? []).filter((s) => !SKIP_SECTION_RE.test(s.title.trim()));
-	const matchedCanonicals = new Set(bodySections.map((s) => CANONICAL_CHAPTERS.find((c) => c.re.test(s.title.trim()))?.num).filter((n): n is number => Boolean(n)));
+	const bodySections = (ir.sections ?? []).filter((s) => !SKIP_SECTION_RE.test(foldTurkish(s.title.trim())));
+	const matchedCanonicals = new Set(bodySections.map((s) => CANONICAL_CHAPTERS.find((c) => c.re.test(foldTurkish(s.title.trim())))?.num).filter((n): n is number => Boolean(n)));
 	const chapters: KaeuChapterGroup[] = CANONICAL_CHAPTERS.map((c) => ({ num: c.num, title: c.title, directBlocks: [], subsections: [], figures: [] }));
 
 	if (matchedCanonicals.size >= 3) {
 		let cur = 1;
 		for (const sec of bodySections) {
-			const hit = CANONICAL_CHAPTERS.find((c) => c.re.test(sec.title.trim()));
+			const hit = CANONICAL_CHAPTERS.find((c) => c.re.test(foldTurkish(sec.title.trim())));
 			if (hit) { cur = hit.num; chapters[cur - 1].directBlocks.push(...sec.blocks); }
 			else if (sec.level === 1) { chapters.push({ num: chapters.length + 1, title: sec.title.trim().toLocaleUpperCase("tr-TR"), directBlocks: [...sec.blocks], subsections: [], figures: [] }); cur = chapters.length; }
 			else chapters[cur - 1].subsections.push(sec);
@@ -357,8 +366,8 @@ function organizeIntoKaeuChapters(ir: DocxIr, outPath: string, workspace?: strin
 	}
 
 	const targets: CrossReferenceTargets = {
-		tables: tableEntries.map((t) => ({ number: t.globalNumber, bookmarkId: t.bookmarkId })),
-		figures: figureEntries.map((f) => ({ number: f.globalNumber, bookmarkId: f.bookmarkId })),
+		tables: tableEntries.map((t) => ({ number: t.globalNumber, key: `${t.chapterNum}.${t.seq}`, bookmarkId: t.bookmarkId })),
+		figures: figureEntries.map((f) => ({ number: f.globalNumber, key: `${f.chapterNum}.${f.seq}`, bookmarkId: f.bookmarkId })),
 	};
 	return { chapters, tableEntries, figureEntries, tableEntryByBlock, figureEntryByBlock, targets };
 }

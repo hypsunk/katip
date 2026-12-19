@@ -3,8 +3,8 @@
 // Ham slash metni burada temiz bir slash'a dönüştürülür; koşu bağlamı
 // oturuma yazılır ve `before_agent_start` sistem istemine motor yönergesini ekler.
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -205,7 +205,7 @@ export function buildResearchDirective(
 }
 
 const STATE_PATH_PATTERN = /^outputs\/\.plans\/[a-z0-9][a-z0-9-]*\.state\.json$/u;
-const ENGINE_PATH_PATTERN = /^outputs\/\.drafts\/[a-z0-9][a-z0-9-]*-engine\//u;
+const ENGINE_PATH_PATTERN = /^outputs\/\.drafts\/[a-z0-9][a-z0-9-]*-engine(?:\/|$)/u;
 const CHANNEL_LEDGER_PATTERN = /^outputs\/\.drafts\/channel-ledger\.jsonl$/u;
 
 function toWorkspaceRelative(cwd: string, target: string): string | undefined {
@@ -213,6 +213,41 @@ function toWorkspaceRelative(cwd: string, target: string): string | undefined {
 	const rel = relative(cwd, absolute);
 	if (rel.startsWith("..") || isAbsolute(rel)) return undefined;
 	return rel.split("\\").join("/");
+}
+
+function canonicalWorkspaceRelative(cwd: string, target: string): string | undefined {
+	if (!existsSync(cwd)) return undefined;
+	try {
+		const realRoot = realpathSync.native(cwd);
+		let probe = isAbsolute(target) ? resolve(target) : resolve(cwd, target);
+		for (let hops = 0; hops < 8; hops += 1) {
+			if (existsSync(probe)) {
+				return toWorkspaceRelative(realRoot, realpathSync.native(probe));
+			}
+			let stat: ReturnType<typeof lstatSync> | null = null;
+			try {
+				stat = lstatSync(probe);
+			} catch {
+				stat = null;
+			}
+			if (stat?.isSymbolicLink()) {
+				const linkTarget = readlinkSync(probe);
+				probe = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(probe), linkTarget);
+				continue;
+			}
+			let current = dirname(probe);
+			while (!existsSync(current)) {
+				const parent = dirname(current);
+				if (parent === current) return undefined;
+				current = parent;
+			}
+			const canonical = resolve(realpathSync.native(current), relative(current, probe));
+			return toWorkspaceRelative(realRoot, canonical);
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function publishedTargetSlug(cwd: string, relativePath: string): string | undefined {
@@ -224,14 +259,7 @@ function publishedTargetSlug(cwd: string, relativePath: string): string | undefi
 	return final ? final[1] : undefined;
 }
 
-/**
- * Motorun canonical dosyalarına doğrudan write/edit yapılmasını engeller.
- * Bu bir işletim sistemi sandbox'ı değildir; kabuk komutlarına karşı güvenlik
- * iddiası taşımaz.
- */
-export function isBlockedCanonicalWrite(cwd: string, target: string): { blocked: true; reason: string } | { blocked: false } {
-	const relativePath = toWorkspaceRelative(cwd, target);
-	if (!relativePath) return { blocked: false };
+function checkCanonicalRelativePath(cwd: string, relativePath: string): { blocked: true; reason: string } | { blocked: false } {
 	// Windows ve macOS varsayılan dosya sistemleri büyük/küçük harf duyarsızdır.
 	const normalized = process.platform === "win32" || process.platform === "darwin" ? relativePath.toLowerCase() : relativePath;
 	if (STATE_PATH_PATTERN.test(normalized)) {
@@ -256,6 +284,24 @@ export function isBlockedCanonicalWrite(cwd: string, target: string): { blocked:
 				// Bozuk state yazmayı engellemez; motor kendi hatasını bildirir.
 			}
 		}
+	}
+	return { blocked: false };
+}
+
+/**
+ * Motorun canonical dosyalarına doğrudan write/edit yapılmasını engeller.
+ * Bu bir işletim sistemi sandbox'ı değildir; kabuk komutlarına karşı güvenlik
+ * iddiası taşımaz.
+ */
+export function isBlockedCanonicalWrite(cwd: string, target: string): { blocked: true; reason: string } | { blocked: false } {
+	const direct = toWorkspaceRelative(cwd, target);
+	const canonical = canonicalWorkspaceRelative(cwd, target);
+	const candidates = direct && canonical && canonical !== direct
+		? [direct, canonical]
+		: [direct ?? canonical].filter((value): value is string => Boolean(value));
+	for (const relativePath of candidates) {
+		const check = checkCanonicalRelativePath(cwd, relativePath);
+		if (check.blocked) return check;
 	}
 	return { blocked: false };
 }
@@ -421,6 +467,9 @@ export function registerResearchRun(pi: ExtensionAPI): void {
 					bindings.delete(key);
 					clearSessionResearchBinding(ctx.cwd);
 					binding = undefined;
+				} else {
+					binding = toBinding(live, binding.seedSlug);
+					bindings.set(key, binding);
 				}
 			} catch {
 				// Koşu silindiyse bağı bırak.

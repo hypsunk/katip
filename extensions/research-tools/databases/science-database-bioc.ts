@@ -13,7 +13,7 @@ const EUROPE_PMC_REST_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest";
 const USER_AGENT = "katip-science-database-search/1.0 (https://github.com/hypsunk/katip)";
 
 const DEFAULT_LIMIT = 5;
-const MAX_LIMIT = 50;
+const MAX_LIMIT = 100;
 const BATCH_CHUNK_SIZE = 20;
 const DEFAULT_ABSTRACT_CHARS = 2_000;
 const SECTION_SNIPPET_CHARS = 1_200;

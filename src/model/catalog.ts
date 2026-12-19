@@ -117,11 +117,11 @@ function exactResearchModel(spec: string, reason: string): ResearchModelPreferen
 
 const RESEARCH_MODEL_FAMILY_PREFERENCES: ResearchModelPreference[] = [
 	{
-		matches: (model) => model.provider === "anthropic" && /^claude-opus-\d+(?:-\d+)*$/i.test(model.id),
+		matches: (model) => model.provider === "anthropic" && /^claude-opus-\d+(?:[.-]\d+)*$/i.test(model.id),
 		reason: "yoğun kaynak kullanımlı araştırmalar için kimliği doğrulanmış en yeni Claude Opus modeli",
 	},
 	{
-		matches: (model) => model.provider === "anthropic" && /^claude-sonnet-\d+(?:-\d+)*$/i.test(model.id),
+		matches: (model) => model.provider === "anthropic" && /^claude-sonnet-\d+(?:[.-]\d+)*$/i.test(model.id),
 		reason: "yinelemeli araştırmalar için kimliği doğrulanmış en yeni Claude Sonnet modeli",
 	},
 	{
@@ -133,11 +133,11 @@ const RESEARCH_MODEL_FAMILY_PREFERENCES: ResearchModelPreference[] = [
 		reason: "OpenAI Codex üzerinden sunulan, kimliği doğrulanmış en yeni GPT modeli",
 	},
 	{
-		matches: (model) => model.provider === "opencode" && /^claude-opus-\d+(?:-\d+)*$/i.test(model.id),
+		matches: (model) => model.provider === "opencode" && /^claude-opus-\d+(?:[.-]\d+)*$/i.test(model.id),
 		reason: "yoğun kaynak kullanımlı araştırmalar için en yeni OpenCode Zen Claude Opus modeli",
 	},
 	{
-		matches: (model) => model.provider === "opencode" && /^claude-sonnet-\d+(?:-\d+)*$/i.test(model.id),
+		matches: (model) => model.provider === "opencode" && /^claude-sonnet-\d+(?:[.-]\d+)*$/i.test(model.id),
 		reason: "yinelemeli araştırmalar için en yeni OpenCode Zen Claude Sonnet modeli",
 	},
 	{
@@ -252,6 +252,8 @@ type ModelSortEntry<T extends ModelRecord> = {
 	family: string | undefined;
 	version: number[] | undefined;
 	qualityRank: number;
+	qualityBeforeVersion: boolean;
+	snapshotDate: number;
 	prefRank: number;
 	providerOrder: number;
 };
@@ -269,6 +271,8 @@ function buildModelSortEntry<T extends ModelRecord>(model: T, knownNonPro = fals
 		family: fam?.family,
 		version: fam?.version,
 		qualityRank: fam?.qualityRank ?? 0,
+		qualityBeforeVersion: fam?.qualityBeforeVersion ?? false,
+		snapshotDate: fam?.snapshotDate ?? 0,
 		prefRank: rank ?? Number.MAX_SAFE_INTEGER,
 		providerOrder: providerOrder ?? Number.MAX_SAFE_INTEGER,
 	};
@@ -278,21 +282,39 @@ function compareSortEntries<T extends ModelRecord>(left: ModelSortEntry<T>, righ
 	if (left.isPro !== right.isPro) {
 		return left.isPro ? 1 : -1;
 	}
-	if (left.family !== undefined && left.family === right.family) {
-		if (left.qualityRank !== right.qualityRank) {
+	if (left.prefRank !== right.prefRank) {
+		return left.prefRank - right.prefRank;
+	}
+	if (left.providerOrder !== right.providerOrder) {
+		return left.providerOrder - right.providerOrder;
+	}
+	if (left.model.provider !== right.model.provider) {
+		return left.model.provider < right.model.provider ? -1 : 1;
+	}
+	const leftHasFamily = left.family !== undefined;
+	const rightHasFamily = right.family !== undefined;
+	if (leftHasFamily !== rightHasFamily) {
+		return leftHasFamily ? -1 : 1;
+	}
+	if (leftHasFamily && rightHasFamily) {
+		if (left.family !== right.family) {
+			return left.family! < right.family! ? -1 : 1;
+		}
+		// Tier-ranked families (GPT, Gemini) prioritize tier ahead of version;
+		// Claude uses qualityRank only to put undated aliases before dated snapshots of the same version.
+		if (left.qualityBeforeVersion && left.qualityRank !== right.qualityRank) {
 			return left.qualityRank - right.qualityRank;
 		}
 		const versionComparison = compareVersionDesc(left.version!, right.version!);
 		if (versionComparison !== 0) {
 			return versionComparison;
 		}
-		return SPEC_COLLATOR.compare(left.spec, right.spec);
-	}
-	if (left.prefRank !== right.prefRank) {
-		return left.prefRank - right.prefRank;
-	}
-	if (left.providerOrder !== right.providerOrder) {
-		return left.providerOrder - right.providerOrder;
+		if (left.qualityRank !== right.qualityRank) {
+			return left.qualityRank - right.qualityRank;
+		}
+		if (left.snapshotDate !== right.snapshotDate) {
+			return right.snapshotDate - left.snapshotDate;
+		}
 	}
 	return SPEC_COLLATOR.compare(left.spec, right.spec);
 }
@@ -363,6 +385,8 @@ type CurrentFamilyPreference = {
 	family: string;
 	version: number[];
 	qualityRank: number;
+	qualityBeforeVersion: boolean;
+	snapshotDate: number;
 	reason: string;
 };
 
@@ -375,6 +399,8 @@ function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | 
 			family: `${model.provider}/claude-${family}`,
 			version: parsedVersion.version,
 			qualityRank: parsedVersion.qualityRank,
+			qualityBeforeVersion: false,
+			snapshotDate: parsedVersion.snapshotDate,
 			reason: family === "opus"
 				? "yoğun kaynak kullanımlı araştırmalar için kimliği doğrulanmış en yeni Claude Opus modeli"
 				: "yinelemeli araştırmalar için kimliği doğrulanmış en yeni Claude Sonnet modeli",
@@ -389,6 +415,8 @@ function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | 
 				family: `${model.provider}/gpt`,
 				version: openAi[1]!.split(".").map(Number),
 				qualityRank: openAiGptQualityRank(suffix),
+				qualityBeforeVersion: true,
+				snapshotDate: 0,
 				reason: model.provider === "openai"
 					? "araştırma sentezi için kimliği doğrulanmış en yeni OpenAI GPT modeli"
 					: "bu sağlayıcı üzerinden sunulan, kimliği doğrulanmış en yeni GPT modeli",
@@ -404,6 +432,8 @@ function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | 
 				family: "openrouter/openai-gpt",
 				version: openRouterOpenAi[1]!.split(".").map(Number),
 				qualityRank: openAiGptQualityRank(suffix),
+				qualityBeforeVersion: true,
+				snapshotDate: 0,
 				reason: "doğrudan OpenAI erişimi olmadığında en yeni OpenRouter OpenAI GPT alternatifi",
 			};
 		}
@@ -417,6 +447,8 @@ function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | 
 				family: `${model.provider}/gemini`,
 				version: google[1]!.split(".").map(Number),
 				qualityRank: geminiQualityRank(suffix),
+				qualityBeforeVersion: true,
+				snapshotDate: 0,
 				reason: "geniş kapsamlı araştırmalar için kimliği doğrulanmış en yeni Pro dışı Gemini modeli",
 			};
 		}
@@ -425,16 +457,17 @@ function currentFamilyPreference(model: ModelRecord): CurrentFamilyPreference | 
 	return undefined;
 }
 
-function parseClaudeVersion(rawVersion: string): { version: number[]; qualityRank: number } {
+function parseClaudeVersion(rawVersion: string): { version: number[]; qualityRank: number; snapshotDate: number } {
 	const rawParts = rawVersion.split(/[.-]/);
 	if (rawParts.length >= 2 && EIGHT_DIGIT_DATE_RE.test(rawParts[rawParts.length - 1]!)) {
 		const baseParts = rawParts.slice(0, -1).map(Number);
 		return {
 			version: baseParts.length === 1 ? [baseParts[0]!, 0] : baseParts,
 			qualityRank: 1,
+			snapshotDate: Number(rawParts[rawParts.length - 1]!),
 		};
 	}
-	return { version: rawParts.map(Number), qualityRank: 0 };
+	return { version: rawParts.map(Number), qualityRank: 0, snapshotDate: 0 };
 }
 
 function openAiGptQualityRank(suffix: string | undefined): number {
@@ -590,17 +623,7 @@ export function buildModelStatusSnapshotFromRecords(
 		const model = available[i]!;
 		const spec = modelSpec(model);
 		if (isProClassModelSpec(spec)) continue;
-		const fam = currentFamilyPreference(model);
-		nonProEntries.push({
-			model,
-			spec,
-			isPro: false,
-			family: fam?.family,
-			version: fam?.version,
-			qualityRank: fam?.qualityRank ?? 0,
-			prefRank: researchPreferenceRank(model) ?? Number.MAX_SAFE_INTEGER,
-			providerOrder: PROVIDER_SORT_INDEX.get(model.provider) ?? Number.MAX_SAFE_INTEGER,
-		});
+		nonProEntries.push(buildModelSortEntry(model, true));
 	}
 	const proClassAvailableCount = available.length - nonProEntries.length;
 	nonProEntries.sort(compareSortEntries);

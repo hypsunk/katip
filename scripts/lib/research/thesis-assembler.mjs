@@ -6,6 +6,7 @@ import { basename, join } from "node:path";
 import { checkDocumentConsistency } from "./consistency-check.mjs";
 import { formatBibliography, formatCitationCluster, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
 import { normalizeDoi, normalizeTitle } from "./identity.mjs";
+import { resolveIntegrityStatus } from "./inventory-biblio.mjs";
 import { collectPublishedLibraryRecords, formatReferenceEntry, readReferenceLibrary, resolveCitekeysInMarkdown, upsertRecordsToLibrary } from "./reference-library.mjs";
 import { normalizeResearchSlug, readRun } from "./store.mjs";
 import {
@@ -63,17 +64,6 @@ function validateThesisProfile(workspaceRoot, rawProfile) {
 		`Geçersiz tez profili "${trimmed}". Geçerli yerleşik profiller: ${BUILTIN_THESIS_PROFILES.join(", ")} (veya çalışma alanı içinde var olan bir .yml/.yaml/.json dosya yolu).${hint}`,
 	);
 }
-const INTEGRITY_RANK = { unknown: 0, unverified: 1, verified: 2, corrected: 3, concern: 4, not_found: 5, retracted: 6 };
-const cleanIntegrity = (v) => cleanOpt(v)?.toLowerCase();
-function pickIntegrity(existing, incoming) {
-	const cur = cleanIntegrity(existing);
-	const next = cleanIntegrity(incoming);
-	if (!next) return cur;
-	if (!cur) return next;
-	if (next === "unknown" && cur !== "unknown") return cur;
-	return (INTEGRITY_RANK[next] ?? 1) >= (INTEGRITY_RANK[cur] ?? 1) ? next : cur;
-}
-
 const cleanOpt = (v) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const wsPath = (workspaceRoot, target, label) => resolveWorkspacePath({ workspaceRoot, target, label });
 const fallbackTitle = (file) =>
@@ -244,7 +234,7 @@ function createGlobalSourceRegistry(enrichPool = []) {
 				cand.title = extra.title.trim();
 			}
 			for (const f of [...MERGE_FIELDS, "doi", "url"]) if (!cand[f] && extra[f]) cand[f] = extra[f];
-			cand.integrity = pickIntegrity(cand.integrity, extra.integrity);
+			cand.integrity = resolveIntegrityStatus(cand.integrity, extra.integrity);
 		}
 		const doi = normalizeDoi(cand.doi) ?? null;
 		const url = cleanOpt(cand.url) ?? (doi ? `https://doi.org/${doi}` : null);
@@ -257,7 +247,7 @@ function createGlobalSourceRegistry(enrichPool = []) {
 			if (!ex.url && url) ex.url = url;
 			if (Array.isArray(cand.authors) && cand.authors.length && (cand.fromLibrary || !ex.authors.length)) ex.authors = [...cand.authors];
 			for (const f of MERGE_FIELDS) if (cand[f] && (!ex[f] || (cand.fromLibrary && (f === "venue" || f === "year")))) ex[f] = cand[f];
-			ex.integrity = pickIntegrity(ex.integrity, cand.integrity) ?? "unknown";
+			ex.integrity = resolveIntegrityStatus(ex.integrity, cand.integrity) ?? "unknown";
 			if (cand.fromLibrary) {
 				ex.fromLibrary = true;
 				if (cleanOpt(cand.title)) ex.title = cand.title.trim();
@@ -273,7 +263,7 @@ function createGlobalSourceRegistry(enrichPool = []) {
 			venue: cleanOpt(cand.venue) ?? null, volume: cleanOpt(cand.volume) ?? null, issue: cleanOpt(cand.issue) ?? null,
 			pages: cleanOpt(cand.pages) ?? null, doi, url, pmid: cleanOpt(cand.pmid) ?? null, pmcid: cleanOpt(cand.pmcid) ?? null,
 			type: cleanOpt(cand.type) ?? null,
-			integrity: pickIntegrity(null, cand.integrity) ?? "unknown",
+			integrity: resolveIntegrityStatus(null, cand.integrity) ?? "unknown",
 			rawText: cleanOpt(cand.rawText) ?? null, fromLibrary: Boolean(cand.fromLibrary),
 		};
 		for (const f of OPTIONAL_PUB_FIELDS) {

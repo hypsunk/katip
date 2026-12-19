@@ -5,6 +5,7 @@ import { authorsMatch, canonicalizeCorpusAuthors, extractAuthorProfiles, unifyAu
 import { formatBibliography, formatCitationCluster, formatSingleReference, normalizeCitationStyle, normalizeCslLocale } from "./csl-formatter.mjs";
 import { allocateCitationKey } from "./export-scrape.mjs";
 import { areZenodoEquivalent, foldTurkish, isZenodoDoi, normalizeArxivId, normalizeDoi, normalizePmcid, normalizePmid, normalizeTitle } from "./identity.mjs";
+import { isRetractedIntegrity, normalizeIntegrityStatus, resolveIntegrityStatus } from "./inventory-biblio.mjs";
 import { enrichSourcesFromInventory } from "./inventory.mjs";
 import { formatApa7Citation } from "./render-scrape.mjs";
 import { ResearchError, readJsonFile, readTextFile, resolveWorkspacePath, resolveWorkspaceRoot, writeFileAtomicSync } from "./workspace.mjs";
@@ -24,7 +25,7 @@ const COMBINING = { '"': "\u0308", "'": "\u0301", "`": "\u0300", "^": "\u0302", 
 const SPECIAL_LETTERS = { i: "ı", ss: "ß", o: "ø", O: "Ø", l: "ł", L: "Ł", ae: "æ", AE: "Æ", oe: "œ", OE: "Œ", aa: "å", AA: "Å" };
 const MERGE_FIELDS = ["venue", "volume", "issue", "pages", "doi", "url", "pmid", "pmcid", "type", "abstract"];
 const OPTIONAL_PUB_FIELDS = ["publisher", "publisherPlace", "genre", "edition"];
-const INTEGRITY_RANK = { unknown: 0, unverified: 1, verified: 2, corrected: 3, concern: 4, not_found: 5, retracted: 6 };
+const SYNTHETIC_KEY_RE = /^ref-\d+$/iu;
 const CITEKEY_SEG_RE = /(?:^|\s)-?@([\p{L}\p{N}_](?:[\p{L}\p{N}_:./-]*[\p{L}\p{N}_])?)/u;
 const BIB_HEADING_RE = /^##\s+(?:Kaynakça|Kaynaklar)\b.*$/iu;
 const WS_COMMENT_RE = /(?:\s|%[^\n]*)*/yu;
@@ -112,19 +113,6 @@ function decodeRawId(value) {
 	return typeof value === "string" ? value.replace(/\\([&%_#{}])/gu, "$1").replace(/^\{+|\}+$/gu, "").replace(/\r?\n/gu, "").trim() || null : null;
 }
 
-function normalizeIntegrity(value) {
-	const cleaned = cleanString(value)?.toLowerCase();
-	return cleaned || undefined;
-}
-function pickMoreInformativeIntegrity(existing, incoming) {
-	const cur = normalizeIntegrity(existing);
-	const next = normalizeIntegrity(incoming);
-	if (!next) return cur;
-	if (!cur) return next;
-	if (next === "unknown" && cur !== "unknown") return cur;
-	return (INTEGRITY_RANK[next] ?? 1) >= (INTEGRITY_RANK[cur] ?? 1) ? next : cur;
-}
-
 function hasRichAuthorProfiles(profiles, explicit = false) {
 	return (
 		Array.isArray(profiles) &&
@@ -180,9 +168,11 @@ function canSkipAuthorProfileExtraction(raw, authors) {
 
 function buildEntry(raw) {
 	const url = cleanString(raw.url);
-	const doi = cleanString(raw.doi) ?? extractDoiFromUrl(url);
+	const rawDoi = cleanString(raw.doi) ?? extractDoiFromUrl(url);
+	const doi = rawDoi ? normalizeDoi(rawDoi) ?? rawDoi : null;
+	const arxivId = extractEntryArxivId({ arxivId: raw.arxivId, arxiv_id: raw.arxiv_id ?? raw.arxiv, doi, url });
 	const pmid = cleanString(raw.pmid), pmcid = cleanString(raw.pmcid);
-	const integrity = normalizeIntegrity(raw.integrity);
+	const integrity = normalizeIntegrityStatus(raw.integrity);
 	const publisher = cleanString(raw.publisher);
 	const publisherPlace = cleanString(raw.publisherPlace ?? raw["publisher-place"]);
 	const genre = cleanString(raw.genre);
@@ -211,7 +201,8 @@ function buildEntry(raw) {
 		...(publisherPlace ? { publisherPlace } : {}),
 		...(genre ? { genre } : {}),
 		...(edition ? { edition } : {}),
-		doi: doi ? normalizeDoi(doi) ?? doi : null, url,
+		doi, url,
+		...(arxivId ? { arxivId } : {}),
 		pmid: pmid ? normalizePmid(pmid) ?? pmid : null, pmcid: pmcid ? normalizePmcid(pmcid) ?? pmcid : null,
 		type: cleanString(raw.type), abstract: cleanString(raw.abstract), sourceFormat: raw.sourceFormat,
 		...(integrity ? { integrity } : {}),
@@ -367,6 +358,7 @@ export function parseBibtex(text) {
 			...(fields.edition ? { edition: decodeLatex(fields.edition) } : {}),
 			volume: fields.volume ? decodeLatex(fields.volume) : null, issue: issue ? decodeLatex(issue) : null,
 			pages: fields.pages ? decodeLatex(fields.pages) : null, doi: decodeRawId(fields.doi), url: decodeRawId(fields.url),
+			arxivId: decodeRawId(fields.arxivid ?? fields.arxiv_id ?? fields.arxiv),
 			pmid: decodeRawId(fields.pmid ?? fields.pubmed), pmcid: decodeRawId(fields.pmcid ?? fields.pmc),
 			type: entryType, abstract: fields.abstract ? decodeLatex(fields.abstract) : null,
 			integrity: fields.integrity ? decodeLatex(fields.integrity) : undefined, sourceFormat: "bibtex",
@@ -411,7 +403,7 @@ export function parseCslJson(input) {
 			genre: item.genre,
 			edition: item.edition,
 			volume: item.volume, issue: item.issue, pages: item.page ?? item.pages,
-			doi: item.DOI ?? item.doi, url: item.URL ?? item.url, pmid: item.PMID ?? item.pmid, pmcid: item.PMCID ?? item.pmcid,
+			doi: item.DOI ?? item.doi, url: item.URL ?? item.url, arxivId: item.arxivId ?? item.arxiv_id ?? item.arxiv, pmid: item.PMID ?? item.pmid, pmcid: item.PMCID ?? item.pmcid,
 			type: item.type, abstract: item.abstract, integrity: item.integrity, sourceFormat: "csl-json",
 		});
 	});
@@ -470,6 +462,8 @@ function extractEntryMeta(entry) {
 		doi,
 		isZenodo,
 		arxiv,
+		pmid: isObj ? normalizePmid(entry.pmid ?? entry.PMID) : undefined,
+		pmcid: isObj ? normalizePmcid(entry.pmcid ?? entry.PMCID) : undefined,
 		key: cleanString(entry?.citekey)?.toLowerCase(),
 		url: normalizeLibraryUrl(entry?.url),
 		title: normalizeTitle(entry?.title),
@@ -542,7 +536,16 @@ function createLibraryIndex(entries) {
 
 	for (let i = 0; i < entries.length; i += 1) indexAt(i, entries[i]);
 
+	const idsCompatibleWithoutDoi = (idx, candMeta) => {
+		const m = metas[idx];
+		if (m.arxiv && candMeta.arxiv && m.arxiv !== candMeta.arxiv) return false;
+		if (m.pmid && candMeta.pmid && m.pmid !== candMeta.pmid) return false;
+		if (m.pmcid && candMeta.pmcid && m.pmcid !== candMeta.pmcid) return false;
+		return true;
+	};
+
 	const compatible = (idx, candidate, candMeta) => {
+		if (!idsCompatibleWithoutDoi(idx, candMeta)) return false;
 		const m = metas[idx];
 		if (!m.doi || !candMeta.doi || m.doi === candMeta.doi) return true;
 		if (!m.isZenodo || !candMeta.isZenodo) return false;
@@ -557,14 +560,14 @@ function createLibraryIndex(entries) {
 			if (doiHits) {
 				for (let k = 0; k < doiHits.length; k += 1) {
 					const idx = doiHits[k];
-					if (metas[idx].doi === cand.doi) { best = idx; break; }
+					if (metas[idx].doi === cand.doi && compatible(idx, candidate, cand)) { best = idx; break; }
 				}
 			}
 			if (cand.isZenodo) {
 				for (let k = 0; k < zenodoIndices.length; k += 1) {
 					const idx = zenodoIndices[k];
 					if (best !== -1 && idx >= best) break;
-					if (metas[idx].isZenodo && areZenodoEquivalent(entries[idx], candidate)) { best = idx; break; }
+					if (metas[idx].isZenodo && idsCompatibleWithoutDoi(idx, cand) && areZenodoEquivalent(entries[idx], candidate)) { best = idx; break; }
 				}
 			}
 			if (best !== -1) return best;
@@ -578,12 +581,12 @@ function createLibraryIndex(entries) {
 				}
 			}
 		}
-		if (cand.key && cand.key !== "__pending__") {
+		if (cand.key && cand.key !== "__pending__" && !SYNTHETIC_KEY_RE.test(cand.key)) {
 			const hits = byKey.get(cand.key);
 			if (hits) {
 				for (let k = 0; k < hits.length; k += 1) {
 					const idx = hits[k];
-					if (metas[idx].key === cand.key) return idx;
+					if (metas[idx].key === cand.key && compatible(idx, candidate, cand)) return idx;
 				}
 			}
 		}
@@ -660,11 +663,13 @@ function mergeEntry(existing, incoming, now) {
 		year: existing.year ?? incoming.year ?? null,
 	};
 	for (const field of MERGE_FIELDS) merged[field] = existing[field] || incoming[field] || null;
+	const mergedArxivId = extractEntryArxivId(existing) ?? extractEntryArxivId(incoming);
+	if (mergedArxivId) merged.arxivId = mergedArxivId;
 	for (const field of OPTIONAL_PUB_FIELDS) {
 		const val = cleanString(existing[field]) ?? cleanString(incoming[field]);
 		if (val) merged[field] = val;
 	}
-	const integrity = pickMoreInformativeIntegrity(existing.integrity, incoming.integrity);
+	const integrity = resolveIntegrityStatus(existing.integrity, incoming.integrity);
 	if (integrity) merged.integrity = integrity;
 	merged.sourceFormat = existing.sourceFormat ?? incoming.sourceFormat ?? "manual";
 	merged.addedAt = existing.addedAt ?? now;
@@ -694,6 +699,7 @@ function normalizeLibraryRecord(raw) {
 		pages: raw.pages ?? raw.page,
 		doi: doiRaw,
 		url: resolvedUrl,
+		arxivId: raw.arxivId ?? raw.arxiv_id ?? raw.arxiv,
 		pmid: raw.pmid ?? raw.PMID,
 		pmcid: raw.pmcid ?? raw.PMCID,
 		type: raw.type,
@@ -716,7 +722,8 @@ function upsertEntriesIntoLibrary(workspaceRoot, libraryPath, items) {
 		const incoming = item.entry ?? item;
 		const idx = index.find(incoming);
 		if (idx === -1) {
-			const citekey = incoming.citekey ?? allocateCitationKey(incoming, usedKeys);
+			const rawCitekey = incoming.citekey;
+			const citekey = !rawCitekey || usedKeys.has(rawCitekey.toLowerCase()) ? allocateCitationKey(incoming, usedKeys) : rawCitekey;
 			usedKeys.add(citekey.toLowerCase());
 			const nextEntry = { ...incoming, citekey, addedAt: item.addedAt ?? incoming.addedAt ?? now };
 			const newIdx = entries.length;
@@ -782,7 +789,7 @@ function mapInventoryRecordForLibrary(record) {
 		...(cleanString(record.genre) ? { genre: cleanString(record.genre) } : {}),
 		...(cleanString(record.edition) ? { edition: cleanString(record.edition) } : {}),
 		volume: record.volume ?? null, issue: record.issue ?? null, pages: record.pages ?? null,
-		doi: record.doi, doiUrl: record.doiUrl, url: record.url, pmid: record.pmid, pmcid: record.pmcid,
+		doi: record.doi, doiUrl: record.doiUrl, url: record.url, ...(record.arxivId ? { arxivId: record.arxivId } : {}), pmid: record.pmid, pmcid: record.pmcid,
 		type: record.type ?? record.publicationTypes?.[0] ?? record.studyDesign ?? null, abstract: record.abstract, integrity: record.integrity,
 	};
 }
@@ -833,7 +840,7 @@ export function collectPublishedLibraryRecords(
 	const evidence = readLibraryCandidate(workspace, evidenceStep?.commitPath);
 	const draft = readLibraryCandidate(workspace, draftStep?.commitPath);
 	const validated = typeof verify?.claimsValidated === "string" ? readLibraryCandidate(workspace, verify.claimsValidated) : undefined;
-	const eligible = (record) => typeof record?.title === "string" && record.title.trim().length > 0 && record.integrity !== "retracted";
+	const eligible = (record) => typeof record?.title === "string" && record.title.trim().length > 0 && !isRetractedIntegrity(record.integrity);
 
 	const invPool = Array.isArray(inventory?.records) && inventory.records.length > 0
 		? inventory.records

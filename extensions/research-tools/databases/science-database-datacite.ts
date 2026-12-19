@@ -156,6 +156,59 @@ function doiPath(doi: string): string {
 	return doi.split("/").map((segment) => encodeURIComponent(segment)).join("/");
 }
 
+function wrapQueryForFilter(query: string): string {
+	const trimmed = query.trim();
+	const chars: string[] = [];
+	const openStack: number[] = [];
+	let inQuote = false;
+	let escaped = false;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		const ch = trimmed[i]!;
+		if (escaped) { escaped = false; chars.push(ch); continue; }
+		if (ch === "\\") { escaped = true; chars.push(ch); continue; }
+		if (ch === '"') { inQuote = !inQuote; chars.push(ch); continue; }
+		if (!inQuote) {
+			if (ch === "(") { openStack.push(chars.length); chars.push(ch); continue; }
+			if (ch === ")") {
+				if (openStack.length === 0) continue;
+				openStack.pop();
+			}
+		}
+		chars.push(ch);
+	}
+	if (inQuote) {
+		if (escaped) chars.push("\\");
+		chars.push('"');
+	}
+	while (openStack.length > 0) {
+		const idx = openStack.pop()!;
+		const hasContent = chars.slice(idx + 1).some((c) => !/\s/.test(c));
+		if (hasContent) chars.push(")");
+		else chars[idx] = "";
+	}
+	const balanced = chars.join("").trim();
+	if (balanced.startsWith("(") && balanced.endsWith(")")) {
+		let depth = 0;
+		let quoted = false;
+		let esc = false;
+		let outerWrapsAll = true;
+		for (let i = 0; i < balanced.length; i += 1) {
+			const ch = balanced[i]!;
+			if (esc) { esc = false; continue; }
+			if (ch === "\\") { esc = true; continue; }
+			if (ch === '"') { quoted = !quoted; continue; }
+			if (quoted) continue;
+			if (ch === "(") depth += 1;
+			else if (ch === ")") {
+				depth -= 1;
+				if ((depth === 0 && i < balanced.length - 1) || depth < 0) { outerWrapsAll = false; break; }
+			}
+		}
+		if (outerWrapsAll && depth === 0 && !quoted) return balanced;
+	}
+	return `(${balanced})`;
+}
+
 function escapeLuceneQuoted(value: string): string {
 	return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
@@ -564,7 +617,7 @@ export async function searchDataCite(params: DataCiteSearchParams): Promise<Reco
 	}
 	const queryParts: string[] = [];
 	if (parsed.searchText) {
-		queryParts.push(filterParts.length && /\bOR\b/i.test(parsed.searchText) ? `(${parsed.searchText})` : parsed.searchText);
+		queryParts.push(filterParts.length ? wrapQueryForFilter(parsed.searchText) : parsed.searchText);
 	}
 	queryParts.push(...filterParts);
 	if (queryParts.length) {

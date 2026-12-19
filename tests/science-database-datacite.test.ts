@@ -85,7 +85,7 @@ test("searchDataCite supports topic search, resource-type-id filtering, paginati
 	const url = requestedUrls[0]!;
 	assert.equal(url.origin + url.pathname, "https://api.datacite.org/dois");
 	assert.equal(url.searchParams.get("resource-type-id"), "dataset,software");
-	assert.equal(url.searchParams.get("query"), "climate anomalies AND publicationYear:[2020 TO 2024]");
+	assert.equal(url.searchParams.get("query"), "(climate anomalies) AND publicationYear:[2020 TO 2024]");
 	assert.equal(url.searchParams.get("page[size]"), "10");
 	assert.equal(url.searchParams.get("page[number]"), "2");
 	assert.equal(url.searchParams.get("sort"), "-published");

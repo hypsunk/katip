@@ -441,11 +441,12 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 			if (assessment.assessedCoverage === null) {
 				diagnostics.push(diagnostic("E_COVERAGE_MISSING", `/${label}/assessedCoverage`, `Değerlendirilmiş kayıt için kapsam oranı zorunlu: "${assessment.id}".`));
 			}
-			if (assessment.verdict !== null && (assessment.verdict === "supports" || assessment.verdict === "contradicts")) {
+			if (assessment.verdict !== null && (assessment.verdict === "supports" || assessment.verdict === "contradicts" || assessment.verdict === "does_not_address")) {
 				if (assessment.passageRefs.length === 0) {
-					diagnostics.push(
-						diagnostic("E_EVIDENCE_REQUIRED", `/${label}/passageRefs`, `"${assessment.id}" hükmü birebir doğrulanmış pasaj olmadan verilemez.`),
-					);
+					const emptyMessage = assessment.verdict === "does_not_address"
+						? `"${assessment.id}" kaydı incelenen kaynağın temsili pasajını göstermek zorunda; erişilememe veya ilgisiz snippet "ele almıyor" değildir.`
+						: `"${assessment.id}" hükmü birebir doğrulanmış pasaj olmadan verilemez.`;
+					diagnostics.push(diagnostic("E_EVIDENCE_REQUIRED", `/${label}/passageRefs`, emptyMessage));
 				}
 				for (const ref of assessment.passageRefs) {
 					const passageRecord = passages.get(ref);
@@ -473,27 +474,18 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 						diagnostic("E_RETRACTED_SUPPORT", `/${label}/verdict`, `Geri çekilmiş kaynak "${assessment.sourceId}" destek dayanağı olamaz.`),
 					);
 				}
-			}
-			if (assessment.verdict === "does_not_address") {
-				if (assessment.passageRefs.length === 0) {
-					diagnostics.push(
-						diagnostic(
-							"E_EVIDENCE_REQUIRED",
-							`/${label}/passageRefs`,
-							`"${assessment.id}" kaydı incelenen kaynağın temsili pasajını göstermek zorunda; erişilememe veya ilgisiz snippet "ele almıyor" değildir.`,
-						),
-					);
-				}
-				const snapshotScope = snapshotRecord?.record.scope;
-				const complete = snapshotRecord?.record.complete === true;
-				if (snapshotScope !== "full_text" || !complete) {
-					diagnostics.push(
-						diagnostic(
-							"E_INSUFFICIENT_SCOPE",
-							`/${label}/verdict`,
-							`"${assessment.id}" için kayıtlı tam metin (scope=full_text, complete=true) yok; "ele almıyor" hükmü verilemez. Ajan unassessable/null kaydı sunmalıdır.`,
-						),
-					);
+				if (assessment.verdict === "does_not_address") {
+					const snapshotScope = snapshotRecord?.record.scope;
+					const complete = snapshotRecord?.record.complete === true;
+					if (snapshotScope !== "full_text" || !complete) {
+						diagnostics.push(
+							diagnostic(
+								"E_INSUFFICIENT_SCOPE",
+								`/${label}/verdict`,
+								`"${assessment.id}" için kayıtlı tam metin (scope=full_text, complete=true) yok; "ele almıyor" hükmü verilemez. Ajan unassessable/null kaydı sunmalıdır.`,
+							),
+						);
+					}
 				}
 			}
 			if (assessment.verdict !== null && snapshotRecord?.record.scope === "snippet") {

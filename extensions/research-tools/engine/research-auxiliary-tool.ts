@@ -12,6 +12,7 @@ import {
 	type AuxiliaryDocKind,
 } from "../../../scripts/lib/research/index.mjs";
 import { appendSchemaHint } from "./research-engine-schemas.js";
+import { isBlockedCanonicalWrite } from "./research-run.js";
 
 export interface AuxiliaryRenderOutcome {
 	ok: boolean;
@@ -160,17 +161,29 @@ export function handleRenderAuxiliaryDoc(input: {
 			target: collisionFree.outRel,
 			label: "yardımcı araştırma çıktısı",
 		});
+		const targetBlock = isBlockedCanonicalWrite(input.workspaceRoot, target.absolute);
+		if (targetBlock.blocked) {
+			throw new ResearchError("E_CANONICAL_WRITE_BLOCKED", targetBlock.reason);
+		}
+		const provTarget = rendered.provenance && collisionFree.provRel
+			? resolveWorkspacePath({
+					workspaceRoot: input.workspaceRoot,
+					target: collisionFree.provRel,
+					label: "kaynak kökeni",
+				})
+			: null;
+		if (provTarget) {
+			const provBlock = isBlockedCanonicalWrite(input.workspaceRoot, provTarget.absolute);
+			if (provBlock.blocked) {
+				throw new ResearchError("E_CANONICAL_WRITE_BLOCKED", provBlock.reason);
+			}
+		}
 		writeFileAtomicSync(target.absolute, rendered.markdown);
 		const outputUri = pathToFileURL(target.absolute).href;
 
 		let provenancePath: string | null = null;
 		let provenanceUri: string | null = null;
-		if (rendered.provenance && collisionFree.provRel) {
-			const provTarget = resolveWorkspacePath({
-				workspaceRoot: input.workspaceRoot,
-				target: collisionFree.provRel,
-				label: "kaynak kökeni",
-			});
+		if (rendered.provenance && provTarget) {
 			writeFileAtomicSync(provTarget.absolute, rendered.provenance);
 			provenancePath = provTarget.relative;
 			provenanceUri = pathToFileURL(provTarget.absolute).href;
