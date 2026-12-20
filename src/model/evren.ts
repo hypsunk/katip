@@ -1,5 +1,7 @@
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+
 import { applyModelCapabilities, providerNeedsCapabilities } from "./models-json.js";
-import { createModelRuntime, getModelsJsonPath } from "./registry.js";
+import { getModelsJsonPath } from "./registry.js";
 
 export const EVREN_BASE_URL = "https://evren-llmapi.ssyz.org.tr/v1";
 
@@ -78,7 +80,12 @@ export async function refreshEvrenCapabilities(authPath: string, timeoutMs = 2_5
 
 	let apiKey: string | undefined;
 	try {
-		const runtime = await createModelRuntime(authPath);
+		// Skip registerMagpie() here: Pi's registerProvider() fires an unawaited refresh() reading models.json, which causes Windows EPERM on concurrent atomic renames.
+		const runtime = await ModelRuntime.create({
+			authPath,
+			modelsPath: modelsJsonPath,
+			allowModelNetwork: false,
+		});
 		apiKey = (await runtime.getAuth("evren"))?.auth.apiKey;
 	} catch {
 		return false;
@@ -92,5 +99,8 @@ export async function refreshEvrenCapabilities(authPath: string, timeoutMs = 2_5
 		// Offline or rate-limited launch: keep the saved catalog and try next time.
 		return false;
 	}
-	return applyModelCapabilities(modelsJsonPath, "evren", models);
+	return applyModelCapabilities(modelsJsonPath, "evren", models, {
+		onlyMissing: true,
+		expectedBaseUrl: EVREN_BASE_URL,
+	});
 }

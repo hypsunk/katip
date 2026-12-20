@@ -1,7 +1,7 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { parseJsonText } from "../config/json-file.js";
+import { parseJsonText, withFileLockSync, writeFileAtomicallySync } from "../config/json-file.js";
 
 const UNSAFE_PROVIDER_ID = /[./\\]/;
 
@@ -68,42 +68,43 @@ export function upsertProviderConfig(
 		return idCheck;
 	}
 
-	const loaded = readModelsJson(modelsJsonPath);
-	if (!loaded.ok) {
-		return loaded;
+	try {
+		mkdirSync(dirname(modelsJsonPath), { recursive: true });
+		return withFileLockSync(modelsJsonPath, () => {
+			const loaded = readModelsJson(modelsJsonPath);
+			if (!loaded.ok) {
+				return loaded;
+			}
+
+			const value: ModelsJson = loaded.value;
+			const providers: Record<string, Record<string, unknown>> = {
+				...(value.providers && typeof value.providers === "object" ? value.providers : {}),
+			};
+
+			const currentProvider =
+				providers[providerId] && typeof providers[providerId] === "object" ? providers[providerId] : {};
+
+			const nextProvider: Record<string, unknown> = { ...currentProvider };
+			if (patch.baseUrl !== undefined) nextProvider.baseUrl = patch.baseUrl;
+			if (patch.apiKey !== undefined) nextProvider.apiKey = patch.apiKey;
+			if (patch.api !== undefined) nextProvider.api = patch.api;
+			if (patch.authHeader !== undefined) nextProvider.authHeader = patch.authHeader;
+			if (patch.headers !== undefined) nextProvider.headers = patch.headers;
+			if (patch.models !== undefined) nextProvider.models = patch.models;
+
+			providers[providerId] = nextProvider;
+
+			return writeModelsJson(modelsJsonPath, { ...value, providers });
+		});
+	} catch (error) {
+		return { ok: false, error: `models.json yazılamadı: ${error instanceof Error ? error.message : String(error)}` };
 	}
-
-	const value: ModelsJson = loaded.value;
-	const providers: Record<string, Record<string, unknown>> = {
-		...(value.providers && typeof value.providers === "object" ? value.providers : {}),
-	};
-
-	const currentProvider =
-		providers[providerId] && typeof providers[providerId] === "object" ? providers[providerId] : {};
-
-	const nextProvider: Record<string, unknown> = { ...currentProvider };
-	if (patch.baseUrl !== undefined) nextProvider.baseUrl = patch.baseUrl;
-	if (patch.apiKey !== undefined) nextProvider.apiKey = patch.apiKey;
-	if (patch.api !== undefined) nextProvider.api = patch.api;
-	if (patch.authHeader !== undefined) nextProvider.authHeader = patch.authHeader;
-	if (patch.headers !== undefined) nextProvider.headers = patch.headers;
-	if (patch.models !== undefined) nextProvider.models = patch.models;
-
-	providers[providerId] = nextProvider;
-
-	return writeModelsJson(modelsJsonPath, { ...value, providers });
 }
 
 function writeModelsJson(modelsJsonPath: string, next: ModelsJson): { ok: true } | { ok: false; error: string } {
 	try {
-		mkdirSync(dirname(modelsJsonPath), { recursive: true });
-		writeFileSync(modelsJsonPath, JSON.stringify(next, null, 2) + "\n", "utf8");
-		// models.json can contain API keys/headers; default to user-only permissions.
-		try {
-			chmodSync(modelsJsonPath, 0o600);
-		} catch {
-			// ignore permission errors (best-effort)
-		}
+		// models.json can contain API keys/headers; enforce user-only permissions before rename.
+		writeFileAtomicallySync(modelsJsonPath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
 		return { ok: true };
 	} catch (error) {
 		return { ok: false, error: `models.json yazılamadı: ${error instanceof Error ? error.message : String(error)}` };
@@ -122,25 +123,37 @@ export function apiKeyReference(value: string): string {
 // LiteLLM or custom provider sent "LITELLM_MASTER_KEY" as its key. Returns the
 // providers it rewrote to $NAME.
 export function migrateBareEnvApiKeys(modelsJsonPath: string): string[] {
-	const read = readModelsJson(modelsJsonPath);
-	if (!read.ok || !read.value.providers) return [];
-	const providers = { ...(read.value.providers ?? {}) };
-	const migrated = Object.keys(providers).filter((id) => {
-		const apiKey = (providers[id] as { apiKey?: unknown } | undefined)?.apiKey;
-		return typeof apiKey === "string" && BARE_ENV_NAME.test(apiKey);
-	});
-	if (migrated.length === 0) return [];
-	for (const id of migrated) {
-		const provider = providers[id] as { apiKey: string };
-		providers[id] = { ...provider, apiKey: apiKeyReference(provider.apiKey) } as (typeof providers)[string];
+	if (!existsSync(modelsJsonPath)) return [];
+	try {
+		return withFileLockSync(modelsJsonPath, () => {
+			const read = readModelsJson(modelsJsonPath);
+			if (!read.ok || !read.value.providers) return [];
+			const providers = { ...(read.value.providers ?? {}) };
+			const migrated = Object.keys(providers).filter((id) => {
+				const apiKey = (providers[id] as { apiKey?: unknown } | undefined)?.apiKey;
+				return typeof apiKey === "string" && BARE_ENV_NAME.test(apiKey);
+			});
+			if (migrated.length === 0) return [];
+			for (const id of migrated) {
+				const provider = providers[id] as { apiKey: string };
+				providers[id] = { ...provider, apiKey: apiKeyReference(provider.apiKey) } as (typeof providers)[string];
+			}
+			return writeModelsJson(modelsJsonPath, { ...read.value, providers }).ok ? migrated : [];
+		});
+	} catch {
+		return [];
 	}
-	return writeModelsJson(modelsJsonPath, { ...read.value, providers }).ok ? migrated : [];
 }
 
 type ModelCapabilities = {
 	id: string;
 	reasoning?: boolean;
 	compat?: { supportsReasoningEffort?: boolean };
+};
+
+export type ApplyModelCapabilitiesOptions = {
+	onlyMissing?: boolean;
+	expectedBaseUrl?: string;
 };
 
 /**
@@ -161,32 +174,49 @@ export function applyModelCapabilities(
 	modelsJsonPath: string,
 	providerId: string,
 	capabilities: ModelCapabilities[],
+	options?: ApplyModelCapabilitiesOptions,
 ): boolean {
-	const read = readModelsJson(modelsJsonPath);
-	if (!read.ok) return false;
-	const provider = read.value.providers?.[providerId];
-	if (!provider || typeof provider !== "object") return false;
-	const models = (provider as { models?: unknown }).models;
-	if (!Array.isArray(models)) return false;
+	if (!existsSync(modelsJsonPath)) return false;
+	try {
+		return withFileLockSync(modelsJsonPath, () => {
+			const read = readModelsJson(modelsJsonPath);
+			if (!read.ok) return false;
+			const provider = read.value.providers?.[providerId];
+			if (!provider || typeof provider !== "object") return false;
+			if (
+				options?.expectedBaseUrl !== undefined &&
+				(provider as { baseUrl?: unknown }).baseUrl !== undefined &&
+				(provider as { baseUrl?: unknown }).baseUrl !== options.expectedBaseUrl
+			) {
+				return false;
+			}
+			const models = (provider as { models?: unknown }).models;
+			if (!Array.isArray(models)) return false;
 
-	const byId = new Map(capabilities.map((model) => [model.id, model]));
-	let changed = false;
-	const nextModels = models.map((model) => {
-		if (!model || typeof model !== "object") return model;
-		const entry = model as Record<string, unknown>;
-		const capability = typeof entry.id === "string" ? byId.get(entry.id) : undefined;
-		if (!capability || capability.reasoning === undefined) return model;
-		const compat = {
-			...(entry.compat && typeof entry.compat === "object" ? entry.compat : {}),
-			supportsReasoningEffort: capability.compat?.supportsReasoningEffort === true,
-		};
-		const next = { ...entry, reasoning: capability.reasoning, compat };
-		if (JSON.stringify(next) !== JSON.stringify(entry)) changed = true;
-		return next;
-	});
-	if (!changed) return false;
+			const byId = new Map(capabilities.map((model) => [model.id, model]));
+			let changed = false;
+			const nextModels = models.map((model) => {
+				if (!model || typeof model !== "object") return model;
+				const entry = model as Record<string, unknown>;
+				// Avoid overwriting capabilities updated concurrently during an async catalog fetch.
+				if (options?.onlyMissing && "reasoning" in entry) return model;
+				const capability = typeof entry.id === "string" ? byId.get(entry.id) : undefined;
+				if (!capability || capability.reasoning === undefined) return model;
+				const compat = {
+					...(entry.compat && typeof entry.compat === "object" ? entry.compat : {}),
+					supportsReasoningEffort: capability.compat?.supportsReasoningEffort === true,
+				};
+				const next = { ...entry, reasoning: capability.reasoning, compat };
+				if (JSON.stringify(next) !== JSON.stringify(entry)) changed = true;
+				return next;
+			});
+			if (!changed) return false;
 
-	const providers = { ...(read.value.providers ?? {}) };
-	providers[providerId] = { ...(provider as Record<string, unknown>), models: nextModels };
-	return writeModelsJson(modelsJsonPath, { ...read.value, providers }).ok;
+			const providers = { ...(read.value.providers ?? {}) };
+			providers[providerId] = { ...(provider as Record<string, unknown>), models: nextModels };
+			return writeModelsJson(modelsJsonPath, { ...read.value, providers }).ok;
+		});
+	} catch {
+		return false;
+	}
 }

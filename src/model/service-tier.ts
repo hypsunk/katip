@@ -1,7 +1,7 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { readJsonFile } from "../config/json-file.js";
+import { readJsonFile, updateJsonFileSync } from "../config/json-file.js";
 
 export const KATIP_SERVICE_TIERS = [
 	"auto",
@@ -38,15 +38,20 @@ export function getConfiguredServiceTier(settingsPath: string): KatipServiceTier
 }
 
 export function setConfiguredServiceTier(settingsPath: string, tier: KatipServiceTier | undefined): void {
-	const settings = readSettings(settingsPath);
-	if (tier) {
-		settings.serviceTier = tier;
-	} else {
-		delete settings.serviceTier;
-	}
-
 	mkdirSync(dirname(settingsPath), { recursive: true });
-	writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+	updateJsonFileSync(
+		settingsPath,
+		(current) => {
+			const next: Record<string, unknown> = { ...current };
+			if (tier) {
+				next.serviceTier = tier;
+			} else {
+				delete next.serviceTier;
+			}
+			return { next, result: undefined };
+		},
+		{ onInvalidJson: "empty" },
+	);
 }
 
 export function resolveActiveServiceTier(settingsPath: string): KatipServiceTier | undefined {
