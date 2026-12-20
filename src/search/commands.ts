@@ -2,8 +2,8 @@ import {
 	fetchContentSetupHint,
 	getPiWebAccessStatus,
 	PI_WEB_SEARCH_PROVIDERS,
-	savePiWebAccessConfig,
 	searchProviderKeyField,
+	updatePiWebAccessConfig,
 	type PiWebAccessConfig,
 	type PiWebSearchProvider,
 } from "../pi/web-access.js";
@@ -47,33 +47,40 @@ export function setSearchProvider(provider: string, apiKey?: string): void {
 		throw new Error(`${provider} API anahtarı almaz. Kullanım: katip ara ayarla ${provider}`);
 	}
 
-	const updates: Partial<Record<keyof PiWebAccessConfig, unknown>> = {
-		provider,
-		searchProvider: provider,
-		workflow: "none",
-		allowBrowserCookies: false,
-		route: undefined,
-	};
-	if (keyField && apiKey !== undefined) {
-		updates[keyField] = apiKey;
-	}
-	savePiWebAccessConfig(updates);
+	const merged = updatePiWebAccessConfig((current) => {
+		const next: PiWebAccessConfig = {
+			...current,
+			provider: provider as PiWebSearchProvider,
+			searchProvider: provider as PiWebSearchProvider,
+			workflow: "none",
+			allowBrowserCookies: false,
+		};
+		delete next.route;
+		if (keyField && apiKey !== undefined) {
+			next[keyField] = apiKey;
+		}
+		return { next, result: next };
+	});
 
-	const status = getPiWebAccessStatus();
+	const status = getPiWebAccessStatus(merged);
 	console.log(`Web arama sağlayıcısı ${status.routeLabel} olarak ayarlandı.`);
 	console.log(`Yapılandırma yolu: ${status.configPath}`);
 }
 
 export function clearSearchConfig(): void {
-	savePiWebAccessConfig({
-		provider: undefined,
-		searchProvider: undefined,
-		route: undefined,
-		workflow: "none",
-		allowBrowserCookies: false,
+	const merged = updatePiWebAccessConfig((current) => {
+		const next: PiWebAccessConfig = {
+			...current,
+			workflow: "none",
+			allowBrowserCookies: false,
+		};
+		delete next.provider;
+		delete next.searchProvider;
+		delete next.route;
+		return { next, result: next };
 	});
 
-	const status = getPiWebAccessStatus();
+	const status = getPiWebAccessStatus(merged);
 	console.log(`Web arama sağlayıcısı ${status.routeLabel} olarak sıfırlandı.`);
 	console.log(`Yapılandırma yolu: ${status.configPath}`);
 }

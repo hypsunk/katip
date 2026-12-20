@@ -1,7 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
 
-import { parseJsonText } from "../config/json-file.js";
+import { parseJsonText, updateJsonFileSync } from "../config/json-file.js";
 
 export interface KatipUiSettings {
 	splash: boolean;
@@ -15,32 +14,32 @@ export const DEFAULT_KATIP_UI_SETTINGS: Readonly<KatipUiSettings> = Object.freez
 	compactHeader: "auto",
 });
 
+function normalizeKatipUiSettings(raw: unknown): KatipUiSettings {
+	const ui = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { katipUi?: unknown }).katipUi : undefined;
+	const uiObj = ui && typeof ui === "object" && !Array.isArray(ui) ? (ui as Record<string, unknown>) : undefined;
+	const compact = uiObj?.compactHeader;
+	return {
+		splash: typeof uiObj?.splash === "boolean" ? uiObj.splash : DEFAULT_KATIP_UI_SETTINGS.splash,
+		animations: typeof uiObj?.animations === "boolean" ? uiObj.animations : DEFAULT_KATIP_UI_SETTINGS.animations,
+		compactHeader: compact === "always" || compact === "never" ? compact : "auto",
+	};
+}
+
 export function readKatipUiSettings(settingsPath: string): KatipUiSettings {
 	try {
-		const raw = parseJsonText(readFileSync(settingsPath, "utf8")) as { katipUi?: Record<string, unknown> };
-		const ui = raw && typeof raw === "object" && !Array.isArray(raw) ? raw.katipUi : undefined;
-		const compact = ui && typeof ui === "object" && !Array.isArray(ui) ? ui.compactHeader : undefined;
-		return {
-			splash: typeof ui?.splash === "boolean" ? ui.splash : DEFAULT_KATIP_UI_SETTINGS.splash,
-			animations: typeof ui?.animations === "boolean" ? ui.animations : DEFAULT_KATIP_UI_SETTINGS.animations,
-			compactHeader: compact === "always" || compact === "never" ? compact : "auto",
-		};
+		return normalizeKatipUiSettings(parseJsonText(readFileSync(settingsPath, "utf8")));
 	} catch {
 		return { ...DEFAULT_KATIP_UI_SETTINGS };
 	}
 }
 
 export function updateKatipUiSettings(settingsPath: string, patch: Partial<KatipUiSettings>): KatipUiSettings {
-	let parsed: Record<string, unknown> = {};
-	try {
-		const candidate = parseJsonText(readFileSync(settingsPath, "utf8"));
-		if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
-			parsed = candidate as Record<string, unknown>;
-		}
-	} catch {}
-	const next: KatipUiSettings = { ...readKatipUiSettings(settingsPath), ...patch };
-	parsed.katipUi = next;
-	mkdirSync(dirname(settingsPath), { recursive: true });
-	writeFileSync(settingsPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
-	return next;
+	return updateJsonFileSync(
+		settingsPath,
+		(current) => {
+			const next: KatipUiSettings = { ...normalizeKatipUiSettings(current), ...patch };
+			return { next: { ...current, katipUi: next }, result: next };
+		},
+		{ onInvalidJson: "empty" },
+	);
 }
