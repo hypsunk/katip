@@ -48,7 +48,7 @@ function existingPosixMode(targetPath: string): number | undefined {
 }
 
 function renameWithWinRetry(tempPath: string, targetPath: string): void {
-	const maxAttempts = process.platform === "win32" ? 5 : 1;
+	const maxAttempts = process.platform === "win32" ? 10 : 1;
 	for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
 		try {
 			renameSync(tempPath, targetPath);
@@ -60,7 +60,7 @@ function renameWithWinRetry(tempPath: string, targetPath: string): void {
 				(code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
 				attempt < maxAttempts - 1
 			) {
-				Atomics.wait(SLEEP_BUFFER, 0, 0, 10 * (attempt + 1));
+				Atomics.wait(SLEEP_BUFFER, 0, 0, Math.min(100, 15 * (attempt + 1)));
 				continue;
 			}
 			throw error;
