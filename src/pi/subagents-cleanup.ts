@@ -1,11 +1,19 @@
+import { randomBytes } from "node:crypto";
 import {
 	closeSync,
+	constants,
+	fstatSync,
+	linkSync,
 	lstatSync,
 	openSync,
 	readdirSync,
+	readlinkSync,
 	readSync,
+	renameSync,
 	rmdirSync,
-	rmSync,
+	symlinkSync,
+	unlinkSync,
+	type BigIntStats,
 } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -94,17 +102,43 @@ export function resolveSubagentsAsyncRunsDir(options: {
 	return join(tempBase, `pi-subagents-${resolveSubagentsTempScopeId(options)}`, "async-subagent-runs");
 }
 
-function isFileEmptyOrAllNull(filePath: string, size: number, maxBytes: number): boolean {
-	if (size === 0) return true;
-	if (size < 0 || size > maxBytes) return false;
+const OPEN_READ_NOFOLLOW = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+
+function lstatBigInt(filePath: string): BigIntStats | undefined {
+	try {
+		return lstatSync(filePath, { bigint: true });
+	} catch {
+		return undefined;
+	}
+}
+
+function sameInode(a: BigIntStats, b: BigIntStats): boolean {
+	return a.dev === b.dev && a.ino === b.ino;
+}
+
+function sameRenamedFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
+	// renameSync updates ctimeNs on POSIX and NTFS; match inode, size, and mtimeNs instead.
+	return sameInode(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs;
+}
+
+function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
+	return sameRenamedFileIdentity(a, b) && a.ctimeNs === b.ctimeNs;
+}
+
+function isFileEmptyOrAllNull(filePath: string, expected: BigIntStats, maxBytes: bigint): boolean {
+	if (expected.size < 0n || expected.size > maxBytes) return false;
+	const size = Number(expected.size);
 	let fd: number | undefined;
 	try {
-		fd = openSync(filePath, "r");
+		fd = openSync(filePath, OPEN_READ_NOFOLLOW);
+		const opened = fstatSync(fd, { bigint: true });
+		if (!opened.isFile() || !sameFileIdentity(opened, expected)) return false;
+		if (size === 0) return true;
 		const buffer = Buffer.allocUnsafe(Math.min(CHUNK_SIZE_BYTES, size));
 		let remaining = size;
 		while (remaining > 0) {
 			const bytesRead = readSync(fd, buffer, 0, Math.min(buffer.length, remaining), null);
-			if (bytesRead <= 0) break;
+			if (bytesRead <= 0) return false;
 			for (let i = 0; i < bytesRead; i += 1) {
 				if (buffer[i] !== 0) return false;
 			}
@@ -127,10 +161,12 @@ function isFileEmptyOrAllNull(filePath: string, size: number, maxBytes: number):
 function readSmallUtf8Prefix(filePath: string, maxBytes: number): string | undefined {
 	let fd: number | undefined;
 	try {
-		const stat = lstatSync(filePath);
-		if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0) return undefined;
-		fd = openSync(filePath, "r");
-		const buffer = Buffer.allocUnsafe(Math.min(maxBytes, stat.size));
+		const stat = lstatBigInt(filePath);
+		if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.size === 0n) return undefined;
+		fd = openSync(filePath, OPEN_READ_NOFOLLOW);
+		const opened = fstatSync(fd, { bigint: true });
+		if (!opened.isFile() || !sameFileIdentity(opened, stat)) return undefined;
+		const buffer = Buffer.allocUnsafe(Math.min(maxBytes, Number(opened.size)));
 		const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
 		if (bytesRead <= 0) return undefined;
 		return buffer.subarray(0, bytesRead).toString("utf8");
@@ -195,19 +231,108 @@ function isRealDirectory(dirPath: string): boolean {
 	}
 }
 
-function isRealFile(filePath: string): boolean {
-	try {
-		const stat = lstatSync(filePath);
-		return stat.isFile() && !stat.isSymbolicLink();
-	} catch {
-		return false;
-	}
-}
-
 function isSafeEntryName(name: string, rejectLeadingDot = false): boolean {
 	if (!name || name === "." || name === "..") return false;
 	if (rejectLeadingDot && name.startsWith(".")) return false;
 	return basename(name) === name && !name.includes("/") && !name.includes("\\");
+}
+
+function restoreQuarantinedEntry(quarantinePath: string, targetPath: string): void {
+	const current = lstatBigInt(quarantinePath);
+	if (!current) return;
+	try {
+		if (current.isSymbolicLink()) {
+			symlinkSync(readlinkSync(quarantinePath), targetPath);
+		} else {
+			linkSync(quarantinePath, targetPath);
+		}
+		unlinkSync(quarantinePath);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "EEXIST") {
+			// A newer entry already occupies targetPath; never clobber it, drop only the stale quarantine entry.
+			try {
+				unlinkSync(quarantinePath);
+			} catch {
+				// Ignore best-effort cleanup failure.
+			}
+			return;
+		}
+		// Fallback for platforms/filesystems where symlinkSync/linkSync fails (e.g., Windows without symlink privilege).
+		if (!lstatBigInt(targetPath)) {
+			try {
+				renameSync(quarantinePath, targetPath);
+			} catch {
+				// Leave quarantine entry intact rather than losing data.
+			}
+		}
+	}
+}
+
+function makeQuarantinePath(dir: string): string {
+	return join(dir, `.katip-cleanup-${process.pid}-${randomBytes(6).toString("hex")}`);
+}
+
+type MarkerSnapshot = {
+	asyncStat: BigIntStats;
+	activeStat: BigIntStats;
+	runStat: BigIntStats;
+	statusStat: BigIntStats;
+	markerStat: BigIntStats;
+};
+
+function inspectCorruptMarker(
+	asyncRunsDir: string,
+	activeDir: string,
+	runId: string,
+	nowMs: number,
+	minAgeMs: number,
+	unknownPidMinAgeMs: number,
+	maxStatusBytes: bigint,
+	isPidAlive: (pid: number) => boolean,
+	expected?: MarkerSnapshot,
+	quarantinedMarkerPath?: string,
+): MarkerSnapshot | undefined {
+	const asyncStat = lstatBigInt(asyncRunsDir);
+	if (!asyncStat || !asyncStat.isDirectory() || asyncStat.isSymbolicLink()) return undefined;
+	const activeStat = lstatBigInt(activeDir);
+	if (!activeStat || !activeStat.isDirectory() || activeStat.isSymbolicLink()) return undefined;
+	const runDir = join(asyncRunsDir, runId);
+	const statusPath = join(runDir, "status.json");
+	const markerPath = quarantinedMarkerPath ?? join(activeDir, runId);
+	const runStat = lstatBigInt(runDir);
+	if (!runStat || !runStat.isDirectory() || runStat.isSymbolicLink()) return undefined;
+	const statusStat = lstatBigInt(statusPath);
+	if (!statusStat || !statusStat.isFile() || statusStat.isSymbolicLink()) return undefined;
+	const markerStat = lstatBigInt(markerPath);
+	if (!markerStat || !markerStat.isFile() || markerStat.isSymbolicLink()) return undefined;
+
+	if (expected) {
+		if (
+			!sameInode(asyncStat, expected.asyncStat) ||
+			!sameInode(activeStat, expected.activeStat) ||
+			!sameInode(runStat, expected.runStat) ||
+			!sameFileIdentity(statusStat, expected.statusStat) ||
+			!(quarantinedMarkerPath ? sameRenamedFileIdentity(markerStat, expected.markerStat) : sameFileIdentity(markerStat, expected.markerStat))
+		) {
+			return undefined;
+		}
+	}
+
+	const statusAgeMs = nowMs - Number(statusStat.mtimeMs);
+	if (statusAgeMs < minAgeMs) return undefined;
+	if (!isFileEmptyOrAllNull(statusPath, statusStat, maxStatusBytes)) return undefined;
+
+	if (!hasObservedProcessTerminal(runDir)) {
+		const runnerPid = readRunnerPidFromEvents(runDir);
+		if (runnerPid !== undefined) {
+			if (isPidAlive(runnerPid)) return undefined;
+		} else if (statusAgeMs < unknownPidMinAgeMs || nowMs - Number(markerStat.mtimeMs) < unknownPidMinAgeMs) {
+			return undefined;
+		}
+	}
+
+	return { asyncStat, activeStat, runStat, statusStat, markerStat };
 }
 
 function releaseToolCallAliases(activeDir: string, runId: string): void {
@@ -222,11 +347,20 @@ function releaseToolCallAliases(activeDir: string, runId: string): void {
 	for (const entry of entries) {
 		if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeEntryName(entry.name)) continue;
 		const aliasDir = join(root, entry.name);
-		if (!isRealDirectory(aliasDir)) continue;
+		const aliasDirStat = lstatBigInt(aliasDir);
+		if (!aliasDirStat || !aliasDirStat.isDirectory() || aliasDirStat.isSymbolicLink()) continue;
 		const aliasPath = join(aliasDir, runId);
-		if (!isRealFile(aliasPath)) continue;
+		const aliasStat = lstatBigInt(aliasPath);
+		if (!aliasStat || !aliasStat.isFile() || aliasStat.isSymbolicLink()) continue;
+		const quarantinePath = makeQuarantinePath(aliasDir);
 		try {
-			rmSync(aliasPath, { force: true });
+			renameSync(aliasPath, quarantinePath);
+			const movedStat = lstatBigInt(quarantinePath);
+			if (!movedStat || !movedStat.isFile() || movedStat.isSymbolicLink() || !sameRenamedFileIdentity(movedStat, aliasStat)) {
+				restoreQuarantinedEntry(quarantinePath, aliasPath);
+				continue;
+			}
+			unlinkSync(quarantinePath);
 			let current = aliasDir;
 			while (current !== root && current.startsWith(`${root}${sep}`)) {
 				if (!isRealDirectory(current)) break;
@@ -270,10 +404,10 @@ export function releaseCorruptAllNullSubagentMarkers(
 		if (!isRealDirectory(asyncRunsDir)) return released;
 		const activeDir = join(asyncRunsDir, ACTIVE_RUN_INDEX_DIR);
 		if (!isRealDirectory(activeDir)) return released;
-		const nowMs = (options.now ?? Date.now)();
+		const now = options.now ?? Date.now;
 		const minAgeMs = options.minAgeMs ?? DEFAULT_MIN_AGE_MS;
 		const unknownPidMinAgeMs = options.unknownPidMinAgeMs ?? DEFAULT_UNKNOWN_PID_MIN_AGE_MS;
-		const maxStatusBytes = options.maxStatusBytes ?? MAX_STATUS_SCAN_BYTES;
+		const maxStatusBytes = BigInt(Math.max(0, Math.floor(options.maxStatusBytes ?? MAX_STATUS_SCAN_BYTES)));
 		const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
 
 		let entries;
@@ -288,32 +422,56 @@ export function releaseCorruptAllNullSubagentMarkers(
 			const runId = entry.name;
 			if (!isSafeEntryName(runId, true)) continue;
 			const markerPath = join(activeDir, runId);
-			const runDir = join(asyncRunsDir, runId);
-			const statusPath = join(runDir, "status.json");
 			try {
-				const runStat = lstatSync(runDir);
-				if (!runStat.isDirectory() || runStat.isSymbolicLink()) continue;
-				const statusStat = lstatSync(statusPath);
-				if (!statusStat.isFile() || statusStat.isSymbolicLink()) continue;
-				const statusAgeMs = nowMs - statusStat.mtimeMs;
-				if (statusAgeMs < minAgeMs) continue;
-				if (!isFileEmptyOrAllNull(statusPath, statusStat.size, maxStatusBytes)) continue;
+				const initial = inspectCorruptMarker(
+					asyncRunsDir,
+					activeDir,
+					runId,
+					now(),
+					minAgeMs,
+					unknownPidMinAgeMs,
+					maxStatusBytes,
+					isPidAlive,
+				);
+				if (!initial) continue;
 
-				if (!hasObservedProcessTerminal(runDir)) {
-					const runnerPid = readRunnerPidFromEvents(runDir);
-					if (runnerPid !== undefined) {
-						if (isPidAlive(runnerPid)) continue;
-					} else {
-						const markerStat = lstatSync(markerPath);
-						if (!markerStat.isFile() || markerStat.isSymbolicLink()) continue;
-						if (statusAgeMs < unknownPidMinAgeMs || nowMs - markerStat.mtimeMs < unknownPidMinAgeMs) {
-							continue;
-						}
-					}
+				// Re-check identity before renaming so mutations inside isPidAlive never disturb the marker.
+				if (
+					!inspectCorruptMarker(
+						asyncRunsDir,
+						activeDir,
+						runId,
+						now(),
+						minAgeMs,
+						unknownPidMinAgeMs,
+						maxStatusBytes,
+						isPidAlive,
+						initial,
+					)
+				) {
+					continue;
 				}
 
-				if (!isRealFile(markerPath)) continue;
-				rmSync(markerPath, { force: true });
+				const quarantinePath = makeQuarantinePath(activeDir);
+				renameSync(markerPath, quarantinePath);
+				// Re-verify quarantined inode, status.json, and liveness; restore if swapped or revived mid-race.
+				const verified = inspectCorruptMarker(
+					asyncRunsDir,
+					activeDir,
+					runId,
+					now(),
+					minAgeMs,
+					unknownPidMinAgeMs,
+					maxStatusBytes,
+					isPidAlive,
+					initial,
+					quarantinePath,
+				);
+				if (!verified || lstatBigInt(markerPath)) {
+					restoreQuarantinedEntry(quarantinePath, markerPath);
+					continue;
+				}
+				unlinkSync(quarantinePath);
 				releaseToolCallAliases(activeDir, runId);
 				released.push(runId);
 			} catch {

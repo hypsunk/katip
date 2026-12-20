@@ -34,6 +34,7 @@ export interface ExportDergiparkDocxOptions {
 	appRoot: string;
 	blindReview?: boolean;
 	preflight?: boolean;
+	preflightStrict?: boolean;
 	citationStyle?: string;
 	locale?: string;
 	profile?: DocxProfile;
@@ -144,6 +145,7 @@ export async function exportDergiparkDocx({
 	appRoot,
 	blindReview = false,
 	preflight = false,
+	preflightStrict = false,
 	citationStyle,
 	locale,
 	profile,
@@ -158,9 +160,35 @@ export async function exportDergiparkDocx({
 
 	const activeLocale = normalizeCslLocale(locale ?? ir.locale ?? "tr-TR");
 	const preflightReport: DergiparkPreflightReport | undefined =
-		preflight || blindReview ? runDergiparkPreflight(ir, { blindReview }) : undefined;
+		preflight || blindReview || preflightStrict ? runDergiparkPreflight(ir, { blindReview }) : undefined;
 
 	const resolvedOutPath = resolve(outPath);
+	// Block before creating directories, spawning Python, or writing any DOCX/PNG artifacts.
+	if (preflightStrict && preflightReport && !preflightReport.ok) {
+		const warningsList = [...new Set([...preflightReport.errors, ...preflightReport.warnings])];
+		return {
+			pluginId: "dergipark",
+			outputPath: resolvedOutPath,
+			engine: "python-docx",
+			...(profile ? { profileId: profile.id } : {}),
+			...(citationStyle ?? ir.citationStyle ? { citationStyle: citationStyle ?? ir.citationStyle } : {}),
+			validation: {
+				ok: false,
+				sizeBytes: 0,
+				hasUpdateFields: false,
+				turkishCharsPresent: false,
+				tableCount: 0,
+				headingCount: 0,
+				imageCount: 0,
+				landscapeSections: 0,
+				pageNumberFormats: [],
+				errors: [...preflightReport.errors],
+			},
+			auxiliaryFiles: [],
+			preflight: preflightReport,
+			...(warningsList.length > 0 ? { warnings: warningsList } : {}),
+		};
+	}
 	const resolvedPrismaPath = resolve(prismaImgPath);
 	const prismaPresent = hasPrismaCounts(ir.prisma);
 	mkdirSync(dirname(resolvedOutPath), { recursive: true });

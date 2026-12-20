@@ -333,6 +333,28 @@ test("BUG-CLI-1: releaseCorruptAllNullSubagentMarkers releases only dead empty/a
 	assert.equal(existsSync(victimFile) && existsSync(join(j2Root, ".active-runs", "tool-calls", "link-alias", "run-j")), true);
 });
 
+test("releaseCorruptAllNullSubagentMarkers aborts on mid-check status revival, PID revival, or marker swap", (t) => {
+	const root = makeTempDir(t, "katip-subagents-toctou-"), nowMs = Date.now(), oldTime = new Date(nowMs - 120_000);
+	const setup = (name: string) => {
+		const asyncDir = join(root, name), activeDir = join(asyncDir, ".active-runs"), runDir = join(asyncDir, "run-1");
+		mkdirSync(activeDir, { recursive: true }); mkdirSync(runDir, { recursive: true });
+		const statusPath = join(runDir, "status.json"), markerPath = join(activeDir, "run-1");
+		writeFileSync(statusPath, Buffer.alloc(64, 0)); utimesSync(statusPath, oldTime, oldTime);
+		writeFileSync(join(runDir, "events.jsonl"), JSON.stringify({ type: "subagent.run.started", pid: 44444 }) + "\n", "utf8");
+		writeFileSync(markerPath, ""); utimesSync(markerPath, oldTime, oldTime);
+		return { asyncDir, statusPath, markerPath };
+	};
+	const s1 = setup("status-revived"); let c1 = 0;
+	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: s1.asyncDir, now: () => nowMs, isPidAlive: () => { if (++c1 === 1) writeFileSync(s1.statusPath, '{"state":"running"}'); return false; } }), []);
+	assert.equal(existsSync(s1.markerPath), true);
+	const s2 = setup("pid-revived"); let c2 = 0;
+	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: s2.asyncDir, now: () => nowMs, isPidAlive: () => ++c2 >= 2 }), []);
+	assert.equal(existsSync(s2.markerPath), true);
+	const s3 = setup("post-quarantine-revived"); let c3 = 0;
+	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: s3.asyncDir, now: () => nowMs, isPidAlive: () => { if (++c3 === 3) { writeFileSync(s3.statusPath, '{"state":"running"}'); return true; } return false; } }), []);
+	assert.equal(existsSync(s3.markerPath), true);
+});
+
 // ---------------------------------------------------------------------------
 // BUG-CLI-2 / BUG-E2E-2: check-pi-rpc.mjs isolates TEMP & PI_SUBAGENTS_TEMP_ROOT
 // ---------------------------------------------------------------------------

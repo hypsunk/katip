@@ -1,8 +1,7 @@
 import { execFile, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { parseJsonText, readJsonFile } from "../config/json-file.js";
+import { parseJsonText, readJsonFile, updateJsonFileSync, withFileLockSync, writeFileAtomicallySync } from "../config/json-file.js";
 import { getKatipAgentDir, getKatipHome } from "../config/paths.js";
 import { findWindowsPython } from "./runtime.js";
 
@@ -113,27 +112,33 @@ export function loadPiWebAccessConfig(configPath = getPiWebSearchConfigPath()): 
 	}
 }
 
+export function updatePiWebAccessConfig<T>(
+	updater: (current: PiWebAccessConfig) => { next?: PiWebAccessConfig; result: T },
+	configPath = getPiWebSearchConfigPath(),
+): T {
+	// web-search.json can contain provider API keys; enforce user-only permissions before rename.
+	return updateJsonFileSync(
+		configPath,
+		(current) => updater(current as PiWebAccessConfig),
+		{ onInvalidJson: "empty", mode: 0o600 },
+	);
+}
+
 export function savePiWebAccessConfig(
 	updates: Partial<Record<keyof PiWebAccessConfig, unknown>>,
 	configPath = getPiWebSearchConfigPath(),
 ): void {
-	const merged: Record<string, unknown> = { ...loadPiWebAccessConfig(configPath) };
-	for (const [key, value] of Object.entries(updates)) {
-		if (value === undefined) {
-			delete merged[key];
-		} else {
-			merged[key] = value;
+	updatePiWebAccessConfig((current) => {
+		const merged: PiWebAccessConfig = { ...current };
+		for (const [key, value] of Object.entries(updates)) {
+			if (value === undefined) {
+				delete merged[key];
+			} else {
+				merged[key] = value;
+			}
 		}
-	}
-
-	mkdirSync(dirname(configPath), { recursive: true });
-	writeFileSync(configPath, JSON.stringify(merged, null, 2) + "\n", "utf8");
-	// web-search.json can contain provider API keys; default to user-only permissions.
-	try {
-		chmodSync(configPath, 0o600);
-	} catch {
-		// ignore permission errors (best-effort)
-	}
+		return { next: merged, result: undefined };
+	}, configPath);
 }
 
 /**
@@ -192,47 +197,38 @@ export function savePiWebAccessCredentialReferences(
 	const entries = Object.entries(updates);
 	if (entries.length === 0) return true;
 	if (expectedSource === undefined) return false;
-
-	let current: string;
-	try {
-		current = readFileSync(configPath, "utf8");
-	} catch {
-		return false;
-	}
-	if (current !== expectedSource) return false;
-
-	let parsed: unknown;
-	try {
-		parsed = parseJsonText(current);
-	} catch {
-		return false;
-	}
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-
-	const merged: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
-	for (const [field, reference] of entries) {
+	for (const [, reference] of entries) {
 		if (!/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(reference)) return false;
-		merged[field] = reference;
 	}
 
-	const directory = dirname(configPath);
-	const temp = resolve(directory, `.web-search.${process.pid}.${randomUUID()}.tmp`);
 	try {
-		mkdirSync(directory, { recursive: true });
-		writeFileSync(temp, JSON.stringify(merged, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-		try {
-			chmodSync(temp, 0o600);
-		} catch {
-			// Windows has no POSIX mode bits; the file is still user-owned.
-		}
-		renameSync(temp, configPath);
-		return true;
+		// Hold the config lock across CAS verification and atomic replace so stale writers reject.
+		return withFileLockSync(configPath, () => {
+			let current: string;
+			try {
+				current = readFileSync(configPath, "utf8");
+			} catch {
+				return false;
+			}
+			if (current !== expectedSource) return false;
+
+			let parsed: unknown;
+			try {
+				parsed = parseJsonText(current);
+			} catch {
+				return false;
+			}
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+
+			const merged: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
+			for (const [field, reference] of entries) {
+				merged[field] = reference;
+			}
+
+			writeFileAtomicallySync(configPath, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+			return true;
+		});
 	} catch {
-		try {
-			rmSync(temp, { force: true });
-		} catch {
-			// The temp file is already gone or unreachable.
-		}
 		return false;
 	}
 }

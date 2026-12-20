@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 
 import {
 	appendWorkflowFlagPositionals,
+	hasValidModelAfterSetup,
 	resolveAlphaPassthroughArgs,
 	resolveInitialPrompt,
 	resolvePiPromptOptions,
@@ -703,6 +704,22 @@ test("shouldRunInteractiveSetup skips onboarding for explicit model overrides or
 
 	assert.equal(await shouldRunInteractiveSetup(asModelSpec(openAiModel), undefined, true, authPath), false);
 	assert.equal(await shouldRunInteractiveSetup(undefined, undefined, false, authPath), false);
+});
+
+test("hasValidModelAfterSetup rejects saved unauthenticated or Pro-class models and honors thinking suffixes", async () => {
+	const unauthPath = createAuthPath({});
+	const settingsPath = join(dirname(unauthPath), "settings.json");
+	writeFileSync(settingsPath, JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.4" }), "utf8");
+	assert.equal(await hasValidModelAfterSetup(settingsPath, unauthPath), false);
+	const authPath = createAuthPath({ openai: { type: "api_key", key: "openai-test-key" } });
+	const openAiModel = await getOpenAiGptModel(authPath);
+	writeFileSync(settingsPath, JSON.stringify({ defaultProvider: openAiModel.provider, defaultModel: `${openAiModel.id}:high` }), "utf8");
+	assert.equal(await hasValidModelAfterSetup(settingsPath, authPath), true);
+	assert.equal(await shouldRunInteractiveSetup(undefined, `${asModelSpec(openAiModel)}:high`, true, authPath), false);
+	writeFileSync(settingsPath, JSON.stringify({ defaultProvider: "google", defaultModel: "gemini-3.1-pro" }), "utf8");
+	assert.equal(await hasValidModelAfterSetup(settingsPath, authPath), false);
+	const cliSource = readFileSync(resolve(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "src", "cli.ts"), "utf8");
+	assert.equal((cliSource.match(/hasValidModelAfterSetup\(katipSettingsPath, katipAuthPath, explicitModelSpec\)/g) ?? []).length, 2);
 });
 
 test("isLocalModelProvider flags known local provider ids without consulting models.json", async () => {

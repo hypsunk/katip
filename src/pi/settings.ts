@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 
 import { resolveCliModel, SettingsManager, type ModelRuntime, type PackageSource } from "@earendil-works/pi-coding-agent";
 
+import { withFileLockSync, writeFileAtomicallySync } from "../config/json-file.js";
 import { choosePreferredModelRecord, getAvailableModelRecords } from "../model/catalog.js";
 import { migrateBareEnvApiKeys } from "../model/models-json.js";
 import { getModelsJsonPath } from "../model/registry.js";
@@ -105,11 +106,12 @@ function updateSettingsWithoutPiSetter(
 	if (knownGlobalSettings && !applyNonPiSetterUpdates(knownGlobalSettings, appRoot, defaults).changed) {
 		return;
 	}
-	const existing = existsSync(settingsPath) ? readConfigObject(settingsPath, "KATIP ayarları").value : {};
-	const { changed, next } = applyNonPiSetterUpdates(existing, appRoot, defaults);
-	if (!changed) return;
-	mkdirSync(dirname(settingsPath), { recursive: true });
-	writeFileSync(settingsPath, JSON.stringify(next, null, 2) + "\n", "utf8");
+	withFileLockSync(settingsPath, () => {
+		const existing = existsSync(settingsPath) ? readConfigObject(settingsPath, "KATIP ayarları").value : {};
+		const { changed, next } = applyNonPiSetterUpdates(existing, appRoot, defaults);
+		if (!changed) return;
+		writeFileAtomicallySync(settingsPath, JSON.stringify(next, null, 2) + "\n");
+	});
 }
 
 export async function ensureKatipSettings(
@@ -164,16 +166,24 @@ export async function ensureKatipSettings(
 
 	// If another process wrote the subagent config while models were being
 	// discovered, keep its version instead of overwriting it or failing startup.
-	const subagentCurrent = subagentDefaults && existsSync(subagentDefaults.path) ? readFileSync(subagentDefaults.path, "utf8") : undefined;
-	if (subagentDefaults && subagentCurrent === subagentDefaults.original) {
-		mkdirSync(dirname(subagentDefaults.path), { recursive: true });
-		try {
-			writeFileSync(subagentDefaults.path, subagentDefaults.content, {
-				encoding: "utf8", mode: 0o600, flag: subagentDefaults.original === undefined ? "wx" : "w",
-			});
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		}
+	if (subagentDefaults) {
+		withFileLockSync(subagentDefaults.path, () => {
+			const subagentCurrent = existsSync(subagentDefaults.path) ? readFileSync(subagentDefaults.path, "utf8") : undefined;
+			if (subagentCurrent !== subagentDefaults.original) return;
+			if (subagentDefaults.original === undefined) {
+				// Keep wx create-if-absent atomic against non-locking writers.
+				mkdirSync(dirname(subagentDefaults.path), { recursive: true });
+				try {
+					writeFileSync(subagentDefaults.path, subagentDefaults.content, {
+						encoding: "utf8", mode: 0o600, flag: "wx",
+					});
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				}
+			} else {
+				writeFileAtomicallySync(subagentDefaults.path, subagentDefaults.content);
+			}
+		});
 	}
 	await settings.flush();
 	const [writeError] = settings.drainErrors();

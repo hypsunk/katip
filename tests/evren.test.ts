@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 
-import { EVREN_BASE_URL, fetchEvrenModels } from "../src/model/evren.js";
+import { EVREN_BASE_URL, fetchEvrenModels, refreshEvrenCapabilities } from "../src/model/evren.js";
 import { upsertProviderConfig } from "../src/model/models-json.js";
 import { createModelRuntime } from "../src/model/registry.js";
 
@@ -147,6 +147,71 @@ test("fetched Evren models load in Pi ModelRuntime with the key only in auth sto
 		assert.equal((await runtime.getAuth(vision))?.auth.apiKey, apiKey);
 		assert.deepEqual((await runtime.getAvailable("evren")).map((model) => model.id).sort(), models.map((model) => model.id).sort());
 		assert.equal(requests, 1, "loading the saved models must not fetch another catalog");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("refreshEvrenCapabilities merges under lock without clobbering concurrent upsertProviderConfig updates", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "katip-evren-race-"));
+	const authPath = join(dir, "auth.json");
+	const modelsPath = join(dir, "models.json");
+	writeFileSync(authPath, JSON.stringify({ evren: { type: "api_key", key: apiKey } }) + "\n", "utf8");
+
+	const makeCatalog = () => jsonResponse({
+		object: "list",
+		data: [{ id: "evren-chat", task: "chat", capabilities: { thinking: true, reasoning_effort: true } }],
+	});
+	const withPausedFetch = async (duringFetch: () => void) => {
+		let markStarted!: () => void;
+		let releaseFetch!: () => void;
+		const started = new Promise<void>((resolve) => { markStarted = resolve; });
+		const release = new Promise<void>((resolve) => { releaseFetch = resolve; });
+		globalThis.fetch = async () => {
+			markStarted();
+			await release;
+			return makeCatalog();
+		};
+		const pending = refreshEvrenCapabilities(authPath);
+		await started;
+		duringFetch();
+		releaseFetch();
+		return pending;
+	};
+
+	try {
+		// Concurrent upsert adding another provider and headers preserves both updates.
+		upsertProviderConfig(modelsPath, "evren", { baseUrl: EVREN_BASE_URL, api: "openai-completions", models: [{ id: "evren-chat" }] });
+		const merged = await withPausedFetch(() => {
+			assert.deepEqual(upsertProviderConfig(modelsPath, "custom", { baseUrl: "http://localhost:11434/v1" }), { ok: true });
+			assert.deepEqual(upsertProviderConfig(modelsPath, "evren", { headers: { "x-test": "1" } }), { ok: true });
+		});
+		assert.equal(merged, true);
+		let saved = JSON.parse(readFileSync(modelsPath, "utf8")) as any;
+		assert.equal(saved.providers.custom.baseUrl, "http://localhost:11434/v1");
+		assert.deepEqual(saved.providers.evren.headers, { "x-test": "1" });
+		assert.equal(saved.providers.evren.models[0].reasoning, true);
+		assert.deepEqual(saved.providers.evren.models[0].compat, { supportsReasoningEffort: true });
+
+		// Concurrent upsert writing explicit capabilities wins over the in-flight fetch.
+		upsertProviderConfig(modelsPath, "evren", { baseUrl: EVREN_BASE_URL, models: [{ id: "evren-chat" }] });
+		const skippedExisting = await withPausedFetch(() => {
+			assert.deepEqual(upsertProviderConfig(modelsPath, "evren", {
+				models: [{ id: "evren-chat", reasoning: false, compat: { supportsReasoningEffort: false } } as { id: string }],
+			}), { ok: true });
+		});
+		assert.equal(skippedExisting, false);
+		saved = JSON.parse(readFileSync(modelsPath, "utf8")) as any;
+		assert.equal(saved.providers.evren.models[0].reasoning, false);
+
+		// Concurrent baseUrl change rejects applying Evren's catalog to another endpoint.
+		upsertProviderConfig(modelsPath, "evren", { baseUrl: EVREN_BASE_URL, models: [{ id: "evren-chat" }] });
+		const skippedBaseUrl = await withPausedFetch(() => {
+			assert.deepEqual(upsertProviderConfig(modelsPath, "evren", { baseUrl: "https://other.example/v1" }), { ok: true });
+		});
+		assert.equal(skippedBaseUrl, false);
+		saved = JSON.parse(readFileSync(modelsPath, "utf8")) as any;
+		assert.equal("reasoning" in saved.providers.evren.models[0], false);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

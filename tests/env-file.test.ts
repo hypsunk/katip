@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
 
 import {
@@ -415,6 +416,100 @@ test("syncGlobalEnvKeys writes atomically, preserves existing entries, and skips
 			),
 			[],
 		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+const TSX_URL = import.meta.resolve("tsx");
+const ENV_FILE_URL = pathToFileURL(join(import.meta.dirname, "../src/config/env-file.ts")).href;
+
+function runEnvChild(script: string): Promise<{ code: number | null; stderr: string }> {
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, ["--import", TSX_URL, "--input-type=module", "--eval", script], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		let stderr = "";
+		child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+		child.once("error", reject);
+		child.once("exit", (code) => resolve({ code, stderr }));
+	});
+}
+
+test("syncGlobalEnvKeys serializes concurrent cross-process updates without losing keys", async () => {
+	const root = tempDir("katip-env-sync-race-");
+	try {
+		const globalPath = join(root, ".env");
+		writeFileSync(globalPath, "BASE=keep\n", "utf8");
+		const keys = ["KEY_A", "KEY_B", "KEY_C", "KEY_D", "KEY_E", "KEY_F"];
+		const results = await Promise.all(
+			keys.map((key) =>
+				runEnvChild(
+					`import { syncGlobalEnvKeys } from ${JSON.stringify(ENV_FILE_URL)};
+					 syncGlobalEnvKeys({ ${key}: ${JSON.stringify(`val-${key}`)} }, { globalPath: ${JSON.stringify(globalPath)} });`,
+				),
+			),
+		);
+		for (const res of results) assert.equal(res.code, 0, res.stderr);
+		const parsed = parseEnv(readFileSync(globalPath, "utf8"));
+		assert.equal(parsed.BASE, "keep");
+		for (const key of keys) assert.equal(parsed[key], `val-${key}`);
+		assert.equal(readdirSync(root).some((name) => name.endsWith(".tmp") || name.endsWith(".lock")), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("settled fallback cache detects same-size same-mtime overwrites and keeps source aligned with values", () => {
+	const root = tempDir("katip-env-cache-settled-");
+	try {
+		const envPath = join(root, ".env");
+		const past = new Date(Date.now() - 5_000);
+		writeFileSync(envPath, "OPENALEX_API_KEY=alpha1\n", "utf8");
+		utimesSync(envPath, past, past);
+
+		assert.equal(readEnvFallbackValue("OPENALEX_API_KEY", {}, { fallbackPath: envPath }), "alpha1");
+		const first = loadGlobalFallbackEnv({}, { fallbackPath: envPath });
+		assert.equal(first.source, "OPENALEX_API_KEY=alpha1\n");
+		assert.equal(first.values.OPENALEX_API_KEY, "alpha1");
+
+		// Overwrite with identical byte length and restore the exact prior mtime.
+		writeFileSync(envPath, "OPENALEX_API_KEY=omega9\n", "utf8");
+		utimesSync(envPath, past, past);
+		assert.equal(readEnvFallbackValue("OPENALEX_API_KEY", {}, { fallbackPath: envPath }), "omega9");
+		const second = loadGlobalFallbackEnv({}, { fallbackPath: envPath });
+		assert.equal(second.source, "OPENALEX_API_KEY=omega9\n");
+		assert.equal(second.values.OPENALEX_API_KEY, "omega9");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("saveProjectEnv re-checks CAS under cross-process lock so only one stale writer commits", async () => {
+	const root = tempDir("katip-env-project-race-");
+	try {
+		const envPath = join(root, ".env");
+		writeFileSync(envPath, "BASE=1\n", "utf8");
+		const writers = ["W1", "W2", "W3", "W4"];
+		const results = await Promise.all(
+			writers.map((key) =>
+				runEnvChild(
+					`import { saveProjectEnv } from ${JSON.stringify(ENV_FILE_URL)};
+					 const ctx = { path: ${JSON.stringify(envPath)}, source: "BASE=1\\n", values: { BASE: "1" }, inheritedKeys: new Set() };
+					 saveProjectEnv(ctx, { ${key}: "yes" }, {});`,
+				),
+			),
+		);
+		const succeeded = results.filter((res) => res.code === 0);
+		const conflicted = results.filter((res) => res.code !== 0);
+		assert.equal(succeeded.length, 1, `expected strictly 1 winning writer, got ${succeeded.length}`);
+		for (const res of conflicted) assert.match(res.stderr, /değişti/);
+
+		const parsed = parseEnv(readFileSync(envPath, "utf8"));
+		assert.equal(parsed.BASE, "1");
+		const committedWriters = writers.filter((key) => parsed[key] === "yes");
+		assert.equal(committedWriters.length, 1);
+		assert.equal(existsSync(`${envPath}.lock`), false);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

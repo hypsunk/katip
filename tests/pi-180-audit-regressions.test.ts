@@ -141,6 +141,20 @@ test("isProClassModelSpec allows Pi 1.8.0 open-weight Pro models, keeps frontier
 		assert.equal(isProClassModelSpecFast(spec), true, `settings-fast should block ${spec}`);
 	}
 
+	// Thinking suffixes (:off/:minimal/:low/:medium/:high/:xhigh/:max) must preserve allowlist and blocklist verdicts.
+	for (const suffix of [":off", ":minimal", ":low", ":medium", ":high", ":xhigh", ":max", ":HIGH"]) {
+		for (const spec of ["opencode/kimi-k3.1-pro", "openrouter/moonshotai/kimi-k3.1-pro:batch", "deepseek-v4-pro"]) {
+			assert.equal(isProClassModelSpec(`${spec}${suffix}`), false, `catalog should allow ${spec}${suffix}`);
+			assert.equal(isProClassModelSpecFast(`${spec}${suffix}`), false, `settings-fast should allow ${spec}${suffix}`);
+		}
+		for (const spec of ["google/gemini-3.1-pro", "openai/o1-pro", "test-pro-provider/deepseek-v4-pro"]) {
+			assert.equal(isProClassModelSpec(`${spec}${suffix}`), true, `catalog should block ${spec}${suffix}`);
+			assert.equal(isProClassModelSpecFast(`${spec}${suffix}`), true, `settings-fast should block ${spec}${suffix}`);
+		}
+	}
+	assert.equal(isProClassModelSpec("opencode/kimi-k3.1-pro:pro"), true);
+	assert.equal(isProClassModelSpecFast("opencode/kimi-k3.1-pro:pro"), true);
+
 	// Dead hardcoded Fireworks DeepSeek ID must no longer be pinned in source.
 	for (const relPath of ["src/model/catalog.ts", "src/pi/settings-fast.ts"]) {
 		const source = readFileSync(resolve(REPO_ROOT, relPath), "utf8");

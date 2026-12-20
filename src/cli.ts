@@ -19,6 +19,7 @@ import {
 	normalizeThinkingLevel,
 	readModelsJsonFast,
 	readSettingsJsonFast,
+	stripThinkingSuffix,
 	type ThinkingLevel,
 } from "./pi/settings-fast.js";
 import { BUNDLED_PI_PACKAGES, buildPiEnv, findWindowsBash, WINDOWS_BASH_MISSING_NOTICE, type PiRuntimeOptions } from "./pi/runtime.js";
@@ -484,8 +485,22 @@ export async function shouldRunInteractiveSetup(
 
 	const { buildModelStatusSnapshotFromRecords, getModelRecordsPair } = await import("./model/catalog.js");
 	const { supported, authenticated } = await getModelRecordsPair(authPath);
-	const status = buildModelStatusSnapshotFromRecords(supported, authenticated, currentModelSpec);
+	const status = buildModelStatusSnapshotFromRecords(supported, authenticated, stripThinkingSuffix(currentModelSpec));
 	return !status.currentValid;
+}
+
+export async function hasValidModelAfterSetup(
+	settingsPath: string,
+	authPath: string,
+	explicitModelSpec?: string,
+): Promise<boolean> {
+	// A saved model string is not proof: the provider may still be unauthenticated or Pro-class.
+	const candidate = explicitModelSpec ?? getCurrentModelSpecFast(settingsPath);
+	if (!candidate) return false;
+	const { buildModelStatusSnapshotFromRecords, getModelRecordsPair } = await import("./model/catalog.js");
+	const { supported, authenticated } = await getModelRecordsPair(authPath);
+	const status = buildModelStatusSnapshotFromRecords(supported, authenticated, stripThinkingSuffix(candidate));
+	return status.currentValid;
 }
 
 // The `/kurulum` slash command reads this over the IPC channel the launcher
@@ -910,7 +925,7 @@ async function runMain(input: {
 			throw new Error(`Bilinmeyen model: ${requestedExplicitModelSpec}. Kullanılabilir modelleri görmek için \`katip model liste\` komutunu çalıştırın.`);
 		}
 		// Check the resolved model too: a short name can resolve to a Pro-class one.
-		if (isProClassModelSpec(canonicalModelSpec.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, ""))) {
+		if (isProClassModelSpec(stripThinkingSuffix(canonicalModelSpec))) {
 			throw new Error(`Pro sınıfı model devre dışı: ${canonicalModelSpec}. Onaylı bir araştırma modeli seçin.`);
 		}
 		explicitModelSpec = canonicalModelSpec;
@@ -960,18 +975,7 @@ async function runMain(input: {
 			defaultThinkingLevel,
 			projectEnv: input.projectEnv,
 		});
-		// A saved model string is not proof: the provider may still be unauthenticated.
-		const { buildModelStatusSnapshotFromRecords, getModelRecordsPair } = await import("./model/catalog.js");
-		const { supported, authenticated } = await getModelRecordsPair(katipAuthPath);
-		const status = buildModelStatusSnapshotFromRecords(
-			supported,
-			authenticated,
-			(explicitModelSpec ?? getCurrentModelSpecFast(katipSettingsPath))?.replace(
-				/:(off|minimal|low|medium|high|xhigh|max)$/,
-				"",
-			),
-		);
-		if (!status.currentValid) {
+		if (!(await hasValidModelAfterSetup(katipSettingsPath, katipAuthPath, explicitModelSpec))) {
 			const { noModelMessage } = await import("./setup/prompts.js");
 			console.error(noModelMessage(promptGiven));
 			process.exitCode = 1;
@@ -998,7 +1002,7 @@ async function runMain(input: {
 			modelOnly: true,
 			projectEnv: input.projectEnv,
 		});
-		if (!getCurrentModelSpecFast(katipSettingsPath)) {
+		if (!(await hasValidModelAfterSetup(katipSettingsPath, katipAuthPath, explicitModelSpec))) {
 			const { noModelMessage } = await import("./setup/prompts.js");
 			console.error(noModelMessage(promptGiven));
 			process.exitCode = 1;

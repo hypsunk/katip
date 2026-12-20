@@ -1,7 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { relative, resolve } from "node:path";
 
-import { readJsonFile } from "../config/json-file.js";
+import { readJsonFile, updateJsonFileSync } from "../config/json-file.js";
 import {
 	DOCX_EXPORT_FORMATS,
 	type DocxExportFormat,
@@ -118,49 +117,53 @@ export function setConfiguredDocxExport(
 	settingsPath: string,
 	patchOrSettings: Partial<DocxExportSettings>,
 ): DocxExportSettings {
-	const settings = readSettings(settingsPath);
-	const current = parseDocxExportFromRecord(settings);
+	return updateJsonFileSync(
+		settingsPath,
+		(settings) => {
+			const current = parseDocxExportFromRecord(settings);
 
-	const nextFormat =
-		patchOrSettings.format !== undefined
-			? normalizeDocxExportFormat(patchOrSettings.format) ?? current.format
-			: current.format;
-	const nextAutoOnDeliver =
-		typeof patchOrSettings.autoOnDeliver === "boolean"
-			? patchOrSettings.autoOnDeliver
-			: current.autoOnDeliver;
-	const nextProfile =
-		patchOrSettings.profile !== undefined
-			? normalizeDocxProfile(patchOrSettings.profile) ?? current.profile
-			: current.profile;
-	const nextCitationStyle =
-		patchOrSettings.citationStyle !== undefined
-			? normalizeDocxCitationStyle(patchOrSettings.citationStyle) ?? current.citationStyle
-			: current.citationStyle;
-	const nextLocale =
-		patchOrSettings.locale !== undefined
-			? normalizeDocxLocale(patchOrSettings.locale) ?? current.locale
-			: current.locale;
-	const nextBlindReview =
-		typeof patchOrSettings.blindReview === "boolean" ? patchOrSettings.blindReview : current.blindReview;
-	const nextPreflight =
-		typeof patchOrSettings.preflight === "boolean" ? patchOrSettings.preflight : current.preflight;
+			const nextFormat =
+				patchOrSettings.format !== undefined
+					? normalizeDocxExportFormat(patchOrSettings.format) ?? current.format
+					: current.format;
+			const nextAutoOnDeliver =
+				typeof patchOrSettings.autoOnDeliver === "boolean"
+					? patchOrSettings.autoOnDeliver
+					: current.autoOnDeliver;
+			const nextProfile =
+				patchOrSettings.profile !== undefined
+					? normalizeDocxProfile(patchOrSettings.profile) ?? current.profile
+					: current.profile;
+			const nextCitationStyle =
+				patchOrSettings.citationStyle !== undefined
+					? normalizeDocxCitationStyle(patchOrSettings.citationStyle) ?? current.citationStyle
+					: current.citationStyle;
+			const nextLocale =
+				patchOrSettings.locale !== undefined
+					? normalizeDocxLocale(patchOrSettings.locale) ?? current.locale
+					: current.locale;
+			const nextBlindReview =
+				typeof patchOrSettings.blindReview === "boolean" ? patchOrSettings.blindReview : current.blindReview;
+			const nextPreflight =
+				typeof patchOrSettings.preflight === "boolean" ? patchOrSettings.preflight : current.preflight;
 
-	const nextSettings: DocxExportSettings = {
-		format: nextFormat,
-		autoOnDeliver: nextAutoOnDeliver,
-		profile: nextProfile,
-		...(nextCitationStyle ? { citationStyle: nextCitationStyle } : {}),
-		...(nextLocale ? { locale: nextLocale } : {}),
-		...(nextBlindReview !== undefined ? { blindReview: nextBlindReview } : {}),
-		...(nextPreflight !== undefined ? { preflight: nextPreflight } : {}),
-	};
+			const nextSettings: DocxExportSettings = {
+				format: nextFormat,
+				autoOnDeliver: nextAutoOnDeliver,
+				profile: nextProfile,
+				...(nextCitationStyle ? { citationStyle: nextCitationStyle } : {}),
+				...(nextLocale ? { locale: nextLocale } : {}),
+				...(nextBlindReview !== undefined ? { blindReview: nextBlindReview } : {}),
+				...(nextPreflight !== undefined ? { preflight: nextPreflight } : {}),
+			};
 
-	settings.docxExport = nextSettings;
-	mkdirSync(dirname(settingsPath), { recursive: true });
-	writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
-
-	return nextSettings;
+			return {
+				next: { ...settings, docxExport: nextSettings },
+				result: nextSettings,
+			};
+		},
+		{ onInvalidJson: "empty" },
+	);
 }
 
 export function resolveActiveDocxExport(settingsPath: string): DocxExportSettings {

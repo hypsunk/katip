@@ -20,10 +20,18 @@ const MAX_ENTRY_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 const MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 const PROTOTYPE_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+function hasControlChar(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
+
 function assertSafeZipEntryName(name: string): void {
 	if (
 		name.length === 0 ||
-		name.includes("\0") ||
+		hasControlChar(name) ||
 		name.startsWith("/") ||
 		name.startsWith("\\") ||
 		/^[a-zA-Z]:/.test(name)
@@ -160,6 +168,7 @@ function parseStandardZip(buf: Buffer): CdEntry[] | null {
 	const cdOffset = buf.readUInt32LE(eocdOff + 16);
 
 	if (
+		hasValidZip64At(buf, eocdOff) ||
 		diskNo !== 0 ||
 		cdDisk !== 0 ||
 		diskEntries !== cdCount ||
@@ -465,6 +474,9 @@ function parseFallbackDirectory(buf: Buffer): FallbackDirectory {
 		const nameSlice = buf.subarray(pos + 46, extraStart);
 		const name = (flags & FLAG_UTF8) === 0 ? decodeCp437(nameSlice) : nameSlice.toString("utf8");
 		assertSafeZipEntryName(name);
+		if (entries.has(name)) {
+			throw new Error(`Güvensiz ZIP: yinelenen girdi adı (${name}).`);
+		}
 		const isDosLike = hostOs === 0 || hostOs === 10 || hostOs === 11 || hostOs === 14;
 		const isDir = name.endsWith("/") || (isDosLike && (extAttr & 0x10) !== 0);
 		entries.set(name, { isDir, method, crc, compSize, uncompSize, dataStart, hostOs, extAttr });
@@ -628,6 +640,10 @@ export async function patchZipEntriesFast(
 		if (replacements.size === 0 && additions.length === 0) {
 			return { buffer: zipBuf, changed: false };
 		}
+		const fastTotalEntries = parsed.length + additions.length;
+		if (fastTotalEntries > MAX_ZIP_ENTRIES) {
+			throw new Error(`ZIP girdi sayısı üst sınırı aşıyor (${fastTotalEntries} > ${MAX_ZIP_ENTRIES}).`);
+		}
 
 		const outParts: Buffer[] = [];
 		const cdParts: Buffer[] = [];
@@ -742,12 +758,20 @@ export async function patchZipEntriesFast(
 	}
 	if (updatedUtf8.size === 0) return { buffer: zipBuf, changed: false };
 
+	let addedCount = 0;
+	for (const name of updatedUtf8.keys()) {
+		if (!dir.entries.has(name)) addedCount += 1;
+	}
+	const totalOutputEntries = dir.entries.size + addedCount;
+	if (totalOutputEntries > MAX_ZIP_ENTRIES) {
+		throw new Error(`ZIP girdi sayısı üst sınırı aşıyor (${totalOutputEntries} > ${MAX_ZIP_ENTRIES}).`);
+	}
+
 	const preservedNames = [...dir.entries.keys()].filter((name) => !updatedUtf8.has(name));
-	assertFallbackExtractionBudget(dir.entries, preservedNames);
+	assertFallbackExtractionBudget(dir.entries, new Set([...targetNames, ...preservedNames]));
 
 	const { strToU8, zipSync } = await import("fflate");
 	const outArchive: Zippable = Object.create(null);
-	const preservedBytes = { value: 0 };
 	for (const [name, meta] of dir.entries) {
 		if (updatedUtf8.has(name)) {
 			outArchive[name] = [strToU8(updatedUtf8.get(name)!), { level: 6 }];
@@ -758,10 +782,9 @@ export async function patchZipEntriesFast(
 			continue;
 		}
 		let bytes = extractedTargets.get(name);
-		if (bytes !== undefined) {
-			preservedBytes.value += bytes.length;
-		} else {
-			bytes = inflateEntryBytes(zipBuf, name, meta, preservedBytes);
+		if (bytes === undefined) {
+			// Share targetBytes so total inflated bytes across targets and preserved entries stay <= MAX_TOTAL_UNCOMPRESSED_BYTES.
+			bytes = inflateEntryBytes(zipBuf, name, meta, targetBytes);
 		}
 		outArchive[name] = [bytes, { level: meta.method === METHOD_STORE ? 0 : 6, os: meta.hostOs, attrs: meta.extAttr }];
 	}

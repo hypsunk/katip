@@ -12,6 +12,7 @@ type ModelRecord = {
 	name?: string;
 };
 
+const THINKING_SUFFIX_RE = /:(off|minimal|low|medium|high|xhigh|max)$/i;
 const PRO_CLASS_MODEL_PATTERN = /(?:^|[-_.:/])pro(?:$|[-_.:/])/i;
 
 // Pi catalogs these exact open-weight model leaf IDs with "pro" in their names
@@ -363,7 +364,8 @@ function researchPreferenceReason(model: ModelRecord): string | undefined {
 }
 
 export function isProClassModelSpec(spec: string | undefined): boolean {
-	const normalized = spec?.trim().replace(/^([^/:]+):(.+)$/, "$1/$2");
+	// Strip a trailing :<thinking> suffix before allowlist matching so :high/:low stay consistent with settings-fast.
+	const normalized = spec?.trim().replace(THINKING_SUFFIX_RE, "").replace(/^([^/:]+):(.+)$/, "$1/$2");
 	if (!normalized) return false;
 	const separatorIndex = normalized.indexOf("/");
 	const provider = separatorIndex === -1 ? "" : normalized.slice(0, separatorIndex);

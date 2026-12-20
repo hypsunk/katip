@@ -35,25 +35,42 @@ function sanitizeLocalPath(targetPath: string): string | undefined {
 	return resolve(trimmed);
 }
 
+function sanitizeHttpUrl(url: string): string | undefined {
+	if (typeof url !== "string" || !url || CONTROL_CHAR_RE.test(url)) return undefined;
+	const trimmed = url.trim();
+	if (!trimmed) return undefined;
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return undefined;
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+	return trimmed;
+}
+
 export function getOpenUrlCommand(
 	url: string,
 	platform = process.platform,
 	resolveCommand: ResolveExecutableFn = resolveExecutable,
 ): OpenUrlCommand | undefined {
+	const safe = sanitizeHttpUrl(url);
+	if (!safe) return undefined;
+
 	if (platform === "win32") {
 		return {
 			command: "explorer",
-			args: [url],
+			args: [safe],
 		};
 	}
 
 	if (platform === "darwin") {
 		const command = resolveCommand("open");
-		return command ? { command, args: [url] } : undefined;
+		return command ? { command, args: [safe] } : undefined;
 	}
 
 	const command = resolveCommand("xdg-open");
-	return command ? { command, args: [url] } : undefined;
+	return command ? { command, args: [safe] } : undefined;
 }
 
 export function openUrl(url: string): boolean {

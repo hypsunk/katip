@@ -684,6 +684,32 @@ export async function exportKaeuDocx(options: ExportKaeuDocxOptions): Promise<Do
 	const theme = createYokTheme(activeProfile, BLACK);
 	const meta = extractKaeuMeta(ir);
 	const resolvedOut = resolve(outPath);
+	// Run preflight before building/writing so strict preflight never writes a DOCX to disk.
+	const preflightReport = options.preflight || options.preflightStrict ? runYokTezPreflight(ir, activeProfile) : undefined;
+	if (options.preflightStrict && preflightReport && !preflightReport.ok) {
+		const mergedWarnings = [...new Set([...preflightReport.errors, ...preflightReport.warnings])];
+		return {
+			pluginId: options.pluginId ?? "yok-tez",
+			outputPath: resolvedOut,
+			engine: "docx-js",
+			profileId: activeProfile.id,
+			citationStyle: activeCitationStyle,
+			validation: {
+				ok: false,
+				sizeBytes: 0,
+				hasUpdateFields: false,
+				turkishCharsPresent: false,
+				tableCount: 0,
+				headingCount: 0,
+				imageCount: 0,
+				landscapeSections: 0,
+				pageNumberFormats: [],
+				errors: [...preflightReport.errors],
+			},
+			preflight: preflightReport,
+			...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
+		};
+	}
 	const { chapters, tableEntries, figureEntries, tableEntryByBlock, figureEntryByBlock, targets } =
 		organizeIntoKaeuChapters(ir, resolvedOut, options.workspace);
 	const figPathsToPreload = figureEntries.map((f) => f.imagePath).filter((p): p is string => Boolean(p));
@@ -726,7 +752,6 @@ export async function exportKaeuDocx(options: ExportKaeuDocxOptions): Promise<Do
 	const { buffer: finalBuffer } = await postProcessDocxBuffer(packed, { updateFields: true, lang: activeLocale });
 	writeFileSync(resolvedOut, finalBuffer);
 	const validation = await validateDocxBuffer(finalBuffer);
-	const preflightReport = options.preflight ? runYokTezPreflight(ir, activeProfile) : undefined;
 	const baseWarnings = validation.errors.length > 0 ? validation.errors : [];
 	const mergedWarnings = preflightReport
 		? [...new Set([...baseWarnings, ...preflightReport.errors, ...preflightReport.warnings])]

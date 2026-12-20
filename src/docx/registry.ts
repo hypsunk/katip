@@ -246,6 +246,7 @@ export async function exportLiteraturDocx(
 					locale,
 					workspace: workspaceRoot,
 					preflight: options.preflight,
+					preflightStrict: options.preflightStrict,
 					pluginId: "kaeu",
 				});
 				if (options.blindReview) {
@@ -285,6 +286,7 @@ export async function exportLiteraturDocx(
 					locale,
 					workspace: workspaceRoot,
 					preflight: options.preflight,
+					preflightStrict: options.preflightStrict,
 				});
 				if (options.blindReview) {
 					const blindWarn =
@@ -303,6 +305,7 @@ export async function exportLiteraturDocx(
 				appRoot: options.appRoot,
 				blindReview: options.blindReview,
 				preflight: options.preflight,
+				preflightStrict: options.preflightStrict,
 				citationStyle,
 				locale,
 				...(options.profile ? { profile: loadedProfile } : {}),
@@ -363,6 +366,8 @@ export async function exportLiteraturDocx(
 		format,
 		results,
 		errors,
-		ok: errors.length === 0 && results.every((r) => r.validation.ok),
+		ok:
+			errors.length === 0 &&
+			results.every((r) => r.validation.ok && (!options.preflightStrict || !r.preflight || r.preflight.ok)),
 	};
 }
