@@ -293,46 +293,53 @@ function inspectCorruptMarker(
 	expected?: MarkerSnapshot,
 	quarantinedMarkerPath?: string,
 ): MarkerSnapshot | undefined {
-	const asyncStat = lstatBigInt(asyncRunsDir);
-	if (!asyncStat || !asyncStat.isDirectory() || asyncStat.isSymbolicLink()) return undefined;
-	const activeStat = lstatBigInt(activeDir);
-	if (!activeStat || !activeStat.isDirectory() || activeStat.isSymbolicLink()) return undefined;
 	const runDir = join(asyncRunsDir, runId);
 	const statusPath = join(runDir, "status.json");
 	const markerPath = quarantinedMarkerPath ?? join(activeDir, runId);
-	const runStat = lstatBigInt(runDir);
-	if (!runStat || !runStat.isDirectory() || runStat.isSymbolicLink()) return undefined;
-	const statusStat = lstatBigInt(statusPath);
-	if (!statusStat || !statusStat.isFile() || statusStat.isSymbolicLink()) return undefined;
-	const markerStat = lstatBigInt(markerPath);
-	if (!markerStat || !markerStat.isFile() || markerStat.isSymbolicLink()) return undefined;
-
-	if (expected) {
-		if (
-			!sameInode(asyncStat, expected.asyncStat) ||
-			!sameInode(activeStat, expected.activeStat) ||
-			!sameInode(runStat, expected.runStat) ||
-			!sameFileIdentity(statusStat, expected.statusStat) ||
-			!(quarantinedMarkerPath ? sameRenamedFileIdentity(markerStat, expected.markerStat) : sameFileIdentity(markerStat, expected.markerStat))
-		) {
-			return undefined;
+	const verifySnapshot = (baseline?: MarkerSnapshot): MarkerSnapshot | undefined => {
+		const asyncStat = lstatBigInt(asyncRunsDir);
+		if (!asyncStat || !asyncStat.isDirectory() || asyncStat.isSymbolicLink()) return undefined;
+		const activeStat = lstatBigInt(activeDir);
+		if (!activeStat || !activeStat.isDirectory() || activeStat.isSymbolicLink()) return undefined;
+		const runStat = lstatBigInt(runDir);
+		if (!runStat || !runStat.isDirectory() || runStat.isSymbolicLink()) return undefined;
+		const statusStat = lstatBigInt(statusPath);
+		if (!statusStat || !statusStat.isFile() || statusStat.isSymbolicLink()) return undefined;
+		const markerStat = lstatBigInt(markerPath);
+		if (!markerStat || !markerStat.isFile() || markerStat.isSymbolicLink()) return undefined;
+		if (baseline) {
+			if (
+				!sameInode(asyncStat, baseline.asyncStat) ||
+				!sameInode(activeStat, baseline.activeStat) ||
+				!sameInode(runStat, baseline.runStat) ||
+				!sameFileIdentity(statusStat, baseline.statusStat) ||
+				!(quarantinedMarkerPath && baseline === expected
+					? sameRenamedFileIdentity(markerStat, baseline.markerStat)
+					: sameFileIdentity(markerStat, baseline.markerStat))
+			) {
+				return undefined;
+			}
 		}
-	}
+		if (nowMs - Number(statusStat.mtimeMs) < minAgeMs) return undefined;
+		if (!isFileEmptyOrAllNull(statusPath, statusStat, maxStatusBytes)) return undefined;
+		return { asyncStat, activeStat, runStat, statusStat, markerStat };
+	};
 
-	const statusAgeMs = nowMs - Number(statusStat.mtimeMs);
-	if (statusAgeMs < minAgeMs) return undefined;
-	if (!isFileEmptyOrAllNull(statusPath, statusStat, maxStatusBytes)) return undefined;
+	const snap = verifySnapshot(expected);
+	if (!snap) return undefined;
 
 	if (!hasObservedProcessTerminal(runDir)) {
 		const runnerPid = readRunnerPidFromEvents(runDir);
 		if (runnerPid !== undefined) {
 			if (isPidAlive(runnerPid)) return undefined;
-		} else if (statusAgeMs < unknownPidMinAgeMs || nowMs - Number(markerStat.mtimeMs) < unknownPidMinAgeMs) {
+			// Re-verify all stats and status.json bytes after isPidAlive so mutations inside the probe cannot pass.
+			if (!verifySnapshot(snap)) return undefined;
+		} else if (nowMs - Number(snap.statusStat.mtimeMs) < unknownPidMinAgeMs || nowMs - Number(snap.markerStat.mtimeMs) < unknownPidMinAgeMs) {
 			return undefined;
 		}
 	}
 
-	return { asyncStat, activeStat, runStat, statusStat, markerStat };
+	return snap;
 }
 
 function releaseToolCallAliases(activeDir: string, runId: string): void {

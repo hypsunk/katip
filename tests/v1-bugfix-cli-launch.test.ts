@@ -344,16 +344,16 @@ test("releaseCorruptAllNullSubagentMarkers aborts on mid-check status revival, P
 		writeFileSync(markerPath, ""); utimesSync(markerPath, oldTime, oldTime);
 		return { asyncDir, statusPath, markerPath };
 	};
-	const s1 = setup("status-revived"); let c1 = 0;
-	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: s1.asyncDir, now: () => nowMs, isPidAlive: () => { if (++c1 === 1) writeFileSync(s1.statusPath, '{"state":"running"}'); return false; } }), []);
-	assert.equal(existsSync(s1.markerPath), true);
-	const s2 = setup("pid-revived"); let c2 = 0;
-	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: s2.asyncDir, now: () => nowMs, isPidAlive: () => ++c2 >= 2 }), []);
-	assert.equal(existsSync(s2.markerPath), true);
-	const s3 = setup("post-quarantine-revived"); let c3 = 0;
-	assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: s3.asyncDir, now: () => nowMs, isPidAlive: () => { if (++c3 === 3) { writeFileSync(s3.statusPath, '{"state":"running"}'); return true; } return false; } }), []);
-	assert.equal(existsSync(s3.markerPath), true);
-});
+	for (const mutateAt of [1, 2, 3]) {
+		const s = setup(`status-revived-${mutateAt}`); let c = 0;
+		assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: s.asyncDir, now: () => nowMs, isPidAlive: () => { if (++c === mutateAt) writeFileSync(s.statusPath, '{"state":"running"}'); return false; } }), []);
+		assert.equal(existsSync(s.markerPath), true, `marker lost for mutateAt=${mutateAt}`);
+	}
+	for (const reviveAt of [2, 3]) {
+		const s = setup(`pid-revived-${reviveAt}`); let c = 0;
+		assert.deepEqual(releaseCorruptAllNullSubagentMarkers({ asyncRunsDir: s.asyncDir, now: () => nowMs, isPidAlive: () => ++c >= reviveAt }), []);
+		assert.equal(existsSync(s.markerPath), true, `marker lost for reviveAt=${reviveAt}`);
+	} });
 
 // ---------------------------------------------------------------------------
 // BUG-CLI-2 / BUG-E2E-2: check-pi-rpc.mjs isolates TEMP & PI_SUBAGENTS_TEMP_ROOT
