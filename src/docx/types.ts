@@ -268,6 +268,7 @@ export interface ExportLiteraturDocxOptions {
 	locale?: string;
 	blindReview?: boolean;
 	preflight?: boolean;
+	preflightStrict?: boolean;
 }
 
 export interface DocxPluginExportResult {

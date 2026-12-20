@@ -359,7 +359,7 @@ describe("ZIP / XML / OOXML audit P1 & P2 regressions", () => {
 		assert.equal(fbNoop.changed, false);
 	});
 
-	it("P2-2: corrupt superseded duplicate CD entry does not crash fallback read or patch", async () => {
+	it("P2-2: duplicate CD entry names are rejected on both read and patch paths", async () => {
 		const dupZip = buildZip([
 			{
 				name: "word/document.xml",
@@ -372,18 +372,111 @@ describe("ZIP / XML / OOXML audit P1 & P2 regressions", () => {
 			},
 		]);
 
-		const readRes = await readZipEntriesFast(dupZip, ["word/document.xml"]);
-		assert.equal(readRes.entries.get("word/document.xml"), "<doc>valid-second</doc>");
+		await assert.rejects(() => readZipEntriesFast(dupZip, ["word/document.xml"]), /yinelenen girdi adı/u);
+		await assert.rejects(
+			() => patchZipEntriesFast(dupZip, new Map([["word/document.xml", (raw) => `${raw}<!--v3-->`]])),
+			/yinelenen girdi adı/u,
+		);
+	});
 
-		const patched = await patchZipEntriesFast(
-			dupZip,
-			new Map([["word/document.xml", (raw) => `${raw}<!--v3-->`]]),
-		);
+	it("ZIP-19: rejects ASCII control characters in entry names across read, fallback, and patch", async () => {
+		const cleanZip = buildZip([{ name: "a.xml", data: "<ok/>" }]);
+		for (const bad of ["word/a\nb.xml", "word/a\rb.xml", "word/a\tb.xml", "word/a\x1fb.xml", "word/a\x7fb.xml"]) {
+			const stdBad = buildZip([{ name: bad, data: "<x/>" }]);
+			await assert.rejects(() => readZipEntriesFast(stdBad, [bad]), /Güvensiz ZIP girdi yolu/u);
+			const fbBad = Buffer.concat([stdBad, Buffer.from("TRAIL")]);
+			await assert.rejects(() => readZipEntriesFast(fbBad, [bad]), /Güvensiz ZIP girdi yolu/u);
+			await assert.rejects(
+				() => patchZipEntriesFast(cleanZip, new Map([[bad, () => "<x/>"]])),
+				/Güvensiz ZIP girdi yolu/u,
+			);
+		}
+	});
+
+	it("ZIP-20: valid ZIP64 EOCD takes precedence over non-sentinel 32-bit EOCD fields", async () => {
+		const makeEntry = (name: string, body: string, localOff: number) => {
+			const nameBuf = Buffer.from(name, "utf8");
+			const plain = Buffer.from(body, "utf8");
+			const comp = deflateRawSync(plain, { level: 6 });
+			const crc = crc32(plain) >>> 0;
+			const lfh = Buffer.alloc(30 + nameBuf.length);
+			lfh.writeUInt32LE(LFH_SIG, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x0800, 6);
+			lfh.writeUInt16LE(8, 8); lfh.writeUInt16LE(0x0021, 12); lfh.writeUInt32LE(crc, 14);
+			lfh.writeUInt32LE(comp.length, 18); lfh.writeUInt32LE(plain.length, 22);
+			lfh.writeUInt16LE(nameBuf.length, 26); nameBuf.copy(lfh, 30);
+			const cd = Buffer.alloc(46 + nameBuf.length);
+			cd.writeUInt32LE(CD_SIG, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6);
+			cd.writeUInt16LE(0x0800, 8); cd.writeUInt16LE(8, 10); cd.writeUInt16LE(0x0021, 14);
+			cd.writeUInt32LE(crc, 16); cd.writeUInt32LE(comp.length, 20); cd.writeUInt32LE(plain.length, 24);
+			cd.writeUInt16LE(nameBuf.length, 28); cd.writeUInt32LE(localOff, 42); nameBuf.copy(cd, 46);
+			return { lfh, comp, cd, size: lfh.length + comp.length };
+		};
+		const e1 = makeEntry("a.xml", "<first/>", 0);
+		const e2 = makeEntry("b.xml", "<second/>", e1.size);
+		const cdOffset = e1.size + e2.size;
+		const cdBuf = Buffer.concat([e1.cd, e2.cd]);
+		const z64Off = cdOffset + cdBuf.length;
+
+		const z64Eocd = Buffer.alloc(56);
+		z64Eocd.writeUInt32LE(0x06064b50, 0);
+		z64Eocd.writeBigUInt64LE(44n, 4);
+		z64Eocd.writeUInt16LE(45, 12);
+		z64Eocd.writeUInt16LE(45, 14);
+		z64Eocd.writeBigUInt64LE(2n, 24);
+		z64Eocd.writeBigUInt64LE(2n, 32);
+		z64Eocd.writeBigUInt64LE(BigInt(cdBuf.length), 40);
+		z64Eocd.writeBigUInt64LE(BigInt(cdOffset), 48);
+
+		const z64Loc = Buffer.alloc(20);
+		z64Loc.writeUInt32LE(0x07064b50, 0);
+		z64Loc.writeBigUInt64LE(BigInt(z64Off), 8);
+		z64Loc.writeUInt32LE(1, 16);
+
+		// Intentionally omit 0xffff/0xffffffff sentinels and report only 1 entry in 32-bit EOCD.
+		const eocd = Buffer.alloc(22);
+		eocd.writeUInt32LE(EOCD_SIG, 0);
+		eocd.writeUInt16LE(1, 8);
+		eocd.writeUInt16LE(1, 10);
+		eocd.writeUInt32LE(e1.cd.length, 12);
+		eocd.writeUInt32LE(cdOffset, 16);
+
+		const zip64Precedence = Buffer.concat([e1.lfh, e1.comp, e2.lfh, e2.comp, cdBuf, z64Eocd, z64Loc, eocd]);
+		const readRes = await readZipEntriesFast(zip64Precedence, ["a.xml", "b.xml"]);
+		assert.equal(readRes.fileNames.has("b.xml"), true);
+		assert.equal(readRes.entries.get("a.xml"), "<first/>");
+		assert.equal(readRes.entries.get("b.xml"), "<second/>");
+
+		const patched = await patchZipEntriesFast(zip64Precedence, new Map([["a.xml", () => "<first2/>"]]));
 		assert.equal(patched.changed, true);
-		assert.equal(
-			(await readZipEntriesFast(patched.buffer, ["word/document.xml"])).entries.get("word/document.xml"),
-			"<doc>valid-second</doc><!--v3-->",
-		);
+		const after = await readZipEntriesFast(patched.buffer, ["a.xml", "b.xml"]);
+		assert.equal(after.entries.get("a.xml"), "<first2/>");
+		assert.equal(after.entries.get("b.xml"), "<second/>");
+	});
+
+	it("ZIP-22: patchZipEntriesFast enforces MAX_ZIP_ENTRIES (65535) on fast and fallback paths", async () => {
+		const count = 65_534;
+		const localChunk = 34; // LFH(30) + 4-byte name, STORE 0 bytes
+		const cdChunk = 50; // CD(46) + 4-byte name
+		const buf = Buffer.alloc(count * (localChunk + cdChunk) + 22);
+		const cdOffset = count * localChunk;
+		for (let i = 0; i < count; i += 1) {
+			const name = i.toString(16).padStart(4, "0");
+			const lo = i * localChunk;
+			buf.writeUInt32LE(LFH_SIG, lo); buf.writeUInt16LE(10, lo + 4); buf.writeUInt16LE(0x0800, lo + 6);
+			buf.writeUInt16LE(0x0021, lo + 12); buf.writeUInt16LE(4, lo + 26); buf.write(name, lo + 30, "ascii");
+			const co = cdOffset + i * cdChunk;
+			buf.writeUInt32LE(CD_SIG, co); buf.writeUInt16LE(20, co + 4); buf.writeUInt16LE(10, co + 6);
+			buf.writeUInt16LE(0x0800, co + 8); buf.writeUInt16LE(0x0021, co + 14); buf.writeUInt16LE(4, co + 28);
+			buf.writeUInt32LE(lo, co + 42); buf.write(name, co + 46, "ascii");
+		}
+		const eo = cdOffset + count * cdChunk;
+		buf.writeUInt32LE(EOCD_SIG, eo); buf.writeUInt16LE(count, eo + 8); buf.writeUInt16LE(count, eo + 10);
+		buf.writeUInt32LE(count * cdChunk, eo + 12); buf.writeUInt32LE(cdOffset, eo + 16);
+
+		const twoNew = new Map([["new1.xml", () => "<1/>"], ["new2.xml", () => "<2/>"]]);
+		await assert.rejects(() => patchZipEntriesFast(buf, twoNew), /girdi sayısı üst sınırı aşıyor \(65536 > 65535\)/u);
+		const fbBuf = Buffer.concat([buf, Buffer.from("TRAIL")]);
+		await assert.rejects(() => patchZipEntriesFast(fbBuf, twoNew), /girdi sayısı üst sınırı aşıyor \(65536 > 65535\)/u);
 	});
 
 	it("P2-3: PROTOTYPE_POLLUTION_KEYS are rejected in any path segment on fast, fallback, and patch paths", async () => {

@@ -36,6 +36,7 @@ export interface ExportYokTezDocxOptions {
 	appRoot?: string;
 	workspace?: string;
 	preflight?: boolean;
+	preflightStrict?: boolean;
 }
 
 function isThesisDocument(ir: DocxIr, thesisModeOption?: boolean): boolean {
@@ -458,7 +459,7 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 			: requestedProfile;
 	const activeCitationStyle = normalizeCitationStyle(options.citationStyle ?? ir.citationStyle ?? activeProfile.citationStyle ?? "apa");
 	const activeLocale = normalizeCslLocale(options.locale ?? "tr-TR");
-	const preflightReport = options.preflight ? runYokTezPreflight(ir, activeProfile) : undefined;
+	const preflightReport = options.preflight || options.preflightStrict ? runYokTezPreflight(ir, activeProfile) : undefined;
 	const attachPreflight = (res: DocxPluginExportResult): DocxPluginExportResult => {
 		if (!preflightReport) return res;
 		const mergedWarnings = [...new Set([...(res.warnings ?? []), ...preflightReport.errors, ...preflightReport.warnings])];
@@ -468,6 +469,28 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 			...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
 		};
 	};
+	// Block before building, preloading, or writing any DOCX artifact under strict preflight.
+	if (options.preflightStrict && preflightReport && !preflightReport.ok) {
+		return attachPreflight({
+			pluginId: "yok-tez",
+			outputPath: resolve(outPath),
+			engine: "docx-js",
+			profileId: activeProfile.id,
+			citationStyle: activeCitationStyle,
+			validation: {
+				ok: false,
+				sizeBytes: 0,
+				hasUpdateFields: false,
+				turkishCharsPresent: false,
+				tableCount: 0,
+				headingCount: 0,
+				imageCount: 0,
+				landscapeSections: 0,
+				pageNumberFormats: [],
+				errors: [...preflightReport.errors],
+			},
+		});
+	}
 	if (useKaeuTemplate) {
 		return attachPreflight(await exportKaeuDocx({
 			...options,
@@ -475,6 +498,7 @@ export async function exportYokTezDocx(options: ExportYokTezDocxOptions): Promis
 			citationStyle: activeCitationStyle,
 			locale: activeLocale,
 			preflight: false,
+			preflightStrict: false,
 		}));
 	}
 	const theme = createYokTheme(activeProfile);

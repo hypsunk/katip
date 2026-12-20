@@ -454,6 +454,7 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 				...(effectiveLocale ? { locale: effectiveLocale } : {}),
 				...(parsed.blindReview ? { blindReview: true } : {}),
 				...(parsed.preflight ? { preflight: true } : {}),
+				...(parsed.preflight && parsed.strict ? { preflightStrict: true } : {}),
 			};
 			const { exportLiteraturDocx } = await import("../docx/registry.js");
 			const runResult = await exportLiteraturDocx(exportOptions);
@@ -463,10 +464,16 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 
 			let preflightStrictFailed = false;
 			for (const item of runResult.results) {
-				const sizeKb = (item.validation.sizeBytes / 1024).toFixed(1);
-				writeLine(
-					`${item.pluginId}: ${item.outputPath} (${sizeKb} KB, doğrulama: ${item.validation.ok ? "tamam" : "uyarı"})`,
-				);
+				const blockedByStrictPreflight = Boolean(parsed.preflight && parsed.strict && item.preflight && !item.preflight.ok);
+				if (blockedByStrictPreflight) {
+					preflightStrictFailed = true;
+					writeError(`DOCX üretilmedi (${item.pluginId}): katı ön kontrol başarısız (${item.outputPath}).`);
+				} else {
+					const sizeKb = (item.validation.sizeBytes / 1024).toFixed(1);
+					writeLine(
+						`${item.pluginId}: ${item.outputPath} (${sizeKb} KB, doğrulama: ${item.validation.ok ? "tamam" : "uyarı"})`,
+					);
+				}
 				if (item.profileId || item.citationStyle) {
 					writeLine(
 						`  Profil: ${item.profileId ?? "varsayılan"}${item.citationStyle ? ` · Atıf stili: ${item.citationStyle}` : ""}`,
@@ -478,9 +485,6 @@ export async function handleDocxCommand(input: DocxCommandInput): Promise<number
 				const preflightErrorSet = new Set(item.preflight?.errors ?? []);
 				if (item.preflight) {
 					writeLine(formatPreflight!(item.preflight));
-					if (parsed.preflight && parsed.strict && !item.preflight.ok) {
-						preflightStrictFailed = true;
-					}
 					for (const pfErr of item.preflight.errors) {
 						writeError(`Ön kontrol hatası (${item.pluginId}): ${pfErr}`);
 					}
