@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { parseEnv } from "node:util";
 
+import { withFileLockSync, writeFileAtomicallySync } from "./json-file.js";
 import { expandHomePath, getKatipHome } from "./paths.js";
 
 // The project `.env` is the primary workspace credential store, with
@@ -73,89 +73,38 @@ function getEnvValueCaseAware(env: NodeJS.ProcessEnv, key: string): string | und
 	return undefined;
 }
 
-const RACY_MTIME_WINDOW_NS = 50_000_000n;
-
 type ValidEnvCacheEntry = {
-	mtimeNs: bigint;
-	ctimeNs: bigint;
-	size: bigint;
-	ino: bigint;
-	cachedAtNs: bigint;
-	cachedRawText?: string;
+	cachedRawText: string;
 	values: Record<string, string>;
 	upperMap?: Map<string, string>;
 };
 
 const VALID_FALLBACK_ENV_CACHE_MAX = 16;
+const VALID_FALLBACK_ENV_CACHE_MAX_CHARS = 262_144;
 const validFallbackEnvCache = new Map<string, ValidEnvCacheEntry>();
 
 function envCacheKey(path: string): string {
 	return process.platform === "win32" ? path.toLowerCase() : path;
 }
 
-function isRacyStat(atNs: bigint, mtimeNs: bigint, ctimeNs: bigint): boolean {
-	return atNs - mtimeNs < RACY_MTIME_WINDOW_NS || atNs - ctimeNs < RACY_MTIME_WINDOW_NS;
-}
-
-function readValidatedFallbackEnvCached(
-	path: string,
-	needSource = false,
-): {
+function readValidatedFallbackEnvCached(path: string): {
 	source: string;
 	values: Record<string, string>;
 	upperMap?: Map<string, string>;
 } {
 	const cacheKey = envCacheKey(path);
-	const nowNs = BigInt(Date.now()) * 1_000_000n;
-	let st: BigIntStats;
+	let source: string;
 	try {
-		st = statSync(path, { bigint: true });
+		source = readFileSync(path, "utf8");
 	} catch (error) {
 		validFallbackEnvCache.delete(cacheKey);
 		if (isEnoent(error)) return { source: "", values: {} };
 		throw new Error(`.env dosyası okunamadı: ${path}`);
 	}
 	const prev = validFallbackEnvCache.get(cacheKey);
-	let source: string | undefined;
-	if (
-		prev &&
-		prev.mtimeNs === st.mtimeNs &&
-		prev.ctimeNs === st.ctimeNs &&
-		prev.size === st.size &&
-		prev.ino === st.ino
-	) {
-		// Git-style racy-mtime guard: when cached within ~50ms of mtime/ctime (or skewed future clock),
-		// verify raw text matches before skipping parse; release cachedRawText once settled outside the window.
-		const racy = isRacyStat(prev.cachedAtNs, prev.mtimeNs, prev.ctimeNs);
-		if (!racy && !needSource) {
-			return { source: "", values: prev.values, upperMap: prev.upperMap };
-		}
-		try {
-			source = readFileSync(path, "utf8");
-		} catch (error) {
-			validFallbackEnvCache.delete(cacheKey);
-			if (isEnoent(error)) return { source: "", values: {} };
-			throw new Error(`.env dosyası okunamadı: ${path}`);
-		}
-		if (!racy) {
-			return { source, values: prev.values, upperMap: prev.upperMap };
-		}
-		if (prev.cachedRawText !== undefined && source === prev.cachedRawText) {
-			if (!isRacyStat(nowNs, st.mtimeNs, st.ctimeNs)) {
-				prev.cachedAtNs = nowNs;
-				prev.cachedRawText = undefined;
-			}
-			return { source, values: prev.values, upperMap: prev.upperMap };
-		}
-	}
-	if (source === undefined) {
-		try {
-			source = readFileSync(path, "utf8");
-		} catch (error) {
-			validFallbackEnvCache.delete(cacheKey);
-			if (isEnoent(error)) return { source: "", values: {} };
-			throw new Error(`.env dosyası okunamadı: ${path}`);
-		}
+	// Always verify raw text so same-stat overwrites never return stale values and source matches values.
+	if (prev && source === prev.cachedRawText) {
+		return { source, values: prev.values, upperMap: prev.upperMap };
 	}
 	const body = stripBom(source);
 	try {
@@ -174,21 +123,16 @@ function readValidatedFallbackEnvCached(
 			if (!upperMap.has(norm)) upperMap.set(norm, value);
 		}
 	}
-	if (validFallbackEnvCache.size >= VALID_FALLBACK_ENV_CACHE_MAX) {
-		const oldest = validFallbackEnvCache.keys().next().value;
-		if (oldest !== undefined) validFallbackEnvCache.delete(oldest);
+	if (source.length <= VALID_FALLBACK_ENV_CACHE_MAX_CHARS) {
+		validFallbackEnvCache.delete(cacheKey);
+		if (validFallbackEnvCache.size >= VALID_FALLBACK_ENV_CACHE_MAX) {
+			const oldest = validFallbackEnvCache.keys().next().value;
+			if (oldest !== undefined) validFallbackEnvCache.delete(oldest);
+		}
+		validFallbackEnvCache.set(cacheKey, { cachedRawText: source, values, upperMap });
+	} else {
+		validFallbackEnvCache.delete(cacheKey);
 	}
-	const entry: ValidEnvCacheEntry = {
-		mtimeNs: st.mtimeNs,
-		ctimeNs: st.ctimeNs,
-		size: st.size,
-		ino: st.ino,
-		cachedAtNs: nowNs,
-		cachedRawText: isRacyStat(nowNs, st.mtimeNs, st.ctimeNs) ? source : undefined,
-		values,
-		upperMap,
-	};
-	validFallbackEnvCache.set(cacheKey, entry);
 	return { source, values, upperMap };
 }
 
@@ -322,7 +266,7 @@ export function loadGlobalFallbackEnv(
 	options?: { fallbackPath?: string },
 ): { path: string; source: string; values: Record<string, string>; appliedKeys: string[] } {
 	const path = resolveGlobalEnvPath(env, options?.fallbackPath);
-	const { source, values } = readValidatedFallbackEnvCached(path, true);
+	const { source, values } = readValidatedFallbackEnvCached(path);
 	const existingKeys = collectDefinedEnvKeys(env);
 	const appliedKeys: string[] = [];
 	for (const [key, value] of Object.entries(values)) {
@@ -506,22 +450,33 @@ function runGit(workingDir: string, args: string[]): GitResult {
 	return { available: true, status: result.status };
 }
 
-function ensureGitignoreRule(workingDir: string): void {
-	const gitignorePath = resolve(workingDir, ".gitignore");
-	let text = "";
-	try {
-		text = readFileSync(gitignorePath, "utf8");
-	} catch (error) {
-		if (!isEnoent(error)) throw new Error(GIT_CHECK_MESSAGE);
-	}
-	const hasRule = text
+function hasEnvGitignoreRule(text: string): boolean {
+	return text
 		.split(/\r?\n/)
 		.some((line) => line.trim() === ".env" || line.trim() === "/.env");
-	if (hasRule) return;
-	const eol = text.includes("\r\n") ? "\r\n" : "\n";
-	const prefix = text.length === 0 || text.endsWith("\n") ? "" : eol;
+}
+
+function readGitignoreText(gitignorePath: string): string {
 	try {
-		writeFileSync(gitignorePath, `${text}${prefix}.env${eol}`, "utf8");
+		return readFileSync(gitignorePath, "utf8");
+	} catch (error) {
+		if (!isEnoent(error)) throw new Error(GIT_CHECK_MESSAGE);
+		return "";
+	}
+}
+
+function ensureGitignoreRule(workingDir: string): void {
+	if (!existsSync(workingDir)) throw new Error(GIT_CHECK_MESSAGE);
+	const gitignorePath = resolve(workingDir, ".gitignore");
+	if (hasEnvGitignoreRule(readGitignoreText(gitignorePath))) return;
+	try {
+		withFileLockSync(gitignorePath, () => {
+			const text = readGitignoreText(gitignorePath);
+			if (hasEnvGitignoreRule(text)) return;
+			const eol = text.includes("\r\n") ? "\r\n" : "\n";
+			const prefix = text.length === 0 || text.endsWith("\n") ? "" : eol;
+			writeFileAtomicallySync(gitignorePath, `${text}${prefix}.env${eol}`);
+		});
 	} catch {
 		throw new Error(GIT_CHECK_MESSAGE);
 	}
@@ -554,22 +509,10 @@ function ensureEnvIgnored(workingDir: string, options: { allowOutsideGitRepo?: b
 }
 
 function writeEnvAtomically(path: string, content: string): void {
-	const temp = resolve(dirname(path), `.env.${process.pid}.${randomUUID()}.tmp`);
 	try {
-		writeFileSync(temp, content, { encoding: "utf8", mode: 0o600 });
-		try {
-			chmodSync(temp, 0o600);
-		} catch {
-			// Windows has no POSIX mode bits; the file is still user-owned.
-		}
-		renameSync(temp, path);
+		writeFileAtomicallySync(path, content, { mode: 0o600 });
 		validFallbackEnvCache.delete(envCacheKey(path));
 	} catch {
-		try {
-			rmSync(temp, { force: true });
-		} catch {
-			// The temp file is already gone or unreachable.
-		}
 		throw new Error(`.env dosyası yazılamadı: ${path}`);
 	}
 }
@@ -590,19 +533,27 @@ export function syncGlobalEnvKeys(
 	if (filtered.length === 0) return [];
 
 	const targetPath = resolveGlobalEnvPath(options?.env ?? process.env, options?.globalPath);
-	const current = readEnvSource(targetPath);
-	const currentValues = parseEnvText(stripBom(current));
-	const changed = filtered.filter(([key, value]) => currentValues[key] !== value);
-	if (changed.length === 0) return [];
-
-	const next = updateEnvText(current, Object.fromEntries(changed));
-	if (next === current) return [];
+	// Fast read-only check avoids creating a lock file when already synced or read-only.
+	if (existsSync(targetPath)) {
+		const snapshotValues = parseEnvText(stripBom(readEnvSource(targetPath)));
+		if (filtered.every(([key, value]) => snapshotValues[key] === value)) return [];
+	}
 
 	const targetDir = dirname(targetPath);
 	mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-	ensureEnvIgnored(targetDir, { allowOutsideGitRepo: true });
-	writeEnvAtomically(targetPath, next);
-	return changed.map(([key]) => key);
+	return withFileLockSync(targetPath, () => {
+		const current = readEnvSource(targetPath);
+		const currentValues = parseEnvText(stripBom(current));
+		const changed = filtered.filter(([key, value]) => currentValues[key] !== value);
+		if (changed.length === 0) return [];
+
+		const next = updateEnvText(current, Object.fromEntries(changed));
+		if (next === current) return [];
+
+		ensureEnvIgnored(targetDir, { allowOutsideGitRepo: true });
+		writeEnvAtomically(targetPath, next);
+		return changed.map(([key]) => key);
+	});
 }
 
 /**
@@ -620,13 +571,22 @@ export function saveProjectEnv(
 	);
 	if (changed.length === 0) return [];
 
-	const current = readEnvSource(context.path);
-	if (current !== context.source) throw new Error("Kurulum sırasında .env değişti; ayarları yeniden açın.");
-	const next = updateEnvText(current, Object.fromEntries(changed));
-	if (next === current) return [];
+	const initial = readEnvSource(context.path);
+	if (initial !== context.source) throw new Error("Kurulum sırasında .env değişti; ayarları yeniden açın.");
+	const pending = Object.fromEntries(changed);
+	if (updateEnvText(initial, pending) === initial) return [];
 
+	// Check git status outside `.env.lock` so slow git cannot stall writers; re-verify CAS under lock.
 	ensureEnvIgnored(dirname(context.path));
-	writeEnvAtomically(context.path, next);
+	const next = withFileLockSync(context.path, () => {
+		const current = readEnvSource(context.path);
+		if (current !== context.source) throw new Error("Kurulum sırasında .env değişti; ayarları yeniden açın.");
+		const updated = updateEnvText(current, pending);
+		if (updated === current) return undefined;
+		writeEnvAtomically(context.path, updated);
+		return updated;
+	});
+	if (next === undefined) return [];
 
 	context.source = next;
 	const updatedNormalized = new Set<string>();
