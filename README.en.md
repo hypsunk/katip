@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.9"><img src="https://img.shields.io/badge/version-1.0.9-f59e0b?style=flat-square" alt="Version 1.0.9" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/version-1.1.0-f59e0b?style=flat-square" alt="Version 1.1.0" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v109">What's New</a> ·
+  <a href="#whats-new-in-v110">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,11 +48,21 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.0.9 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.1.0 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
+
+## What's New in v1.1.0
+
+Formal verification (TLA-ts `0.0.24`) and hardening release **v1.1.0** resolves all **23 confirmed violations** (`#1–#23`) found across **71/71** TypeScript source files under `src/` (16 `.tla.ts` models: 8 protocol/liveness passes, 8 safety probes) and introduces shared cross-process file locking and atomic writes compatible with Pi's `SettingsManager`:
+
+- **Shared file lock, atomic writes & `.env`/cache (`src/config/{file-lock,json-file,env-file}.ts` — `#2–#5`):** Adds `withFileLockSync` (empty `<resolve(targetPath)>.lock` dir compatible with `proper-lockfile`, external `.owner` dead-PID recovery, reentrancy, Windows `EPERM`/`EACCES`/`EBUSY` retries), `writeFileAtomicallySync` (`openSync("wx")`, `fsyncSync`, POSIX mode preservation, `615 ms` rename retry budget), and `updateJsonFileSync`; protects `syncGlobalEnvKeys` and `saveProjectEnv` (locked CAS + atomic `.gitignore` write), and compares raw UTF-8 text in `readValidatedFallbackEnvCached` to prevent stale reads and `source`/`values` mismatches.
+- **Auth gate, URL guard, Pro allowlist & marker cleanup (`src/cli.ts`, `src/system/open-url.ts`, `src/pi/{settings-fast,subagents-cleanup}.ts`, `src/model/catalog.ts` — `#1`, `#6`, `#8`, `#14`):** `hasValidModelAfterSetup` blocks unauthenticated TTY Pi launches on cancelled setup; `sanitizeHttpUrl` rejects empty strings, control chars, and non-`http:`/`https:` schemes; `stripThinkingSuffix` strips thinking suffixes before Pro/allowlist checks; `releaseCorruptAllNullSubagentMarkers` hardens cleanup with `BigIntStats`, `O_NOFOLLOW`, same-dir atomic quarantine, post-`isPidAlive` `verifySnapshot`, safe restore, and `unlinkSync`.
+- **JSON config & startup races (`src/pi/{ui-settings,web-access,settings}.ts`, `src/search/commands.ts`, `src/model/{models-json,service-tier,evren}.ts`, `src/docx/settings.ts` — `#7`, `#9–#13`, `#15–#17`, `#23`):** Serializes `ui-settings`, `web-access` (`0o600`), search provider RMW, `settings.json`, `subagentDefaults` (never locked across `await`), credential CAS, `models.json` (`0o600`), `service-tier`, background Evren refreshes (`onlyMissing: true`, `expectedBaseUrl`), and DOCX settings under the shared lock to eliminate lost updates and torn JSON corruption.
+- **Strict DOCX preflight & ZIP hardening (`src/commands/docx.ts`, `src/docx/{types,registry,zip-fast}.ts`, `src/docx/plugins/**` — `#18–#22`):** Threads `preflightStrict` so `--on-kontrol --kati` writes zero `.docx`/PNG files on failure (non-strict unchanged); `zip-fast.ts` rejects ASCII control chars (`0x00–0x1f`, `0x7f`) and duplicate fallback entries, prioritizes valid ZIP64 EOCDs, and enforces `MAX_ZIP_ENTRIES` (`65,535`) plus a combined fallback memory budget in `patchZipEntriesFast`.
+- **Verification:** `npm run build` (`98` files / `1,879.9 KB`), `npm run typecheck` (`0`), `npm run architecture:check` (`571` files, `0` violations), `node scripts/check-pi-rpc.mjs` (`79` commands), `node scripts/npm-audit.mjs` (`0` advisories), and `npm test` (**`2,001` passed, `0` failed, `3` skipped** / `2,004` tests, `116` suites).
 
 ## What's New in v1.0.9
 

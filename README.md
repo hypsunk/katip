@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.0.9"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.0.9-f59e0b?style=flat-square" alt="Sürüm 1.0.9" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.1.0-f59e0b?style=flat-square" alt="Sürüm 1.1.0" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v109-yenilikleri">Yenilikler</a> ·
+  <a href="#v110-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,11 +45,21 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.0.9 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.1.0 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
+
+## v1.1.0 Yenilikleri
+
+TLA-ts (`0.0.24`) biçimsel doğrulama ve sertleştirme sürümü **v1.1.0**, `src/` altındaki **71/71** TypeScript dosyasının tamamında tespit edilen **23 doğrulanmış ihlalin tamamını** (`#1–#23`) kapatır ve Pi `SettingsManager` kilidiyle uyumlu ortak süreçler-arası kilit/atomik yazma altyapısını getirir:
+
+- **Ortak kilit, atomik yazma ve `.env`/önbellek (`src/config/{file-lock,json-file,env-file}.ts` — `#2–#5`):** Boş `<resolve(targetPath)>.lock` dizini kullanan `withFileLockSync` (`proper-lockfile` uyumlu, ölü-PID `.owner` yan dosyası, reentrancy, Windows `EPERM`/`EACCES`/`EBUSY` retry), `writeFileAtomicallySync` (`openSync("wx")`, `fsyncSync`, POSIX izin koruma, `615 ms` rename retry) ve `updateJsonFileSync` eklendi; `syncGlobalEnvKeys` ve `saveProjectEnv` kilit + CAS doğrulamasıyla korundu, `readValidatedFallbackEnvCached` ham metin karşılaştırmasıyla bayat önbellek ve `source`/`values` uyuşmazlığını kapattı.
+- **Yetki, URL, izin listesi ve alt-ajan temizliği (`src/cli.ts`, `src/system/open-url.ts`, `src/pi/{settings-fast,subagents-cleanup}.ts`, `src/model/catalog.ts` — `#1`, `#6`, `#8`, `#14`):** `hasValidModelAfterSetup` ile yetkisiz TTY Pi açılışı engellendi; `sanitizeHttpUrl` kontrol karakterlerini ve `http:`/`https:` dışı şemaları reddeder; `stripThinkingSuffix` düşünme eklerini Pro/allowlist denetiminden önce temizler; `releaseCorruptAllNullSubagentMarkers` `BigIntStats`, `O_NOFOLLOW`, atomik karantina ve `isPidAlive` sonrası tam `verifySnapshot` ile TOCTOU pencerelerini kapattı.
+- **JSON ayar yarışları (`src/pi/{ui-settings,web-access,settings}.ts`, `src/search/commands.ts`, `src/model/{models-json,service-tier,evren}.ts`, `src/docx/settings.ts` — `#7`, `#9–#13`, `#15–#17`, `#23`):** `ui-settings`, `web-access` (`0o600`), arama sağlayıcısı RMW, `settings.json`, `subagentDefaults`, kimlik bilgisi CAS, `models.json` (`0o600`), `service-tier`, arka plan Evren yenilemesi (`onlyMissing: true`, `expectedBaseUrl`) ve DOCX ayarları ortak kilitle serileştirildi; kayıp güncelleme ve bozuk JSON yazımları giderildi.
+- **Katı DOCX ön-kontrolü ve ZIP sertleştirmesi (`src/commands/docx.ts`, `src/docx/{types,registry,zip-fast}.ts`, `src/docx/plugins/**` — `#18–#22`):** `--on-kontrol --kati` başarısızlığında `.docx`/PNG diske yazılmaz (`preflightStrict`, katı olmayan mod korunur); `zip-fast.ts` kontrol karakterlerini (`0x00–0x1f`, `0x7f`) ve yinelenen fallback girdilerini reddeder, ZIP64 EOCD'ye öncelik verir ve `patchZipEntriesFast` içinde `MAX_ZIP_ENTRIES` (`65.535`) ile birleşik bellek bütçesini uygular.
+- **Doğrulama:** `npm run build` (`98` dosya / `1.879,9 KB`), `npm run typecheck` (`0`), `npm run architecture:check` (`571` dosya, `0` ihlal), `node scripts/check-pi-rpc.mjs` (`79` komut), `node scripts/npm-audit.mjs` (`0` açık) ve `npm test` (**`2.001` geçti, `0` hata, `3` atlandı** / `2.004` test, `116` suite).
 
 ## v1.0.9 Yenilikleri
 
