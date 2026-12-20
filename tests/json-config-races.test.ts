@@ -186,11 +186,14 @@ test("#12 ensureKatipSettings respects external subagent config edits made while
 	const settingsPath = join(root, "settings.json");
 	const authPath = join(root, "auth.json");
 	const subagentPath = join(root, "extensions", "subagent", "config.json");
+	const releaseSignalPath = join(root, "release.flag");
 	mkdirSync(join(root, "extensions", "subagent"), { recursive: true });
 	writeFileSync(authPath, "{}\n", "utf8");
 	writeFileSync(settingsPath, JSON.stringify({ theme: "dark" }), "utf8");
 	writeFileSync(subagentPath, '{"custom":true}\n', "utf8");
 
+	// Import before spawning the lock holder so cold module load cannot outlast the hold.
+	const { ensureKatipSettings } = await import("../src/pi/settings.js");
 	const externalContent = '{"custom":"external-winner","fleetView":true}\n';
 	const holder = spawn(
 		process.execPath,
@@ -199,13 +202,18 @@ test("#12 ensureKatipSettings respects external subagent config edits made while
 			"tsx",
 			"--input-type=module",
 			"-e",
-			`import { writeFileSync } from "node:fs";
+			`import { existsSync, writeFileSync } from "node:fs";
 			 import { withFileLockSync } from "./src/config/json-file.js";
 			 const target = ${JSON.stringify(subagentPath)};
+			 const signal = ${JSON.stringify(releaseSignalPath)};
+			 const sleep = new Int32Array(new SharedArrayBuffer(4));
 			 withFileLockSync(target, () => {
 			   process.stdout.write("locked\\n");
-			   const end = Date.now() + 250;
-			   while (Date.now() < end) {}
+			   const deadline = Date.now() + 10_000;
+			   while (!existsSync(signal) && Date.now() < deadline) {
+			     Atomics.wait(sleep, 0, 0, 10);
+			   }
+			   if (!existsSync(signal)) throw new Error("timed out waiting for release signal");
 			   writeFileSync(target, ${JSON.stringify(externalContent)}, "utf8");
 			 });`,
 		],
@@ -214,6 +222,9 @@ test("#12 ensureKatipSettings respects external subagent config edits made while
 	let holderStderr = "";
 	const holderDone = new Promise<number | null>((resolvePromise) => holder.once("close", resolvePromise));
 	t.after(async () => {
+		try {
+			writeFileSync(releaseSignalPath, "go", "utf8");
+		} catch {}
 		if (holder.exitCode === null && holder.signalCode === null) {
 			holder.kill();
 		}
@@ -228,8 +239,10 @@ test("#12 ensureKatipSettings respects external subagent config edits made while
 		holder.once("exit", (code) => reject(new Error(`holder exited early (${code}): ${holderStderr}`)));
 	});
 
-	const { ensureKatipSettings } = await import("../src/pi/settings.js");
-	await ensureKatipSettings(settingsPath, BUNDLED_SETTINGS_PATH, REPO_ROOT, "medium", authPath);
+	// prepareSubagentDefaults snapshots original synchronously before the first await.
+	const pending = ensureKatipSettings(settingsPath, BUNDLED_SETTINGS_PATH, REPO_ROOT, "medium", authPath);
+	writeFileSync(releaseSignalPath, "go", "utf8");
+	await pending;
 	assert.equal(await holderDone, 0, holderStderr);
 	assert.equal(readFileSync(subagentPath, "utf8"), externalContent);
 });
