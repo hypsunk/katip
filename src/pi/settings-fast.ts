@@ -563,6 +563,7 @@ export function readModelsJsonFast(authPath: string): Record<string, unknown> | 
 	}
 }
 
+export const stripThinkingSuffix = (spec: string): string => spec.replace(/:(off|minimal|low|medium|high|xhigh|max)$/i, "");
 const PRO_CLASS_MODEL_PATTERN = /(?:^|[-_.:/])pro(?:$|[-_.:/])/i;
 const NON_PREMIUM_PRO_MODEL_LEAVES = new Set([
 	"deepseek-v4-pro", "deepseek-v4-pro-0813",
@@ -572,7 +573,8 @@ const NON_PREMIUM_PRO_MODEL_LEAVES = new Set([
 ]);
 
 export function isProClassModelSpecFast(spec: string | undefined): boolean {
-	const normalized = spec?.trim().replace(/^([^/:]+):(.+)$/, "$1/$2");
+	// Strip a trailing :<thinking> suffix before allowlist matching so :high/:low do not turn non-premium Pro leaves into matches.
+	const normalized = spec ? stripThinkingSuffix(spec.trim()).replace(/^([^/:]+):(.+)$/, "$1/$2") : "";
 	if (!normalized) return false;
 	const separatorIndex = normalized.indexOf("/");
 	const provider = separatorIndex === -1 ? "" : normalized.slice(0, separatorIndex);
@@ -735,10 +737,10 @@ export function canSkipModelRuntimeValidationFast(
 	const setupCompleted = options?.setupCompleted ?? hasCompletedSetupFast(authPath);
 	if (!currentModelSpec || !setupCompleted) return false;
 	if (isProClassModelSpecFast(currentModelSpec)) return false;
-	const slashIndex = currentModelSpec.indexOf("/");
-	if (slashIndex <= 0 || slashIndex === currentModelSpec.length - 1) return false;
-	const provider = currentModelSpec.slice(0, slashIndex);
-	const modelId = currentModelSpec.slice(slashIndex + 1);
+	const baseSpec = stripThinkingSuffix(currentModelSpec.trim()), slashIndex = baseSpec.indexOf("/");
+	if (slashIndex <= 0 || slashIndex === baseSpec.length - 1) return false;
+	const provider = baseSpec.slice(0, slashIndex);
+	const modelId = baseSpec.slice(slashIndex + 1);
 
 	let authData: Record<string, unknown> = {};
 	try {
