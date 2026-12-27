@@ -156,6 +156,23 @@ export const EVIDENCE_JUDGMENT_PARAM_SCHEMA = Type.Object(
 				{ additionalProperties: false },
 			),
 		),
+		origins: Type.Optional(
+			Type.Array(
+				Type.Object(
+					{
+						sourceId: Type.String({ description: "Kökeni beyan edilecek kaynağın kimliği (s-...)." }),
+						originId: Type.String({ description: "Kaynağın dayandığı veri kümesi, kohort veya çalışmanın DOI'si ya da adı." }),
+						basis: Type.String({ description: "Kaynağın bu kökeni kendi metninde nerede söylediği." }),
+					},
+					{ additionalProperties: false },
+				),
+				{
+					maxItems: 1000,
+					description:
+						"Kaynakların ortak kökeni (isteğe bağlı). İki kaynak aynı kökene dayanıyorsa tek destek sayılır; kökeni beyan edilmeyen kaynak kendi kökenidir.",
+				},
+			),
+		),
 	},
 	{
 		additionalProperties: false,

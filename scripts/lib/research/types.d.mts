@@ -21,6 +21,8 @@ export interface EvidenceSource {
 	arxivId?: string | null;
 	pmid?: string | null;
 	localLabel?: string | null;
+	originId?: string | null;
+	originBasis?: string | null;
 }
 
 export interface EvidenceSnapshot {

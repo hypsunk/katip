@@ -102,6 +102,11 @@ export function normalizeForComparison(text) {
 	return text.normalize("NFC").replace(WS_NORM_RE, " ").trim();
 }
 
+/** Köken kimliği karşılaştırma anahtarı: trim, NFC ve küçük harf. */
+export function normalizeOriginKey(value) {
+	return String(value ?? "").trim().normalize("NFC").toLowerCase();
+}
+
 function resolveLocatorText(artifactEntry, locator) {
 	const artifact = artifactEntry?.artifact;
 	if (!artifact || typeof artifact !== "object") return null;
@@ -530,6 +535,35 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 		});
 	}
 
+	// Kaynak bağımsızlığı: aynı kökene dayanan kaynaklar bağımsız destek sayılmaz.
+	// Kökeni beyan edilmeyen kaynak kendi kökenidir ve beyan edilmiş bir adla çakışmaz.
+	const supportingSourcesByClaim = new Map();
+	for (const assessment of bundle.assessments) {
+		if (assessment.assessment !== "assessed" || assessment.verdict !== "supports") continue;
+		const set = supportingSourcesByClaim.get(assessment.claimId) ?? new Set();
+		set.add(assessment.sourceId);
+		supportingSourcesByClaim.set(assessment.claimId, set);
+	}
+	for (const claim of bundle.claims) {
+		const supporting = supportingSourcesByClaim.get(claim.id);
+		if (!supporting || supporting.size < 2) continue;
+		const origins = new Map();
+		for (const sourceId of supporting) {
+			const declared = sources.get(sourceId)?.record?.originId;
+			const originId = typeof declared === "string" ? declared.trim() : "";
+			origins.set(originId.length > 0 ? `declared:${normalizeOriginKey(originId)}` : `undeclared:${sourceId}`, originId);
+		}
+		if (origins.size !== 1) continue;
+		const [originId] = origins.values();
+		warnings.push(
+			diagnostic(
+				"W_SINGLE_ORIGIN_SUPPORT",
+				`/claims/${claim.id}`,
+				`"${claim.id}" iddiası ${supporting.size} kaynakla destekleniyor ama bu kaynaklar tek kökene (${originId}) dayanıyor; bağımsız destek sayılmaz.`,
+			),
+		);
+	}
+
 	// Kritik iddia yalnız erişilemeyen kayıtlara dayanıyorsa bulgu sayılmaz.
 	const criticalWithoutSupport = [];
 	for (const claim of bundle.claims) {
@@ -821,6 +855,25 @@ export function renderVerificationMarkdown(result) {
 	if (result.diagnostics.length > 0) {
 		lines.push("## Tanılar", "");
 		for (const item of result.diagnostics) lines.push(`- \`${item.code}\` ${item.path}: ${item.message}`);
+		lines.push("");
+	}
+
+	const originSources = bundle.sources.filter((source) => typeof source.originId === "string" && source.originId.trim().length > 0);
+	if (originSources.length > 0) {
+		lines.push("## Kaynak bağımsızlığı", "");
+		lines.push("| Kaynak | Köken | Dayanak |");
+		lines.push("| --- | --- | --- |");
+		for (const source of originSources) {
+			lines.push(
+				[
+					`\`${escapeCell(source.id)}\` ${escapeCell(truncate(source.title, 120))}`,
+					escapeCell(source.originId),
+					escapeCell(source.originBasis ?? "—"),
+				].join(" | ").replace(/^/u, "| ").concat(" |"),
+			);
+		}
+		lines.push("");
+		lines.push("Kökeni beyan edilmeyen kaynaklar ayrı köken sayıldı; bu kaynakların bağımsızlığı doğrulanmadı.");
 		lines.push("");
 	}
 
