@@ -169,7 +169,7 @@ export const EVIDENCE_JUDGMENT_PARAM_SCHEMA = Type.Object(
 				{
 					maxItems: 1000,
 					description:
-						"Kaynakların ortak kökeni (isteğe bağlı). İki kaynak aynı kökene dayanıyorsa tek destek sayılır; kökeni beyan edilmeyen kaynak kendi kökenidir.",
+						"Kaynakların ortak kökeni (isteğe bağlı). Bir iddiayı destekleyen kaynakların tamamı (en az iki) aynı beyan edilmiş kökene dayanıyorsa motor W_SINGLE_ORIGIN_SUPPORT notunu yazar; destek kaydı sayısı değişmez; kökeni beyan edilmeyen kaynak ayrı bir köken sayılır.",
 				},
 			),
 		),
@@ -313,7 +313,7 @@ export const SKELETON_HINTS: Record<string, string> = {
 	hizli_yayinla:
 		'{"schemaVersion":1,"title":"...","question":"...","directAnswerBlocks":[{"text":"...","recordIds":["R1"]}],"themes":[{"heading":"...","explanation":"...","recordIds":["R1"],"evidenceStrength":"güçlü"}],"scores":[{"recordId":"R1","relevance":90,"reason":"..."}],"summaries":[{"recordId":"R1","summary":"...","readingDepth":"full_text","methodology":"...","sampleOrSetting":"...","keyFindings":["..."],"caveat":"..."}],"takeaways":[{"text":"...","recordIds":["R1"],"singleSource":true,"evidenceLevel":"güçlü"}],"practicalGuidance":["..."],"openQuestions":["..."],"limitations":["..."],"webNotes":[{"url":"...","title":"...","keyFinding":"..."}],"readFullTextIds":["R1"],"unscoredPolicy":"exclude_below_threshold"}',
 	kanit_paketi_kur:
-		'{"schemaVersion":1,"claims":[{"id":"c1","text":"...","critical":true}],"evidence":[{"claimId":"c1","snapshotId":"n-...","quotes":["birebir alıntı",{"quote":"tekrar eden alıntı","occurrence":0}],"assessment":"assessed","verdict":"supports","rationale":"..."}]}',
+		'{"schemaVersion":1,"claims":[{"id":"c1","text":"...","critical":true}],"evidence":[{"claimId":"c1","snapshotId":"n-...","quotes":["birebir alıntı",{"quote":"tekrar eden alıntı","occurrence":0}],"assessment":"assessed","verdict":"supports","rationale":"..."}],"origins":[{"sourceId":"s-...","originId":"veri kümesi/kohort/çalışma adı ya da DOI","basis":"kaynağın bunu söylediği yer"}]}',
 	rapor_uret:
 		'{"schemaVersion":1,"title":"...","executiveSummary":["..."],"includedRecordIds":["R1"],"sections":[{"title":"...","blocks":[{"kind":"claim","text":"... [@R1]","claimIds":["c1"]},{"kind":"context","text":"Bağlam özeti [@R1].","table":{"headers":["Çalışma","Bulgu"],"rows":[["[@R1]","..."]],"artifactRefs":["outputs/.drafts/<slug>-inventory.json"]}}]}],"evidenceGaps":["..."]}',
 	evidence_sistemli:

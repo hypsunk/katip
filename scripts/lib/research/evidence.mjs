@@ -400,6 +400,8 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 	let contradictsCount = 0;
 	let doesNotAddressCount = 0;
 	let unassessableCount = 0;
+	// Kaynak bağımsızlığı için yalnız kendi denetiminden geçmiş destek hükümleri sayılır.
+	const supportingSourcesByClaim = new Map();
 
 	for (const assessment of bundle.assessments) {
 		const label = `assessments/${assessment.id}`;
@@ -527,23 +529,21 @@ export function validateEvidenceBundleSync({ workspace, proposalPath, documentPa
 			}
 		}
 
+		const clean = diagnostics.length === before;
 		assessmentChecks.push({
 			assessmentId: assessment.id,
 			claimId: assessment.claimId,
-			ok: diagnostics.length === before,
+			ok: clean,
 			codes: diagnostics.slice(before).map((item) => item.code),
 		});
+		if (clean && assessment.assessment === "assessed" && assessment.verdict === "supports") {
+			const set = supportingSourcesByClaim.get(assessment.claimId) ?? new Set();
+			set.add(assessment.sourceId);
+			supportingSourcesByClaim.set(assessment.claimId, set);
+		}
 	}
 
-	// Kaynak bağımsızlığı: aynı kökene dayanan kaynaklar bağımsız destek sayılmaz.
 	// Kökeni beyan edilmeyen kaynak kendi kökenidir ve beyan edilmiş bir adla çakışmaz.
-	const supportingSourcesByClaim = new Map();
-	for (const assessment of bundle.assessments) {
-		if (assessment.assessment !== "assessed" || assessment.verdict !== "supports") continue;
-		const set = supportingSourcesByClaim.get(assessment.claimId) ?? new Set();
-		set.add(assessment.sourceId);
-		supportingSourcesByClaim.set(assessment.claimId, set);
-	}
 	for (const claim of bundle.claims) {
 		const supporting = supportingSourcesByClaim.get(claim.id);
 		if (!supporting || supporting.size < 2) continue;

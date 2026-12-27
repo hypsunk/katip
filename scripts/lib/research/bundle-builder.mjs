@@ -100,7 +100,7 @@ function applyOriginDeclarations(sources, origins) {
 		const sourceId = entry.sourceId.trim(), originId = entry.originId.trim(), basis = entry.basis.trim();
 		const existing = declared.get(sourceId);
 		if (sourceId.length === 0) errors.push({ path: `${where}/sourceId`, message: "Köken kaydı boş sourceId ile yazılamaz." });
-		else if (!known.has(sourceId)) errors.push({ path: `${where}/sourceId`, message: `Bilinmeyen sourceId "${sourceId}": köken yalnız paketteki bir kaynağa bağlanabilir.` });
+		else if (!known.has(sourceId)) errors.push({ path: `${where}/sourceId`, message: `Bilinmeyen sourceId "${sourceId}": köken yalnız paketteki bir kaynağa bağlanabilir. sourceId, kaynak_hazirla tablosunun sourceId sütunundan alınır; snapshotId'den türetilmez.` });
 		else if (originId.length === 0) errors.push({ path: `${where}/originId`, message: `Kaynak "${sourceId}" için originId boş olamaz; veri kümesi, kohort veya çalışmanın adı ya da DOI'si yazılmalıdır.` });
 		else if (basis.length === 0) errors.push({ path: `${where}/basis`, message: `Kaynak "${sourceId}" için basis boş olamaz; kökenin kaynakta nerede yazdığı belirtilmelidir.` });
 		else if (existing && existing.key !== normalizeOriginKey(originId)) errors.push({ path: `${where}/originId`, message: `Kaynak "${sourceId}" iki farklı kökene bağlanmış: "${existing.originId}" ve "${originId}"; bir kaynak tek kökene bağlıdır.` });
