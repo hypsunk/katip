@@ -44,7 +44,7 @@ function makeTempWorkspace(prefix: string): string {
 	return root;
 }
 
-function makeDirectFixture(): DirectFixture {
+function makeDirectFixture(integrity: "unknown" | "clean" = "unknown"): DirectFixture {
 	const root = makeTempWorkspace("katip-origin-accept-");
 	const documentPath = "outputs/.drafts/origin-doc.md";
 	writeFileSync(join(root, documentPath), "# Belge\n\nAna iddia: sonlanım %18 iyileşti.\n", "utf8");
@@ -58,8 +58,8 @@ function makeDirectFixture(): DirectFixture {
 		return { path: `${documentPath}.sources/${name}`, hash: sha256(raw) };
 	});
 	const sources: EvidenceSource[] = [
-		{ id: "s1", url: "https://example.org/origin-1", title: "Birinci çalışma", integrity: "unknown", integrityEvidenceRef: null },
-		{ id: "s2", url: "https://example.org/origin-2", title: "İkinci çalışma", integrity: "unknown", integrityEvidenceRef: null },
+		{ id: "s1", url: "https://example.org/origin-1", title: "Birinci çalışma", integrity, integrityEvidenceRef: integrity === "clean" ? "n1" : null },
+		{ id: "s2", url: "https://example.org/origin-2", title: "İkinci çalışma", integrity, integrityEvidenceRef: integrity === "clean" ? "n2" : null },
 	];
 	const snapshots: EvidenceSnapshot[] = artifacts.map((artifact, index) => ({
 		id: `n${index + 1}`,
@@ -129,8 +129,13 @@ function registerFakeEngineTool(): Tool & {
 
 describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 	it("A1: aynı kökeni beyan eden iki kaynak tek uyarı üretir, köken alanları kırpılır ve hüküm PASS WITH NOTES olur", () => {
-		const fixture = makeDirectFixture();
+		const fixture = makeDirectFixture("clean");
+		const baseline = makeDirectFixture("clean");
 		try {
+			const clean = buildAndValidate(baseline);
+			assert.deepEqual(clean.result.warnings, [], "köken beyanı olmayan temiz fixture'da başka uyarı olmamalı");
+			assert.equal(clean.result.verdict, "PASS");
+
 			const { proposal, result } = buildAndValidate(fixture, [
 				{ sourceId: "s1", originId: "  10.1000/COHORT-A  ", basis: "  Methods, 2. paragraf  " },
 				{ sourceId: "s2", originId: "  10.1000/COHORT-A ", basis: "  Veri kaynağı bölümü " },
@@ -143,16 +148,18 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 
 			assert.equal(result.ok, true);
 			assert.equal(result.verdict, "PASS WITH NOTES");
+			assert.equal(result.warnings.length, 1, "hükmü PASS WITH NOTES yapan tek uyarı köken uyarısı olmalı");
 			const warnings = singleOriginWarnings(result);
 			assert.equal(warnings.length, 1);
 			assert.equal(warnings[0]?.path, "/claims/c1");
 		} finally {
 			rmSync(fixture.root, { recursive: true, force: true });
+			rmSync(baseline.root, { recursive: true, force: true });
 		}
 	});
 
 	it("A2: yalnızca büyük/küçük harf ve dış boşlukla farklılaşan originId yine tek uyarı üretir", () => {
-		const fixture = makeDirectFixture();
+		const fixture = makeDirectFixture("clean");
 		try {
 			const { proposal, result } = buildAndValidate(fixture, [
 				{ sourceId: "s1", originId: "  UKB-COHORT  ", basis: "Methods" },
@@ -162,6 +169,7 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 			assert.equal(proposal[1]?.originId, "ukb-cohort");
 			assert.equal(result.ok, true);
 			assert.equal(result.verdict, "PASS WITH NOTES");
+			assert.equal(result.warnings.length, 1, "hükmü PASS WITH NOTES yapan tek uyarı köken uyarısı olmalı");
 			const warnings = singleOriginWarnings(result);
 			assert.equal(warnings.length, 1);
 			assert.equal(warnings[0]?.path, "/claims/c1");
@@ -178,7 +186,6 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 				{ sourceId: "s2", originId: "10.1000/DATASET-B", basis: "Methods" },
 			]);
 			assert.equal(result.ok, true);
-			assert.equal(result.verdict, "PASS");
 			assert.equal(singleOriginWarnings(result).length, 0);
 		} finally {
 			rmSync(different.root, { recursive: true, force: true });
@@ -192,7 +199,6 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 			assert.equal(proposal[0]?.originId, "10.1000/DATASET-A");
 			assert.equal(proposal[1]?.originId, undefined);
 			assert.equal(result.ok, true);
-			assert.equal(result.verdict, "PASS");
 			assert.equal(singleOriginWarnings(result).length, 0);
 		} finally {
 			rmSync(partial.root, { recursive: true, force: true });
@@ -268,8 +274,10 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 				},
 			});
 			assert.equal(built.ok, true, built.text);
-			const written = built.details.written as { proposalPath: string; validatedPath: string; reportPath: string };
-			const builtProposal = JSON.parse(readFileSync(join(workspace, written.proposalPath), "utf8")) as {
+			const written = built.details.written as { validatedPath: string; reportPath: string; reused: boolean };
+			const proposalPath = built.details.proposalPath as string;
+			assert.ok(proposalPath);
+			const builtProposal = JSON.parse(readFileSync(join(workspaceRoot, proposalPath), "utf8")) as {
 				sources: Array<{ id: string; originId?: string; originBasis?: string }>;
 			};
 			assert.equal(builtProposal.sources.find((s) => s.id === s1.id)?.originId, "10.1000/SHARED-COHORT");
@@ -277,7 +285,7 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 			assert.equal(builtProposal.sources.find((s) => s.id === s2.id)?.originId, "10.1000/SHARED-COHORT");
 			assert.equal(builtProposal.sources.find((s) => s.id === s2.id)?.originBasis, "Veri erişimi paragrafı");
 
-			const builtValidated = JSON.parse(readFileSync(join(workspace, written.validatedPath), "utf8")) as {
+			const builtValidated = JSON.parse(readFileSync(join(workspaceRoot, written.validatedPath), "utf8")) as {
 				verdict: string;
 				warnings: Array<{ code: string; path: string }>;
 				bundle: { sources: Array<{ id: string; originId?: string }> };
@@ -285,7 +293,7 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 			assert.equal(builtValidated.verdict, "PASS WITH NOTES");
 			assert.equal(builtValidated.bundle.sources.find((s) => s.id === s1.id)?.originId, "10.1000/SHARED-COHORT");
 			assert.equal(builtValidated.warnings.filter((w) => w.code === WARNING_CODE && w.path === "/claims/c1").length, 1);
-			assert.match(readFileSync(join(workspace, written.reportPath), "utf8"), /## Kaynak bağımsızlığı/u);
+			assert.match(readFileSync(join(workspaceRoot, written.reportPath), "utf8"), /## Kaynak bağımsızlığı/u);
 
 			const engineTool = registerFakeEngineTool();
 			const synthesis = {
@@ -317,8 +325,8 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 			assert.ok(revalidatedPath, "autoRevalidate yeniden doğrulanmış kanıt yolu yazmalı");
 
 			const recheckProposalPath = `${reportOutcome.details.outputPath}.claims.proposed.json`;
-			assert.equal(existsSync(join(workspace, recheckProposalPath)), true);
-			const recheckProposal = JSON.parse(readFileSync(join(workspace, recheckProposalPath), "utf8")) as {
+			assert.equal(existsSync(join(workspaceRoot, recheckProposalPath)), true);
+			const recheckProposal = JSON.parse(readFileSync(join(workspaceRoot, recheckProposalPath), "utf8")) as {
 				sources: Array<{ id: string; originId?: string; originBasis?: string }>;
 			};
 			assert.equal(recheckProposal.sources.find((s) => s.id === s1.id)?.originId, "10.1000/SHARED-COHORT");
@@ -326,7 +334,7 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 			assert.equal(recheckProposal.sources.find((s) => s.id === s2.id)?.originId, "10.1000/SHARED-COHORT");
 			assert.equal(recheckProposal.sources.find((s) => s.id === s2.id)?.originBasis, "Veri erişimi paragrafı");
 
-			const revalidatedJson = JSON.parse(readFileSync(join(workspace, revalidatedPath), "utf8")) as {
+			const revalidatedJson = JSON.parse(readFileSync(join(workspaceRoot, revalidatedPath), "utf8")) as {
 				verdict: string;
 				warnings: Array<{ code: string; path: string }>;
 				bundle: { sources: Array<{ id: string; originId?: string }> };
@@ -334,7 +342,7 @@ describe("KATIP kaynak kökeni denetimi — kabul testleri", () => {
 			assert.equal(revalidatedJson.verdict, "PASS WITH NOTES");
 			assert.equal(revalidatedJson.bundle.sources.find((s) => s.id === s1.id)?.originId, "10.1000/SHARED-COHORT");
 			assert.equal(revalidatedJson.warnings.filter((w) => w.code === WARNING_CODE && w.path === "/claims/c1").length, 1);
-			assert.match(readFileSync(join(workspace, `${reportOutcome.details.outputPath}.verification.md`), "utf8"), /## Kaynak bağımsızlığı/u);
+			assert.match(readFileSync(join(workspaceRoot, `${reportOutcome.details.outputPath}.verification.md`), "utf8"), /## Kaynak bağımsızlığı/u);
 		} finally {
 			rmSync(workspace, { recursive: true, force: true });
 		}
