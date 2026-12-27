@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -19,6 +19,11 @@ import {
 } from "../scripts/lib/research/index.mjs";
 
 const DOCUMENT_PATH = "draft.md";
+const REPO_ROOT = resolve(import.meta.dirname, "..");
+const REVIEWER_PROMPT_PATH = join(REPO_ROOT, ".katip/agents/reviewer.md");
+const REFUTATION_BULLET_PREFIX = "- **Ana bulguları çürütmeyi dene:**";
+const RETRACTED_SUPPORT_CODE = "E_RETRACTED_SUPPORT";
+const REF_SOURCE_MISSING_CODE = "E_REF_SOURCE_MISSING";
 const PROPOSAL_PATH = "draft.md.claims.proposed.json";
 const DOCUMENT_TEXT = "# Rapor\n\nAna bulgu: birincil sonlanım %18 iyileşti.\n";
 const SOURCE_IDS = ["s1", "s2", "s3"];
@@ -626,5 +631,153 @@ describe("kaynak kökeni: yeniden kurulum ve regresyon", () => {
 		} finally {
 			rmSync(workspace.root, { recursive: true, force: true });
 		}
+	});
+});
+
+/** Verilen kaynak kayıtlarını geri çekilmiş olarak işaretler. */
+function withRetracted(bundle: EvidenceBundle, sourceIds: string[]): EvidenceBundle {
+	bundle.sources = bundle.sources.map((source) =>
+		sourceIds.includes(source.id) ? { ...source, integrity: "retracted" as const } : source,
+	);
+	return bundle;
+}
+
+describe("kaynak kökeni: yalnız kendi denetiminden geçen destek kayıtları sayılır", () => {
+	it("iki geçerli destekleyici kaynak (köken A) ile geri çekilmiş destekleyici kaynak (köken B) tam bir tek köken uyarısı üretir", () => {
+		const workspace = createWorkspace();
+		try {
+			const result = validate(
+				workspace,
+				withRetracted(
+					makeBundle(workspace, {
+						origins: { s1: "DOI:10.1000/a", s2: "DOI:10.1000/a", s3: "DOI:10.1000/b" },
+						assessments: [
+							{ id: "a1", claimId: "c1", sourceId: "s1", verdict: "supports" },
+							{ id: "a2", claimId: "c1", sourceId: "s2", verdict: "supports" },
+							{ id: "a3", claimId: "c1", sourceId: "s3", verdict: "supports" },
+						],
+					}),
+					["s3"],
+				),
+			);
+			assert.ok(
+				result.diagnostics.some((item) => item.code === RETRACTED_SUPPORT_CODE && item.path === "/assessments/a3/verdict"),
+				`geri çekilmiş destek kaydı yakalanmalı: ${JSON.stringify(result.diagnostics)}`,
+			);
+			// Üç kayıt da "supports" hükmü taşır; geri çekilmiş kayıt sayılsaydı kökenler A, A, B olur ve uyarı çıkmazdı.
+			assert.equal(result.summary.supports, 3, "üç kayıt da destek hükmü taşımalı");
+			assert.equal(originWarningCount(result), 1, `tek köken uyarısı beklenirdi: ${JSON.stringify(result.warnings)}`);
+			assert.equal(result.warnings.find((item) => item.code === ORIGIN_WARNING)?.path, "/claims/c1");
+			assert.equal(result.verdict, "BLOCKED");
+		} finally {
+			rmSync(workspace.root, { recursive: true, force: true });
+		}
+	});
+
+	it("biri geri çekilmiş iki destekleyici kaynak aynı kökene bağlıysa tek köken uyarısı verilmez", () => {
+		const workspace = createWorkspace();
+		try {
+			const result = validate(
+				workspace,
+				withRetracted(
+					makeBundle(workspace, {
+						origins: { s1: "DOI:10.1000/a", s2: "DOI:10.1000/a" },
+						assessments: [
+							{ id: "a1", claimId: "c1", sourceId: "s1", verdict: "supports" },
+							{ id: "a2", claimId: "c1", sourceId: "s2", verdict: "supports" },
+						],
+					}),
+					["s2"],
+				),
+			);
+			assert.ok(
+				result.diagnostics.some((item) => item.code === RETRACTED_SUPPORT_CODE && item.path === "/assessments/a2/verdict"),
+				`geri çekilmiş destek kaydı yakalanmalı: ${JSON.stringify(result.diagnostics)}`,
+			);
+			// İki kayıt da destek hükmü taşır; geri çekilmiş kayıt sayılsaydı iki kaynak tek kökende buluşur ve uyarı çıkardı.
+			assert.equal(result.summary.supports, 2, "iki kayıt da destek hükmü taşımalı");
+			assert.equal(originWarningCount(result), 0, `tek köken uyarısı beklenmezdi: ${JSON.stringify(result.warnings)}`);
+			assert.equal(result.verdict, "BLOCKED");
+		} finally {
+			rmSync(workspace.root, { recursive: true, force: true });
+		}
+	});
+
+	it("bilinmeyen kaynağa işaret eden destek kaydı tek köken uyarısını gizlemez", () => {
+		const workspace = createWorkspace();
+		try {
+			const bundle = makeBundle(workspace, {
+				origins: { s1: "DOI:10.1000/a", s2: "DOI:10.1000/a", s3: "DOI:10.1000/b" },
+				assessments: [
+					{ id: "a1", claimId: "c1", sourceId: "s1", verdict: "supports" },
+					{ id: "a2", claimId: "c1", sourceId: "s2", verdict: "supports" },
+					{ id: "a3", claimId: "c1", sourceId: "s3", verdict: "supports" },
+				],
+			});
+
+			// Kontrol: kayıt geçerliyken kökenler A, A, B -> uyarı yok.
+			const untouched = validate(workspace, JSON.parse(JSON.stringify(bundle)) as EvidenceBundle);
+			assert.equal(untouched.ok, true, JSON.stringify(untouched.diagnostics));
+			assert.equal(originWarningCount(untouched), 0, `kontrol paketinde uyarı beklenmezdi: ${JSON.stringify(untouched.warnings)}`);
+
+			// Öneri doğrulamadan önce düzenlenir: a3 kaydı var olmayan bir kaynağa bağlanır.
+			const edited = JSON.parse(JSON.stringify(bundle)) as EvidenceBundle;
+			const target = edited.assessments.find((item) => item.id === "a3");
+			assert.ok(target, "a3 kaydı bulunamadı");
+			target.sourceId = "s-hayalet";
+
+			const result = validate(workspace, edited);
+			assert.ok(
+				result.diagnostics.some((item) => item.code === REF_SOURCE_MISSING_CODE && item.path === "/assessments/a3/sourceId"),
+				`bilinmeyen kaynak yakalanmalı: ${JSON.stringify(result.diagnostics)}`,
+			);
+			// Bilinmeyen kaynağa bağlı kayıt sayılsaydı kökenler A, A, bilinmeyen olur ve uyarı çıkmazdı.
+			assert.equal(originWarningCount(result), 1, `tek köken uyarısı beklenirdi: ${JSON.stringify(result.warnings)}`);
+			assert.equal(result.warnings.find((item) => item.code === ORIGIN_WARNING)?.path, "/claims/c1");
+		} finally {
+			rmSync(workspace.root, { recursive: true, force: true });
+		}
+	});
+
+	it("bilinmeyen origins sourceId hatası mesajı kaynak_hazirla tablosunu gösterir", () => {
+		const workspace = createWorkspace();
+		try {
+			const result = build(workspace, {
+				...supportingJudgment(["s1"]),
+				origins: [{ sourceId: "n-s1", originId: "DOI:10.1000/a", basis: ORIGIN_BASIS }],
+			});
+			assert.equal(result.ok, false);
+			if (result.ok) return;
+			const hit = result.errors.find((item) => item.path === "/origins/0/sourceId");
+			assert.ok(hit, `beklenen hata yolu yok: ${JSON.stringify(result.errors)}`);
+			assert.ok(hit.message.includes("n-s1"), `hata mesajı bilinmeyen kimliği adlandırmıyor: ${hit.message}`);
+			assert.ok(
+				hit.message.includes("kaynak_hazirla"),
+				`hata mesajı kaynak_hazirla tablosunu göstermiyor: ${hit.message}`,
+			);
+		} finally {
+			rmSync(workspace.root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("kaynak kökeni: inceleme ajanı promptu", () => {
+	it("çürütme maddesi FATAL'ı yalnız mevcut kanıtla sınırlar ve varsayımsal alternatifi yeterli saymaz", () => {
+		const lines = readFileSync(REVIEWER_PROMPT_PATH, "utf8").split("\n");
+		const bullets = lines.filter((line) => line.startsWith(REFUTATION_BULLET_PREFIX));
+		assert.equal(bullets.length, 1, `tek çürütme maddesi beklenirdi, bulunan: ${bullets.length}`);
+		const bullet = bullets[0];
+
+		const fatalSentence = bullet.split(/\.\s+/u).find((part) => part.includes("FATAL"));
+		assert.ok(fatalSentence, `çürütme maddesinde FATAL geçmiyor: ${bullet}`);
+		assert.ok(fatalSentence.includes("mevcut kanıt"), `FATAL mevcut kanıta bağlanmamış: ${fatalSentence}`);
+		assert.ok(fatalSentence.includes("geçersiz kıl"), `FATAL sonucu geçersiz kılma koşuluna bağlanmamış: ${fatalSentence}`);
+		assert.ok(fatalSentence.includes("varsayımsal"), `varsayımsal alternatiften söz edilmiyor: ${fatalSentence}`);
+		assert.ok(fatalSentence.includes("yetmez"), `varsayımsal alternatifin yetmediği yazılmamış: ${fatalSentence}`);
+		assert.equal(
+			bullet.includes("tersine çeviriyorsa"),
+			false,
+			`eski kural (alternatif sonucu tersine çeviriyorsa FATAL) hâlâ maddede: ${bullet}`,
+		);
 	});
 });
