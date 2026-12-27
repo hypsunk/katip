@@ -35,6 +35,9 @@ export const EVIDENCE_SOURCE_SCHEMA = Type.Object(
 		arxivId: Type.Optional(Type.Union([Type.String({ minLength: 3, maxLength: 64 }), Type.Null()])),
 		pmid: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 32 }), Type.Null()])),
 		localLabel: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 200 }), Type.Null()])),
+		// Kaynağın dayandığı veri kümesi/kohort/çalışma; ajan beyan eder, motor tahmin etmez.
+		originId: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 200 }), Type.Null()])),
+		originBasis: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 500 }), Type.Null()])),
 	},
 	{ additionalProperties: false },
 );

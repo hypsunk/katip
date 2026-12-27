@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 
 import { Type } from "typebox";
 
-import { normalizeForComparison } from "./evidence.mjs";
+import { normalizeForComparison, normalizeOriginKey } from "./evidence.mjs";
 import { formatRepairFeedback, normalizeEnumFields, parseTolerantJson } from "./normalize-json.mjs";
 import { EVIDENCE_BUNDLE_FILE_SUFFIX, EVIDENCE_SCHEMA_VERSION } from "./schemas.mjs";
 import {
@@ -72,9 +72,49 @@ export const EVIDENCE_JUDGMENT_SCHEMA = Type.Object(
 			),
 			{ maxItems: 1000 },
 		),
+		// Kaynağın dayandığı veri kümesi/kohort/çalışma beyanı; isteğe bağlı.
+		origins: Type.Optional(
+			Type.Array(
+				Type.Object(
+					{
+						sourceId: Type.String({ minLength: 1, maxLength: 200 }),
+						originId: Type.String({ minLength: 1, maxLength: 200 }),
+						basis: Type.String({ minLength: 1, maxLength: 500 }),
+					},
+					{ additionalProperties: false },
+				),
+				{ maxItems: 1000 },
+			),
+		),
 	},
 	{ additionalProperties: false },
 );
+
+/** `origins` beyanını kaynak kayıtlarına yazar; boş veya çelişkili kayıt hata döner. */
+function applyOriginDeclarations(sources, origins) {
+	const errors = [];
+	const known = new Set(sources.map((source) => source?.id).filter((id) => typeof id === "string"));
+	const declared = new Map();
+	for (const [index, entry] of (Array.isArray(origins) ? origins : []).entries()) {
+		const where = `/origins/${index}`;
+		const sourceId = entry.sourceId.trim(), originId = entry.originId.trim(), basis = entry.basis.trim();
+		const existing = declared.get(sourceId);
+		if (sourceId.length === 0) errors.push({ path: `${where}/sourceId`, message: "Köken kaydı boş sourceId ile yazılamaz." });
+		else if (!known.has(sourceId)) errors.push({ path: `${where}/sourceId`, message: `Bilinmeyen sourceId "${sourceId}": köken yalnız paketteki bir kaynağa bağlanabilir.` });
+		else if (originId.length === 0) errors.push({ path: `${where}/originId`, message: `Kaynak "${sourceId}" için originId boş olamaz; veri kümesi, kohort veya çalışmanın adı ya da DOI'si yazılmalıdır.` });
+		else if (basis.length === 0) errors.push({ path: `${where}/basis`, message: `Kaynak "${sourceId}" için basis boş olamaz; kökenin kaynakta nerede yazdığı belirtilmelidir.` });
+		else if (existing && existing.key !== normalizeOriginKey(originId)) errors.push({ path: `${where}/originId`, message: `Kaynak "${sourceId}" iki farklı kökene bağlanmış: "${existing.originId}" ve "${originId}"; bir kaynak tek kökene bağlıdır.` });
+		else if (!existing) declared.set(sourceId, { key: normalizeOriginKey(originId), originId, basis });
+	}
+	if (declared.size === 0) return { errors, sources };
+	return {
+		errors,
+		sources: sources.map((source) => {
+			const hit = source && typeof source === "object" ? declared.get(source.id) : undefined;
+			return hit ? { ...source, originId: hit.originId, originBasis: hit.basis } : source;
+		}),
+	};
+}
 
 const ASSESSMENT_ENUM_RULES = {
 	assessment: {
@@ -532,6 +572,16 @@ export function buildEvidenceBundleProposal({ workspace, documentPath, judgment,
 	sources = sources ?? [];
 	snapshots = snapshots ?? [];
 
+	// Köken alanları yalnız bu yargının `origins` beyanından gelir; önceki
+	// paketten kalan değerler taşınmaz, girdi nesneleri de değiştirilmez.
+	sources = sources.map((source) => {
+		if (!source || typeof source !== "object" || Array.isArray(source)) return source;
+		const copy = { ...source };
+		delete copy.originId;
+		delete copy.originBasis;
+		return copy;
+	});
+
 	const domainErrors = [];
 	const claimIds = new Set();
 	const normalizedClaims = [];
@@ -543,6 +593,10 @@ export function buildEvidenceBundleProposal({ workspace, documentPath, judgment,
 		claimIds.add(claim.id);
 		normalizedClaims.push({ id: claim.id, text: claim.text.trim(), critical: Boolean(claim.critical) });
 	}
+
+	const origins = applyOriginDeclarations(sources, value.origins);
+	domainErrors.push(...origins.errors);
+	sources = origins.sources;
 
 	const snapshotById = new Map(snapshots.map((item) => [item.id, item]));
 	const snapshotsBySourceId = new Map();

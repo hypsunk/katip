@@ -125,11 +125,14 @@ function projectEvidenceSource(source: EvidenceSource & Record<string, unknown>,
 			: (raw === "clean" || raw === "corrected") && hasValidRef ? raw : "unknown";
 	const opt = (val: unknown, min: number) => (val === null ? null : typeof val === "string" && val.trim().length >= min ? val.trim() : undefined);
 	const doi = opt(source.doi, 3), arxivId = opt(source.arxivId, 3), pmid = opt(source.pmid, 1), localLabel = opt(source.localLabel, 1);
+	// Köken beyanı yargıdan gelir; projeksiyon onu düşürmez.
+	const originId = opt(source.originId, 1), originBasis = opt(source.originBasis, 1);
 	return {
 		id: source.id, url: source.url ?? null, title: source.title, integrity,
 		integrityEvidenceRef: hasValidRef ? source.integrityEvidenceRef : null,
 		...(doi !== undefined ? { doi } : {}), ...(arxivId !== undefined ? { arxivId } : {}),
 		...(pmid !== undefined ? { pmid } : {}), ...(localLabel !== undefined ? { localLabel } : {}),
+		...(originId !== undefined ? { originId } : {}), ...(originBasis !== undefined ? { originBasis } : {}),
 	};
 }
 
