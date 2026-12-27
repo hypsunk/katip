@@ -5,6 +5,7 @@ import type {
 } from "./types.mjs";
 
 export declare function normalizeForComparison(text: string): string;
+export declare function normalizeOriginKey(value: unknown): string;
 
 export declare function validateEvidenceBundleSync(input: {
 	workspace: string;
