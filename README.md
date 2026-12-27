@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm paketi @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.1.0-f59e0b?style=flat-square" alt="Sürüm 1.1.0" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.1.1"><img src="https://img.shields.io/badge/s%C3%BCr%C3%BCm-1.1.1-f59e0b?style=flat-square" alt="Sürüm 1.1.1" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748b?style=flat-square" alt="MIT Lisansı" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#genel-bakış">Genel Bakış</a> ·
-  <a href="#v110-yenilikleri">Yenilikler</a> ·
+  <a href="#v111-yenilikleri">Yenilikler</a> ·
   <a href="#nasıl-çalışır">Nasıl Çalışır?</a> ·
   <a href="#38-akademik-kaynak">Kaynaklar</a> ·
   <a href="#docx-dışa-aktarma-ve-atıf-bütünlüğü">DOCX &amp; CSL</a> ·
@@ -45,11 +45,18 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.1.0 mimari kartı" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="38 kaynak, 29 slash komutu, 15 beceri, 3 alt-ajan ve DOCX dışa aktarmayı özetleyen KATIP v1.1.1 mimari kartı" width="100%" />
   </picture>
 </p>
 
 ---
+
+## v1.1.1 Yenilikleri
+
+Kaynak bağımsızlığı denetimi ve çürütme odaklı inceleme sürümü **v1.1.1**, kanıt paketine kaynak kökeni beyanı ekler ve `reviewer` ajanına ana bulguları çürütme görevi verir:
+
+- **Kaynak bağımsızlığı denetimi (`scripts/lib/research/{evidence,schemas,bundle-builder}.mjs`, `extensions/research-tools/engine/research-engine-schemas.ts`, `.katip/agents/verifier.md`):** `kanit_paketi_kur` artık isteğe bağlı `origins: [{ sourceId, originId, basis }]` listesini kabul eder. Bir iddiayı destekleyen iki veya daha fazla kaynak aynı veri kümesi, kohort veya özgün çalışmaya dayanıyorsa motor bloklamayan `W_SINGLE_ORIGIN_SUPPORT` notunu yazar ve doğrulama hükmü `PASS WITH NOTES` olur; `.verification.md` içinde "Kaynak bağımsızlığı" bölümü kaynak–köken–dayanak tablosunu gösterir. Kökenleri ajan beyan eder, motor tahmin etmez; `origins` verilmediğinde çıktı değişmez.
+- **Çürütme odaklı inceleme (`.katip/agents/reviewer.md`):** `reviewer` her ana bulgu için en güçlü alternatif açıklamayı ve sonucu değiştirecek koşulu yazar; olası bir alternatifi görmezden gelen ana bulgu `MAJOR`, alternatif sonucu tersine çeviriyorsa `FATAL` sayılır.
 
 ## v1.1.0 Yenilikleri
 

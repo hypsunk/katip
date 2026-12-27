@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@hypsunk/katip"><img src="https://img.shields.io/badge/npm-%40hypsunk%2Fkatip-18181b?style=flat-square&logo=npm" alt="npm package @hypsunk/katip" /></a>
-  <a href="https://github.com/hypsunk/katip/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/version-1.1.0-f59e0b?style=flat-square" alt="Version 1.1.0" /></a>
+  <a href="https://github.com/hypsunk/katip/releases/tag/v1.1.1"><img src="https://img.shields.io/badge/version-1.1.1-f59e0b?style=flat-square" alt="Version 1.1.1" /></a>
   <a href="https://github.com/hypsunk/katip/actions/workflows/e2e.yml"><img src="https://img.shields.io/github/actions/workflow/status/hypsunk/katip/e2e.yml?branch=main&style=flat-square&label=CI" alt="GitHub Actions CI" /></a>
   <a href=".nvmrc"><img src="https://img.shields.io/badge/node-%3E%3D22.22.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.22.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
-  <a href="#whats-new-in-v110">What's New</a> ·
+  <a href="#whats-new-in-v111">What's New</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#38-academic-sources">Sources</a> ·
   <a href="#docx-export--citation-integrity">DOCX &amp; CSL</a> ·
@@ -48,11 +48,18 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/katip-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/katip-hero-light.svg" />
-    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.1.0 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
+    <img src="assets/katip-hero-dark.svg" alt="KATIP v1.1.1 architectural hero card summarizing 38 sources, 29 slash commands, 15 skills, 3 subagents, and DOCX export" width="100%" />
   </picture>
 </p>
 
 ---
+
+## What's New in v1.1.1
+
+Source-independence checking and refutation-oriented review release **v1.1.1** adds source-origin declarations to the evidence bundle and gives the `reviewer` agent the job of refuting main findings:
+
+- **Source-origin independence check (`scripts/lib/research/{evidence,schemas,bundle-builder}.mjs`, `extensions/research-tools/engine/research-engine-schemas.ts`, `.katip/agents/verifier.md`):** `kanit_paketi_kur` now accepts an optional `origins: [{ sourceId, originId, basis }]` list. When two or more sources supporting a claim rest on the same dataset, cohort or original study, the engine writes the non-blocking `W_SINGLE_ORIGIN_SUPPORT` note and the verification verdict becomes `PASS WITH NOTES`; the "Kaynak bağımsızlığı" section of `.verification.md` shows the source–origin–basis table. Origins are declared by the agent, not detected automatically, and output is unchanged when `origins` is omitted.
+- **Refutation-oriented review (`.katip/agents/reviewer.md`):** `reviewer` writes the strongest alternative explanation and the condition that would change the conclusion for each main finding; a main finding that ignores a plausible alternative is `MAJOR`, and one whose alternative reverses the conclusion is `FATAL`.
 
 ## What's New in v1.1.0
 

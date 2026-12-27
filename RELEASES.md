@@ -4,6 +4,13 @@ Bu dosya KATIP (`@hypsunk/katip`) projesinin sürüm geçmişidir.
 
 ## Yayımlanmadı
 
+## v1.1.1 — 2026-12-27
+
+Kaynak bağımsızlığı denetimi ve çürütme odaklı inceleme sürümü **v1.1.1**, kanıt paketine kaynak kökeni beyanı ekler ve `reviewer` ajanına ana bulguları çürütme görevi verir:
+
+- **Kaynak bağımsızlığı denetimi (`scripts/lib/research/{evidence,schemas,bundle-builder}.mjs`, `extensions/research-tools/engine/research-engine-schemas.ts`, `.katip/agents/verifier.md`):** `kanit_paketi_kur` artık isteğe bağlı `origins: [{ sourceId, originId, basis }]` listesini kabul eder. Bir iddiayı destekleyen iki veya daha fazla kaynak aynı veri kümesi, kohort veya özgün çalışmaya dayanıyorsa motor bloklamayan `W_SINGLE_ORIGIN_SUPPORT` notunu yazar ve doğrulama hükmü `PASS WITH NOTES` olur; `.verification.md` içinde "Kaynak bağımsızlığı" bölümü kaynak–köken–dayanak tablosunu gösterir. Kökenleri ajan beyan eder, motor tahmin etmez; `origins` verilmediğinde çıktı değişmez.
+- **Çürütme odaklı inceleme (`.katip/agents/reviewer.md`):** `reviewer` her ana bulgu için en güçlü alternatif açıklamayı ve sonucu değiştirecek koşulu yazar; olası bir alternatifi görmezden gelen ana bulgu `MAJOR`, alternatif sonucu tersine çeviriyorsa `FATAL` sayılır.
+
 ## v1.1.0 — 2026-12-21
 
 TLA-ts (`0.0.24`) biçimsel doğrulama ve sertleştirme sürümü **v1.1.0**, `src/` altındaki **71/71** TypeScript dosyasının tamamında (16 `.tla.ts` modeli; 8 protokol/canlılık geçti, 8 güvenlik sondası) tespit edilen **23 doğrulanmış ihlalin tamamını** (`#1–#23`) kapatır, Pi `SettingsManager` (`proper-lockfile`) kilidiyle uyumlu ortak süreçler-arası kilit/atomik yazma altyapısını ekler ve yarış koşullarını, JSON bozulma risklerini, TOCTOU açıklarını, URL/ZIP güvenlik boşluklarını ve katı DOCX ön-kontrol akışını sertleştirir:
