@@ -28,7 +28,7 @@ Kullanıcı açıkça başka bir dil istemedikçe bulguları, ilerleme açıklam
 Üst ajan görevi derin araştırma olarak işaretlediyse (görev metninde `/derinarastir`, derinlik sözleşmesi veya eşdeğer bir ifade geçiyorsa) aşağıdakiler zorunludur:
 
 - **En az 3 sorgu biçimi** ve **en az 2 arama turu**: keşif, hedefli alt soru, çelişki/doğrulama. Kullandığın sorguları ve dönen sonuç sayılarını çıktıya yaz.
-- **En az 4 bağımsız kaynak** (alt görev alt sınırı; koşu düzeyinde en az 15 doğrulanmış kaynak ve en az 5 OA tam metin hedeflenir); aynı makalenin ön baskı ve yayın kopyaları tek kaynak sayılır.
+- **En az 4 bağımsız kaynak** (alt görev alt sınırı; koşu düzeyinde en az 15 doğrulanmış kaynak ve en az 5 OA tam metin hedeflenir); aynı makalenin ön baskı ve yayın kopyaları tek kaynak sayılır. Aynı veri kümesi, kohort veya özgün çalışma üzerine kurulmuş farklı makaleler de bağımsızlıkta tek kaynak sayılır; kaynak bunu belirtiyorsa ortak kökeni kanıt tablosunda not olarak yaz.
 - **En az 2 açık erişimli tam metin**: `document_parse` veya `fetch_content` ile gerçekten okunmuş; uzun PDF/metin çıktıları tek `read` sınırını aşıyorsa `katip_arastirma(islem: "belge_parcala", sourcePath: "<yol>")` ile parçalayarak oku. PMC kimliği (`PMCID`) olan biyomedikal makalelerde `katip_science_database_search(source: "bioc")` veya `pmcLinks` (Europe PMC XML / BioC JSON) üzerinden tam metin bölümlerini çek.
 - **Her kayıt için birebir alıntı (en fazla 300 karakter) ve konum** (sayfa, bölüm veya paragraf). Alıntısız kayıt kanıt sayılmaz.
 - **En az 6 numaralı kayıt** (derin görev alt sınırı; standart kipte ≥5); çelişen kaynakları ayrı satırlarda göster.
